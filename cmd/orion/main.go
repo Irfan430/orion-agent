@@ -442,6 +442,17 @@ func cmdConfig(args []string) error {
 		} else {
 			fmt.Printf("daily_budget_alert_threshold_tokens: %d\n", cfg.DailyBudgetAlertThresholdTokens)
 		}
+		// M-B4b: the debug pprof state, as configured. The
+		// port is the EFFECTIVE port (DebugPprofPort: config
+		// 0 means the 6060 default) — printing the raw 0
+		// would hide where the endpoint actually listens.
+		// Disabled says so honestly, like the "(disabled)"
+		// style above.
+		if cfg.Debug.PprofEnabled {
+			fmt.Printf("debug_pprof: enabled (port %d)\n", cfg.DebugPprofPort())
+		} else {
+			fmt.Printf("debug_pprof: (disabled)\n")
+		}
 		fmt.Printf("sandbox_enabled: %v\n", cfg.Sandbox.Enabled)
 		fmt.Printf("sandbox_root:    %s\n", cfg.Sandbox.Root)
 		// F-A21-11: the probe RESULT, not just the config flag — a

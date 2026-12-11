@@ -305,8 +305,9 @@ swap.
    one exists (e.g. the budget-threshold and pprof lines in §6.2), and/or
    `~/.orion/bin/orion config show` for fields it prints
    (`fallback_providers`, `per_chat_daily_token_budget`,
-   `daily_budget_alert_threshold_tokens`). Note: `config show` does not
-   print every field (as of 2026-12-11 it has no `pprof_enabled` line) —
+   `daily_budget_alert_threshold_tokens`, `debug_pprof` — enabled with
+   the effective port, or `(disabled)`). Note: `config show` does not
+   print every field —
    absence from `config show` is not proof the field is unset; the config
    diff + journal are the ground truth.
 
