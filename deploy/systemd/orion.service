@@ -22,35 +22,38 @@
 # - Runs as a user unit (no root needed); oriond reads its config
 #   from ~/.orion/config.json. The binary lives at the durable
 #   home-directory path /home/irfan/.orion/bin/oriond (NOT /tmp).
-# - Restart policy — COORDINATOR RULING (M-B2, overrides the plan's
-#   parenthetical Restart=on-failure + SuccessExitStatus=42, which
-#   would NOT restart on exit 42): Restart=always +
-#   SuccessExitStatus=42. Under systemd semantics, 42 counts as a
-#   success exit, so on-failure would leave the bot down after
+# - Restart policy — COORDINATOR RULING (M-B2, confirmed M-B2b):
+#   Restart=always + SuccessExitStatus=42 + RestartSec=5s.
+#   Under systemd semantics, 42 counts as a success exit, so the
+#   retired on-failure policy would leave the bot down after
 #   /restart (oriond exits 42 on /restart, exitRestartRequested in
-#   cmd/oriond/main.go). `always` restarts on any exit, and listing
-#   42 as a success exit keeps /restart cycles from counting toward
-#   the failure rate limit. A clean exit 0 also restarts — harmless
-#   for a daemon meant to be always up; StartLimitBurst still guards
-#   a crash loop.
-# - This unit is NOT the legacy oriond.service (repo root, and
-#   systemd/oriond.service): that unit keeps Restart=on-failure +
-#   RestartForceExitStatus=42, pinned by the drift-guard test in
-#   cmd/oriond/rc22_teama_test.go. The two units intentionally
-#   disagree pending a coordinator decision on which policy wins;
-#   do NOT "fix" one to match the other without that decision.
-#   install.sh --systemd still installs the legacy oriond.service.
-# - Hardening (F-A18-4, rc24 — same three directives as the legacy
-#   unit, verified not to break the daemon): NoNewPrivileges=true,
-#   ProtectSystem=true, PrivateTmp=true. ProtectSystem=true — NOT
-#   strict/full: the data dir (~/.orion) lives under /home, and
-#   strict would make /home read-only. Do NOT add ProtectHome (the
-#   data dir is in $HOME) and do NOT add CapabilityBoundingSet (any
-#   restriction breaks the sandbox's `unshare --user
-#   --map-root-user` uid_map write).
+#   cmd/oriond/main.go) — and it would also leave the bot down
+#   after a clean-signal kill (SIGTERM), which the live kill test
+#   proved: Restart=always restarts on any exit (NRestarts=1
+#   observed live). A clean exit 0 also restarts — harmless for a
+#   daemon meant to be always up, and the safer failure mode;
+#   StartLimitBurst still guards a crash loop (12-in-60s either
+#   way, and /restart cycles are operator-paced). No claim is made
+#   here about SuccessExitStatus and burst counting: whether
+#   listing 42 as a success exit keeps /restart cycles out of the
+#   failure rate limit is UNVERIFIED (M-B2 review) and is not
+#   asserted as fact.
+# - This unit is the SINGLE shipped unit (M-B2b). The legacy
+#   oriond.service (repo root, and systemd/oriond.service) — which
+#   kept the retired on-failure policy — was deleted in M-B2b, and
+#   install.sh --systemd now installs this file as orion.service.
+#   The drift-guard test in cmd/oriond/rc22_teama_test.go reads
+#   this file and asserts the winning policy.
+# - Hardening (F-A18-4, rc24, as conformed by M-B2): only
+#   NoNewPrivileges=true is kept in this unit. ProtectSystem=true
+#   and PrivateTmp=true are NOT in this unit — see the SANDBOX
+#   CAVEAT below. Do NOT add ProtectHome (the data dir is in
+#   $HOME) and do NOT add CapabilityBoundingSet (any restriction
+#   breaks the sandbox's `unshare --user --map-root-user`
+#   uid_map write).
 # - SANDBOX CAVEAT (M-B2, verified live 2026-12-11 on irfan-x):
 #   ProtectSystem=true and PrivateTmp=true are NOT in this unit,
-#   although the legacy oriond.service carries them. Both create a
+#   although the retired legacy oriond.service carried them. Both create a
 #   mount namespace for the service, and on this host (Ubuntu
 #   26.04, kernel.apparmor_restrict_unprivileged_userns=1) a process
 #   inside such a namespace cannot create a nested unprivileged
@@ -60,8 +63,8 @@
 #   Isolated with systemd-run --user on 2026-12-11: bwrap probe
 #   passes plain and under NoNewPrivileges=true alone, fails under
 #   PrivateTmp=true alone and under ProtectSystem=true alone. The
-#   legacy unit's header claims the three directives were "verified
-#   not to break the daemon", but that verification was
+#   retired legacy unit's header claimed the three directives were
+#   "verified not to break the daemon", but that verification was
 #   systemd-analyze verify (which never runs the sandbox probe) and
 #   the live bot on this laptop was always nohup, never the unit —
 #   so the claim does not hold for this host. bwrap is the ONLY
@@ -94,14 +97,16 @@ Type=simple
 ExecStart=/home/irfan/.orion/bin/oriond
 WorkingDirectory=%h
 Restart=always
-RestartSec=5
+RestartSec=5s
 SuccessExitStatus=42
 # F-A18-4 (partial, M-B2): only NoNewPrivileges=true is kept —
 # ProtectSystem and PrivateTmp break the bwrap sandbox probe on
 # this host (see header). Do NOT add ProtectHome, and do NOT add
 # CapabilityBoundingSet: any restriction breaks the sandbox's
-# `unshare --user --map-root-user` uid_map write (see the live
-# unit's header for the 9-unit matrix that proved it).
+# `unshare --user --map-root-user` uid_map write — the write
+# needs CAP_SYS_ADMIN + CAP_SETFCAP in the bounding set, and
+# CAP_SETUID is NOT the gate (see docs/capability-matrix/ for
+# the 9-unit matrix that proved it).
 NoNewPrivileges=true
 
 [Install]

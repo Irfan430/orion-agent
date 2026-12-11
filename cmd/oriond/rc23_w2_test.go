@@ -163,7 +163,9 @@ func fakeRestartBotAPI(t *testing.T) *httptest.Server {
 
 // TestDaemonRestartExits42: an owner /restart must exit 42
 // (F-A17-2, exitRestartRequested), not 0 — the exit code the unit's
-// RestartForceExitStatus=42 keys on. It also proves the F-A17-16
+// SuccessExitStatus=42 names under the winning Restart=always
+// policy (M-B2b; the retired on-failure policy keyed on it via
+// RestartForceExitStatus=42). It also proves the F-A17-16
 // banner (version, PID, data dir, config path on one line) and that
 // the instance lock is released on the restart path, so the next
 // start can take it.

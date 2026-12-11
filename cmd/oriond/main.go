@@ -604,24 +604,27 @@ func run(args []string) int {
 		if !a.Drain(drainTimeout) {
 			fmt.Fprintf(os.Stderr, "oriond: restart: some turns had not wound down after %s; exiting anyway (their replies are lost)\n", drainTimeout)
 		}
-		// F-A17-2: /restart exits 42 (exitRestartRequested), NOT 0.
-		// Choice: (a) distinct exit code + RestartForceExitStatus —
-		// verified against the systemd.service man page, which
-		// states plainly that a restart "is subject to unit start
-		// rate limiting": RestartForceExitStatus does NOT bypass
-		// StartLimitBurst, so (a) cannot by itself stop a
-		// persistent fault from stranding the unit — the burst
-		// limit stays the circuit breaker for genuine faults, by
-		// design. What (a) DOES fix is the classification: with
-		// Restart=always every exit — clean 0, intentional
-		// restart, crash — counted identically toward the burst,
-		// so /restart itself could burn the last restart the burst
-		// allowed. With exit 42 + Restart=on-failure +
-		// RestartForceExitStatus=42, an intentional restart is
-		// distinguishable in the journal, restarts even under the
-		// stricter policy, and a clean exit 0 (SIGTERM shutdown,
-		// PollStream returning nil on context cancel — the only
-		// nil return in PollStream) no longer restarts at all.
+		// F-A17-2 (conformed by M-B2b): /restart exits 42
+		// (exitRestartRequested), NOT 0. The shipped unit
+		// (deploy/systemd/orion.service) restarts it with
+		// Restart=always + SuccessExitStatus=42 + RestartSec=5s.
+		// The winning policy was decided on the M-B2 reviewer's
+		// §3c evidence: the retired legacy policy also restarted
+		// on exit 42, but it did NOT restart on a clean signal —
+		// a SIGTERM kill left the bot down — while Restart=always
+		// restarts on any exit, and the kill test observed
+		// NRestarts=1 live. For an always-up daemon, restarting
+		// on a spontaneous clean exit is the safer failure mode.
+		// The burst is 12-in-60s either way
+		// (StartLimitIntervalSec=60s / StartLimitBurst=12), and
+		// /restart cycles are operator-paced, so /restart cannot
+		// "burn the burst" — the old rc23 reasoning that
+		// Restart=always let /restart burn the last restart the
+		// burst allowed was wrong and is corrected here. No claim
+		// is made about SuccessExitStatus and burst counting:
+		// whether listing 42 as a success exit keeps /restart
+		// cycles out of the failure rate limit is UNVERIFIED
+		// (M-B2 review), so it is not asserted as fact.
 		// Rejected: (b) StartLimitIntervalSec 600s — a rapid loop
 		// trips 12-in-600s exactly as it trips 12-in-60s (12
 		// starts in ~60s either way), so it adds no self-recovery
@@ -631,12 +634,11 @@ func run(args []string) int {
 		// distinguish a transient from a deterministic fault
 		// without error classification, so it duplicates the
 		// existing failures without fixing the classification.
-		// Unit lines the coordinator applies (W1 owns the unit
-		// files — do NOT edit them here):
+		// Unit lines (deploy/systemd/orion.service):
 		//   [Service]
-		//   Restart=on-failure
+		//   Restart=always
 		//   RestartSec=5s
-		//   RestartForceExitStatus=42
+		//   SuccessExitStatus=42
 		// ([Unit] StartLimitIntervalSec=60s / StartLimitBurst=12
 		// unchanged.) Without a supervisor the daemon simply exits
 		// 42 and must be started manually — see /restart's reply

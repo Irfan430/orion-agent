@@ -136,20 +136,22 @@ Telegram update / CLI line
 - Tests use `t.TempDir()` and `httptest` only. No test touches the
   real home directory, the live network, or a live destructive command.
 
-## Daemon lifecycle (oriond.service, F-A16-1/5/6, rc22)
+## Daemon lifecycle (orion.service, F-A16-1/5/6, rc22, M-B2b)
 
-- `/restart` exits 0, and the shipped unit sets `Restart=always`,
-  so a clean exit 0 IS a restart trigger. (`Restart=on-failure`
-  never restarts on exit 0 — that combination killed the daemon
-  permanently on every /restart before rc22.) An explicit
-  `systemctl stop` is still a stop, not a restart.
+- `/restart` exits 42 (exitRestartRequested), and the shipped unit
+  (`deploy/systemd/orion.service`, installed as `orion.service`)
+  sets `Restart=always` + `SuccessExitStatus=42`, so exit 42
+  restarts the daemon — as does a clean exit 0 / a SIGTERM kill,
+  which is the safer failure mode for an always-up daemon (the
+  retired on-failure policy left the bot down after a clean-signal
+  kill). An explicit `systemctl stop` is still a stop, not a restart.
 - SIGTERM/SIGINT shut the daemon down with a log line naming the
   signal (`oriond: shutting down on SIGTERM...`); SIGHUP is
   ignored, so a closed terminal cannot silently kill the daemon.
   The same pattern holds for `orion daemon` / `orion telegram poll`.
 - The unit gives up after 12 restarts in 60s (`StartLimitBurst=12`)
   on a persistent fault such as a revoked token; reset with
-  `systemctl --user reset-failed oriond`.
+  `systemctl --user reset-failed orion`.
 - `install.sh --systemd` enables AND starts the unit
   (`enable --now`) and runs `loginctl enable-linger $USER`, so it
   starts at boot and survives logout. Without linger a user unit
@@ -157,7 +159,7 @@ Telegram update / CLI line
 - No watchdog yet: a real watchdog needs sd_notify support in the
   daemon (future work). Boot recovery after a laptop install is
   untested on this VM (no safe way to trigger a reboot there) —
-  check the first boot with `systemctl --user status oriond`.
+  check the first boot with `systemctl --user status orion`.
 
 ## Provider timeouts (internal/model)
 

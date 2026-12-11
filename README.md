@@ -119,10 +119,10 @@ never trigger busy handling. If the running turn is waiting on a plan
 decision, interrupt degrades to queue so the plan card is not orphaned;
 if it is waiting on a question, the question card is visibly cancelled.
 
-# Run oriond as a service (systemd user unit, oriond.service):
+# Run oriond as a service (systemd user unit, orion.service):
 ./install.sh --systemd                  # installs + enables + starts the unit
-systemctl --user status oriond
-journalctl --user -u oriond -f
+systemctl --user status orion
+journalctl --user -u orion -f
 ```
 
 No install step needed for development — `go build ./...` and

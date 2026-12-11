@@ -58,10 +58,13 @@ resolve_label() {
 # Resolve the live daemon PID from systemd (follow mode only).
 # F-A18-3 (supersedes the F-A17-7 comment this replaces): the
 # SHIPPED deployment is a user unit (~/.config/systemd/user/
-# oriond.service, installed by install.sh), but the LIVE
-# deployment on this VM is a SYSTEM unit (systemd/oriond.service,
-# User=root) — and root's user manager has no system units, so
-# the old --user-only resolve returned empty and the sampler spun
+# orion.service, installed from deploy/systemd/orion.service by
+# install.sh — M-B2b retired the oriond.service files, and no
+# oriond.service system unit is installed on this VM), but the
+# sampler still tries the system manager first, falling back to
+# the user manager, because a system deployment would resolve
+# there; root's user manager has no system units, so the old
+# --user-only resolve returned empty and the sampler spun
 # in its 60s sleep-loop forever writing nothing (CSV had no rows
 # since 03:04:38Z, rc22 PID 25867, while the live daemon was
 # PID 2105 rc23). So: try the system manager first, fall back to
