@@ -53,6 +53,13 @@ internal/model   Provider interface {Chat, Stream} + providers:
                custom (generic OpenAI-compatible endpoint added by config alone: providers.custom base_url + model required, api_key optional).
                NewProvider factory; retries with backoff; nested
                connect/progress/total timeouts (10s/60s/100s).
+internal/review  Background-review / self-improvement loop (P2-10,
+               opt-in, default OFF): signal pre-filter + hard token
+               budget + structured pending proposals (memory/
+               feedback/skill, provenance + confidence + dedup) under
+               <DataDir>/review/; the owner applies/rejects via
+               `orion review` — nothing is applied silently. Every
+               run appends to review/review-log.jsonl.
 internal/permissions Permission gate: destructive/network tool classes,
                Telegram Approve/Deny/Always/Never with persisted
                rules (permissions.json, 0600), 90 s timeout, card
