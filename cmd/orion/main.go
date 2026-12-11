@@ -25,6 +25,7 @@ import (
 	"github.com/irfan/orion/internal/model"
 	"github.com/irfan/orion/internal/permissions"
 	"github.com/irfan/orion/internal/sandbox"
+	"github.com/irfan/orion/internal/skills"
 	"github.com/irfan/orion/internal/version"
 )
 
@@ -884,9 +885,19 @@ func cmdSkills(args []string) error {
 		return nil
 	}
 	for _, s := range list {
-		fmt.Printf("%s — %s\n", s.Name, s.Description)
+		fmt.Println(formatSkillLine(s))
 	}
 	return nil
+}
+
+// formatSkillLine renders one `orion skills` row, including the
+// skill's source (M-D2): [builtin] for an untouched seeded
+// default, [user] for the user's own file or an edited default.
+func formatSkillLine(s skills.Skill) string {
+	if s.Source == "" {
+		return fmt.Sprintf("%s — %s", s.Name, s.Description)
+	}
+	return fmt.Sprintf("%s [%s] — %s", s.Name, s.Source, s.Description)
 }
 
 func subagentUsage() {
