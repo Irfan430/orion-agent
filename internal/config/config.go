@@ -360,6 +360,17 @@ type Config struct {
 	// error and no browser process is launched. When set, a local
 	// headless Chromium is enabled; see BrowserConfig.
 	Browser *BrowserConfig `json:"browser,omitempty"`
+
+	// BackgroundReview configures the background-review /
+	// self-improvement loop (P2-10): a model reviews a finished
+	// session and PROPOSES memory/feedback/skill updates the
+	// owner applies or rejects (`orion review ...`) — nothing is
+	// ever applied silently. OFF unless the section sets
+	// "enabled": true — an absent section and an absent enabled
+	// field both mean OFF, exactly like text_to_speech: the loop
+	// spends model tokens, so it is opt-in config, never a
+	// surprise. See BackgroundReviewConfig.
+	BackgroundReview *BackgroundReviewConfig `json:"background_review,omitempty"`
 	// fileSecrets snapshots the secrets as loaded from the config
 	// file, before environment overrides are applied. envSecrets
 	// records the values the environment supplied. Save restores the
@@ -687,6 +698,69 @@ func (c *Config) BrowserSettings() (binary string, noSandbox bool, enabled bool)
 		return "", false, false
 	}
 	return strings.TrimSpace(c.Browser.Binary), c.Browser.NoSandbox, true
+}
+
+// BackgroundReviewConfig is the background-review loop's
+// configuration (P2-10; see internal/review).
+//
+// Enabled is the on/off switch: absent block = OFF, absent field
+// = OFF, {"enabled": true} = on. TokenBudget is the HARD
+// per-review cap — estimated prompt tokens + max_tokens never
+// exceed it, enforced before the model call is made (0 means the
+// 4000 default; valid range when set is 500-100000). MinTurns is
+// the minimum number of user turns before a session is reviewable
+// at all (0 means the 3 default; valid range when set is 1-100).
+// Even when enabled, a deterministic signal pre-filter skips the
+// model call entirely for sessions with nothing durable in them,
+// and proposals are never applied without the owner's explicit
+// `orion review apply`.
+type BackgroundReviewConfig struct {
+	Enabled     bool `json:"enabled,omitempty"`
+	TokenBudget int  `json:"token_budget,omitempty"`
+	MinTurns    int  `json:"min_turns,omitempty"`
+}
+
+// Background-review defaults. They mirror internal/review's
+// DefaultTokenBudget/DefaultMinTurns (config cannot import review
+// without inverting the layering); keep in sync.
+const (
+	DefaultBackgroundReviewTokenBudget = 4000
+	DefaultBackgroundReviewMinTurns    = 3
+)
+
+// BackgroundReviewSettings is the resolved background_review
+// configuration: defaults applied. Configured reports whether the
+// section is present at all (config show distinguishes "not
+// configured" from an explicit OFF); Enabled is the toggle.
+type BackgroundReviewSettings struct {
+	Configured  bool
+	Enabled     bool
+	TokenBudget int
+	MinTurns    int
+}
+
+// BackgroundReviewSettings resolves the background_review
+// settings from the config. Absent section: Configured and
+// Enabled are both false, defaults still reported so config show
+// can name what enabling would use. Validate has already rejected
+// a malformed section at load.
+func (c *Config) BackgroundReviewSettings() BackgroundReviewSettings {
+	s := BackgroundReviewSettings{
+		TokenBudget: DefaultBackgroundReviewTokenBudget,
+		MinTurns:    DefaultBackgroundReviewMinTurns,
+	}
+	if c == nil || c.BackgroundReview == nil {
+		return s
+	}
+	s.Configured = true
+	s.Enabled = c.BackgroundReview.Enabled
+	if c.BackgroundReview.TokenBudget > 0 {
+		s.TokenBudget = c.BackgroundReview.TokenBudget
+	}
+	if c.BackgroundReview.MinTurns > 0 {
+		s.MinTurns = c.BackgroundReview.MinTurns
+	}
+	return s
 }
 
 // DebugConfig is the debug/pprof endpoint configuration (see
@@ -1242,6 +1316,19 @@ func (c *Config) Validate() error {
 			if strings.Contains(binary, "/") && !filepath.IsAbs(binary) && binary != "~" && !strings.HasPrefix(binary, "~/") {
 				return fmt.Errorf("config: browser.binary %q must be a PATH name or an absolute or ~-prefixed path", br.Binary)
 			}
+		}
+	}
+	// Background review (P2-10): OFF unless "enabled": true. A
+	// present section's bounds are validated at load — a budget
+	// too small to review anything, or an absurd one that defeats
+	// the cap, is a typo, not a tuning choice, and is rejected
+	// rather than silently clamped (the per-chat budget rule).
+	if br := c.BackgroundReview; br != nil {
+		if br.TokenBudget != 0 && (br.TokenBudget < 500 || br.TokenBudget > 100000) {
+			return errors.New("config: background_review.token_budget must be 0 (the 4000 default) or between 500 and 100000")
+		}
+		if br.MinTurns != 0 && (br.MinTurns < 1 || br.MinTurns > 100) {
+			return errors.New("config: background_review.min_turns must be 0 (the 3 default) or between 1 and 100")
 		}
 	}
 	// Every trusted egress CIDR must parse: a typo here would

@@ -84,6 +84,8 @@ func main() {
 		err = cmdDaemon(ctx, os.Args[2:])
 	case "sessions":
 		err = cmdSessions(os.Args[2:])
+	case "review":
+		err = cmdReview(ctx, os.Args[2:])
 	case "backup":
 		err = cmdBackup(os.Args[2:])
 	case "version", "--version", "-v":
@@ -228,6 +230,10 @@ Usage:
   orion sessions              list CLI sessions (transcripts)
   orion sessions resume <id>  resume a CLI session
   orion sessions new          start a fresh CLI session
+  orion review run [session]  background-review a session into pending proposals (opt-in)
+  orion review list [--all]   list review proposals (pending, or all)
+  orion review apply <id>     approve a pending proposal
+  orion review reject <id>    reject a pending proposal
   orion backup                snapshot ~/.orion (newest 7 kept)
   orion version               print version
 `, version.Version)
@@ -524,6 +530,18 @@ func cmdConfig(args []string) error {
 				state = "enabled"
 			}
 			fmt.Printf("speech_to_text: %s model=%s language=%s api_key=%s\n", state, s.Model, s.Language, maskSecret(s.APIKey))
+		}
+		// P2-10: background-review state. The budget/min-turns
+		// print even while disabled, so the owner can see what
+		// flipping "enabled": true would turn on.
+		if s := cfg.BackgroundReviewSettings(); !s.Configured {
+			fmt.Printf("background_review: disabled (not configured)\n")
+		} else {
+			state := "disabled"
+			if s.Enabled {
+				state = "enabled"
+			}
+			fmt.Printf("background_review: %s token_budget=%d min_turns=%d\n", state, s.TokenBudget, s.MinTurns)
 		}
 		// M-C9c (P2-8c): browser tool state, as configured.
 		// Absent means the browser tool is gated off. Only the
