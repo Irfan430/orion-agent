@@ -428,6 +428,20 @@ func cmdConfig(args []string) error {
 		fmt.Printf("telegram_token:  %s\n", maskSecret(cfg.TelegramToken))
 		fmt.Printf("max_steps:       %d\n", cfg.MaxSteps)
 		fmt.Printf("timeout_seconds: %d\n", cfg.TimeoutSeconds)
+		// M-B3b: the budget fields, as configured. 0 is a real
+		// setting for both (unlimited / alert disabled) — say
+		// so honestly, like the "(none)" style above, instead
+		// of printing a bare 0 an operator could misread.
+		if cfg.PerChatDailyTokenBudget == 0 {
+			fmt.Printf("per_chat_daily_token_budget: (unlimited)\n")
+		} else {
+			fmt.Printf("per_chat_daily_token_budget: %d\n", cfg.PerChatDailyTokenBudget)
+		}
+		if cfg.DailyBudgetAlertThresholdTokens == 0 {
+			fmt.Printf("daily_budget_alert_threshold_tokens: (disabled)\n")
+		} else {
+			fmt.Printf("daily_budget_alert_threshold_tokens: %d\n", cfg.DailyBudgetAlertThresholdTokens)
+		}
 		fmt.Printf("sandbox_enabled: %v\n", cfg.Sandbox.Enabled)
 		fmt.Printf("sandbox_root:    %s\n", cfg.Sandbox.Root)
 		// F-A21-11: the probe RESULT, not just the config flag — a
