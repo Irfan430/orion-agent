@@ -5,9 +5,9 @@ subagents — built in Go, local-first, Linux/macOS first.
 
 > **Status: v0.2.0-rc25.** The Go core, agent loop, tools, memory, security,
 > Telegram gateway, CLI channel, subagents, skills, and CLI are fully
-> built and tested (2,129 tests total — 2,125 pass, 0 fail, 4 skip;
+> built and tested (2,135 tests total — 2,131 pass, 0 fail, 4 skip;
 > 24/24 packages; recount in the working tree after the
-> Audit 22 fix batch, the provider-auto context-window change, the cron tool, the behavior fix, the busy-input acknowledgement, the computer-use M3 input tool (2026-11-15) and the Audit 23 fix batch (2026-11-16) and the Audit 23 fix follow-up batch (2026-11-17) and the Audit 23 F-A23W2-9 element re-check (2026-11-17) and the provider-switching fallback chain (2026-11-19) and the M-A1 per-turn usage logging fix (2026-12-11) and the M-B1b config-show fallback_providers line (2026-12-11) and the M-B3b config-show budget lines (2026-12-11) the M-B4b config-show debug_pprof line (2026-12-11) and the M-C1 generic custom provider (2026-12-11) — see CHANGELOG for the rc25 audit fixes).
+> Audit 22 fix batch, the provider-auto context-window change, the cron tool, the behavior fix, the busy-input acknowledgement, the computer-use M3 input tool (2026-11-15) and the Audit 23 fix batch (2026-11-16) and the Audit 23 fix follow-up batch (2026-11-17) and the Audit 23 F-A23W2-9 element re-check (2026-11-17) and the provider-switching fallback chain (2026-11-19) and the M-A1 per-turn usage logging fix (2026-12-11) and the M-B1b config-show fallback_providers line (2026-12-11) and the M-B3b config-show budget lines (2026-12-11) the M-B4b config-show debug_pprof line (2026-12-11) and the M-C1 generic custom provider (2026-12-11) and the M-C2 live context-window detection (2026-12-11) — see CHANGELOG for the rc25 audit fixes).
 > The model can now delegate to subagents (`subagent_spawn` /
 > `list` / `result` / `stop`), and the footer token count is honest
 > (the 59k-token turn was a real prompt bloat — a stale news feed in
@@ -131,9 +131,9 @@ fresh binaries in `bin/`.
 
 ## Tests
 
-24/24 packages, 2,129 tests total (2,125 passing, 0 failing, 4 skipped)
+24/24 packages, 2,135 tests total (2,131 passing, 0 failing, 4 skipped)
 (recount in the working tree after the Audit 22 fix batch, the
-provider-auto context-window change, the cron tool, the behavior fix, the busy-input acknowledgement, the computer-use M3 input tool, 2026-11-15, and the Audit 23 fix batch, 2026-11-16, and the Audit 23 fix follow-up batch, 2026-11-17, and the Audit 23 F-A23W2-9 element re-check, 2026-11-17, and the provider-switching fallback chain, 2026-11-19, and the M-A1 per-turn usage logging fix, 2026-12-11, and the M-B1b config-show fallback_providers line, 2026-12-11, and the M-B3b config-show budget lines, 2026-12-11, the M-B4b config-show debug_pprof line, 2026-12-11, and the M-C1 generic custom provider, 2026-12-11; rc25 clean-clone baseline was 1,389 total / 1,385 passing).
+provider-auto context-window change, the cron tool, the behavior fix, the busy-input acknowledgement, the computer-use M3 input tool, 2026-11-15, and the Audit 23 fix batch, 2026-11-16, and the Audit 23 fix follow-up batch, 2026-11-17, and the Audit 23 F-A23W2-9 element re-check, 2026-11-17, and the provider-switching fallback chain, 2026-11-19, and the M-A1 per-turn usage logging fix, 2026-12-11, and the M-B1b config-show fallback_providers line, 2026-12-11, and the M-B3b config-show budget lines, 2026-12-11, the M-B4b config-show debug_pprof line, 2026-12-11, and the M-C1 generic custom provider, 2026-12-11, and the M-C2 live context-window detection, 2026-12-11; rc25 clean-clone baseline was 1,389 total / 1,385 passing).
 Run the suite with
 `go test ./...` or `make test`.
 
@@ -221,10 +221,16 @@ with a marker — instead of failing the turn.
   fractions of this budget, so they scale with the provider
   automatically.
 
-  Provider context windows (verified against the official provider
-  docs on 2026-11-15; unknown models fall back to the provider's
-  smallest verified window, and a provider that declares no window
-  at all falls back to the legacy 32768-token budget):
+  At startup Orion probes the active OpenAI-compatible provider's
+  `/models` endpoint (bounded, TTL-cached; the startup log names
+  the window in force) and a live-reported window overrides the
+  table below — so a new model, or the local aggregator's moving
+  `or-free` pool window, is detected without a code change. Any
+  probe failure falls back to the table. Provider context windows
+  (verified against the official provider docs on 2026-11-15;
+  unknown models fall back to the provider's smallest verified
+  window, and a provider that declares no window at all falls
+  back to the legacy 32768-token budget):
 
   | Provider | Model | Window | Derived history budget |
   |---|---|---|---|

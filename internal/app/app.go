@@ -194,6 +194,20 @@ func Build(path string) (*App, error) {
 	if err != nil {
 		return nil, fmt.Errorf("app: provider %q: %w", active.Name, err)
 	}
+	// Live context-window detection (P2-2): probe the provider's
+	// /models endpoint once at startup so a model whose window
+	// differs from the static table (a new free model, the
+	// aggregator's moving or-free pool window) is budgeted
+	// correctly without a code change. Bounded and failure-proof
+	// by design (model.DetectContextWindow): a dead endpoint
+	// costs at most the probe timeout and the static table
+	// applies — startup never fails on the probe. The log line
+	// is the operator surface for which window is in force.
+	if window, detected := model.DetectContextWindow(context.Background(), provider); detected {
+		logger.Printf("context window: provider %s model %s window %d tokens (detected via /models)", active.Name, active.Model, window)
+	} else {
+		logger.Printf("context window: provider %s model %s window %d tokens (static table fallback)", active.Name, active.Model, window)
+	}
 	// Planning store: created here so the daemon owns it — it is
 	// passed to the registry in ToolDeps (the planning tools share
 	// it) and to the subagent executor (children plan into the same

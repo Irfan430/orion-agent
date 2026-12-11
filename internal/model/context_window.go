@@ -14,6 +14,13 @@
 // verified window (e.g. Ollama's mistral, for which no official
 // statement was found) is deliberately NOT in any table: it falls
 // through to the provider's conservative fallback.
+//
+// Since P2-2 these tables are the FALLBACK: at startup the app
+// probes the OpenAI-compatible provider's /models endpoint
+// (context_window_probe.go) and a live-reported window overrides
+// the table for that model. The tables still decide whenever the
+// probe fails, reports no window, or the provider is not probed
+// (Anthropic, Ollama).
 package model
 
 import "strings"
@@ -128,11 +135,14 @@ var openRouterContextWindows = map[string]int{
 
 const openRouterUnknownModelWindow = 128000
 
-// orFreeVirtualModelWindow is the window the local aggregator
-// reports for its virtual "or-free" model in /v1/models: the max
-// context of the live free pool (1,048,576, checked 2026-12-11).
-// The pool changes as OpenRouter adds/removes free models, so this
-// is the aggregator's advertised figure, not a per-model fact.
+// orFreeVirtualModelWindow is the FALLBACK window for the local
+// aggregator's virtual "or-free" model, used only when the
+// startup /models probe cannot re-read the live figure: the max
+// context of the live free pool as last verified (1,048,576,
+// checked 2026-12-11, when the aggregator reported exactly this
+// as context_window_tokens for the virtual model). The pool
+// changes as OpenRouter adds/removes free models, so the probed
+// value wins whenever the aggregator answers.
 const orFreeVirtualModelWindow = 1048576
 
 func openRouterContextWindow(model string) int {
@@ -189,12 +199,24 @@ func ollamaContextWindow(model string) int {
 }
 
 // ContextWindow returns the window for this provider's configured
-// model. The DeepSeek provider is an openAIProvider with
-// name="deepseek" (see NewProvider), so it branches on the provider
-// name: DeepSeek models use the DeepSeek table, OpenRouter models
-// the OpenRouter table, OpenAI models the OpenAI table — never the
-// other way round.
+// model: the live-detected window when the startup /models probe
+// reported one for this model at this base URL (P2-2, see
+// context_window_probe.go), otherwise the static table. It never
+// probes synchronously, so it is safe on the per-step hot path.
 func (p *openAIProvider) ContextWindow() int {
+	if w, detected := p.cachedContextWindow(); detected {
+		return w
+	}
+	return p.staticContextWindow()
+}
+
+// staticContextWindow returns the static-table window for this
+// provider's configured model. The DeepSeek provider is an
+// openAIProvider with name="deepseek" (see NewProvider), so it
+// branches on the provider name: DeepSeek models use the DeepSeek
+// table, OpenRouter models the OpenRouter table, OpenAI models
+// the OpenAI table — never the other way round.
+func (p *openAIProvider) staticContextWindow() int {
 	if p.Name() == "deepseek" {
 		return deepSeekContextWindow(p.cfg.Model)
 	}
