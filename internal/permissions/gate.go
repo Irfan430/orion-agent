@@ -112,6 +112,11 @@ var destructiveTools = map[string]bool{
 	// class, not network (the local backend sends nothing
 	// off-machine). The child registry excludes it entirely.
 	"text_to_speech": true,
+	// browser (P2-8c) execs a local headless Chromium, runs page
+	// JavaScript and makes network requests — the
+	// shell_exec/file_write class, not merely network. Plan mode
+	// refuses it and the child registry excludes it entirely.
+	"browser": true,
 }
 
 // networkTools are the tools that move data off the machine or fetch

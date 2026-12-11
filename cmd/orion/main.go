@@ -504,6 +504,18 @@ func cmdConfig(args []string) error {
 			}
 			fmt.Printf("text_to_speech: backend=local voice=%s synthesizer=%s\n", voice, synth)
 		}
+		// M-C9c (P2-8c): browser tool state, as configured.
+		// Absent means the browser tool is gated off. Only the
+		// binary choice and sandbox opt-in print.
+		if cfg.Browser == nil {
+			fmt.Printf("browser: (disabled)\n")
+		} else {
+			binary, noSandbox, _ := cfg.BrowserSettings()
+			if binary == "" {
+				binary = "auto"
+			}
+			fmt.Printf("browser: binary=%s no_sandbox=%v\n", binary, noSandbox)
+		}
 		fmt.Printf("sandbox_enabled: %v\n", cfg.Sandbox.Enabled)
 		fmt.Printf("sandbox_root:    %s\n", cfg.Sandbox.Root)
 		// F-A21-11: the probe RESULT, not just the config flag — a

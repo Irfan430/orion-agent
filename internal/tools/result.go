@@ -69,6 +69,7 @@ var externalContentTools = map[string]bool{
 	"shell_exec": true,
 	"web_fetch":  true,
 	"web_search": true,
+	"browser":    true,
 }
 
 // externalResultBegin / externalResultEnd bracket an external tool

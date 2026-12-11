@@ -335,6 +335,13 @@ type Config struct {
 	// local synthesizer is enabled (default: ffmpeg's flite
 	// filter); see TextToSpeechConfig.
 	TextToSpeech *TextToSpeechConfig `json:"text_to_speech,omitempty"`
+
+	// Browser configures the browser tool (P2-8c). Nil (absent —
+	// the default) means the tool is OFF: it stays registered and
+	// catalogued, but every call returns a clear "not configured"
+	// error and no browser process is launched. When set, a local
+	// headless Chromium is enabled; see BrowserConfig.
+	Browser *BrowserConfig `json:"browser,omitempty"`
 	// fileSecrets snapshots the secrets as loaded from the config
 	// file, before environment overrides are applied. envSecrets
 	// records the values the environment supplied. Save restores the
@@ -462,6 +469,33 @@ func (c *Config) TextToSpeechSettings() (voice string, command []string, outputD
 		voice = "kal"
 	}
 	return voice, c.TextToSpeech.Command, strings.TrimSpace(c.TextToSpeech.OutputDir), true
+}
+
+// BrowserConfig is the browser tool's configuration (P2-8c). An
+// empty section ("browser": {}) is a complete opt-in: a
+// Chromium-family binary auto-discovered in PATH, launched
+// headless with a throwaway profile per call. Binary optionally
+// names the browser executable (a PATH name, or an absolute or
+// ~-prefixed path; never a shell string — it is exec'd directly
+// with tool-built argv). NoSandbox adds --no-sandbox for hosts
+// where Chromium's sandbox cannot start; it weakens renderer
+// isolation, so it defaults off and is never retried silently.
+type BrowserConfig struct {
+	Binary    string `json:"binary,omitempty"`
+	NoSandbox bool   `json:"no_sandbox,omitempty"`
+}
+
+// BrowserSettings resolves the browser settings from the config:
+// the binary ("" means auto-discover), the no-sandbox opt-in, and
+// whether the tool is enabled at all. enabled is false when
+// browser is absent — the tool is off and must not launch
+// anything. Validate has already rejected a malformed section at
+// load.
+func (c *Config) BrowserSettings() (binary string, noSandbox bool, enabled bool) {
+	if c == nil || c.Browser == nil {
+		return "", false, false
+	}
+	return strings.TrimSpace(c.Browser.Binary), c.Browser.NoSandbox, true
 }
 
 // DebugConfig is the debug/pprof endpoint configuration (see
@@ -955,6 +989,24 @@ func (c *Config) Validate() error {
 		}
 		if out := strings.TrimSpace(tts.OutputDir); out != "" && !filepath.IsAbs(out) && out != "~" && !strings.HasPrefix(out, "~/") {
 			return fmt.Errorf("config: text_to_speech.output_dir %q must be an absolute or ~-prefixed path", tts.OutputDir)
+		}
+	}
+	// Browser (P2-8c): absent means OFF. A present section enables
+	// the local headless Chromium; an empty section is a complete
+	// opt-in (auto-discovered binary), so validation only rejects
+	// a binary value that cannot be an executable name/path — a
+	// relative path with directories (ambiguous, cwd-dependent)
+	// or control characters (it is exec'd directly, never through
+	// a shell, so a newline can only be a mistake) — at load, with
+	// the field named, never mid-turn.
+	if br := c.Browser; br != nil {
+		if binary := strings.TrimSpace(br.Binary); binary != "" {
+			if strings.ContainsAny(binary, "\n\r\x00") {
+				return fmt.Errorf("config: browser.binary %q must be a single executable name or path (no control characters; it is exec'd directly, never through a shell)", br.Binary)
+			}
+			if strings.Contains(binary, "/") && !filepath.IsAbs(binary) && binary != "~" && !strings.HasPrefix(binary, "~/") {
+				return fmt.Errorf("config: browser.binary %q must be a PATH name or an absolute or ~-prefixed path", br.Binary)
+			}
 		}
 	}
 	// Every trusted egress CIDR must parse: a typo here would

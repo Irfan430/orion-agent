@@ -265,6 +265,7 @@ var deferredCatalogPurpose = map[string]string{
 	"subagent_stop":   "cancel a running subagent task by id",
 	"task_create":     "create a durable planning task for this session",
 	"text_to_speech":  "convert text to spoken audio WAV file (needs text_to_speech config)",
+	"browser":         "open a page in headless browser, return text (needs browser config)",
 	"task_get":        "fetch one planning task by id",
 	"task_list":       "list this session's planning tasks",
 	"task_update":     "update a planning task's fields or status",

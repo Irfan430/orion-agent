@@ -216,7 +216,12 @@ func newChildRegistry(cfg *config.Config, captureBudget *tools.CaptureBudget, pa
 	// so the child gate would deny it, and the child registry is
 	// built without TTS deps — gated off). A subagent must never
 	// exec the synthesizer unseen.
-	for _, name := range []string{"enter_plan_mode", "exit_plan_mode", "cron_schedule", "cron_list", "cron_cancel", "cron_enable", "input", "ground", "screenshot", "image_generate", "text_to_speech"} {
+	// browser is excluded likewise (P2-8c): it execs a local
+	// Chromium, runs page JS and makes network requests
+	// (ClassDestructive, so the child gate would deny it, and the
+	// child registry is built without Browser deps — gated off).
+	// A subagent must never drive a browser unseen.
+	for _, name := range []string{"enter_plan_mode", "exit_plan_mode", "cron_schedule", "cron_list", "cron_cancel", "cron_enable", "input", "ground", "screenshot", "image_generate", "text_to_speech", "browser"} {
 		if !reg.Remove(name) {
 			return nil, fmt.Errorf("app: newChildRegistry: default registry has no %q to exclude from the child registry", name)
 		}

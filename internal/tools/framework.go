@@ -86,6 +86,12 @@ type ToolDeps struct {
 	// stays registered and catalogued, but every call returns
 	// "not configured" and nothing is exec'd.
 	TTS TTSDeps
+	// Browser is the resolved browser-tool configuration (P2-8c),
+	// converted from config by the app. The zero value (Enabled
+	// false) means the browser tool is OFF: it stays registered
+	// and catalogued, but every call returns "not configured"
+	// and no browser process is ever launched.
+	Browser BrowserDeps
 }
 
 // Factory builds one tool from deps. It returns an error when the

@@ -233,6 +233,7 @@ func Build(path string) (*App, error) {
 		CaptureBudgetOwner: true,
 		ImageGen:           imageGenDeps(cfg),
 		TTS:                ttsDeps(cfg),
+		Browser:            browserDeps(cfg),
 	})
 	if err != nil {
 		return nil, err
@@ -508,6 +509,22 @@ func ttsDeps(cfg *config.Config) tools.TTSDeps {
 	}
 }
 
+// browserDeps converts the config's browser section to the
+// tools-side browser configuration (P2-8c). Absent config
+// converts to the zero deps: browser stays registered but gated
+// off, and no browser process is ever launched.
+func browserDeps(cfg *config.Config) tools.BrowserDeps {
+	binary, noSandbox, enabled := cfg.BrowserSettings()
+	if !enabled {
+		return tools.BrowserDeps{}
+	}
+	return tools.BrowserDeps{
+		Enabled:   true,
+		Binary:    binary,
+		NoSandbox: noSandbox,
+	}
+}
+
 // BuildLocal loads config (default path when path == "") and wires the
 // provider-free modules, mirroring Build's config/tools/memory/skills
 // steps (including its skills error handling: a partially broken
@@ -533,6 +550,7 @@ func BuildLocal(path string) (*Local, error) {
 		PlanningStore:      planningStore,
 		ImageGen:           imageGenDeps(cfg),
 		TTS:                ttsDeps(cfg),
+		Browser:            browserDeps(cfg),
 	})
 	if err != nil {
 		return nil, err
