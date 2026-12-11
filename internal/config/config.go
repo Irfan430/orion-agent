@@ -232,9 +232,10 @@ type Config struct {
 	TimeoutSeconds                     int    `json:"timeout_seconds"`
 	// MaxToolResultBytes caps the bytes of any single tool result
 	// that reach the model (enforced centrally in the tools
-	// registry; see TruncateToolResult). Results over the cap are
-	// truncated with a "[truncated ...]" note carrying the original
-	// size, never dropped and never an error.
+	// registry; see TruncateToolResult). Results over the cap keep
+	// their head (40%) and tail (60%) with a "[truncated: omitted
+	// ...]" note between them carrying the omitted and original
+	// sizes, never dropped and never an error.
 	MaxToolResultBytes int `json:"max_tool_result_bytes"`
 	// MaxHistoryTokens caps the estimated tokens of the conversation
 	// history fed to the provider on each step (system prompt +
