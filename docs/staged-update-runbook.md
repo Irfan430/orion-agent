@@ -29,7 +29,8 @@ Variants: binary update (§3–§6), config-only change (§7), unit-file change
 | Host | laptop `irfan-x`, reached with `ssh -F /home/hatch/.ssh/config irfan-x` (always the `-F` form; plain `ssh irfan-x` can silently miss the proxy config) |
 | Unit | systemd **user** unit `orion`, installed at `~/.config/systemd/user/orion.service`, repo copy `deploy/systemd/orion.service` (the single shipped unit) |
 | Binaries | `/home/irfan/.orion/bin/oriond` (daemon) and `/home/irfan/.orion/bin/orion` (CLI) |
-| Fallbacks | previous binaries kept beside them as `oriond.prev-<prev-sha>` / `orion.prev-<prev-sha>` |
+| Fallbacks | previous binaries kept beside them as `oriond.prev-<prev-sha>` / `orion.prev-<prev-sha>`; previous installed unit as `~/.config/systemd/user/orion.service.prev-<prev-sha>` (§8) |
+| Deployed-sha marker | `~/.orion/bin/DEPLOYED` — written at staging (§3), completed in §6.4, read in §1. **Does not exist yet** (checked 2026-12-11, M-B5b): the first deploy following this version of the runbook creates it, and it is the source of truth for `<prev-sha>` from then on |
 | Config | `/home/irfan/.orion/config.json`, mode `0600`; backups `config.json.bak-<milestone>-<yyyymmdd>` beside it |
 | Logs | journal only: `journalctl --user -u orion`. oriond writes all log lines to stderr; under systemd there is **no log file** |
 | Linger | enabled (`loginctl show-user irfan -p Linger` → `Linger=yes`), so the unit starts at boot and survives logout |
@@ -37,9 +38,11 @@ Variants: binary update (§3–§6), config-only change (§7), unit-file change
 | Go toolchains | VM: `~/go1.27.4/bin/go`; laptop: `~/go-sdk/go/bin/go` (not on PATH) |
 | Health endpoint | `http://127.0.0.1:6060/debug/poll-health` on the laptop (loopback only; §6.3) |
 
-Placeholders below: `<prev-sha>` = commit the live binary was built from,
-`<new-sha>` = commit being deployed, `<tag>` = a short unique label for temp
-dirs, `<pid>` = the daemon pid you just read. Replace them before running.
+Placeholders below: `<prev-sha>` = commit the live binary was built from
+(read from `~/.orion/bin/DEPLOYED`, §1 — `--version` prints no sha, so it
+cannot answer this), `<new-sha>` = commit being deployed, `<tag>` = a short
+unique label for temp dirs, `<pid>` = the daemon pid you just read. Replace
+them before running.
 
 ## Hard rules (every variant, no exceptions)
 
@@ -50,8 +53,8 @@ dirs, `<pid>` = the daemon pid you just read. Replace them before running.
    keys). Config diffs report changed key *paths* only. `orion config show`
    masks secrets; keep it that way in anything you save.
 3. **Fallbacks before replacement.** Keep the previous binaries (or a config
-   backup) *before* touching the live ones, so rollback (§9) is always a
-   restore, never a rebuild.
+   backup, or the installed unit file, §8) *before* touching the live ones,
+   so rollback (§9) is always a restore, never a rebuild.
 4. **Budget.** Telegram verification turns spend the per-chat daily budget
    (100,000 tokens; owner alert at 80,000). Do not burn it on checks the
    journal/CLI can answer. For verification turns, use the CLI with a
@@ -71,7 +74,23 @@ dirs, `<pid>` = the daemon pid you just read. Replace them before running.
 
 - The change is committed in the worktree (binary/unit variants) or is a
   single, named config field (config variant). Know `<prev-sha>` and
-  `<new-sha>`.
+  `<new-sha>`. `<prev-sha>` comes from the deployed-sha marker on the
+  laptop — `--version` prints only the release version, no commit:
+
+```sh
+ssh -F /home/hatch/.ssh/config irfan-x 'cat ~/.orion/bin/DEPLOYED; ls ~/.orion/bin/*.prev-*'
+```
+
+  The marker's `sha=` line is `<prev-sha>`; cross-check it against the
+  fallback filenames beside it (the newest `*.prev-<sha>` pair should be
+  the deploy before the live one). **First deploy under this runbook
+  version only:** the marker does not exist yet (checked 2026-12-11), so
+  take `<prev-sha>` from the most recent deploy record (§6.4 of the last
+  deploy) and cross-check it against the `*.prev-*` fallback chain and
+  the live binaries' mtimes; note in the record that it was derived this
+  way. That deploy creates the marker in §3, and every deploy after it
+  reads `<prev-sha>` from the marker — inference is not load-bearing
+  again.
 - Record the current live state before touching anything (on the laptop
   unless noted):
 
@@ -123,6 +142,27 @@ exact PASS / FAIL / SKIP counts from the `-v` output; skip counts differ by
 host environment, so record them rather than expecting a fixed number. Do
 not stage anything on a red suite.
 
+Counts are **top-level only** (subtests print indented `--- PASS` lines and
+are not counted — this matches the README total). Save each run's output
+and count with:
+
+```sh
+grep -c '^--- PASS' <suite-log>; grep -c '^--- FAIL' <suite-log>; grep -c '^--- SKIP' <suite-log>
+```
+
+Expected laptop skips while pprof is enabled live: the three
+disabled-endpoint tests (`TestDaemonDebugEndpointDisabled` in `cmd/orion`
+and `cmd/oriond`, `TestTelegramPollDebugEndpointDisabled` in `cmd/orion`)
+dial 127.0.0.1:6060 expecting refusal, but the live daemon's pprof endpoint
+owns that port on the deploy host (§6.2/§6.3 require it up, and hard rule 1
+forbids stopping the daemon to free it). Those three tests therefore
+**skip** when something already listens on 6060 before they start — that
+skip on the laptop is expected, not a failure, and the laptop suite is
+green with them among the skips. The **VM suite is the full gate** for
+those three: no listener there, so they must run and pass on the VM. If
+they fail (rather than skip) on the laptop, or fail/skip on the VM, the
+suite is red — do not stage.
+
 ## 3. Stage the new binaries (laptop)
 
 Build on the laptop from the synced tree. Build to staging names inside the
@@ -147,9 +187,17 @@ cp -p ~/.orion/bin/oriond ~/.orion/bin/oriond.prev-<prev-sha>
 cp -p ~/.orion/bin/orion  ~/.orion/bin/orion.prev-<prev-sha>
 mv -f ~/.orion/bin/.stage-oriond-<new-sha> ~/.orion/bin/oriond
 mv -f ~/.orion/bin/.stage-orion-<new-sha>  ~/.orion/bin/orion
+printf 'sha=%s\nstaged_at=%s\n' '<new-sha>' "$(date -Is)" > ~/.orion/bin/DEPLOYED
 ls -l ~/.orion/bin/oriond ~/.orion/bin/orion \
       ~/.orion/bin/oriond.prev-<prev-sha> ~/.orion/bin/orion.prev-<prev-sha>
+cat ~/.orion/bin/DEPLOYED
 ```
+
+The `DEPLOYED` marker is written here, as part of staging, so the next
+deploy reads `<prev-sha>` from it in §1 (`--version` carries no sha).
+§6.4 adds the new pid to it once verification passes; a rollback (§9)
+rewrites it to `<prev-sha>`. Config-only (§7) and unit-file (§8) updates
+do not change the binary, so they leave the marker untouched.
 
 Note: the proven staged updates replaced `oriond` + `orion` only.
 `install.sh` also builds an `orion-seccomp` launcher that must sit beside
@@ -170,10 +218,14 @@ ssh -F /home/hatch/.ssh/config irfan-x 'pgrep -c oriond'   # laptop: 1
 ## 5. Restart
 
 ```sh
-ssh -F /home/hatch/.ssh/config irfan-x 'systemctl --user restart orion'
+ssh -F /home/hatch/.ssh/config irfan-x 'date "+%Y-%m-%d %H:%M:%S"; systemctl --user restart orion'
 ```
 
-Note the restart time; §6 reads the journal from that moment.
+Note the restart time **as read on the laptop** (the `date` output above,
+laptop-local time); §6 reads the journal from that moment. Do not note the
+time on the VM and paste it into a laptop `journalctl`: the VM clock is UTC
+and the laptop is +08, so a VM-noted time silently selects the wrong
+journal window (and can pass the polling check on an empty one).
 
 ## 6. Post-restart verification (the deploy rule)
 
@@ -203,6 +255,10 @@ supervisor-initiated restarts, e.g. the kill test showed `NRestarts=1`).
 ssh -F /home/hatch/.ssh/config irfan-x \
   'journalctl --user -u orion --since "<restart time>" --no-pager'
 ```
+
+`<restart time>` is the literal laptop-local string noted in §5
+(`YYYY-MM-DD HH:MM:SS` as printed by `date` on the laptop) — not a
+VM-clock time; see §5 for the timezone trap.
 
 The new pid's startup lines must include:
 
@@ -273,7 +329,14 @@ Warnings, all proven or code-verified 2026-12-11:
 Write down: `<prev-sha>` → `<new-sha>`, old pid → new pid, suite counts
 (VM + laptop), fallback filenames, restart time, polling-window result,
 health-endpoint body. Never record secret values. Leave the fallback
-binaries in place after a successful deploy.
+binaries in place after a successful deploy. For a binary update, complete
+the deployed-sha marker with the verified new pid and confirm it names
+`<new-sha>` (it was written at staging, §3):
+
+```sh
+ssh -F /home/hatch/.ssh/config irfan-x \
+  'printf "pid=%s\n" "<pid>" >> ~/.orion/bin/DEPLOYED; cat ~/.orion/bin/DEPLOYED'
+```
 
 ## 7. Config-only variant
 
@@ -317,7 +380,25 @@ Rollback for this variant: restore the backup over `config.json`
 ## 8. Unit-file variant
 
 Proven pattern (2026-12-11, twice): copy the repo unit over the installed
-one, prove byte-identity, `daemon-reload`, restart, §6 verification.
+one, prove byte-identity, `daemon-reload`, restart, §6 verification. (The
+preservation step below was added 2026-12-11, M-B5b, because §9 promised
+unit rollback with nothing preserved to restore; it has not yet been
+exercised in a live unit update.)
+
+Preserve the currently installed unit **before** replacing it, so the §9
+unit rollback is a restore of this exact file (same `*.prev-<prev-sha>`
+pattern as the binaries; `<prev-sha>` from §1):
+
+```sh
+ssh -F /home/hatch/.ssh/config irfan-x \
+  'cp -p ~/.config/systemd/user/orion.service \
+         ~/.config/systemd/user/orion.service.prev-<prev-sha> &&
+   ls -l ~/.config/systemd/user/orion.service \
+         ~/.config/systemd/user/orion.service.prev-<prev-sha>'
+```
+
+(If the installed unit is missing, `cp` fails — stop: that contradicts the
+§1 baseline, and there would be nothing to roll back to.) Then replace it:
 
 ```sh
 scp -F /home/hatch/.ssh/config \
@@ -379,10 +460,30 @@ ssh -F /home/hatch/.ssh/config irfan-x \
    systemctl --user restart orion'
 ```
 
+After a binary rollback, rewrite the deployed-sha marker to name the
+restored commit, so §1 of the next deploy reads the truth:
+
+```sh
+ssh -F /home/hatch/.ssh/config irfan-x \
+  'printf "sha=%s\nstaged_at=%s\n" "<prev-sha>" "$(date -Is)" > ~/.orion/bin/DEPLOYED;
+   cat ~/.orion/bin/DEPLOYED'
+```
+
+(§6.4 then appends the restored daemon's pid, as after any deploy.)
+
 Config rollback: restore `config.json.bak-<milestone>-<yyyymmdd>` over
 `~/.orion/config.json` (mode `0600`), restart. Unit rollback: restore the
-previous unit file the same way as §8 (copy, byte-identity check,
-`daemon-reload`, restart).
+preserved unit from §8 over the installed one, prove byte-identity against
+the preserved copy, `daemon-reload`, restart:
+
+```sh
+ssh -F /home/hatch/.ssh/config irfan-x \
+  'cp -p ~/.config/systemd/user/orion.service.prev-<prev-sha> \
+         ~/.config/systemd/user/orion.service &&
+   cmp ~/.config/systemd/user/orion.service \
+       ~/.config/systemd/user/orion.service.prev-<prev-sha> &&
+   systemctl --user daemon-reload && systemctl --user restart orion'
+```
 
 After any rollback, run §6 in full on the restored state, and record what
 failed, what was restored, and the verification result. Keep the failed
@@ -392,14 +493,14 @@ section is the standing procedure, exercised only if a check fails.)
 
 ## Checklist (tear-off)
 
-- [ ] §1 baseline recorded; VM 0 / laptop 1; unit enabled/active/running; config `600`
-- [ ] Suites green VM + laptop (24/24 pkgs, 0 FAIL); exact counts recorded
+- [ ] §1 baseline recorded; VM 0 / laptop 1; unit enabled/active/running; config `600`; `<prev-sha>` read from `~/.orion/bin/DEPLOYED` (first runbook deploy: derived per §1)
+- [ ] Suites green VM + laptop (24/24 pkgs, 0 FAIL; the 3 disabled-endpoint tests skip on the laptop while pprof is live, run+pass on the VM); exact top-level counts recorded
 - [ ] Tree rsynced (`--exclude=.git`, `-F` ssh); binaries built on laptop to staging names
-- [ ] Fallbacks `*.prev-<prev-sha>` kept **before** swap (or config backup `*.bak-…`)
+- [ ] Fallbacks `*.prev-<prev-sha>` kept **before** swap (or config backup `*.bak-…`, or preserved unit `orion.service.prev-<prev-sha>`); `DEPLOYED` marker written at staging (binary variant)
 - [ ] Counts re-checked immediately before restart
-- [ ] `systemctl --user restart orion`; restart time noted
+- [ ] `systemctl --user restart orion`; restart time noted from the laptop clock
 - [ ] New pid, exe `/home/irfan/.orion/bin/oriond`, unit enabled/active/running, `NRestarts` sane
 - [ ] Journal: banner (@Fnff_bot, correct pid) + `sandbox available (ordering bwrap)` + budget-threshold line + `debug pprof listening on 127.0.0.1:6060` + poll filter-set line
 - [ ] Full 2-minute polling window: 0 malformed, 0 error/failed/panic, pid stable
 - [ ] Health endpoint: 200 **and** `healthy=true` **and** recent `last_completed`; `ss` shows oriond on `127.0.0.1:6060`
-- [ ] Record written (shas, pids, counts, window, health body; no secrets); fallbacks left in place
+- [ ] Record written (shas, pids, counts, window, health body; no secrets); fallbacks left in place; `DEPLOYED` completed with new pid (binary variant)
