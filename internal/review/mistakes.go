@@ -52,6 +52,19 @@ package review
 // status immediately before writing, so a rejection landing
 // mid-update is honoured except for a residual sub-millisecond
 // race of the same class Store already documents.
+//
+// Cost (m-d4-review.md P3-1, documented, not yet optimised):
+// Record is synchronous on its caller's goroutine. Same-source
+// repeats short-circuit before any disk/store read, but the first
+// occurrence per distinct source does a full proposal-store scan
+// (Store.Get/listLocked), possibly a proposal rewrite+fsync, and a
+// full ledger rewrite+fsync+dir-sync. For the drift source that
+// caller is the recall turn path (before the model call),
+// multiplied by simultaneously drifted memories; extraction-gate
+// recording already runs in a background goroutine. Async/
+// debounced drift recording is future work; the cost is bounded
+// by distinct sources, never by turns, and only when the owner
+// opted in.
 
 import (
 	"crypto/sha256"
@@ -156,6 +169,15 @@ type Ledger struct {
 	path    string
 	now     func() time.Time
 	entries map[string]*ledgerEntry
+	// dirty records that in-memory entries have changes the last
+	// persist failed to write; the next Record retries the persist
+	// even on a same-source repeat (P3-4).
+	dirty bool
+	// updatePendingFn, when set, replaces updatePendingLocked.
+	// Test seam: a store failure between status sync and the
+	// pending-proposal update cannot be induced via the filesystem
+	// alone (sync reads the same store first).
+	updatePendingFn func(*ledgerEntry) error
 }
 
 // NewLedger opens (creating if needed) the mistake ledger in the
@@ -188,7 +210,68 @@ func NewLedger(store *Store) (*Ledger, error) {
 	if f.Entries != nil {
 		l.entries = f.Entries
 	}
+	if err := validateLedgerEntries(l.entries); err != nil {
+		return nil, fmt.Errorf("review: mistake ledger %q is semantically invalid (left untouched): %w", l.path, err)
+	}
 	return l, nil
+}
+
+// validateLedgerEntries rejects hand-edited/corrupt entry shapes
+// JSON alone accepts (m-d4-review.md P3-4): a null entry would
+// panic Record on the turn path when its fingerprint is hit, and
+// duplicated sources would inflate the distinct-source count.
+// Every entry must be exactly what Record could have written:
+// key = fingerprint of kind/subject/rule, 1..maxLedgerSources
+// distinct non-empty sources, overflow only past a full source
+// list, non-negative epoch/rejection snapshot consistent with the
+// count, and sane seen timestamps.
+func validateLedgerEntries(entries map[string]*ledgerEntry) error {
+	for fp, e := range entries {
+		if e == nil {
+			return fmt.Errorf("entry %q is null", fp)
+		}
+		if !isLowerHex64(fp) {
+			return fmt.Errorf("entry key %q is not a 64-hex fingerprint", fp)
+		}
+		if strings.TrimSpace(e.Kind) == "" || strings.TrimSpace(e.Subject) == "" || strings.TrimSpace(e.Rule) == "" {
+			return fmt.Errorf("entry %s has empty kind/subject/rule", fp[:12])
+		}
+		if want := MistakeFingerprint(e.Kind, e.Subject, e.Rule); want != fp {
+			return fmt.Errorf("entry key %s does not match its kind/subject/rule fingerprint %s", fp[:12], want[:12])
+		}
+		if len(e.Sources) == 0 || len(e.Sources) > maxLedgerSources {
+			return fmt.Errorf("entry %s retains %d sources, want 1..%d", fp[:12], len(e.Sources), maxLedgerSources)
+		}
+		seen := make(map[string]bool, len(e.Sources))
+		for _, s := range e.Sources {
+			if s == "" || s != strings.TrimSpace(s) {
+				return fmt.Errorf("entry %s has empty or padded source %q", fp[:12], s)
+			}
+			if seen[s] {
+				return fmt.Errorf("entry %s duplicates source %q; sources are distinct", fp[:12], s)
+			}
+			seen[s] = true
+		}
+		if e.Overflow < 0 {
+			return fmt.Errorf("entry %s has negative overflow %d", fp[:12], e.Overflow)
+		}
+		if e.Overflow > 0 && len(e.Sources) != maxLedgerSources {
+			return fmt.Errorf("entry %s has overflow %d but only %d retained sources", fp[:12], e.Overflow, len(e.Sources))
+		}
+		if e.Epoch < 0 {
+			return fmt.Errorf("entry %s has negative epoch %d", fp[:12], e.Epoch)
+		}
+		if e.RejectedAtCount < 0 || e.RejectedAtCount > e.count() {
+			return fmt.Errorf("entry %s rejected_at_count %d outside 0..count %d", fp[:12], e.RejectedAtCount, e.count())
+		}
+		if e.RejectedAtCount > 0 && e.ProposalID == "" {
+			return fmt.Errorf("entry %s has a rejection snapshot but no proposal link", fp[:12])
+		}
+		if e.FirstSeen.IsZero() || e.LastSeen.IsZero() || e.LastSeen.Before(e.FirstSeen) {
+			return fmt.Errorf("entry %s has invalid first/last seen %v/%v", fp[:12], e.FirstSeen, e.LastSeen)
+		}
+	}
+	return nil
 }
 
 // MistakeFingerprint is the deterministic identity of a finding:
@@ -262,10 +345,19 @@ func (l *Ledger) Record(f Finding) (LedgerResult, error) {
 	if ok && !changed {
 		for _, s := range entry.Sources {
 			if s == source {
-				return LedgerResult{
+				res := LedgerResult{
 					Fingerprint: fp, Count: entry.count(),
 					ProposalID: entry.ProposalID,
-				}, nil
+				}
+				// A previous persist failed (P3-4): flush the
+				// dirty ledger now instead of waiting for the
+				// next distinct source to retry it.
+				if l.dirty {
+					if err := l.persistLocked(); err != nil {
+						return res, err
+					}
+				}
+				return res, nil
 			}
 		}
 	}
@@ -275,16 +367,25 @@ func (l *Ledger) Record(f Finding) (LedgerResult, error) {
 	// here, before this occurrence is counted, so RejectedAtCount
 	// snapshots the count as it stood at rejection.
 	status := Status("")
+	var syncErr error
 	if entry.ProposalID != "" && !entry.Applied {
 		p, err := l.store.Get(entry.ProposalID)
-		if err != nil {
-			// The proposal file is gone (owner deleted it) or
-			// unreadable: forget the link and let the threshold
-			// logic below re-propose if warranted. Store.Add
-			// surfaces any real store corruption.
+		if errors.Is(err, ErrProposalNotFound) {
+			// The proposal file is gone: owner deletion is intent.
+			// Forget the link and let the threshold logic below
+			// re-propose if warranted.
 			entry.ProposalID = ""
 			entry.RejectedAtCount = 0
 			changed = true
+		} else if err != nil {
+			// Corrupt/unreadable store (P3-2): NOT deletion. Keep
+			// the proposal link and any rejection snapshot —
+			// suppression must survive store corruption. The
+			// occurrence is still counted and persisted below,
+			// nothing is (re-)proposed while the status is
+			// unknown, and the error is surfaced to the caller.
+			syncErr = fmt.Errorf("review: sync mistake proposal %s status (suppression kept): %w",
+				entry.ProposalID, err)
 		} else {
 			status = p.Status
 			switch p.Status {
@@ -340,10 +441,25 @@ func (l *Ledger) Record(f Finding) (LedgerResult, error) {
 	case status == StatusPending && newSource:
 		// Recurrence while pending: update provenance/count/
 		// confidence on the one proposal, never fork another.
-		if err := l.updatePendingLocked(entry); err != nil {
+		update := l.updatePendingLocked
+		if l.updatePendingFn != nil {
+			update = l.updatePendingFn
+		}
+		if err := update(entry); err != nil {
+			// Persist the counted occurrence even though the
+			// proposal update failed (P3-4): the in-memory count
+			// would otherwise block same-source retry and the
+			// occurrence would be lost on restart. The next
+			// distinct source brings the proposal up to date.
+			if perr := l.persistLocked(); perr != nil {
+				return res, fmt.Errorf("%w (also persisting the counted occurrence failed: %v)", err, perr)
+			}
 			return res, err
 		}
 		changed = true
+	}
+	if syncErr != nil && res.Suppressed == "" && count >= MistakeThreshold && !entry.Applied {
+		res.Suppressed = "proposal status unreadable (store error); not re-proposing until it can be read"
 	}
 
 	if propose {
@@ -372,10 +488,13 @@ func (l *Ledger) Record(f Finding) (LedgerResult, error) {
 		}
 	}
 
-	if changed {
+	if changed || l.dirty {
 		if err := l.persistLocked(); err != nil {
 			return res, err
 		}
+	}
+	if syncErr != nil {
+		return res, syncErr
 	}
 	return res, nil
 }
@@ -459,9 +578,18 @@ func (l *Ledger) updatePendingLocked(entry *ledgerEntry) error {
 	return nil
 }
 
-// persistLocked writes the ledger atomically (temp + fsync +
-// rename + dir sync) at 0600, matching the proposal store.
+// persistLocked writes the ledger atomically and tracks the
+// dirty flag: a failed persist marks the in-memory entries dirty
+// so the next Record retries (P3-4), a successful one clears it.
 func (l *Ledger) persistLocked() error {
+	err := l.writeLedgerLocked()
+	l.dirty = err != nil
+	return err
+}
+
+// writeLedgerLocked writes the ledger atomically (temp + fsync +
+// rename + dir sync) at 0600, matching the proposal store.
+func (l *Ledger) writeLedgerLocked() error {
 	data, err := json.MarshalIndent(ledgerFile{Version: 1, Entries: l.entries}, "", "  ")
 	if err != nil {
 		return fmt.Errorf("review: marshal mistake ledger: %w", err)

@@ -1,12 +1,16 @@
 package review
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/irfan/orion/internal/memory"
+	"github.com/irfan/orion/internal/model"
 )
 
 // M-D4 (P3-3): deterministic mistake ledger. The exit check from the
@@ -378,5 +382,331 @@ func TestMistakeConfidenceCapsWithCount(t *testing.T) {
 	}
 	if !strings.Contains(all[0].Why, "distinct") {
 		t.Fatalf("why does not explain distinct-source counting: %q", all[0].Why)
+	}
+}
+
+// Fix round 1 (m-d4-review.md P2): a model reply citing one valid
+// user turn must not be able to forge mistake-ledger provenance.
+// The ledger fields are ours, never the model's — cleared in
+// parseProposals alongside the other bookkeeping.
+func TestRunClearsModelForgedLedgerProvenance(t *testing.T) {
+	reply := replyJSON(t, map[string]any{
+		"kind": "feedback", "title": "Short Bengali replies", "description": "Reply style",
+		"rule": "Reply short and in Bengali.", "why": "Owner asked.", "how": "Summarise briefly.",
+		"save_kind": "correction", "confidence": 0.9, "turn_refs": []int{1},
+		"source": "mistake-ledger", "fingerprint": "deadbeef",
+		"occurrences": []string{"session:x", "session:y"}, "occurrence_count": 99,
+	})
+	fake := &fakeProvider{reply: reply, usage: model.Usage{TotalTokens: 10}}
+	e, _ := newEngine(t, fake, enabledSettings())
+	res, err := e.Run(context.Background(), signalSession())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Proposals) != 1 {
+		t.Fatalf("proposals=%d dropped=%d, want 1 stored (turn-ref provenance is valid)", len(res.Proposals), res.Dropped)
+	}
+	p := res.Proposals[0]
+	if p.Source != "" || p.Fingerprint != "" || len(p.Occurrences) != 0 || p.OccurrenceCount != 0 {
+		t.Fatalf("forged ledger provenance survived: source=%q fingerprint=%q occurrences=%v count=%d",
+			p.Source, p.Fingerprint, p.Occurrences, p.OccurrenceCount)
+	}
+	stored, err := e.Store.Get(p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Source != "" || stored.Fingerprint != "" || len(stored.Occurrences) != 0 || stored.OccurrenceCount != 0 {
+		t.Fatalf("stored proposal carries forged ledger provenance: %+v", stored)
+	}
+}
+
+// Fix round 1 (P2 defence in depth): validateProposal's ledger
+// exception (no turn refs) is only for a well-formed ledger
+// proposal: feedback kind, 64-hex fingerprint, >=2 distinct
+// occurrence refs, and a count consistent with the list. A
+// hand-edited file must not bypass turn-ref provenance with less.
+func TestValidateProposalLedgerExceptionTightened(t *testing.T) {
+	valid := Proposal{
+		Kind: KindFeedback, Title: "Repeated drift: x", Rule: "Do not rely on x.",
+		Why: "Seen repeatedly.", How: "Re-verify.", SaveKind: "correction",
+		Confidence: 0.7, Source: ProposalSourceMistakeLedger,
+		Fingerprint: strings.Repeat("a", 64),
+		Occurrences: []string{"session:a", "session:b"}, OccurrenceCount: 2,
+	}
+	if err := validateProposal(valid, map[int]bool{}, nil, nil); err != nil {
+		t.Fatalf("well-formed ledger proposal rejected: %v", err)
+	}
+	// Overflow: count may exceed the retained refs.
+	overflow := valid
+	overflow.OccurrenceCount = 250
+	if err := validateProposal(overflow, map[int]bool{}, nil, nil); err != nil {
+		t.Fatalf("ledger proposal with overflow count rejected: %v", err)
+	}
+	cases := map[string]func(*Proposal){
+		"memory kind":           func(p *Proposal) { p.Kind = KindMemory; p.MemoryType = "user"; p.Body = "fact" },
+		"skill kind":            func(p *Proposal) { p.Kind = KindSkill; p.Description = "d"; p.Body = "steps" },
+		"short fingerprint":     func(p *Proposal) { p.Fingerprint = "deadbeef" },
+		"non-hex fingerprint":   func(p *Proposal) { p.Fingerprint = strings.Repeat("g", 64) },
+		"uppercase fingerprint": func(p *Proposal) { p.Fingerprint = strings.Repeat("A", 64) },
+		"one occurrence":        func(p *Proposal) { p.Occurrences = []string{"session:a"}; p.OccurrenceCount = 1 },
+		"duplicate occurrences": func(p *Proposal) {
+			p.Occurrences = []string{"session:a", "session:a"}
+		},
+		"empty occurrence":                    func(p *Proposal) { p.Occurrences = []string{"session:a", " "} },
+		"count below list":                    func(p *Proposal) { p.OccurrenceCount = 1 },
+		"zero count":                          func(p *Proposal) { p.OccurrenceCount = 0 },
+		"unknown source":                      func(p *Proposal) { p.Source = "someone-else" },
+		"ledger fields without ledger source": func(p *Proposal) { p.Source = "" },
+	}
+	for name, mutate := range cases {
+		p := valid
+		p.Occurrences = append([]string(nil), valid.Occurrences...)
+		mutate(&p)
+		if err := validateProposal(p, map[int]bool{}, nil, nil); err == nil {
+			t.Errorf("%s: validateProposal accepted %+v, want error", name, p)
+		}
+	}
+}
+
+// Fix round 1 (P3-4): ledger load validates entry semantics. A
+// hand-edited null/invalid entry is a load error (file untouched),
+// never a nil-entry panic on the turn path or an inflated count.
+func TestMistakeLedgerLoadRejectsSemanticallyInvalidEntries(t *testing.T) {
+	fp := MistakeFingerprint("drift", "x", "y")
+	entry := func(sources string, extra string) string {
+		return fmt.Sprintf(`{"version":1,"entries":{%q:{"kind":"drift","subject":"x","rule":"y","sources":%s%s}}}`,
+			fp, sources, extra)
+	}
+	cases := map[string]string{
+		"null entry":          fmt.Sprintf(`{"version":1,"entries":{%q:null}}`, fp),
+		"duplicate sources":   entry(`["session:a","session:a"]`, ""),
+		"empty source":        entry(`["session:a"," "]`, ""),
+		"no sources":          entry(`[]`, ""),
+		"negative overflow":   entry(`["session:a"]`, `,"overflow":-1`),
+		"overflow not full":   entry(`["session:a","session:b"]`, `,"overflow":3`),
+		"negative epoch":      entry(`["session:a"]`, `,"epoch":-1`),
+		"negative rejected":   entry(`["session:a"]`, `,"rejected_at_count":-2`),
+		"rejected over count": entry(`["session:a"]`, `,"rejected_at_count":5`),
+		"empty kind":          fmt.Sprintf(`{"version":1,"entries":{%q:{"kind":"","subject":"x","rule":"y","sources":["session:a"]}}}`, fp),
+		"key not fingerprint": `{"version":1,"entries":{"deadbeef":{"kind":"drift","subject":"x","rule":"y","sources":["session:a"]}}}`,
+		"key mismatch": fmt.Sprintf(`{"version":1,"entries":{%q:{"kind":"drift","subject":"x","rule":"y","sources":["session:a"]}}}`,
+			strings.Repeat("b", 64)),
+	}
+	for name, content := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			store, err := NewStore(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "review", "mistake-ledger.json")
+			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := NewLedger(store); err == nil {
+				t.Fatalf("semantically invalid ledger (%s) opened without error", name)
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(data) != content {
+				t.Fatalf("invalid ledger was modified: %q", data)
+			}
+		})
+	}
+}
+
+// Fix round 1 (P3-2): a corrupt/unreadable proposal store must not
+// clear rejection suppression. The counted occurrence is still
+// persisted, the link and snapshot survive, and once the store is
+// readable again the doubling rule still applies.
+func TestMistakeCorruptProposalStoreKeepsSuppression(t *testing.T) {
+	ledger, store, dir := newLedger(t)
+	engine := &Engine{Store: store}
+	if _, err := ledger.Record(driftFinding("session:a")); err != nil {
+		t.Fatal(err)
+	}
+	res, err := ledger.Record(driftFinding("session:b"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.Reject(res.ProposalID); err != nil {
+		t.Fatal(err)
+	}
+	// Observe the rejection first (snapshot = 2, count 3 suppressed),
+	// then corrupt the store.
+	if resObs, err := ledger.Record(driftFinding("session:c")); err != nil || resObs.Proposed || resObs.Count != 3 {
+		t.Fatalf("rejection-observing occurrence: got %+v err=%v, want count=3 suppressed", resObs, err)
+	}
+	propPath := filepath.Join(dir, "review", "proposals", res.ProposalID+".json")
+	original, err := os.ReadFile(propPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(propPath, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Get on a corrupt store is an error, but not not-found.
+	if _, err := store.Get(res.ProposalID); err == nil || errors.Is(err, ErrProposalNotFound) {
+		t.Fatalf("Get on corrupt store: err=%v, want non-not-found error", err)
+	}
+	// Count 4 would double the snapshot, but the status is
+	// unreadable: no re-proposal while corrupt.
+	res2, err := ledger.Record(driftFinding("session:d"))
+	if err == nil {
+		t.Fatal("Record against corrupt store succeeded, want error surfaced")
+	}
+	if res2.Proposed || res2.Count != 4 {
+		t.Fatalf("corrupt-store occurrence: got %+v, want count=4, no proposal", res2)
+	}
+	// Suppression state persisted across reopen.
+	store2, err := NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledger2, err := NewLedger(store2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := ledger2.entries[res2.Fingerprint]
+	if entry == nil || entry.ProposalID != res.ProposalID || entry.RejectedAtCount != 2 {
+		t.Fatalf("suppression cleared by corrupt store: %+v", entry)
+	}
+	if entry.count() != 4 {
+		t.Fatalf("counted occurrence lost: count=%d, want 4", entry.count())
+	}
+	// Store readable again: count 5 is past double the rejection
+	// snapshot (2), so exactly one re-proposal — suppression was
+	// honoured, not forgotten and not stuck.
+	if err := os.WriteFile(propPath, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res3, err := ledger2.Record(driftFinding("session:e"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res3.Count != 5 || !res3.Proposed {
+		t.Fatalf("post-repair occurrence: got %+v, want count=5 re-proposed", res3)
+	}
+}
+
+// Fix round 1 (P3-2, other half): a genuinely deleted proposal is
+// distinguishable (ErrProposalNotFound) and keeps the old
+// behaviour — owner deletion forgets the link and the threshold
+// logic may re-propose.
+func TestMistakeDeletedProposalIsNotFoundAndReproposes(t *testing.T) {
+	ledger, store, dir := newLedger(t)
+	engine := &Engine{Store: store}
+	if _, err := ledger.Record(driftFinding("session:a")); err != nil {
+		t.Fatal(err)
+	}
+	res, err := ledger.Record(driftFinding("session:b"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.Reject(res.ProposalID); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, "review", "proposals", res.ProposalID+".json")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Get(res.ProposalID); !errors.Is(err, ErrProposalNotFound) {
+		t.Fatalf("Get deleted proposal: err=%v, want ErrProposalNotFound", err)
+	}
+	res2, err := ledger.Record(driftFinding("session:c"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The deterministic dedup hash recreates the same id as a fresh
+	// pending proposal (the deleted file is gone, nothing dedups).
+	if !res2.Proposed || res2.ProposalID != res.ProposalID {
+		t.Fatalf("after owner deletion: got %+v, want re-proposal %s", res2, res.ProposalID)
+	}
+	recreated, err := store.Get(res2.ProposalID)
+	if err != nil || recreated.Status != StatusPending {
+		t.Fatalf("recreated proposal = %+v err=%v, want pending", recreated, err)
+	}
+}
+
+// Fix round 1 (P3-4): if updating the pending proposal fails, the
+// counted occurrence is still persisted to the ledger, so a restart
+// does not lose it and the next distinct source brings the
+// proposal's count up to date (including the missed occurrence).
+func TestMistakeUpdatePendingErrorPersistsCountedOccurrence(t *testing.T) {
+	ledger, store, dir := newLedger(t)
+	if _, err := ledger.Record(driftFinding("session:a")); err != nil {
+		t.Fatal(err)
+	}
+	res, err := ledger.Record(driftFinding("session:b"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledger.updatePendingFn = func(*ledgerEntry) error { return errors.New("store on fire") }
+	if _, err := ledger.Record(driftFinding("session:c")); err == nil {
+		t.Fatal("Record with failing pending update succeeded, want error")
+	}
+	// The occurrence survived in the persisted ledger.
+	store2, err := NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledger2, err := NewLedger(store2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ledger2.entries[res.Fingerprint].count(); got != 3 {
+		t.Fatalf("persisted count after update failure = %d, want 3", got)
+	}
+	// Next distinct source updates the one proposal to the full count.
+	res2, err := ledger2.Record(driftFinding("session:d"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res2.Count != 4 || res2.Proposed {
+		t.Fatalf("recovery occurrence: got %+v, want count=4, no new proposal", res2)
+	}
+	all := pendingProposals(t, store)
+	if len(all) != 1 || all[0].OccurrenceCount != 4 || len(all[0].Occurrences) != 4 {
+		t.Fatalf("proposal after recovery = %+v, want one at count 4 with 4 refs", all)
+	}
+}
+
+// Fix round 1 (P3-4): a failed ledger persist is retried on the
+// next Record — even a same-source repeat, which normally
+// short-circuits — instead of waiting for a new distinct source.
+func TestMistakePersistFailureRetriedOnSameSource(t *testing.T) {
+	ledger, _, dir := newLedger(t)
+	if _, err := ledger.Record(driftFinding("session:a")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ledger.Record(driftFinding("session:b")); err != nil {
+		t.Fatal(err)
+	}
+	goodPath := ledger.path
+	ledger.path = filepath.Join(dir, "no-such-dir", "mistake-ledger.json")
+	if _, err := ledger.Record(driftFinding("session:c")); err == nil {
+		t.Fatal("Record with unwritable ledger path succeeded, want persist error")
+	}
+	ledger.path = goodPath
+	// Same source as the failed persist: normally a no-op, but the
+	// dirty ledger must be flushed now.
+	res, err := ledger.Record(driftFinding("session:c"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Count != 3 || res.NewSource {
+		t.Fatalf("same-source retry: got %+v, want count=3, not new", res)
+	}
+	store2, err := NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledger2, err := NewLedger(store2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ledger2.entries[res.Fingerprint].count(); got != 3 {
+		t.Fatalf("persisted count after retry = %d, want 3 (occurrence not lost)", got)
 	}
 }

@@ -28,7 +28,14 @@ package core
 // distinct session/chat. Without a marked context (CLI paths that
 // do not set one, tests), the agent falls back to a stable
 // per-agent source: repeats within this agent's lifetime count
-// once, and a restarted daemon is a new source.
+// once, and a restarted daemon is a new source. Known sharp edge
+// (m-d4-review.md P3-4, documented): on unmarked paths each agent
+// REBUILD (provider switch, chat-agent rebuild, ephemeral chats
+// with no session id) is likewise a new "distinct source", so
+// rebuilds alone can cross the threshold there. The app marks
+// every turn path it owns with the real session id, so the
+// fallback only governs unmarked paths; giving ephemeral chats a
+// durable identity is future work.
 
 import (
 	"context"
@@ -116,6 +123,9 @@ func (a *Agent) recordMistakeFromSource(source, kind, subject, rule, how string)
 	rec := a.mistakeRecorder()
 	if rec == nil {
 		return
+	}
+	if strings.TrimSpace(source) == "" {
+		source = a.mistakeSource(context.Background())
 	}
 	if err := rec.RecordMistake(kind, subject, rule, how, source); err != nil {
 		a.logf("mistake ledger: record %s finding for %q failed: %v", kind, subject, err)

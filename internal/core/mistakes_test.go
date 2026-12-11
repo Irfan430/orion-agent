@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/irfan/orion/internal/model"
 )
@@ -156,5 +157,62 @@ func TestExtractionKeptSummaryRecordsNothing(t *testing.T) {
 	}
 	if entries := rec.all(); len(entries) != 0 {
 		t.Fatalf("recorded = %v, want none for a kept summary", entries)
+	}
+}
+
+type extractionTurnValueKey struct{}
+
+// Fix round 1 (m-d4-review.md P3-3): background extraction must not
+// retain turn context values (sender/approval/unattended marks).
+// Disabled recorder = literal pre-M-D4 behaviour (Background ctx);
+// enabled = only the source string is captured before the goroutine,
+// still no turn values, and the gate drop is recorded under it.
+func TestExtractionBackgroundContextDropsTurnValues(t *testing.T) {
+	run := func(t *testing.T, rec *fakeMistakeRecorder) (any, []recordedMistake) {
+		t.Helper()
+		a := newV2TestAgent(t)
+		if rec != nil {
+			a.SetMistakeRecorder(rec)
+		}
+		a.SetSessionMemoryAppender(&fakeSessionAppender{})
+		seen := make(chan any, 1)
+		a.SetSessionExtractor(func(ctx context.Context, turns []model.Message) (string, error) {
+			seen <- ctx.Value(extractionTurnValueKey{})
+			// Derivable only: dropped whole by the save gate.
+			return "The repository has a cmd/ directory. Git history shows the Agent struct was added in commit abc123.", nil
+		})
+		ctx := context.WithValue(context.Background(), extractionTurnValueKey{}, "turn-secret")
+		ctx = WithMistakeSource(ctx, "session:xyz")
+		a.maybeExtractSessionMemory(ctx, testTranscript())
+		select {
+		case v := <-seen:
+			if rec == nil {
+				return v, nil
+			}
+			// Recording happens after the extractor returns; poll.
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				if entries := rec.all(); len(entries) > 0 {
+					return v, entries
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			t.Fatal("extraction-gate finding was not recorded")
+			return v, nil
+		case <-time.After(5 * time.Second):
+			t.Fatal("background extraction did not run")
+			return nil, nil
+		}
+	}
+	if v, _ := run(t, nil); v != nil {
+		t.Fatalf("disabled recorder: extraction ctx retained turn value %v, want none (zero change)", v)
+	}
+	rec := &fakeMistakeRecorder{}
+	v, entries := run(t, rec)
+	if v != nil {
+		t.Fatalf("enabled recorder: extraction ctx retained turn value %v, want none (source string only)", v)
+	}
+	if len(entries) != 1 || entries[0].kind != "extraction-gate" || entries[0].source != "session:xyz" {
+		t.Fatalf("recorded = %+v, want one extraction-gate finding from session:xyz", entries)
 	}
 }
