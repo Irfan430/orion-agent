@@ -59,6 +59,16 @@ Turning it off is an explicit operator opt-out
 opted-out run is logged every time, so the loss of confinement is
 visible per command.
 
+The `code_exec` tool (P2-8d, python/javascript snippets) uses the
+same sandbox with a forced posture: sandbox always on, network
+always off, unsandboxed fallback never — operator opt-outs that
+weaken `shell_exec` do not weaken it, and if the sandbox cannot be
+established the snippet is refused, not run. Only the sandbox
+root and the seccomp settings come from config. The snippet is
+denylist-screened first (gate and tool), approval-gated as
+destructive, plan-mode refused, and excluded from subagent child
+registries.
+
 ### What the denylist cannot see (open when the sandbox is off)
 
 F-A23W2-16. The denylist is a static, string-level check over the

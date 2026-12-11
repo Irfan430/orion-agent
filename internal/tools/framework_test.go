@@ -439,7 +439,7 @@ func TestKnownBuiltInToolsMatchesFactorySet(t *testing.T) {
 // (KnownTools) must equal the factory set exactly, so a map entry
 // for a tool that no longer exists fails loudly here too.
 func TestClassifyMapsMatchFactorySet(t *testing.T) {
-	wantDestructive := map[string]bool{"shell_exec": true, "file_write": true, "file_edit": true, "subagent_spawn": true, "input": true, "text_to_speech": true, "browser": true}
+	wantDestructive := map[string]bool{"shell_exec": true, "file_write": true, "file_edit": true, "subagent_spawn": true, "input": true, "text_to_speech": true, "browser": true, "code_exec": true}
 	wantNetwork := map[string]bool{"cron_schedule": true, "web_fetch": true, "web_search": true, "ground": true, "screenshot": true, "image_generate": true}
 	gotDestructive := map[string]bool{}
 	gotNetwork := map[string]bool{}

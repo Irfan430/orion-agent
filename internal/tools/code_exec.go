@@ -1,0 +1,279 @@
+// Package tools — code_exec (P2-8d): sandboxed code execution.
+//
+// A dedicated snippet tool, distinct from shell_exec's general
+// shell: language + code in, exit code + stdout/stderr out. The
+// snippet ALWAYS runs inside the sandbox (internal/sandbox) —
+// this tool has no unsandboxed path at all:
+//
+//   - The operator's sandbox config supplies only the root and
+//     the seccomp settings. Enabled is forced true,
+//     AllowNetwork forced false, and AllowUnsandboxedFallback
+//     forced false, whatever config says: an operator who
+//     opted shell_exec out of the sandbox (or into network, or
+//     into the fallback) does not thereby weaken code_exec.
+//     The seccomp opt-ins (disable_seccomp /
+//     allow_without_seccomp) are honoured as configured —
+//     they govern syscall filtering inside an established
+//     sandbox, never whether isolation exists.
+//   - If the sandbox mechanism is unavailable or Prepare
+//     fails, the call is refused (fail closed). Nothing runs.
+//   - Isolation is exactly the sandbox's, stated plainly:
+//     private mount/PID/IPC/UTS namespaces plus an empty
+//     network namespace (loopback down — no network at all),
+//     a filesystem view of read-only system trees, a copied
+//     minimal /etc, allowlisted /dev nodes, a 256M tmpfs
+//     /tmp, and the sandbox work dir read-write as /work
+//     (HOME=/work, cwd=/work). The host home — including
+//     ~/.orion/config.json and its secrets — is not in the
+//     view and cannot be reached by path, symlink or
+//     concatenation. The environment is scrubbed the same
+//     way shell_exec scrubs it (scrubEnv), so credential
+//     variables never reach the snippet either.
+//
+// The snippet itself is screened by the same denylist as
+// shell_exec (security.IsBlockedCommand over the code text)
+// before anything runs, and the gate refuses a denylisted
+// snippet before it can be offered for approval. That screen
+// is a first layer only — it sees shell-shaped patterns and
+// protected paths in the code, not what interpreter code will
+// do; the sandbox is the containment, exactly as with
+// shell_exec.
+//
+// The code travels base64-encoded as an argv element of a
+// fixed interpreter bootstrap, never interpolated into a
+// shell string and never written to a file: no quoting in the
+// snippet can alter the invocation, stdin stays free for the
+// snippet's own input, and nothing persists in /work.
+//
+// Approval class: ClassDestructive (it execs an interpreter —
+// the shell_exec class), so Telegram prompts, plan mode
+// refuses it, and the child registry excludes it entirely.
+// It is deferred (revealed via tool_search), not core.
+//
+// Not config-gated, deliberately: shell_exec — a strictly
+// larger surface — is a core tool gated by approval +
+// denylist + sandbox, and code_exec is confined harder than
+// shell_exec on every axis (sandbox/network/fallback forced
+// as above). A config opt-in would add a switch whose "off"
+// state protects nothing shell_exec does not already expose;
+// the approval gate and the forced sandbox are the controls.
+package tools
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os/exec"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/irfan/orion/internal/model"
+	"github.com/irfan/orion/internal/permissions"
+	"github.com/irfan/orion/internal/sandbox"
+	"github.com/irfan/orion/internal/security"
+)
+
+func init() {
+	RegisterFactory("code_exec", func(deps ToolDeps) (Tool, error) {
+		return &codeExecTool{sandboxCfg: deps.SandboxCfg}, nil
+	})
+}
+
+const (
+	defaultCodeExecTimeout = 10
+	maxCodeExecTimeout     = 60
+	maxCodeExecCodeBytes   = 64 * 1024
+	maxCodeExecStdinBytes  = 64 * 1024
+	// maxCodeExecOutput caps each of stdout and stderr; the
+	// M-C7 result truncation downstream is a second net.
+	maxCodeExecOutput = 32 * 1024
+)
+
+// codeExecLanguages maps the language enum to the interpreter
+// invocation inside the sandbox. The bootstrap is fixed; the
+// snippet arrives base64 in argv[1] (see package comment).
+// Interpreters are resolved by name inside the sandbox PATH
+// (/usr/local/bin:/usr/bin:/bin:...), whose /usr is the host's
+// read-only bind — so a host interpreter is a sandbox
+// interpreter, and a missing one exits 127 with the shell's
+// "not found" on stderr rather than running anything else.
+var codeExecLanguages = map[string]string{
+	"python":     `python3 -c 'import base64,sys;exec(compile(base64.b64decode(sys.argv[1]),"<code_exec>","exec"))'`,
+	"javascript": `node -e 'eval(Buffer.from(process.argv[1],"base64").toString("utf8"))'`,
+}
+
+type codeExecTool struct {
+	sandboxCfg sandbox.Config
+}
+
+func (t *codeExecTool) Name() string { return "code_exec" }
+
+// RiskClass declares the tool destructive: it execs an
+// interpreter running model-supplied code (sandboxed, but
+// still code execution — the shell_exec class).
+func (t *codeExecTool) RiskClass() permissions.Class { return permissions.ClassDestructive }
+
+func (t *codeExecTool) Description() string {
+	return "Run a code snippet (python or javascript) inside the sandbox — no network, no host filesystem or secrets, only a scratch work dir — and return its exit code, stdout and stderr. Use for calculations and data processing. Blocked snippets are refused."
+}
+
+func (t *codeExecTool) Definition() model.ToolDefinition {
+	return model.ToolDefinition{
+		Name:        t.Name(),
+		Description: t.Description(),
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"language": map[string]any{
+					"type":        "string",
+					"enum":        []string{"python", "javascript"},
+					"description": "Snippet language: python (python3) or javascript (node).",
+				},
+				"code": map[string]any{
+					"type":        "string",
+					"description": "Code to run (max 64 KiB). Runs sandboxed with cwd /work; print results to stdout.",
+				},
+				"stdin": map[string]any{
+					"type":        "string",
+					"description": "Optional standard input for the snippet (max 64 KiB).",
+				},
+				"timeout_seconds": map[string]any{
+					"type":        "integer",
+					"description": "Timeout in seconds (default 10, max 60).",
+					"minimum":     1,
+					"maximum":     60,
+				},
+			},
+			"required": []string{"language", "code"},
+		},
+	}
+}
+
+type codeExecArgs struct {
+	Language       string `json:"language"`
+	Code           string `json:"code"`
+	Stdin          string `json:"stdin,omitempty"`
+	TimeoutSeconds *int   `json:"timeout_seconds,omitempty"`
+}
+
+func (t *codeExecTool) Execute(ctx context.Context, args json.RawMessage) (string, error) {
+	var a codeExecArgs
+	if err := json.Unmarshal(args, &a); err != nil {
+		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: fmt.Errorf("invalid JSON arguments: %w", err)}
+	}
+	bootstrap, ok := codeExecLanguages[strings.ToLower(strings.TrimSpace(a.Language))]
+	if !ok {
+		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: fmt.Errorf("language must be \"python\" or \"javascript\"")}
+	}
+	if strings.TrimSpace(a.Code) == "" {
+		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: fmt.Errorf("code must not be empty")}
+	}
+	if len(a.Code) > maxCodeExecCodeBytes {
+		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: fmt.Errorf("code is %d bytes, over the %d limit", len(a.Code), maxCodeExecCodeBytes)}
+	}
+	if len(a.Stdin) > maxCodeExecStdinBytes {
+		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: fmt.Errorf("stdin is %d bytes, over the %d limit", len(a.Stdin), maxCodeExecStdinBytes)}
+	}
+	timeout := defaultCodeExecTimeout
+	if a.TimeoutSeconds != nil {
+		timeout = *a.TimeoutSeconds
+	}
+	if timeout < 1 || timeout > maxCodeExecTimeout {
+		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: fmt.Errorf("timeout_seconds must be between 1 and %d", maxCodeExecTimeout)}
+	}
+
+	// Denylist screen first — the same canonical check
+	// shell_exec applies, over the snippet text. A refused
+	// snippet never reaches the sandbox, let alone runs.
+	if security.IsBlockedCommand(a.Code) {
+		return "", &ToolError{Tool: t.Name(), Kind: "denied", Err: fmt.Errorf("code blocked by security policy")}
+	}
+	if err := ctx.Err(); err != nil {
+		return "", &ToolError{Tool: t.Name(), Kind: "timeout", Err: fmt.Errorf("context cancelled before execution: %w", err)}
+	}
+
+	// Forced sandbox posture (see package comment): only the
+	// root and seccomp settings come from operator config.
+	cfg := t.sandboxCfg
+	cfg.Enabled = true
+	cfg.AllowNetwork = false
+	cfg.AllowUnsandboxedFallback = false
+
+	timeoutCtx, cancel := context.WithTimeout(ctx, timeoutSecondsToDuration(timeout))
+	defer cancel()
+
+	command := bootstrap + " '" + base64.StdEncoding.EncodeToString([]byte(a.Code)) + "'"
+	cmd := exec.CommandContext(timeoutCtx, "/bin/sh", "-c", command)
+	cmd.Env = scrubEnv()
+	cmd.Stdin = strings.NewReader(a.Stdin)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
+	// Fail closed: no sandbox, no run. There is no fallback
+	// branch in this tool — AllowUnsandboxedFallback was
+	// forced false above and is never consulted here.
+	if !sandbox.Available() {
+		msg := sandboxRefusalMessage(fmt.Errorf("sandbox unavailable: %w", sandbox.AvailabilityError()), true)
+		log.Printf("orion: code_exec: %s", msg)
+		return "", &ToolError{Tool: t.Name(), Kind: "denied", Err: errors.New(msg)}
+	}
+	if err := cfg.Prepare(cmd, command); err != nil {
+		msg := sandboxRefusalMessage(fmt.Errorf("sandbox setup failed: %w", err), false)
+		log.Printf("orion: code_exec: %s", msg)
+		return "", &ToolError{Tool: t.Name(), Kind: "denied", Err: errors.New(msg)}
+	}
+
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
+	cmd.WaitDelay = 2 * time.Second
+	var stdoutBuf, stderrBuf bytes.Buffer
+	stdout := &cappedWriter{buf: &stdoutBuf, limit: maxCodeExecOutput}
+	stderr := &cappedWriter{buf: &stderrBuf, limit: maxCodeExecOutput}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+
+	err := cmd.Run()
+
+	if timeoutCtx.Err() == context.DeadlineExceeded {
+		return "", &ToolError{Tool: t.Name(), Kind: "timeout", Err: fmt.Errorf("code timed out after %d seconds", timeout)}
+	}
+	if ctx.Err() != nil {
+		return "", &ToolError{Tool: t.Name(), Kind: "timeout", Err: fmt.Errorf("context cancelled during execution: %w", ctx.Err())}
+	}
+	exitCode := 0
+	if err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			exitCode = exitErr.ExitCode()
+		} else {
+			return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: fmt.Errorf("failed to run code: %w", err)}
+		}
+	}
+
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("exit_code: %d\n", exitCode))
+	sb.WriteString("stdout:\n")
+	sb.WriteString(stdoutBuf.String())
+	if stdoutBuf.Len() > 0 && !strings.HasSuffix(stdoutBuf.String(), "\n") {
+		sb.WriteString("\n")
+	}
+	if stdout.exceeded {
+		sb.WriteString(fmt.Sprintf("[truncated] (stdout exceeded %d bytes; total stdout was %d bytes)\n", maxCodeExecOutput, stdout.total))
+	}
+	sb.WriteString("stderr:\n")
+	sb.WriteString(stderrBuf.String())
+	if stderrBuf.Len() > 0 && !strings.HasSuffix(stderrBuf.String(), "\n") {
+		sb.WriteString("\n")
+	}
+	if stderr.exceeded {
+		sb.WriteString(fmt.Sprintf("[truncated] (stderr exceeded %d bytes; total stderr was %d bytes)\n", maxCodeExecOutput, stderr.total))
+	}
+	return strings.TrimRight(sb.String(), "\n"), nil
+}

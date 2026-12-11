@@ -89,6 +89,7 @@ type Registry struct {
 var knownBuiltInTools = map[string]bool{
 	"ask_user_question": true,
 	"browser":           true,
+	"code_exec":         true,
 	"calculator":        true, "datetime": true,
 	"cron_cancel": true, "cron_enable": true, "cron_list": true, "cron_schedule": true,
 	"enter_plan_mode": true, "exit_plan_mode": true,

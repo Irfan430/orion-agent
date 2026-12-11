@@ -117,6 +117,12 @@ var destructiveTools = map[string]bool{
 	// shell_exec/file_write class, not merely network. Plan mode
 	// refuses it and the child registry excludes it entirely.
 	"browser": true,
+	// code_exec (P2-8d) execs an interpreter running
+	// model-supplied code — always inside the sandbox with
+	// no network and no unsandboxed fallback, but still the
+	// shell_exec class: plan mode refuses it and the child
+	// registry excludes it entirely.
+	"code_exec": true,
 }
 
 // networkTools are the tools that move data off the machine or fetch
@@ -425,6 +431,8 @@ func summaryArg(tool string, raw map[string]json.RawMessage) string {
 		} else {
 			key = "brief"
 		}
+	case "code_exec":
+		key = "code"
 	case "file_write", "file_edit":
 		key = "path"
 	case "web_fetch":
@@ -776,6 +784,14 @@ func (g *Gate) Check(ctx context.Context, tool, args string) (bool, string) {
 	if tool == "shell_exec" && isDenylistedCommand(args) {
 		return false, "denied: command is blocked by the shell denylist and cannot be approved"
 	}
+	// code_exec (P2-8d) gets the same absolute treatment: a
+	// snippet the denylist blocks is refused here, never
+	// offered as an approval question, and an "always allow"
+	// rule for code_exec can never rescue it. The tool layer
+	// re-checks underneath.
+	if tool == "code_exec" && isDenylistedCode(args) {
+		return false, "denied: code is blocked by the shell denylist and cannot be approved"
+	}
 	// Fail-closed for unclassified names (F-A21-1): a tool the
 	// gate cannot classify — in none of the maps and not an MCP
 	// tool — is denied outright, BEFORE any persisted rule is
@@ -950,7 +966,7 @@ func (g *Gate) applyResult(tool, args string, chatID int64, res pendingResult) (
 		// re-check here anyway, so a future refactor
 		// that reorders Check cannot create an approval
 		// bypass through a persisted rule.
-		if *res.persist == ActionAllow && tool == "shell_exec" && isDenylistedCommand(args) {
+		if *res.persist == ActionAllow && ((tool == "shell_exec" && isDenylistedCommand(args)) || (tool == "code_exec" && isDenylistedCode(args))) {
 			return false, "denied: command is blocked by the shell denylist and cannot be approved"
 		}
 		if chatID != 0 {
@@ -1105,4 +1121,26 @@ func isDenylistedCommand(args string) bool {
 		return false
 	}
 	return security.IsBlockedCommand(cmd)
+}
+
+// isDenylistedCode is isDenylistedCommand for code_exec: it
+// reports whether args carries a code snippet the security
+// denylist blocks. Same contract: unparseable arguments are
+// not denylisted here; the tool layer enforces the denylist
+// again on the real snippet.
+func isDenylistedCode(args string) bool {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(args), &raw); err != nil {
+		return false
+	}
+	var code string
+	if v, ok := raw["code"]; ok {
+		if err := json.Unmarshal(v, &code); err != nil {
+			return false
+		}
+	}
+	if strings.TrimSpace(code) == "" {
+		return false
+	}
+	return security.IsBlockedCommand(code)
 }
