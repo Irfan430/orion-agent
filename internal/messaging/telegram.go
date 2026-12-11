@@ -2683,7 +2683,11 @@ func (g *TelegramGateway) downloadFile(ctx context.Context, fileID string, maxBy
 	endpoint := fmt.Sprintf("%s/file/bot%s/%s", g.baseURL, url.PathEscape(g.token), strings.TrimPrefix(file.FilePath, "/"))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, "", fmt.Errorf("messaging: telegram download %s: %w", kind, err)
+		// Safe to log: g.redact returns the token-free wrapper; the
+		// raw err embeds the endpoint (and the token) and must never
+		// be logged (STT review minor 1 — PollStream logs download
+		// errors verbatim).
+		return nil, "", g.redact(fmt.Errorf("messaging: telegram download %s: %w", kind, err))
 	}
 	client := g.client
 	if client == nil {
@@ -2691,7 +2695,10 @@ func (g *TelegramGateway) downloadFile(ctx context.Context, fileID string, maxBy
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, "", fmt.Errorf("messaging: telegram download %s: %w", kind, err)
+		// Safe to log: g.redact returns the token-free wrapper. The
+		// raw *url.Error embeds the request URL — /file/bot<token>/…
+		// — and must never be logged or unwrapped for logging.
+		return nil, "", g.redact(fmt.Errorf("messaging: telegram download %s: %w", kind, err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {

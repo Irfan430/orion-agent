@@ -637,12 +637,13 @@ const (
 	maxDailyBudgetLimit = 10000000
 )
 
-// parseBudgetArg parses one /budget argument: "infinity", "inf" or
+// parseBudgetArg parses one /budget argument: "off" (the
+// owner-ordered spelling, 2026-12-11), "infinity", "inf" or
 // "unlimited" (case-insensitive) means unlimited (0); otherwise a
 // plain integer. ok=false means the argument is not a limit at all.
 func parseBudgetArg(arg string) (limit int, ok bool) {
 	switch strings.ToLower(strings.TrimSpace(arg)) {
-	case "infinity", "inf", "unlimited":
+	case "off", "infinity", "inf", "unlimited":
 		return 0, true
 	}
 	n, err := strconv.Atoi(strings.TrimSpace(arg))
@@ -693,7 +694,7 @@ func budgetHandler(ctx context.Context, env *CommandEnv, args string) (string, e
 	}
 	newLimit, ok := parseBudgetArg(arg)
 	if !ok {
-		return "Usage: /budget [limit|infinity] — limit is a number of tokens per chat per day (1000–10000000), or infinity (or 0) for unlimited. /budget with no argument shows the current limit and today's usage.", nil
+		return "Usage: /budget [limit|off] — limit is a number of tokens per chat per day (1000–10000000); /budget off (or 0, or infinity) sets unlimited. /budget with no argument shows the current limit and today's usage.", nil
 	}
 	if newLimit != 0 && (newLimit < minDailyBudgetLimit || newLimit > maxDailyBudgetLimit) {
 		return fmt.Sprintf("❌ Daily token budget must be 0 (unlimited) or between %d and %d tokens, got %d.", minDailyBudgetLimit, maxDailyBudgetLimit, newLimit), nil
