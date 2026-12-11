@@ -412,6 +412,16 @@ func cmdConfig(args []string) error {
 		}
 		fmt.Printf("data_dir:        %s\n", cfg.DataDir)
 		fmt.Printf("default_provider: %s\n", cfg.DefaultProvider)
+		// M-B1b: the configured fallback chain, as configured
+		// (not FallbackChain(): the default is the chain head by
+		// construction and must not be re-listed here). Empty
+		// means no fallback — say so honestly, like the
+		// "(not set)" style used for unset secrets.
+		if len(cfg.FallbackProviders) == 0 {
+			fmt.Printf("fallback_providers: (none)\n")
+		} else {
+			fmt.Printf("fallback_providers: [%s]\n", strings.Join(cfg.FallbackProviders, ", "))
+		}
 		fmt.Printf("model:           %s\n", active.Model)
 		fmt.Printf("provider api_key: %s\n", maskSecret(active.APIKey))
 		fmt.Printf("provider base_url: %s\n", active.BaseURL)
