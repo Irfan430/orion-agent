@@ -55,6 +55,12 @@ type Skill struct {
 	Path string
 	// Content is the full text of the skill file.
 	Content string
+	// Source is "builtin" for an untouched seeded default skill
+	// and "user" for the user's own file (including a seeded
+	// default the user edited), as determined by LoadDir against
+	// the seeding manifest (see defaults.go). Empty for a Skill
+	// constructed by hand and registered directly.
+	Source string
 	// Tools lists the tool names from the "## Tools" section, if any.
 	// Both bulleted ("- exec", "* exec") and numbered ("1. exec",
 	// "1) exec") items are recognised. The list is an anti-drift aid,
@@ -305,6 +311,10 @@ func (r *Registry) LoadDir(dir string) (int, error) {
 	var errs []error
 	loaded := 0
 	sawMD := false
+	// Seeding manifest, for Source annotation only: a missing or
+	// corrupt manifest makes every skill read as "user" and never
+	// fails the load.
+	man, _ := readBuiltinManifest(dir)
 	// The known-tool set is snapshotted once per load, so a
 	// concurrent SetKnownTools cannot change validation mid-dir.
 	known := r.knownSet()
@@ -338,6 +348,7 @@ func (r *Registry) LoadDir(dir string) (int, error) {
 			errs = append(errs, err)
 			continue
 		}
+		skill.Source = builtinSource(entry.Name(), skill.Content, man)
 		if err := r.Register(skill); err != nil {
 			errs = append(errs, fmt.Errorf("skills: %s: %w", path, err))
 			continue

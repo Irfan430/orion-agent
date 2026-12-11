@@ -651,16 +651,32 @@ func (a *App) ReloadSkills() (int, error) {
 // loadSkills loads skills from the user data dir ONLY
 // (<dataDir>/skills) — never from the repo working directory, so a
 // checked-out project can never smuggle skill instructions into the
-// agent. A missing dir means "no skills", not an error. A partially
-// broken dir is logged, not fatal: the skills that parsed still
-// load. A stat failure other than "missing" (e.g. permission denied)
-// is logged instead of silently skipped. knownTools extends the
-// ## Tools validation set (F-A17-14): unknown names warn at load
-// instead of silently never matching a tool.
+// agent. Before loading it seeds the curated builtin defaults
+// (M-D2) into that dir: first run only per default, never over a
+// user file or edit, and a deleted default stays deleted (see
+// skills.SeedDefaults). Seeding failure is logged, not fatal — the
+// skills already on disk still load. A partially broken dir is
+// likewise logged, not fatal. A stat failure other than "missing"
+// (e.g. permission denied) is logged instead of silently skipped.
+// knownTools extends the ## Tools validation set (F-A17-14):
+// unknown names warn at load instead of silently never matching a
+// tool. ReloadSkills deliberately does not re-seed: reload is a
+// pure re-read of the directory as the user left it.
 func loadSkills(dataDir string, logger *log.Logger, knownTools []string) *skills.Registry {
 	reg := skills.NewRegistry()
 	reg.SetKnownTools(knownTools)
 	skillDir := filepath.Join(dataDir, "skills")
+	// Seed only into an absolute data dir: an empty/relative
+	// dataDir (config validation rejects it, but loadSkills must
+	// not trust that) would otherwise create ./skills in whatever
+	// directory the process happens to run from.
+	if !filepath.IsAbs(skillDir) {
+		logger.Printf("skills: not seeding builtin defaults into non-absolute data dir %q", dataDir)
+	} else if res, err := skills.SeedDefaults(skillDir); err != nil {
+		logger.Printf("skills: seeding builtin defaults failed: %v", err)
+	} else if res.Seeded+res.Updated > 0 {
+		logger.Printf("skills: seeded %d builtin default skills (%d updated) in %s", res.Seeded, res.Updated, skillDir)
+	}
 	if _, err := os.Stat(skillDir); err == nil {
 		if _, err := reg.LoadDir(skillDir); err != nil {
 			logger.Printf("skills: some skills failed to load: %v", err)

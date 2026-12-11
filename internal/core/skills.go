@@ -1,9 +1,11 @@
 // Package core — skill wiring: discovery, lazy invocation, and
 // allowed-tool enforcement.
 //
-// Skills are discovered, not shipped: the agent lists the skills in
-// its registry — name, one-line description, allowed tools — in the
-// system prompt (skillSection), but never their bodies. A body is
+// Skills are discovered from the data dir (where the curated
+// builtin defaults are seeded on startup, M-D2): the agent lists
+// the skills in its registry — name, one-line description, allowed
+// tools — in the system prompt (skillSection), but never their
+// bodies. A body is
 // loaded lazily, only when the model invokes that skill through the
 // "skill" tool (see internal/tools/skill.go), whose result is the
 // full skill text, delimited as skill content.
