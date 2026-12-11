@@ -5,9 +5,9 @@ subagents — built in Go, local-first, Linux/macOS first.
 
 > **Status: v0.2.0-rc25.** The Go core, agent loop, tools, memory, security,
 > Telegram gateway, CLI channel, subagents, skills, and CLI are fully
-> built and tested (2,184 tests total — 2,180 pass, 0 fail, 4 skip;
+> built and tested (2,199 tests total — 2,195 pass, 0 fail, 4 skip;
 > 24/24 packages; recount in the working tree after the
-> Audit 22 fix batch, the provider-auto context-window change, the cron tool, the behavior fix, the busy-input acknowledgement, the computer-use M3 input tool (2026-11-15) and the Audit 23 fix batch (2026-11-16) and the Audit 23 fix follow-up batch (2026-11-17) and the Audit 23 F-A23W2-9 element re-check (2026-11-17) and the provider-switching fallback chain (2026-11-19) and the M-A1 per-turn usage logging fix (2026-12-11) and the M-B1b config-show fallback_providers line (2026-12-11) and the M-B3b config-show budget lines (2026-12-11) the M-B4b config-show debug_pprof line (2026-12-11) and the M-C1 generic custom provider (2026-12-11) and the M-C2 live context-window detection (2026-12-11) and the M-C3 credential pool / rotation (2026-12-11) and the M-C4 Telegram reply streaming (2026-12-11) and the M-C6 session-persistent tool reveals (2026-12-11) and the M-C7 head+tail tool-result truncation (2026-12-11) and the M-C8 answer-from-search fetch budget (2026-12-11) — see CHANGELOG for the rc25 audit fixes).
+> Audit 22 fix batch, the provider-auto context-window change, the cron tool, the behavior fix, the busy-input acknowledgement, the computer-use M3 input tool (2026-11-15) and the Audit 23 fix batch (2026-11-16) and the Audit 23 fix follow-up batch (2026-11-17) and the Audit 23 F-A23W2-9 element re-check (2026-11-17) and the provider-switching fallback chain (2026-11-19) and the M-A1 per-turn usage logging fix (2026-12-11) and the M-B1b config-show fallback_providers line (2026-12-11) and the M-B3b config-show budget lines (2026-12-11) the M-B4b config-show debug_pprof line (2026-12-11) and the M-C1 generic custom provider (2026-12-11) and the M-C2 live context-window detection (2026-12-11) and the M-C3 credential pool / rotation (2026-12-11) and the M-C4 Telegram reply streaming (2026-12-11) and the M-C6 session-persistent tool reveals (2026-12-11) and the M-C7 head+tail tool-result truncation (2026-12-11) and the M-C8 answer-from-search fetch budget (2026-12-11) and the M-C9a image generation tool (2026-12-11) — see CHANGELOG for the rc25 audit fixes).
 > The model can now delegate to subagents (`subagent_spawn` /
 > `list` / `result` / `stop`), and the footer token count is honest
 > (the 59k-token turn was a real prompt bloat — a stale news feed in
@@ -131,9 +131,9 @@ fresh binaries in `bin/`.
 
 ## Tests
 
-24/24 packages, 2,184 tests total (2,180 passing, 0 failing, 4 skipped)
+24/24 packages, 2,199 tests total (2,195 passing, 0 failing, 4 skipped)
 (recount in the working tree after the Audit 22 fix batch, the
-provider-auto context-window change, the cron tool, the behavior fix, the busy-input acknowledgement, the computer-use M3 input tool, 2026-11-15, and the Audit 23 fix batch, 2026-11-16, and the Audit 23 fix follow-up batch, 2026-11-17, and the Audit 23 F-A23W2-9 element re-check, 2026-11-17, and the provider-switching fallback chain, 2026-11-19, and the M-A1 per-turn usage logging fix, 2026-12-11, and the M-B1b config-show fallback_providers line, 2026-12-11, and the M-B3b config-show budget lines, 2026-12-11, the M-B4b config-show debug_pprof line, 2026-12-11, and the M-C1 generic custom provider, 2026-12-11, and the M-C2 live context-window detection, 2026-12-11, and the M-C3 credential pool / rotation, 2026-12-11, and the M-C4 Telegram reply streaming, 2026-12-11, and the M-C6 session-persistent tool reveals, 2026-12-11, and the M-C7 head+tail tool-result truncation, 2026-12-11, and the M-C8 answer-from-search fetch budget, 2026-12-11; rc25 clean-clone baseline was 1,389 total / 1,385 passing).
+provider-auto context-window change, the cron tool, the behavior fix, the busy-input acknowledgement, the computer-use M3 input tool, 2026-11-15, and the Audit 23 fix batch, 2026-11-16, and the Audit 23 fix follow-up batch, 2026-11-17, and the Audit 23 F-A23W2-9 element re-check, 2026-11-17, and the provider-switching fallback chain, 2026-11-19, and the M-A1 per-turn usage logging fix, 2026-12-11, and the M-B1b config-show fallback_providers line, 2026-12-11, and the M-B3b config-show budget lines, 2026-12-11, the M-B4b config-show debug_pprof line, 2026-12-11, and the M-C1 generic custom provider, 2026-12-11, and the M-C2 live context-window detection, 2026-12-11, and the M-C3 credential pool / rotation, 2026-12-11, and the M-C4 Telegram reply streaming, 2026-12-11, and the M-C6 session-persistent tool reveals, 2026-12-11, and the M-C7 head+tail tool-result truncation, 2026-12-11, and the M-C8 answer-from-search fetch budget, 2026-12-11, and the M-C9a image generation tool, 2026-12-11; rc25 clean-clone baseline was 1,389 total / 1,385 passing).
 Run the suite with
 `go test ./...` or `make test`.
 
@@ -165,6 +165,13 @@ Run the suite with
   // is complete, keyless providers (or-free, custom without a
   // key, ollama) are unaffected, and `orion config show`
   // reports only the key count.
+  // Image generation (off unless this section is present): name a
+  // configured provider + an image model; the provider's base URL and
+  // API key pool are reused for its /images/generations endpoint.
+  // Optional "base_url" overrides the endpoint (e.g. a local
+  // OpenAI-compatible image service, keyless) and "output_dir"
+  // overrides ~/Pictures/orion-generated.
+  //   "image_generation": { "provider": "openai", "model": "gpt-image-1" },
   "telegram_token": "",
   "telegram_allowed_chats": [],
   "data_dir": "~/.orion",
@@ -543,7 +550,13 @@ desktop and return the image to the model; read-only, no input;
 refuses on sensitive windows and in unattended turns), `ground` (ground the screen: numbered-marker
 screenshot plus the exact name/role/bounding box of every interactive element; read-only; stale
 snapshots are refused), `input` (move the cursor, click, type or press a key on the desktop; gated as
-destructive; refuses on sensitive windows and in unattended turns), `subagent_spawn`
+destructive; refuses on sensitive windows and in unattended turns), `image_generate`
+(generate an image from a text prompt via the configured provider's
+OpenAI-compatible `/images/generations` endpoint, saved under
+`~/Pictures/orion-generated` for `MEDIA:` delivery; deferred and
+approval-gated as a network tool; **off by default** — enabled only by an
+image_generation config section naming a provider + image model, whose
+base URL and API key are reused), `subagent_spawn`
 (run a brief as a managed child agent), `subagent_list`, `subagent_result`,
 `subagent_stop`, `tool_search` (its description catalogs the hidden
 tools by name and purpose; searching one reveals it for the session — the

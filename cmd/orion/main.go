@@ -481,6 +481,15 @@ func cmdConfig(args []string) error {
 		} else {
 			fmt.Printf("debug_pprof: (disabled)\n")
 		}
+		// M-C9a (P2-8a): image generation state, as configured.
+		// Absent means the image_generate tool is gated off — say
+		// so honestly, like the "(disabled)" style above. Only the
+		// provider/model names print, never a key.
+		if cfg.ImageGeneration == nil {
+			fmt.Printf("image_generation: (disabled)\n")
+		} else {
+			fmt.Printf("image_generation: provider=%s model=%s\n", cfg.ImageGeneration.Provider, cfg.ImageGeneration.Model)
+		}
 		fmt.Printf("sandbox_enabled: %v\n", cfg.Sandbox.Enabled)
 		fmt.Printf("sandbox_root:    %s\n", cfg.Sandbox.Root)
 		// F-A21-11: the probe RESULT, not just the config flag — a

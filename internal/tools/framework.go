@@ -74,6 +74,12 @@ type ToolDeps struct {
 	// Ignored when CaptureBudget is nil (the fresh budget is
 	// always owned by its registry).
 	CaptureBudgetOwner bool
+	// ImageGen is the resolved image_generate endpoint (P2-8a),
+	// converted from config by the app (this package does not
+	// import config). The zero value means image generation is
+	// OFF: the tool stays registered and catalogued, but every
+	// call returns "not configured" and no request is made.
+	ImageGen ImageGenDeps
 }
 
 // Factory builds one tool from deps. It returns an error when the

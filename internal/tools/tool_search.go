@@ -256,6 +256,7 @@ var deferredCatalogPurpose = map[string]string{
 	"enter_plan_mode": "present a plan and wait for user approval",
 	"exit_plan_mode":  "abandon the pending plan, unblocking destructive tools",
 	"ground":          "map screen elements with numbers for precise clicking",
+	"image_generate":  "generate an image from a text prompt (needs image provider config)",
 	"input":           "move cursor, click, type, or press a key on the desktop",
 	"screenshot":      "take a desktop screenshot the model can see",
 	"subagent_list":   "list subagent tasks and their status",

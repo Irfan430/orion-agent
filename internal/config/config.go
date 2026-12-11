@@ -316,6 +316,17 @@ type Config struct {
 	// list ranges the deployment actually controls: anything listed
 	// here becomes fetchable by the model.
 	TrustedEgressCIDRs []string `json:"trusted_egress_cidrs"`
+
+	// ImageGeneration configures the image_generate tool (P2-8a).
+	// Nil (absent — the default) means the tool is OFF: it stays
+	// registered and catalogued, but every call returns a clear
+	// "not configured" error and no request is ever made (the
+	// API-tools-OFF-without-keys rule — image generation spends
+	// money, so it is opt-in config, never a surprise). When set,
+	// it names a configured provider whose base URL and credential
+	// pool are reused for the OpenAI-compatible
+	// /images/generations endpoint; see ImageGenerationConfig.
+	ImageGeneration *ImageGenerationConfig `json:"image_generation,omitempty"`
 	// fileSecrets snapshots the secrets as loaded from the config
 	// file, before environment overrides are applied. envSecrets
 	// records the values the environment supplied. Save restores the
@@ -338,6 +349,63 @@ type Config struct {
 	// config, no secret, and no application data. See
 	// internal/debug.
 	Debug DebugConfig `json:"debug"`
+}
+
+// ImageGenerationConfig is the image_generate tool's configuration
+// (P2-8a). Provider names a configured provider entry: its base
+// URL and credential pool (api_key/api_keys, rotation on an
+// auth/rate rejection) are reused, so no second copy of a key ever
+// lives in config. Model is the image model on that endpoint and
+// is required — there is no default, because a default would spend
+// on a model the operator never chose. BaseURL optionally
+// overrides the provider's base URL (a local OpenAI-compatible
+// image endpoint, e.g. a Stable Diffusion shim, while chat keeps
+// using the provider's own endpoint); with an override the key is
+// optional even for a normally-keyed provider, since the override
+// may be a keyless local service. OutputDir is where generated
+// images are saved (empty means ~/Pictures/orion-generated); it
+// must be absolute or ~-prefixed, and the tool refuses a dir the
+// MEDIA denylist can never send from (~/.orion and friends).
+type ImageGenerationConfig struct {
+	Provider  string `json:"provider"`
+	Model     string `json:"model"`
+	BaseURL   string `json:"base_url,omitempty"`
+	OutputDir string `json:"output_dir,omitempty"`
+}
+
+// imageProviderDefaultBaseURLs are the shipped endpoints for the
+// providers whose config default leaves base_url empty (the model
+// layer fills the same defaults for chat; openai is the one that
+// matters here — anthropic has no images endpoint and Validate
+// rejects it). Keep in sync with internal/model's defaults.
+var imageProviderDefaultBaseURLs = map[string]string{
+	"openai": "https://api.openai.com/v1",
+}
+
+// ImageGenerationEndpoint resolves the image_generate endpoint
+// from the config: the provider name, the effective base URL
+// (image_generation.base_url override, else the provider entry's,
+// else the shipped default), the image model, the provider's
+// credential pool in rotation order, and the output dir ("" means
+// the tool's default). enabled is false when image_generation is
+// absent — the tool is off and must not make requests. Callers
+// pass the result to the tool through ToolDeps; Validate has
+// already rejected a half-configured section at load.
+func (c *Config) ImageGenerationEndpoint() (provider, baseURL, model string, keys []string, outputDir string, enabled bool) {
+	if c == nil || c.ImageGeneration == nil {
+		return "", "", "", nil, "", false
+	}
+	ig := c.ImageGeneration
+	provider = strings.ToLower(strings.TrimSpace(ig.Provider))
+	entry, _ := c.providerEntry(provider)
+	baseURL = strings.TrimSpace(ig.BaseURL)
+	if baseURL == "" {
+		baseURL = strings.TrimSpace(entry.BaseURL)
+	}
+	if baseURL == "" {
+		baseURL = imageProviderDefaultBaseURLs[provider]
+	}
+	return provider, baseURL, strings.TrimSpace(ig.Model), entry.Keys(), strings.TrimSpace(ig.OutputDir), true
 }
 
 // DebugConfig is the debug/pprof endpoint configuration (see
@@ -751,6 +819,47 @@ func (c *Config) Validate() error {
 	}
 	if err := c.Sandbox.Validate(); err != nil {
 		return err
+	}
+	// Image generation (P2-8a): absent means OFF. A present
+	// section must be complete and spendable-only-as-configured —
+	// a half-configured section fails at load with the missing
+	// field named, never mid-turn after the model promised an
+	// image. Anthropic is rejected by name: its API has no
+	// /images/generations endpoint, so naming it can only be a
+	// mistake. A normally-keyed provider without a key is
+	// rejected unless base_url overrides the endpoint (a keyless
+	// local image service is a legitimate target).
+	if ig := c.ImageGeneration; ig != nil {
+		provider := strings.ToLower(strings.TrimSpace(ig.Provider))
+		if provider == "" {
+			return errors.New("config: image_generation.provider must name a configured provider (or remove the image_generation section to keep image generation off)")
+		}
+		if !KnownProvider(provider) {
+			return fmt.Errorf("config: image_generation.provider %q is not a supported provider (supported providers: %s)", ig.Provider, strings.Join(KnownProviderNames(), ", "))
+		}
+		if provider == "anthropic" {
+			return errors.New("config: image_generation.provider \"anthropic\" has no images endpoint (name an OpenAI-compatible provider, or point image_generation.base_url at one via provider \"custom\")")
+		}
+		entry, ok := c.providerEntry(provider)
+		if !ok {
+			return fmt.Errorf("config: image_generation.provider %q is not in providers (configure providers.%s first)", ig.Provider, provider)
+		}
+		if strings.TrimSpace(ig.Model) == "" {
+			return errors.New("config: image_generation.model must name the image model (there is no default — generation spends money on the model you choose)")
+		}
+		if strings.TrimSpace(ig.BaseURL) != "" {
+			if err := validateBaseURL(strings.TrimSpace(ig.BaseURL)); err != nil {
+				return fmt.Errorf("config: image_generation: %w", err)
+			}
+		} else if strings.TrimSpace(entry.BaseURL) == "" && imageProviderDefaultBaseURLs[provider] == "" {
+			return fmt.Errorf("config: image_generation.provider %q has no base URL (set providers.%s.base_url or image_generation.base_url)", ig.Provider, provider)
+		}
+		if strings.TrimSpace(ig.BaseURL) == "" && providerNeedsAPIKey(provider) && !entry.HasAPIKey() {
+			return fmt.Errorf("config: image_generation.provider %q requires an API key (set providers.%s.api_key or api_keys, or point image_generation.base_url at a keyless endpoint)", ig.Provider, provider)
+		}
+		if out := strings.TrimSpace(ig.OutputDir); out != "" && !filepath.IsAbs(out) && out != "~" && !strings.HasPrefix(out, "~/") {
+			return fmt.Errorf("config: image_generation.output_dir %q must be an absolute or ~-prefixed path", ig.OutputDir)
+		}
 	}
 	// Every trusted egress CIDR must parse: a typo here would
 	// otherwise silently leave the range untrusted (fetch failures)

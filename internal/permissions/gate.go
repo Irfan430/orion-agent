@@ -119,12 +119,17 @@ var destructiveTools = map[string]bool{
 // is read-only on the desktop, but the image is sent to the model
 // provider — data leaves the machine — so the capture is a gated,
 // disclosed action, never a silent auto-approved one.
+// image_generate is here too (P2-8a): the prompt leaves the
+// machine and the call spends the operator's provider balance, so
+// it needs approval like any other network tool (and the child
+// registry excludes it entirely — a subagent must never spend).
 var networkTools = map[string]bool{
-	"cron_schedule": true,
-	"web_fetch":     true,
-	"web_search":    true,
-	"ground":        true,
-	"screenshot":    true,
+	"cron_schedule":  true,
+	"web_fetch":      true,
+	"web_search":     true,
+	"ground":         true,
+	"screenshot":     true,
+	"image_generate": true,
 }
 
 // safeTools are the tools that run without approval. This is an

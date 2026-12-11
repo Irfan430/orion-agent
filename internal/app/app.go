@@ -231,6 +231,7 @@ func Build(path string) (*App, error) {
 		PlanningStore:      planningStore,
 		CaptureBudget:      captureBudget,
 		CaptureBudgetOwner: true,
+		ImageGen:           imageGenDeps(cfg),
 	})
 	if err != nil {
 		return nil, err
@@ -469,6 +470,26 @@ type Local struct {
 	MCP *mcp.Manager
 }
 
+// imageGenDeps converts the config's image_generation section to
+// the tools-side endpoint (P2-8a). Absent config converts to the
+// zero deps: image_generate stays registered but gated off, and
+// no request is ever made. The credential pool travels in memory
+// only — it is the named provider's existing pool, never a second
+// copy on disk.
+func imageGenDeps(cfg *config.Config) tools.ImageGenDeps {
+	provider, baseURL, model, keys, outputDir, enabled := cfg.ImageGenerationEndpoint()
+	if !enabled {
+		return tools.ImageGenDeps{}
+	}
+	return tools.ImageGenDeps{
+		Provider:  provider,
+		BaseURL:   baseURL,
+		Model:     model,
+		APIKeys:   keys,
+		OutputDir: outputDir,
+	}
+}
+
 // BuildLocal loads config (default path when path == "") and wires the
 // provider-free modules, mirroring Build's config/tools/memory/skills
 // steps (including its skills error handling: a partially broken
@@ -492,6 +513,7 @@ func BuildLocal(path string) (*Local, error) {
 		SandboxCfg:         cfg.Sandbox,
 		TrustedEgressCIDRs: cfg.TrustedEgressCIDRs,
 		PlanningStore:      planningStore,
+		ImageGen:           imageGenDeps(cfg),
 	})
 	if err != nil {
 		return nil, err

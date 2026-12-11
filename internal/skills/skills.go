@@ -93,15 +93,16 @@ var knownBuiltInTools = map[string]bool{
 	"enter_plan_mode": true, "exit_plan_mode": true,
 	"file_edit": true, "file_list": true, "file_read": true, "file_write": true,
 	"glob": true, "grep": true, "ground": true,
-	"input":         true,
-	"process_list":  true,
-	"screenshot":    true,
-	"shell_exec":    true,
-	"skill":         true,
-	"subagent_list": true, "subagent_result": true, "subagent_spawn": true, "subagent_stop": true,
+	"image_generate": true,
+	"input":          true,
+	"process_list":   true,
+	"screenshot":     true,
+	"shell_exec":     true,
+	"skill":          true,
+	"subagent_list":  true, "subagent_result": true, "subagent_spawn": true, "subagent_stop": true,
 	"task_create": true, "task_get": true, "task_list": true, "task_update": true,
 	"todo_write": true, "tool_search": true,
-	"web_fetch":  true, "web_search": true,
+	"web_fetch": true, "web_search": true,
 }
 
 // KnownBuiltInTools returns the names of every built-in tool
