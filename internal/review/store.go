@@ -16,6 +16,13 @@ import (
 // <dataDir>/review/. Files are 0600 in a 0700 directory, written
 // atomically (temp + fsync + rename), matching the typed-memory
 // store's discipline: a crash never leaves a torn proposal.
+//
+// The mutex is in-process only: two concurrent `orion review apply`
+// processes can both pass the pending check (memory: double-save of
+// identical content, or one --force overwriting the other; skill:
+// the hard-link lets exactly one win). Acceptable for a single-owner
+// CLI gate; a cross-process lock is future work if a daemon trigger
+// ever applies concurrently.
 type Store struct {
 	mu           sync.Mutex
 	dir          string // <dataDir>/review
@@ -73,10 +80,14 @@ func (s *Store) Add(p Proposal) (stored Proposal, deduped bool, err error) {
 			return e, true, nil
 		}
 	}
+	// Bookkeeping is ours, never the proposer's: a model-set
+	// applied_target/decided_at/created_at must not survive into
+	// the stored record (a backdated created_at would also skew
+	// list order).
 	p.Status = StatusPending
-	if p.CreatedAt.IsZero() {
-		p.CreatedAt = s.now().UTC()
-	}
+	p.AppliedTarget = ""
+	p.DecidedAt = time.Time{}
+	p.CreatedAt = s.now().UTC()
 	if err := s.writeLocked(p); err != nil {
 		return Proposal{}, false, err
 	}
@@ -86,6 +97,11 @@ func (s *Store) Add(p Proposal) (stored Proposal, deduped bool, err error) {
 // Get loads one proposal by id or unique id prefix (the CLI shows
 // full ids, but a prefix is enough to type).
 func (s *Store) Get(idOrPrefix string) (Proposal, error) {
+	// An empty prefix is a prefix of every id: with exactly one
+	// proposal, apply "" would silently apply it.
+	if strings.TrimSpace(idOrPrefix) == "" {
+		return Proposal{}, fmt.Errorf("review: empty proposal id (try: orion review list --all)")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	all, err := s.listLocked()

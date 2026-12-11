@@ -2399,6 +2399,18 @@ func isQuotedSkillReference(seg string) bool {
 	return true
 }
 
+// ExtractTools returns the tool names the skill parser would read
+// from content's "## Tools" section(s) — every recognised heading
+// variant, bulleted or numbered — without loading a file. Callers
+// validating skill text before it is written (e.g. the background
+// review's skill proposals) use it to check that a body does not
+// smuggle its own Tools section past a declared-tools check: what
+// this returns is exactly what a later LoadFile would parse.
+func ExtractTools(content string) []string {
+	skill, _ := parseSkillWithKnownTools("", content, knownBuiltInTools)
+	return skill.Tools
+}
+
 // parseSkill extracts the name, description, and tools from file content.
 // It never fails: a file with no "# " heading falls back to the file name
 // (without .md) as the skill name, and missing description or tools

@@ -22,8 +22,14 @@
 //   - Nothing is applied silently. Apply goes through the existing
 //     constructors (memory.NewFeedbackMemory, TypedStore.Save with
 //     model-derived provenance, skill-file validation) and only on
-//     the owner's explicit command. A skill apply never overwrites
-//     an existing skill file.
+//     the owner's explicit command. Apply never overwrites: an
+//     existing memory with the proposal's slug refuses the apply
+//     (explicit --force overrides, memory only) and a skill file
+//     is hard-linked into place so it cannot clobber. Title and
+//     description are single-line (frontmatter fields), and a
+//     skill's effective ## Tools list must equal its declared one,
+//     so a proposal can never load back as something other than
+//     what the owner approved.
 //   - Every run appends one line to an append-only review log with
 //     its outcome (proposals N / none / skipped_* / disabled /
 //     error) and the tokens used, so the loop is auditable.
@@ -43,6 +49,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/irfan/orion/internal/skills"
 )
 
 // Kind is what a proposal would create if the owner applies it.
@@ -167,15 +175,20 @@ type LogEntry struct {
 	Detail     string    `json:"detail,omitempty"`
 }
 
-// dedupHashFor hashes the proposal's substance (kind + normalised
-// title/body/rule), so the same suggestion from a later review of
-// the same or another session is recognised as a duplicate.
+// dedupHashFor hashes the proposal's full substance (kind +
+// normalised title/description/body/rule/why/how/save_kind/
+// memory_type/tools), so the same suggestion from a later review of
+// the same or another session is recognised as a duplicate — while
+// a suggestion differing in why/how/tools is a different proposal,
+// never silently deduped away.
 func dedupHashFor(p Proposal) string {
 	norm := func(s string) string {
 		return strings.Join(strings.Fields(strings.ToLower(s)), " ")
 	}
 	h := sha256.Sum256([]byte(strings.Join([]string{
-		string(p.Kind), norm(p.Title), norm(p.Body), norm(p.Rule), norm(p.MemoryType),
+		string(p.Kind), norm(p.Title), norm(p.Description), norm(p.Body),
+		norm(p.Rule), norm(p.Why), norm(p.How), norm(p.SaveKind),
+		norm(p.MemoryType), strings.Join(p.Tools, "\x01"),
 	}, "\x00")))
 	return hex.EncodeToString(h[:])
 }
@@ -183,12 +196,29 @@ func dedupHashFor(p Proposal) string {
 // validateProposal checks one model-proposed update against the
 // session it claims to come from. Anything malformed is dropped by
 // the caller, never stored and never "fixed up" silently.
-func validateProposal(p Proposal, validRefs map[int]bool) error {
+//
+// validRefs is every turn ref in the session; userRefs (when
+// non-nil) is the subset from user turns — provenance must cite at
+// least one user turn, since only the owner creates standing
+// guidance. knownTools (when non-nil) bounds a skill proposal's
+// declared tools. Apply re-runs this with userRefs nil (the session
+// is not reloaded at decision time) as defence in depth against a
+// hand-edited stored proposal.
+func validateProposal(p Proposal, validRefs, userRefs map[int]bool, knownTools map[string]bool) error {
 	if strings.TrimSpace(p.Title) == "" || len([]rune(p.Title)) > 120 {
 		return fmt.Errorf("title empty or over 120 runes")
 	}
+	// Title and Description are frontmatter fields on apply (memory
+	// name/description; skill heading/description line). A newline
+	// in either could inject "type: feedback" / "provenance: user"
+	// / "---" lines and make the applied memory load back as a
+	// different type with laundered provenance (M-D1 review P1), or
+	// smuggle a "## Tools" section into a skill. One line, always.
 	if strings.ContainsAny(p.Title, "\r\n") {
 		return fmt.Errorf("title must be one line")
+	}
+	if strings.ContainsAny(p.Description, "\r\n") {
+		return fmt.Errorf("description must be one line")
 	}
 	if len([]rune(p.Description)) > 300 {
 		return fmt.Errorf("description over 300 runes")
@@ -199,10 +229,17 @@ func validateProposal(p Proposal, validRefs map[int]bool) error {
 	if len(p.TurnRefs) == 0 {
 		return fmt.Errorf("no turn_refs: provenance is required")
 	}
+	citesUser := userRefs == nil
 	for _, ref := range p.TurnRefs {
 		if !validRefs[ref] {
 			return fmt.Errorf("turn_ref %d is not in the reviewed session", ref)
 		}
+		if userRefs[ref] {
+			citesUser = true
+		}
+	}
+	if !citesUser {
+		return fmt.Errorf("turn_refs cite no user turn: only user-stated content may become a proposal")
 	}
 	switch p.Kind {
 	case KindMemory:
@@ -235,6 +272,23 @@ func validateProposal(p Proposal, validRefs map[int]bool) error {
 		}
 		if len(p.Tools) > 20 {
 			return fmt.Errorf("skill tools list over 20 entries")
+		}
+		for _, tool := range p.Tools {
+			if tool == "" || strings.ContainsAny(tool, " \t\r\n") {
+				return fmt.Errorf("skill tool name %q is not a single token", tool)
+			}
+			if knownTools != nil && !knownTools[tool] {
+				return fmt.Errorf("skill proposal names unknown tool %q", tool)
+			}
+		}
+		// The rendered skill is "# Title / Description / Body /
+		// ## Tools…", so a description or body carrying its own
+		// Tools section (any heading variant the real parser
+		// recognises) would set the effective tool list to
+		// something the owner was never shown under tools:.
+		// Tools are declared in the tools field, nowhere else.
+		if embedded := skills.ExtractTools(p.Description + "\n\n" + p.Body); len(embedded) > 0 {
+			return fmt.Errorf("skill description/body embeds a ## Tools section (%s); declare tools in the tools field instead", strings.Join(embedded, ", "))
 		}
 	default:
 		return fmt.Errorf("unknown kind %q", p.Kind)

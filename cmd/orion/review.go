@@ -40,8 +40,12 @@ func reviewUsage() {
                             Opt-in: set "background_review": {"enabled": true}
                             in ~/.orion/config.json first.
   orion review list [--all] list pending proposals (--all: every status)
-  orion review apply <id>   approve a pending proposal (creates the
-                            memory/feedback/skill it describes)
+  orion review apply [--force] <id>
+                            approve a pending proposal (creates the
+                            memory/feedback/skill it describes). Never
+                            overwrites an existing memory/skill;
+                            --force explicitly replaces an existing
+                            memory (skills stay no-overwrite).
   orion review reject <id>  reject a pending proposal (creates nothing)
 `)
 }
@@ -76,11 +80,20 @@ func cmdReview(ctx context.Context, args []string) error {
 		}
 		return cmdReviewList(all)
 	case "apply", "reject":
-		if len(args) != 2 {
+		force := false
+		var positional []string
+		for _, a := range args[1:] {
+			if a == "--force" && args[0] == "apply" {
+				force = true
+			} else {
+				positional = append(positional, a)
+			}
+		}
+		if len(positional) != 1 {
 			reviewUsage()
 			return fmt.Errorf("review %s: usage: orion review %s <proposal-id>", args[0], args[0])
 		}
-		return cmdReviewDecide(args[0], args[1])
+		return cmdReviewDecide(args[0], positional[0], force)
 	default:
 		reviewUsage()
 		return fmt.Errorf("review: unknown subcommand %q (try: run, list, apply, reject)", args[0])
@@ -195,7 +208,7 @@ func cmdReviewRun(ctx context.Context, idOrPrefix string) error {
 		fmt.Printf("reviewed session %s: %d new proposal(s), %d duplicate(s), %d dropped, %d tokens used (budget %d)\n",
 			id, len(res.Proposals), res.Deduped, res.Dropped, res.TokensUsed, engine.Settings.TokenBudget)
 		for _, p := range res.Proposals {
-			printProposal(p)
+			printProposal(engine, p)
 		}
 		fmt.Println("Nothing was applied. Approve with: orion review apply <id>   Reject with: orion review reject <id>")
 	case review.OutcomeNone:
@@ -235,18 +248,20 @@ func cmdReviewList(all bool) error {
 		return nil
 	}
 	for _, p := range proposals {
-		printProposal(p)
+		printProposal(engine, p)
 	}
 	return nil
 }
 
-func cmdReviewDecide(action, id string) error {
+func cmdReviewDecide(action, id string, force bool) error {
 	engine, _, err := reviewEngine()
 	if err != nil {
 		return err
 	}
 	var p review.Proposal
-	if action == "apply" {
+	if action == "apply" && force {
+		p, err = engine.ApplyForce(id)
+	} else if action == "apply" {
 		p, err = engine.Apply(id)
 	} else {
 		p, err = engine.Reject(id)
@@ -264,8 +279,10 @@ func cmdReviewDecide(action, id string) error {
 
 // printProposal renders one proposal for the owner: identity,
 // kind, confidence, provenance, and the full substance — the owner
-// approves exactly what is printed here, nothing hidden.
-func printProposal(p review.Proposal) {
+// approves exactly what is printed here, nothing hidden. A pending
+// proposal whose target already exists carries a warning line, so
+// the collision is visible before apply, not discovered by it.
+func printProposal(engine *review.Engine, p review.Proposal) {
 	refs := make([]string, len(p.TurnRefs))
 	for i, r := range p.TurnRefs {
 		refs[i] = fmt.Sprintf("%d", r)
@@ -287,5 +304,28 @@ func printProposal(p review.Proposal) {
 	}
 	if p.AppliedTarget != "" {
 		fmt.Printf("  applied -> %s\n", p.AppliedTarget)
+	}
+	if p.Status == review.StatusPending && engine != nil {
+		switch p.Kind {
+		case review.KindMemory, review.KindFeedback:
+			if engine.Typed != nil {
+				if existing, found, err := engine.Typed.Load(p.Title); err == nil && found {
+					prov := string(existing.Provenance)
+					if prov == "" {
+						prov = "user (legacy)"
+					}
+					fmt.Printf("  WARNING: memory %q already exists (type %s, provenance %s) — apply will refuse; use apply --force only if replacing it is intended\n",
+						memory.Slugify(p.Title), existing.Type, prov)
+				} else if err != nil {
+					fmt.Printf("  WARNING: memory %q exists but cannot be read (%v) — apply will refuse without --force\n",
+						memory.Slugify(p.Title), err)
+				}
+			}
+		case review.KindSkill:
+			target := filepath.Join(engine.SkillsDir, memory.Slugify(p.Title)+".md")
+			if _, err := os.Stat(target); err == nil {
+				fmt.Printf("  WARNING: skill file %s already exists — apply will refuse to overwrite it\n", target)
+			}
+		}
 	}
 }

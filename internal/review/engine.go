@@ -3,6 +3,7 @@ package review
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -37,6 +38,20 @@ func (e *Engine) now() time.Time {
 		return e.Now().UTC()
 	}
 	return time.Now().UTC()
+}
+
+// knownToolSet is the tool-name set skill proposals are validated
+// against: Engine.KnownTools when set, else the built-in tools.
+func (e *Engine) knownToolSet() map[string]bool {
+	names := e.KnownTools
+	if len(names) == 0 {
+		names = skills.KnownBuiltInTools()
+	}
+	known := make(map[string]bool, len(names))
+	for _, n := range names {
+		known[n] = true
+	}
+	return known
 }
 
 // signalPatterns are the deterministic pre-filter: phrases that
@@ -126,12 +141,16 @@ func (e *Engine) Run(ctx context.Context, sess Session) (Result, error) {
 		if err != nil {
 			detail = err.Error()
 		}
-		_ = e.Store.AppendLog(LogEntry{
+		// The log is the audit trail: a failed append is surfaced,
+		// never swallowed, so it cannot silently have holes.
+		if logErr := e.Store.AppendLog(LogEntry{
 			Time: e.now(), Event: "run", SessionID: sess.ID,
 			Outcome: res.Outcome, Proposals: len(res.Proposals),
 			Deduped: res.Deduped, Dropped: res.Dropped,
 			TokensUsed: res.TokensUsed, Budget: budget, Detail: detail,
-		})
+		}); logErr != nil {
+			err = errors.Join(err, fmt.Errorf("review: append review log: %w", logErr))
+		}
 		return res, err
 	}
 
@@ -181,7 +200,7 @@ func (e *Engine) Run(ctx context.Context, sess Session) (Result, error) {
 			model.CountTokens(resp.Message.Content)
 	}
 
-	proposals, dropped, err := parseProposals(resp.Message.Content, sess)
+	proposals, dropped, err := parseProposals(resp.Message.Content, sess, e.knownToolSet())
 	if err != nil {
 		return finish(Result{Outcome: OutcomeError, Signals: signals, TokensUsed: tokens, Dropped: dropped}, err)
 	}
@@ -266,7 +285,7 @@ Rules: at most 5 proposals; only propose what the USER actually stated or confir
 // parseProposals decodes and validates the model's reply. Invalid
 // proposals are counted as dropped; a reply that is not a JSON
 // proposals object at all is an error.
-func parseProposals(reply string, sess Session) (valid []Proposal, dropped int, err error) {
+func parseProposals(reply string, sess Session, knownTools map[string]bool) (valid []Proposal, dropped int, err error) {
 	text := strings.TrimSpace(reply)
 	text = strings.TrimPrefix(text, "```json")
 	text = strings.TrimPrefix(text, "```")
@@ -283,8 +302,12 @@ func parseProposals(reply string, sess Session) (valid []Proposal, dropped int, 
 		return nil, 0, fmt.Errorf("review: model reply is not a proposals JSON object: %w", err)
 	}
 	validRefs := map[int]bool{}
+	userRefs := map[int]bool{}
 	for _, t := range sess.Turns {
 		validRefs[t.Ref] = true
+		if t.Role == "user" {
+			userRefs[t.Ref] = true
+		}
 	}
 	for i, p := range decoded.Proposals {
 		if i >= maxProposalsPerReview {
@@ -294,9 +317,16 @@ func parseProposals(reply string, sess Session) (valid []Proposal, dropped int, 
 		p.Title = strings.TrimSpace(p.Title)
 		p.Description = strings.TrimSpace(p.Description)
 		p.Body = strings.TrimSpace(p.Body)
+		// Identity and bookkeeping are ours, never the model's:
+		// clear anything it set before validation/storage.
+		p.ID = ""
+		p.DedupHash = ""
 		p.SessionID = sess.ID
 		p.Status = StatusPending
-		if err := validateProposal(p, validRefs); err != nil {
+		p.CreatedAt = time.Time{}
+		p.DecidedAt = time.Time{}
+		p.AppliedTarget = ""
+		if err := validateProposal(p, validRefs, userRefs, knownTools); err != nil {
 			dropped++
 			continue
 		}
@@ -313,13 +343,57 @@ func parseProposals(reply string, sess Session) (valid []Proposal, dropped int, 
 // marks the proposal applied. Only a pending proposal can be
 // applied, exactly once; a failed apply leaves it pending so the
 // owner can fix the cause or reject it.
+//
+// Apply never overwrites: a memory/feedback proposal whose slug
+// already exists (possibly a user-written memory) is refused, and
+// a skill file is installed by hard-link so it cannot clobber.
+// ApplyForce is the owner's explicit override for the memory case
+// only; skills stay no-overwrite even under force.
 func (e *Engine) Apply(idOrPrefix string) (Proposal, error) {
+	return e.apply(idOrPrefix, false)
+}
+
+// ApplyForce is Apply with explicit permission to overwrite an
+// existing memory/feedback memory with the same slug.
+func (e *Engine) ApplyForce(idOrPrefix string) (Proposal, error) {
+	return e.apply(idOrPrefix, true)
+}
+
+func (e *Engine) apply(idOrPrefix string, force bool) (Proposal, error) {
 	p, err := e.Store.Get(idOrPrefix)
 	if err != nil {
 		return Proposal{}, err
 	}
 	if p.Status != StatusPending {
 		return Proposal{}, fmt.Errorf("review: proposal %s is %s, not pending; only a pending proposal can be applied", p.ID, p.Status)
+	}
+	// Defence in depth: re-validate the stored proposal exactly as
+	// at store time (user-turn citation aside — the session is not
+	// reloaded here), so a hand-edited proposal file cannot smuggle
+	// a newline description or an embedded ## Tools section past
+	// the checks the model reply went through.
+	validRefs := make(map[int]bool, len(p.TurnRefs))
+	for _, ref := range p.TurnRefs {
+		validRefs[ref] = true
+	}
+	if err := validateProposal(p, validRefs, nil, e.knownToolSet()); err != nil {
+		return Proposal{}, fmt.Errorf("review: proposal %s fails validation, refusing to apply: %w", p.ID, err)
+	}
+	if (p.Kind == KindMemory || p.Kind == KindFeedback) && !force {
+		if e.Typed == nil {
+			return Proposal{}, fmt.Errorf("review: no typed-memory store wired for apply")
+		}
+		existing, found, err := e.Typed.Load(p.Title)
+		if err != nil {
+			return Proposal{}, fmt.Errorf("review: proposal %s targets memory %q, which exists but cannot be read; refusing to overwrite it (apply with --force to replace it anyway): %w", p.ID, memory.Slugify(p.Title), err)
+		}
+		if found {
+			prov := string(existing.Provenance)
+			if prov == "" {
+				prov = "user (legacy)"
+			}
+			return Proposal{}, fmt.Errorf("review: memory %q already exists (type %s, provenance %s); applying proposal %s would overwrite it — reject the proposal, or apply with --force to replace the existing memory", memory.Slugify(p.Title), existing.Type, prov, p.ID)
+		}
 	}
 	var target string
 	switch p.Kind {
@@ -381,10 +455,12 @@ func (e *Engine) Apply(idOrPrefix string) (Proposal, error) {
 	if err := e.Store.Update(p); err != nil {
 		return Proposal{}, fmt.Errorf("review: proposal %s was applied to %s but recording that failed: %w", p.ID, target, err)
 	}
-	_ = e.Store.AppendLog(LogEntry{
+	if err := e.Store.AppendLog(LogEntry{
 		Time: e.now(), Event: "apply", SessionID: p.SessionID,
 		ProposalID: p.ID, Detail: target,
-	})
+	}); err != nil {
+		return p, fmt.Errorf("review: proposal %s was applied to %s but appending to the review log failed: %w", p.ID, target, err)
+	}
 	return p, nil
 }
 
@@ -397,14 +473,7 @@ func (e *Engine) applySkill(p Proposal) (string, error) {
 	if strings.TrimSpace(e.SkillsDir) == "" {
 		return "", fmt.Errorf("review: no skills directory wired for apply")
 	}
-	known := map[string]bool{}
-	names := e.KnownTools
-	if len(names) == 0 {
-		names = skills.KnownBuiltInTools()
-	}
-	for _, n := range names {
-		known[n] = true
-	}
+	known := e.knownToolSet()
 	for _, tool := range p.Tools {
 		if !known[tool] {
 			return "", fmt.Errorf("review: skill proposal %s names unknown tool %q; refusing to apply", p.ID, tool)
@@ -435,8 +504,35 @@ func (e *Engine) applySkill(p Proposal) (string, error) {
 	if err := tmp.Close(); err != nil {
 		return "", fmt.Errorf("review: close temp skill: %w", err)
 	}
-	if _, err := skills.NewRegistry().LoadFile(tmpName); err != nil {
+	parsed, err := skills.NewRegistry().LoadFile(tmpName)
+	if err != nil {
 		return "", fmt.Errorf("review: skill proposal %s fails skill validation: %w", p.ID, err)
+	}
+	// The owner approved the declared tools list; the file the
+	// parser reads must carry exactly that list. A body/description
+	// smuggling its own ## Tools section (or any rendering quirk
+	// that changes the effective list) is refused here even if it
+	// somehow passed store-time validation, and unknown parsed
+	// names are refused outright.
+	declared := make(map[string]bool, len(p.Tools))
+	for _, tool := range p.Tools {
+		declared[tool] = true
+	}
+	for _, tool := range parsed.Tools {
+		if !known[tool] {
+			return "", fmt.Errorf("review: skill proposal %s would install unknown tool %q (embedded ## Tools section?); refusing to apply", p.ID, tool)
+		}
+		if !declared[tool] {
+			return "", fmt.Errorf("review: skill proposal %s would install tool %q that was not in its declared tools list (embedded ## Tools section?); refusing to apply", p.ID, tool)
+		}
+		delete(declared, tool)
+	}
+	if len(declared) > 0 {
+		missing := make([]string, 0, len(declared))
+		for tool := range declared {
+			missing = append(missing, tool)
+		}
+		return "", fmt.Errorf("review: skill proposal %s declared tools %s do not survive rendering; refusing to apply", p.ID, strings.Join(missing, ", "))
 	}
 	if err := os.Link(tmpName, final); err != nil {
 		if os.IsExist(err) {
@@ -463,9 +559,11 @@ func (e *Engine) Reject(idOrPrefix string) (Proposal, error) {
 	if err := e.Store.Update(p); err != nil {
 		return Proposal{}, err
 	}
-	_ = e.Store.AppendLog(LogEntry{
+	if err := e.Store.AppendLog(LogEntry{
 		Time: e.now(), Event: "reject", SessionID: p.SessionID, ProposalID: p.ID,
-	})
+	}); err != nil {
+		return p, fmt.Errorf("review: proposal %s was rejected but appending to the review log failed: %w", p.ID, err)
+	}
 	return p, nil
 }
 
