@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/irfan/orion/internal/config"
 	"github.com/irfan/orion/internal/core"
 	"github.com/irfan/orion/internal/memory"
 )
@@ -112,13 +113,8 @@ func (a *typedStoreAdapter) MarkTypedMemoryStale(name string) error {
 func wireMemoryV2(logger *log.Logger, dataDir string, mem *memory.FileStore, agent *core.Agent) (*memory.TypedStore, *memory.SessionLog, *typedStoreAdapter, string) {
 	var ts *memory.TypedStore
 	var typedAdapter *typedStoreAdapter
-	if store, err := memory.NewTypedStore(dataDir, memory.WithMigrateOnOpen(mem)); err != nil {
-		logger.Printf("memory: typed store with migration failed (%v); retrying without migration", err)
-		if store2, err2 := memory.NewTypedStore(dataDir); err2 != nil {
-			logger.Printf("memory: typed store unavailable (%v); typed recall disabled", err2)
-		} else {
-			ts = store2
-		}
+	if store, err := memory.NewTypedStore(dataDir); err != nil {
+		logger.Printf("memory: typed store unavailable (%v); typed recall disabled", err)
 	} else {
 		ts = store
 	}
@@ -130,6 +126,28 @@ func wireMemoryV2(logger *log.Logger, dataDir string, mem *memory.FileStore, age
 		logger.Printf("memory: session log unavailable (%v); session extraction disabled", err)
 	} else {
 		slog = l
+	}
+	// Backfill (M-D3): promote v1 facts + the global session-
+	// extraction log into typed memories at startup. Idempotent
+	// (slug + content-hash dedup), so this is a no-op once done.
+	// The counts are ALWAYS logged: the pre-M-D3 migration result
+	// was discarded, which is how an empty typed store stayed
+	// invisible. Per-chat session logs are deliberately NOT
+	// promoted here — session memory is per-chat by design (see
+	// chats.go); the owner can include them explicitly via
+	// `orion memory backfill --include-chat-sessions`.
+	if ts != nil {
+		opts := memory.BackfillOptions{Facts: mem}
+		if slog != nil {
+			opts.SessionPaths = []string{slog.Path()}
+		}
+		rep, err := ts.Backfill(opts)
+		if err != nil {
+			logger.Printf("memory: typed backfill failed (%v); typed recall continues with existing memories", err)
+		} else {
+			logger.Printf("memory: typed backfill created=%d skipped=%d duplicate=%d redacted=%d malformed=%d",
+				rep.Created, rep.Skipped, rep.Duplicate, rep.Redacted, rep.Malformed)
+		}
 	}
 	driftRoot := findDriftRoot(logger)
 	applyMemoryV2WiringTo(agent, typedAdapter, slog, driftRoot)
@@ -255,4 +273,37 @@ func (a *App) SessionMemoryText(ctx context.Context) (string, error) {
 		return "", nil
 	}
 	return a.sessionLog.Read()
+}
+
+// BackfillMemory runs one typed-memory backfill against the
+// configured data dir, for `orion memory backfill`. It opens the v1
+// store read-only in effect: the store is never Saved or Closed, so
+// memory.json stays byte-identical. The global session log is
+// always a source; per-chat session logs are included only when
+// includeChatSessions is set, because session memory is per-chat by
+// design and promoting it into the shared typed store is an
+// explicit owner choice (see chats.go).
+func BackfillMemory(dryRun, includeChatSessions bool) (memory.BackfillReport, error) {
+	cfg, err := config.Load("")
+	if err != nil {
+		return memory.BackfillReport{}, fmt.Errorf("app: %w", err)
+	}
+	mem, err := memory.NewFileStore(cfg.DataDir)
+	if err != nil {
+		return memory.BackfillReport{}, fmt.Errorf("app: memory: %w", err)
+	}
+	ts, err := memory.NewTypedStore(cfg.DataDir)
+	if err != nil {
+		return memory.BackfillReport{}, fmt.Errorf("app: typed memory: %w", err)
+	}
+	paths := []string{filepath.Join(cfg.DataDir, "session-memory.md")}
+	if includeChatSessions {
+		matches, _ := filepath.Glob(filepath.Join(cfg.DataDir, "chats", "*", "session-memory.md"))
+		paths = append(paths, matches...)
+	}
+	return ts.Backfill(memory.BackfillOptions{
+		Facts:        mem,
+		SessionPaths: paths,
+		DryRun:       dryRun,
+	})
 }

@@ -792,6 +792,9 @@ func memoryUsage() {
   orion memory add <key> <value>
   orion memory get <key>
   orion memory search <query>
+  orion memory backfill [--dry-run] [--include-chat-sessions]
+                              promote v1 facts + session extraction
+                              into typed memories (idempotent)
 `)
 }
 
@@ -825,8 +828,34 @@ func cmdMemory(args []string) error {
 		if len(args) < 2 {
 			return fmt.Errorf("memory search: usage: orion memory search <query>")
 		}
+	case "backfill":
+		dryRun, includeChats := false, false
+		for _, a := range args[1:] {
+			switch a {
+			case "--dry-run":
+				dryRun = true
+			case "--include-chat-sessions":
+				includeChats = true
+			default:
+				return fmt.Errorf("memory backfill: unknown flag %q (try: --dry-run, --include-chat-sessions)", a)
+			}
+		}
+		rep, err := app.BackfillMemory(dryRun, includeChats)
+		if err != nil {
+			return err
+		}
+		mode := ""
+		if rep.DryRun {
+			mode = " (dry run, no memories written; empty store directories may be created)"
+		}
+		fmt.Printf("backfill%s: created=%d skipped=%d duplicate=%d redacted=%d malformed=%d\n",
+			mode, rep.Created, rep.Skipped, rep.Duplicate, rep.Redacted, rep.Malformed)
+		for _, name := range rep.Names {
+			fmt.Printf("  + %s\n", name)
+		}
+		return nil
 	default:
-		return fmt.Errorf("memory: unknown subcommand %q (try: list, add, get, search)", args[0])
+		return fmt.Errorf("memory: unknown subcommand %q (try: list, add, get, search, backfill)", args[0])
 	}
 	l, err := buildLocal()
 	if err != nil {
