@@ -200,6 +200,9 @@ func (m TypedMemory) Validate() error {
 	if m.Confidence < 0 || m.Confidence > 1 {
 		return fmt.Errorf("memory: confidence %v out of range [0,1]", m.Confidence)
 	}
+	if !ValidMemoryProvenance(m.Provenance) {
+		return fmt.Errorf("memory: unknown memory provenance %q (want one of: user, migrated, model-derived)", string(m.Provenance))
+	}
 	if m.Type == TypeFeedback {
 		if err := ValidateFeedback(m); err != nil {
 			return err
@@ -671,7 +674,7 @@ func MarshalTypedMemory(m TypedMemory) ([]byte, error) {
 		fmt.Fprintf(&b, "confidence: %.2f\n", m.Confidence)
 	}
 	if strings.TrimSpace(m.ContentHash) != "" {
-		fmt.Fprintf(&b, "hash: %s\n", strings.TrimSpace(m.ContentHash))
+		fmt.Fprintf(&b, "hash: %s\n", quoteValue(strings.TrimSpace(m.ContentHash)))
 	}
 	if m.Stale {
 		b.WriteString("stale: true\n")
@@ -685,22 +688,55 @@ func MarshalTypedMemory(m TypedMemory) ([]byte, error) {
 // quoteValue quotes a frontmatter value when it contains characters
 // that would confuse the simple key: value parser (a colon, a leading
 // or trailing space, or a '#'), escaping backslashes and double
-// quotes. Plain values stay unquoted for readability.
+// quotes. Newlines, carriage returns and tabs are always escaped
+// (\n, \r, \t) inside quotes, so no field value — name, description,
+// source, hash — can break out of its line and forge frontmatter
+// such as a fake type:/provenance: (M-D3 review F1). Plain values
+// stay unquoted for readability.
 func quoteValue(v string) string {
-	if strings.ContainsAny(v, ":#") || strings.HasPrefix(v, " ") || strings.HasSuffix(v, " ") || strings.Contains(v, "\"") {
-		return "\"" + strings.ReplaceAll(strings.ReplaceAll(v, "\\", "\\\\"), "\"", "\\\"") + "\""
+	if strings.ContainsAny(v, ":#\"\\\n\r\t") || strings.HasPrefix(v, " ") || strings.HasSuffix(v, " ") {
+		r := strings.NewReplacer(
+			"\\", "\\\\",
+			"\"", "\\\"",
+			"\n", "\\n",
+			"\r", "\\r",
+			"\t", "\\t",
+		)
+		return "\"" + r.Replace(v) + "\""
 	}
 	return v
 }
 
 // unquote removes one layer of matching single or double quotes from a
-// frontmatter value, unescaping \" and \\ inside double quotes.
+// frontmatter value, unescaping \\, \", \n, \r and \t inside double
+// quotes (the inverse of quoteValue).
 func unquote(v string) string {
 	if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
 		inner := v[1 : len(v)-1]
-		inner = strings.ReplaceAll(inner, "\\\"", "\"")
-		inner = strings.ReplaceAll(inner, "\\\\", "\\")
-		return inner
+		var b strings.Builder
+		for i := 0; i < len(inner); i++ {
+			if inner[i] == '\\' && i+1 < len(inner) {
+				switch inner[i+1] {
+				case '\\':
+					b.WriteByte('\\')
+				case '"':
+					b.WriteByte('"')
+				case 'n':
+					b.WriteByte('\n')
+				case 'r':
+					b.WriteByte('\r')
+				case 't':
+					b.WriteByte('\t')
+				default:
+					b.WriteByte(inner[i])
+					b.WriteByte(inner[i+1])
+				}
+				i++
+				continue
+			}
+			b.WriteByte(inner[i])
+		}
+		return b.String()
 	}
 	if len(v) >= 2 && v[0] == '\'' && v[len(v)-1] == '\'' {
 		return v[1 : len(v)-1]

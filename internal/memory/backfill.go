@@ -30,7 +30,8 @@
 // anything is written. Malformed entries (header-only sections,
 // unparseable existing files) are counted and skipped, never fatal
 // and never overwritten. DryRun reports exactly what would happen
-// and writes nothing.
+// and writes no memory files (opening the stores may still create
+// the empty data/memories directories).
 package memory
 
 import (
@@ -60,7 +61,8 @@ const (
 // BackfillOptions selects the backfill sources. Facts may be nil
 // (session-only backfill); SessionPaths lists session-memory.md
 // files to promote (missing files are fine — extraction may never
-// have run). DryRun computes the report without writing.
+// have run). DryRun computes the report without writing any memory
+// files.
 type BackfillOptions struct {
 	Facts        *FileStore
 	SessionPaths []string
@@ -69,12 +71,23 @@ type BackfillOptions struct {
 
 // BackfillReport counts what one Backfill run did (or, in DryRun,
 // would do). Names lists the created memories in source order.
+//
+// Count semantics (per run): every candidate ends in exactly one of
+// Created, Duplicate, Skipped or (structurally invalid) Malformed.
+// Redacted is a subset of Created
+// (created memories whose text had a secret redacted), so an
+// idempotent re-run reports Created=0 and Redacted=0. Malformed
+// counts malformed source entries plus unparseable existing files
+// encountered this run — it is not a change count and repeats on
+// every run until the broken entry/file is fixed or removed, so a
+// steady-state startup log can show malformed>0 indefinitely while
+// created stays 0.
 type BackfillReport struct {
 	Created   int
-	Skipped   int // empty or gate-filtered to nothing
+	Skipped   int // empty, gate-filtered to nothing, or blocked by a malformed same-slug file
 	Duplicate int // already present (slug + content hash match)
-	Redacted  int // candidates whose text had a secret redacted
-	Malformed int // structurally broken entries / existing files
+	Redacted  int // subset of Created: text had a secret redacted before write
+	Malformed int // malformed source entries / unparseable existing files encountered (repeats until fixed)
 	Names     []string
 	DryRun    bool
 }
@@ -209,7 +222,22 @@ func factCandidates(f Fact) ([]backfillCandidate, int) {
 
 // sessionCandidates converts one session-memory.md into candidates,
 // one per dated entry. Header-only entries are malformed.
+//
+// A per-chat log (<data>/chats/<chat-id>/session-memory.md, promoted
+// only via the owner's --include-chat-sessions) gets a hashed chat
+// label in both name and source — "session <ts> chat-<hash8>" /
+// "session-extraction:chats/chat-<hash8>/session-memory.md@<ts>" —
+// so entries from different chats at the same timestamp stay
+// distinct memories with honest provenance, without leaking the raw
+// chat id into the shared typed store. The global log keeps its
+// plain name/source.
 func sessionCandidates(path, content string) ([]backfillCandidate, int) {
+	chatLabel := ""
+	sourcePrefix := "session-extraction:" + filepath.Base(path)
+	if dir := filepath.Dir(path); filepath.Base(filepath.Dir(dir)) == "chats" {
+		chatLabel = "chat-" + contentHash(filepath.Base(dir))[:8]
+		sourcePrefix = "session-extraction:chats/" + chatLabel + "/" + filepath.Base(path)
+	}
 	var out []backfillCandidate
 	malformed := 0
 	for _, sec := range splitDatedSections(content) {
@@ -225,10 +253,13 @@ func sessionCandidates(path, content string) ([]backfillCandidate, int) {
 			name = "session " + contentHash(sec.body)[:8]
 			ref = contentHash(sec.body)[:8]
 		}
+		if chatLabel != "" {
+			name += " " + chatLabel
+		}
 		out = append(out, backfillCandidate{
 			name:       name,
 			body:       sec.body,
-			source:     "session-extraction:" + filepath.Base(path) + "@" + ref,
+			source:     sourcePrefix + "@" + ref,
 			note:       sessionBackfillNote,
 			provenance: ProvenanceModelDerived,
 			confidence: confidenceSession,
@@ -292,11 +323,17 @@ func datedHeader(line string) (string, bool) {
 
 // existingIndex is the dedup view of the memories directory.
 type existingIndex struct {
-	byHash         map[string]bool   // content hashes already present
+	byHash         map[string]bool   // dedupKey(slug, content hash) already present
 	byFile         map[string]string // parseable file name -> memory name
 	malformed      map[string]bool   // file names present but unparseable
 	malformedCount int
 }
+
+// dedupKey scopes a content hash by slug: dedup is slug + hash, so
+// distinct memories that happen to share a value (different slugs)
+// are both kept, while the same entry arriving from another source
+// under the same slug still dedups.
+func dedupKey(slug, hash string) string { return slug + "\x00" + hash }
 
 // scanExistingLocked indexes current typed files by content hash.
 // Unparseable files are counted and remembered so backfill never
@@ -325,13 +362,14 @@ func (s *TypedStore) scanExistingLocked() (*existingIndex, error) {
 			continue
 		}
 		idx.byFile[e.Name()] = m.Name
+		slug := Slugify(m.Name)
 		if m.ContentHash != "" {
-			idx.byHash[m.ContentHash] = true
+			idx.byHash[dedupKey(slug, m.ContentHash)] = true
 		}
 		// Legacy/hand-written files carry no hash: index the
 		// normalised body (provenance note stripped) so a
 		// re-backfill of the same content still dedups.
-		idx.byHash[contentHash(stripBackfillNote(m.Body))] = true
+		idx.byHash[dedupKey(slug, contentHash(stripBackfillNote(m.Body)))] = true
 	}
 	return idx, nil
 }
@@ -339,6 +377,11 @@ func (s *TypedStore) scanExistingLocked() (*existingIndex, error) {
 // backfillOneLocked processes one candidate. Callers must hold s.mu.
 func (s *TypedStore) backfillOneLocked(c backfillCandidate, idx *existingIndex, report *BackfillReport) error {
 	name := sanitizeSingleLine(c.name)
+	// The source ref is built from the raw fact key, so sanitize it
+	// exactly like the name: a newline-bearing key must never inject
+	// frontmatter lines and forge type/provenance (review F1; the
+	// marshal layer escapes newlines too, as defence in depth).
+	source := sanitizeSingleLine(c.source)
 	body := strings.TrimSpace(c.body)
 	if body == "" {
 		report.Skipped++
@@ -348,10 +391,8 @@ func (s *TypedStore) backfillOneLocked(c backfillCandidate, idx *existingIndex, 
 	// hash and file content all come from the redacted text.
 	redactedName := security.RedactSecrets(name)
 	redactedBody := security.RedactSecrets(body)
-	redactedSource := security.RedactSecrets(c.source)
-	if redactedName != name || redactedBody != body || redactedSource != c.source {
-		report.Redacted++
-	}
+	redactedSource := security.RedactSecrets(source)
+	redacted := redactedName != name || redactedBody != body || redactedSource != source
 	name, body = redactedName, redactedBody
 	if strings.TrimSpace(body) == "" || body == security.Redacted {
 		report.Skipped++
@@ -369,15 +410,17 @@ func (s *TypedStore) backfillOneLocked(c backfillCandidate, idx *existingIndex, 
 		body = kept
 	}
 	hash := contentHash(body)
-	if idx.byHash[hash] {
+	slug := Slugify(name)
+	if idx.byHash[dedupKey(slug, hash)] {
 		report.Duplicate++
 		return nil
 	}
-	slug := Slugify(name)
 	fileName := slug + ".md"
 	if idx.malformed[fileName] {
-		// Never overwrite a file we cannot parse. (Already
-		// counted once by the scan.)
+		// Never overwrite a file we cannot parse. The file itself
+		// was counted once as Malformed by the scan; the blocked
+		// candidate counts as Skipped so candidate counts reconcile.
+		report.Skipped++
 		return nil
 	}
 	if existingName, ok := idx.byFile[fileName]; ok {
@@ -392,7 +435,8 @@ func (s *TypedStore) backfillOneLocked(c backfillCandidate, idx *existingIndex, 
 		// instead of silently dropping one fact.
 		fileName = slug + "-" + hash[:8] + ".md"
 		if idx.malformed[fileName] {
-			return nil // counted once by the scan
+			report.Skipped++ // file counted as Malformed by the scan
+			return nil
 		}
 		if altName, ok := idx.byFile[fileName]; ok {
 			if strings.EqualFold(altName, name) {
@@ -428,9 +472,14 @@ func (s *TypedStore) backfillOneLocked(c backfillCandidate, idx *existingIndex, 
 	}
 	// Record planned/created state so within-run duplicates and
 	// dry-run counts match a real run.
-	idx.byHash[hash] = true
+	idx.byHash[dedupKey(slug, hash)] = true
 	idx.byFile[fileName] = name
 	report.Created++
+	if redacted {
+		// Counted only on create, so idempotent re-runs (where the
+		// candidate is a Duplicate) report redacted=0.
+		report.Redacted++
+	}
 	report.Names = append(report.Names, name)
 	return nil
 }
@@ -455,7 +504,8 @@ func stripBackfillNote(body string) string {
 }
 
 // sanitizeSingleLine collapses whitespace (including newlines) so a
-// fact key can never break frontmatter.
+// fact key — in a candidate name or source ref — can never break
+// frontmatter.
 func sanitizeSingleLine(s string) string {
 	return strings.Join(strings.Fields(s), " ")
 }

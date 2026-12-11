@@ -827,7 +827,7 @@ func cmdMemory(args []string) error {
 		}
 		mode := ""
 		if rep.DryRun {
-			mode = " (dry run, nothing written)"
+			mode = " (dry run, no memories written; empty store directories may be created)"
 		}
 		fmt.Printf("backfill%s: created=%d skipped=%d duplicate=%d redacted=%d malformed=%d\n",
 			mode, rep.Created, rep.Skipped, rep.Duplicate, rep.Redacted, rep.Malformed)
