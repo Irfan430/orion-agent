@@ -172,3 +172,22 @@ Not run: the daily budget for chat 7429947930 is exceeded
 (103,054/100,000) until the reset at **08:00 SGT Dec 12**.
 To be run after the reset, on the live (deferral) bot, same
 question; record its `turn usage` line here when done.
+
+## Catalog addendum (M-C5 / P2-5, 2026-12-11)
+
+The historical measurement above is unchanged. Since it was
+taken, `tool_search`'s description gained a browsable catalog of
+the 18 deferred tools (name + one-line purpose, generated from
+the registry) so the model finds a tool by purpose instead of
+guessing a keyword. Same method (CountTokens over the wire JSON
+`{"type":"function",...}`, full registry as in app.Build),
+measured immediately before and after the change on the same
+tree: `tool_search` 167 → **360** tokens, the 15 core
+definitions 3,568 → **3,761** — the catalog adds **193
+tokens/call**, inside the ~600 guardrail and ~4% of the ~5,100
+tokens/call deferral cut. (The 167/3,568 pre-catalog figures
+differ slightly from the 165/3,552 above because other
+milestones touched core descriptions after the original
+measurement.) Static per-call cost on the original basis is
+therefore ~4,916 + 193 ≈ **5,109 tokens** (CountTokens). The
+bound is pinned by `TestToolSearchCatalogTokenBudget`.

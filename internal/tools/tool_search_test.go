@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/irfan/orion/internal/model"
 	"github.com/irfan/orion/internal/permissions"
 	"github.com/irfan/orion/internal/skills"
 	"github.com/irfan/orion/internal/subagent"
@@ -156,6 +157,129 @@ func TestToolSearchGateSafe(t *testing.T) {
 	if got := permissions.Classify("tool_search"); got != permissions.ClassSafe {
 		t.Fatalf("gate classifies tool_search as %v, want Safe (read-only lookup)", got)
 	}
+}
+
+// catalogEntries parses the "Hidden tools: name: purpose; ..." tail
+// of tool_search's description into its entries, in order.
+func catalogEntries(t *testing.T, desc string) [][2]string {
+	t.Helper()
+	const marker = "Hidden tools: "
+	i := strings.Index(desc, marker)
+	if i < 0 {
+		t.Fatalf("tool_search description has no %q catalog:\n%s", marker, desc)
+	}
+	tail := strings.TrimSuffix(desc[i+len(marker):], ".")
+	var out [][2]string
+	for _, entry := range strings.Split(tail, "; ") {
+		name, purpose, ok := strings.Cut(entry, ": ")
+		if !ok || name == "" || purpose == "" {
+			t.Fatalf("catalog entry %q is not \"name: purpose\"", entry)
+		}
+		out = append(out, [2]string{name, purpose})
+	}
+	return out
+}
+
+func TestToolSearchDescriptionCatalogsDeferredTools(t *testing.T) {
+	reg := fullTestRegistry(t)
+	tool, ok := reg.Get("tool_search")
+	if !ok {
+		t.Fatal("tool_search not registered")
+	}
+	desc := tool.Description()
+	// Deterministic: the same registry yields the same description
+	// on every call (it is re-sent on every provider call, so any
+	// wobble would also break prompt caching).
+	if again := tool.Description(); again != desc {
+		t.Fatalf("Description() not stable:\n%s\nvs\n%s", desc, again)
+	}
+	if strings.Contains(desc, "\n") {
+		t.Fatalf("catalog description must stay one line:\n%s", desc)
+	}
+	entries := catalogEntries(t, desc)
+	// Exactly the deferred set, in registry order — generated from
+	// the registry, so a renamed/added/removed tool cannot drift.
+	deferred := reg.DeferredDefinitions()
+	if len(entries) != len(deferred) {
+		t.Fatalf("catalog has %d entries, want %d deferred tools: %v", len(entries), len(deferred), entries)
+	}
+	for i, d := range deferred {
+		if entries[i][0] != d.Name {
+			t.Fatalf("catalog entry %d = %q, want deferred tool %q (registry order)", i, entries[i][0], d.Name)
+		}
+		if IsCoreTool(entries[i][0]) {
+			t.Fatalf("catalog must not duplicate core tool %q", entries[i][0])
+		}
+		// One short purpose line per tool, derived from its own
+		// description — not the full schema text.
+		if len(entries[i][1]) > 80 {
+			t.Fatalf("catalog purpose for %q is %d chars, want <= 80: %q", d.Name, len(entries[i][1]), entries[i][1])
+		}
+	}
+	// The curated purposes are pinned to the registry: every
+	// deferred tool has one, and no stale/core name lingers in the
+	// map. Adding a deferred tool fails here until its one-liner
+	// is written — that is the point.
+	if len(deferredCatalogPurpose) != len(deferred) {
+		t.Fatalf("deferredCatalogPurpose has %d entries, want %d (one per deferred tool)", len(deferredCatalogPurpose), len(deferred))
+	}
+	for _, d := range deferred {
+		if deferredCatalogPurpose[d.Name] == "" {
+			t.Fatalf("deferred tool %q has no catalog purpose", d.Name)
+		}
+	}
+	for name := range deferredCatalogPurpose {
+		if IsCoreTool(name) {
+			t.Fatalf("deferredCatalogPurpose contains core tool %q", name)
+		}
+		if _, ok := reg.Get(name); !ok {
+			t.Fatalf("deferredCatalogPurpose contains unregistered tool %q", name)
+		}
+	}
+}
+
+// TestToolSearchCatalogTokenBudget pins the P2-5 guardrail: the
+// catalog must not give back the deferral saving. Measured
+// 2026-12-11 (docs/token-deferral-measurement.md method:
+// model.CountTokens over the wire JSON {"type":"function",...}):
+// tool_search was 167 tokens and the 15 core definitions 3,568
+// before the catalog. The catalog may add at most ~600 tokens/call.
+func TestToolSearchCatalogTokenBudget(t *testing.T) {
+	reg := fullTestRegistry(t)
+	wire := func(defs []model.ToolDefinition) int {
+		type fn struct {
+			Type     string               `json:"type"`
+			Function model.ToolDefinition `json:"function"`
+		}
+		out := make([]fn, 0, len(defs))
+		for _, d := range defs {
+			out = append(out, fn{Type: "function", Function: d})
+		}
+		b, err := json.Marshal(out)
+		if err != nil {
+			t.Fatalf("marshal wire definitions: %v", err)
+		}
+		return model.CountTokens(string(b))
+	}
+	core := reg.CoreDefinitions()
+	var searchDef model.ToolDefinition
+	for _, d := range core {
+		if d.Name == "tool_search" {
+			searchDef = d
+		}
+	}
+	const (
+		beforeToolSearch = 167
+		beforeCore       = 3568
+		maxAdded         = 600
+	)
+	if got := wire([]model.ToolDefinition{searchDef}); got > beforeToolSearch+maxAdded {
+		t.Fatalf("tool_search definition = %d wire tokens, want <= %d (before %d + %d catalog budget)", got, beforeToolSearch+maxAdded, beforeToolSearch, maxAdded)
+	}
+	if got := wire(core); got > beforeCore+maxAdded {
+		t.Fatalf("core definitions = %d wire tokens, want <= %d (before %d + %d catalog budget)", got, beforeCore+maxAdded, beforeCore, maxAdded)
+	}
+	t.Logf("tool_search wire tokens=%d (before %d), core wire tokens=%d (before %d)", wire([]model.ToolDefinition{searchDef}), beforeToolSearch, wire(core), beforeCore)
 }
 
 func toolNames(ts []Tool) []string {

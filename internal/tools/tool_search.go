@@ -24,6 +24,14 @@
 // The tool_search tool is registered late by app.Build (it needs the
 // registry to search, like the skill tool needs the skills
 // registry): there is deliberately no init() factory for it.
+//
+// Its description carries a browsable catalog of the deferred
+// tools (name + one-line purpose, generated from the registry), so
+// the model picks a tool by purpose and searches its exact name
+// instead of guessing a keyword that may match nothing (P2-5). The
+// catalog is the one deliberate give-back against the deferral
+// saving: 193 of the ~5,100 tokens/call deferral cut, pinned by
+// TestToolSearchCatalogTokenBudget (guardrail ~600).
 package tools
 
 import (
@@ -231,8 +239,83 @@ func (t *toolSearchTool) Name() string { return "tool_search" }
 // descriptions in the registry and returns them.
 func (t *toolSearchTool) RiskClass() permissions.Class { return permissions.ClassSafe }
 
+// deferredCatalogPurpose is the one-line purpose shown for each
+// deferred tool in tool_search's catalog, derived from the tool's
+// own Description (purpose-first, no new capabilities claimed).
+// The catalog itself is generated from the registry — names and
+// order always match what is registered — and a test pins this
+// map to the deferred set, so adding a deferred tool without a
+// one-liner (or leaving a stale one behind) fails the suite.
+// Tools with no entry (late-registered MCP tools) fall back to a
+// purpose derived from their description at catalog time.
+var deferredCatalogPurpose = map[string]string{
+	"cron_cancel":     "cancel a scheduled cron job by id",
+	"cron_enable":     "re-enable a disabled cron job by id",
+	"cron_list":       "list this chat's scheduled cron jobs",
+	"cron_schedule":   "schedule a recurring prompt on a cron expression",
+	"enter_plan_mode": "present a plan and wait for user approval",
+	"exit_plan_mode":  "abandon the pending plan, unblocking destructive tools",
+	"ground":          "map screen elements with numbers for precise clicking",
+	"input":           "move cursor, click, type, or press a key on the desktop",
+	"screenshot":      "take a desktop screenshot the model can see",
+	"subagent_list":   "list subagent tasks and their status",
+	"subagent_result": "fetch a subagent task's result by id",
+	"subagent_spawn":  "delegate independent work to a background subagent",
+	"subagent_stop":   "cancel a running subagent task by id",
+	"task_create":     "create a durable planning task for this session",
+	"task_get":        "fetch one planning task by id",
+	"task_list":       "list this session's planning tasks",
+	"task_update":     "update a planning task's fields or status",
+	"todo_write":      "set or read the session plan checklist",
+}
+
+// catalogPurpose returns the one-line purpose for a deferred tool:
+// the curated line when there is one, else the first sentence of
+// the tool's own description, capped at a word boundary so an
+// unknown (e.g. MCP) tool still browses sensibly and one verbose
+// description cannot blow the catalog's token budget.
+func catalogPurpose(t Tool) string {
+	if p, ok := deferredCatalogPurpose[t.Name()]; ok {
+		return p
+	}
+	desc := strings.TrimSpace(t.Description())
+	if i := strings.Index(desc, ". "); i >= 0 {
+		desc = desc[:i]
+	}
+	desc = strings.TrimRight(desc, ".")
+	const maxPurpose = 72
+	if len(desc) > maxPurpose {
+		desc = desc[:maxPurpose]
+		if i := strings.LastIndex(desc, " "); i > 0 {
+			desc = desc[:i]
+		}
+		desc = strings.TrimRight(desc, " ,;:(")
+	}
+	if desc == "" {
+		return "hidden tool"
+	}
+	return desc
+}
+
+// Description embeds the browsable deferred-tool catalog,
+// generated from the registry on every call: a tool registered
+// after tool_search (MCP tools register late) appears without any
+// list to update, and the order is registry order, so the text is
+// stable for a given registry — it is re-sent on every provider
+// call and prompt caching depends on that stability.
 func (t *toolSearchTool) Description() string {
-	return "Find a tool you need that is not listed: search the hidden tools by keyword (for example \"screenshot\" or \"schedule a reminder\") and reveal the ones you need. Call it, then use a revealed tool on your next step."
+	var entries []string
+	for _, tool := range t.reg.List() {
+		if IsCoreTool(tool.Name()) {
+			continue
+		}
+		entries = append(entries, tool.Name()+": "+catalogPurpose(tool))
+	}
+	const intro = "Reveal a hidden tool: search by its exact name or purpose from this catalog, then call the revealed tool on your next step."
+	if len(entries) == 0 {
+		return intro
+	}
+	return intro + " Hidden tools: " + strings.Join(entries, "; ") + "."
 }
 
 func (t *toolSearchTool) Definition() model.ToolDefinition {
@@ -244,7 +327,7 @@ func (t *toolSearchTool) Definition() model.ToolDefinition {
 			"properties": map[string]any{
 				"query": map[string]any{
 					"type":        "string",
-					"description": "Keyword or phrase describing the tool you need, e.g. \"take a screenshot\" or \"schedule a reminder\".",
+					"description": "Exact hidden-tool name from the catalog, or a purpose phrase.",
 				},
 			},
 			"required": []string{"query"},
@@ -273,7 +356,7 @@ func (t *toolSearchTool) Execute(ctx context.Context, args json.RawMessage) (str
 	}
 	matches := t.reg.SearchDeferred(query, maxToolSearchResults)
 	if len(matches) == 0 {
-		return fmt.Sprintf("%s none\nNo hidden tool matches %q. Try different keywords (for example \"screenshot\", \"schedule\", \"plan\", \"subagent\"), or use a listed tool instead.", ToolSearchRevealedPrefix, query), nil
+		return fmt.Sprintf("%s none\nNo hidden tool matches %q. Search by an exact name from the catalog in the tool_search description, or use a listed tool instead.", ToolSearchRevealedPrefix, query), nil
 	}
 	names := make([]string, 0, len(matches))
 	var b strings.Builder
