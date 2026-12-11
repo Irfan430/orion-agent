@@ -490,6 +490,20 @@ func cmdConfig(args []string) error {
 		} else {
 			fmt.Printf("image_generation: provider=%s model=%s\n", cfg.ImageGeneration.Provider, cfg.ImageGeneration.Model)
 		}
+		// M-C9b (P2-8b): text-to-speech state, as configured.
+		// Absent means the text_to_speech tool is gated off.
+		// Only the backend/voice print; a custom command is
+		// reported as such, never echoed.
+		if cfg.TextToSpeech == nil {
+			fmt.Printf("text_to_speech: (disabled)\n")
+		} else {
+			voice, command, _, _ := cfg.TextToSpeechSettings()
+			synth := "ffmpeg-flite"
+			if len(command) > 0 {
+				synth = "custom command"
+			}
+			fmt.Printf("text_to_speech: backend=local voice=%s synthesizer=%s\n", voice, synth)
+		}
 		fmt.Printf("sandbox_enabled: %v\n", cfg.Sandbox.Enabled)
 		fmt.Printf("sandbox_root:    %s\n", cfg.Sandbox.Root)
 		// F-A21-11: the probe RESULT, not just the config flag — a

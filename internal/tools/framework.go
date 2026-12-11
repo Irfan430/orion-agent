@@ -80,6 +80,12 @@ type ToolDeps struct {
 	// OFF: the tool stays registered and catalogued, but every
 	// call returns "not configured" and no request is made.
 	ImageGen ImageGenDeps
+	// TTS is the resolved text_to_speech local synthesizer
+	// (P2-8b), converted from config by the app. The zero value
+	// (Enabled false) means text-to-speech is OFF: the tool
+	// stays registered and catalogued, but every call returns
+	// "not configured" and nothing is exec'd.
+	TTS TTSDeps
 }
 
 // Factory builds one tool from deps. It returns an error when the

@@ -107,6 +107,11 @@ var destructiveTools = map[string]bool{
 	"file_edit":      true,
 	"subagent_spawn": true,
 	"input":          true,
+	// text_to_speech (P2-8b) execs a local synthesizer binary
+	// and writes the audio file — the shell_exec/file_write
+	// class, not network (the local backend sends nothing
+	// off-machine). The child registry excludes it entirely.
+	"text_to_speech": true,
 }
 
 // networkTools are the tools that move data off the machine or fetch

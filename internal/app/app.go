@@ -232,6 +232,7 @@ func Build(path string) (*App, error) {
 		CaptureBudget:      captureBudget,
 		CaptureBudgetOwner: true,
 		ImageGen:           imageGenDeps(cfg),
+		TTS:                ttsDeps(cfg),
 	})
 	if err != nil {
 		return nil, err
@@ -490,6 +491,23 @@ func imageGenDeps(cfg *config.Config) tools.ImageGenDeps {
 	}
 }
 
+// ttsDeps converts the config's text_to_speech section to the
+// tools-side local synthesizer (P2-8b). Absent config converts
+// to the zero deps: text_to_speech stays registered but gated
+// off, and nothing is ever exec'd.
+func ttsDeps(cfg *config.Config) tools.TTSDeps {
+	voice, command, outputDir, enabled := cfg.TextToSpeechSettings()
+	if !enabled {
+		return tools.TTSDeps{}
+	}
+	return tools.TTSDeps{
+		Enabled:   true,
+		Voice:     voice,
+		Command:   command,
+		OutputDir: outputDir,
+	}
+}
+
 // BuildLocal loads config (default path when path == "") and wires the
 // provider-free modules, mirroring Build's config/tools/memory/skills
 // steps (including its skills error handling: a partially broken
@@ -514,6 +532,7 @@ func BuildLocal(path string) (*Local, error) {
 		TrustedEgressCIDRs: cfg.TrustedEgressCIDRs,
 		PlanningStore:      planningStore,
 		ImageGen:           imageGenDeps(cfg),
+		TTS:                ttsDeps(cfg),
 	})
 	if err != nil {
 		return nil, err

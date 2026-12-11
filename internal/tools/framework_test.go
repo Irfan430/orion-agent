@@ -424,20 +424,22 @@ func TestKnownBuiltInToolsMatchesFactorySet(t *testing.T) {
 // (permissions.Classify) to the factory set, in both directions:
 // over every built-in tool name, the Destructive set must be
 // exactly {shell_exec, file_write, file_edit, subagent_spawn,
-// input} and
+// input, text_to_speech} and
 // the Network set exactly {web_fetch, web_search, cron_schedule,
 // ground, screenshot, image_generate}
 // (cron_schedule: Audit 23 F-A23W2-15 — a persistent recurring
 // job needs approval; ground/screenshot: F-M2R-6 — the image
 // leaves the machine to the provider; image_generate: P2-8a —
-// the prompt leaves the machine and the call spends balance); every built-in
+// the prompt leaves the machine and the call spends balance;
+// text_to_speech: P2-8b — execs a local synthesizer and writes
+// the audio file, the shell_exec/file_write class); every built-in
 // name must be EXPLICITLY classified (ClassifyKnown), so a Safe
 // tool is Safe because it is listed in the safe map, never because
 // Classify defaulted it; and the classified-name set
 // (KnownTools) must equal the factory set exactly, so a map entry
 // for a tool that no longer exists fails loudly here too.
 func TestClassifyMapsMatchFactorySet(t *testing.T) {
-	wantDestructive := map[string]bool{"shell_exec": true, "file_write": true, "file_edit": true, "subagent_spawn": true, "input": true}
+	wantDestructive := map[string]bool{"shell_exec": true, "file_write": true, "file_edit": true, "subagent_spawn": true, "input": true, "text_to_speech": true}
 	wantNetwork := map[string]bool{"cron_schedule": true, "web_fetch": true, "web_search": true, "ground": true, "screenshot": true, "image_generate": true}
 	gotDestructive := map[string]bool{}
 	gotNetwork := map[string]bool{}

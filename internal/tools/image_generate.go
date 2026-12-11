@@ -240,46 +240,57 @@ func (t *imageGenerateTool) Execute(ctx context.Context, args json.RawMessage) (
 }
 
 // outputDir resolves and validates the save directory BEFORE any
-// request: ~ expansion, absolute, and not under a MEDIA-denylisted
-// directory (checked on the symlink-resolved path, like MEDIA
-// validation itself — a symlinked dir into ~/.orion is still
-// ~/.orion). The dir is created here (0700, like screenshot
-// staging) so a permission failure surfaces before spending, not
-// after.
+// request (see resolveMediaOutputDir).
 func (t *imageGenerateTool) outputDir() (string, error) {
-	dir := strings.TrimSpace(t.deps.OutputDir)
+	return resolveMediaOutputDir(t.deps.OutputDir, []string{"Pictures", "orion-generated"}, "image", "image_generation.output_dir")
+}
+
+// resolveMediaOutputDir resolves and validates a generated-file
+// save directory BEFORE any generation work: ~ expansion,
+// absolute, and not under a MEDIA-denylisted directory (checked
+// on the symlink-resolved path, like MEDIA validation itself —
+// a symlinked dir into ~/.orion is still ~/.orion). The dir is
+// created here (0700, like screenshot staging) so a permission
+// failure surfaces before spending/exec'ing, not after. Shared
+// by image_generate (P2-8a) and text_to_speech (P2-8b): noun
+// names the file kind in errors ("image"/"audio"), field is
+// the config key that overrides the dir, and defaultParts is
+// the home-relative default (~/Pictures/orion-generated,
+// ~/Music/orion-generated).
+func resolveMediaOutputDir(configured string, defaultParts []string, noun, field string) (string, error) {
+	dir := strings.TrimSpace(configured)
 	if dir == "" {
 		home, err := os.UserHomeDir()
 		if err != nil || home == "" {
-			return "", fmt.Errorf("cannot determine home directory for the default image output dir (set image_generation.output_dir)")
+			return "", fmt.Errorf("cannot determine home directory for the default %s output dir (set %s)", noun, field)
 		}
-		dir = filepath.Join(home, "Pictures", "orion-generated")
+		dir = filepath.Join(append([]string{home}, defaultParts...)...)
 	} else if dir == "~" || strings.HasPrefix(dir, "~/") {
 		home, err := os.UserHomeDir()
 		if err != nil || home == "" {
-			return "", fmt.Errorf("cannot expand ~ in image output dir %q", dir)
+			return "", fmt.Errorf("cannot expand ~ in %s output dir %q", noun, dir)
 		}
 		dir = filepath.Join(home, strings.TrimPrefix(dir, "~/"))
-		if t.deps.OutputDir == "~" {
+		if configured == "~" {
 			dir = home
 		}
 	}
 	if !filepath.IsAbs(dir) {
-		return "", fmt.Errorf("image output dir %q must be an absolute or ~-prefixed path", t.deps.OutputDir)
+		return "", fmt.Errorf("%s output dir %q must be an absolute or ~-prefixed path", noun, configured)
 	}
 	dir = filepath.Clean(dir)
 	resolved, err := resolveSymlinks(dir)
 	if err != nil {
-		return "", fmt.Errorf("image output dir: %w", err)
+		return "", fmt.Errorf("%s output dir: %w", noun, err)
 	}
 	denied := append(sensitiveDirs(), "/etc", "/proc", "/sys", "/dev")
 	for _, d := range denied {
 		if within(resolved, d) {
-			return "", fmt.Errorf("image output dir %s is under %s, which MEDIA can never send from (that path is never sendable): set image_generation.output_dir outside it", dir, d)
+			return "", fmt.Errorf("%s output dir %s is under %s, which MEDIA can never send from (that path is never sendable): set %s outside it", noun, dir, d, field)
 		}
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", fmt.Errorf("create image output dir %s: %w", dir, err)
+		return "", fmt.Errorf("create %s output dir %s: %w", noun, dir, err)
 	}
 	return dir, nil
 }

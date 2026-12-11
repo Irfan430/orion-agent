@@ -101,7 +101,8 @@ var knownBuiltInTools = map[string]bool{
 	"skill":          true,
 	"subagent_list":  true, "subagent_result": true, "subagent_spawn": true, "subagent_stop": true,
 	"task_create": true, "task_get": true, "task_list": true, "task_update": true,
-	"todo_write": true, "tool_search": true,
+	"text_to_speech": true,
+	"todo_write":     true, "tool_search": true,
 	"web_fetch": true, "web_search": true,
 }
 

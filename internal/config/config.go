@@ -327,6 +327,14 @@ type Config struct {
 	// pool are reused for the OpenAI-compatible
 	// /images/generations endpoint; see ImageGenerationConfig.
 	ImageGeneration *ImageGenerationConfig `json:"image_generation,omitempty"`
+
+	// TextToSpeech configures the text_to_speech tool (P2-8b).
+	// Nil (absent — the default) means the tool is OFF: it stays
+	// registered and catalogued, but every call returns a clear
+	// "not configured" error and nothing is exec'd. When set, a
+	// local synthesizer is enabled (default: ffmpeg's flite
+	// filter); see TextToSpeechConfig.
+	TextToSpeech *TextToSpeechConfig `json:"text_to_speech,omitempty"`
 	// fileSecrets snapshots the secrets as loaded from the config
 	// file, before environment overrides are applied. envSecrets
 	// records the values the environment supplied. Save restores the
@@ -406,6 +414,54 @@ func (c *Config) ImageGenerationEndpoint() (provider, baseURL, model string, key
 		baseURL = imageProviderDefaultBaseURLs[provider]
 	}
 	return provider, baseURL, strings.TrimSpace(ig.Model), entry.Keys(), strings.TrimSpace(ig.OutputDir), true
+}
+
+// TextToSpeechConfig is the text_to_speech tool's configuration
+// (P2-8b). Backend is "local" — the only backend; the field
+// exists so a future provider backend is a config addition, not
+// a shape change. An empty section ("text_to_speech": {}) is a
+// complete opt-in: the local backend with the default voice
+// and the default command, ffmpeg's flite filter
+// (flite=textfile=...:voice=kal), which needs no key and spends
+// nothing. Voice names the synthesizer voice (empty means
+// "kal", flite's default). Command optionally overrides the
+// synthesizer with an argv template — exec'd directly, never
+// through a shell — with {textfile}, {output} and {voice}
+// placeholders; the text is also fed on stdin (piper-style).
+// {output} is required and the command must write WAV audio
+// there, e.g. ["espeak-ng","-v","{voice}","-f","{textfile}",
+// "-w","{output}"]. OutputDir is where WAV files are saved
+// (empty means ~/Music/orion-generated); it must be absolute or
+// ~-prefixed, and the tool refuses a dir the MEDIA denylist
+// can never send from (~/.orion and friends).
+type TextToSpeechConfig struct {
+	Backend   string   `json:"backend,omitempty"`
+	Voice     string   `json:"voice,omitempty"`
+	Command   []string `json:"command,omitempty"`
+	OutputDir string   `json:"output_dir,omitempty"`
+}
+
+// ttsVoicePattern mirrors tools.ValidTTSVoice (config cannot
+// import tools): the only voice shape that may reach the
+// ffmpeg filter string or a command argv. Keep in sync.
+var ttsVoicePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,32}$`)
+
+// TextToSpeechSettings resolves the text_to_speech settings
+// from the config: the voice (defaulted to "kal"), the command
+// argv template (empty means the tool's default ffmpeg flite
+// argv), and the output dir ("" means the tool's default).
+// enabled is false when text_to_speech is absent — the tool is
+// off and must not exec anything. Validate has already
+// rejected a malformed section at load.
+func (c *Config) TextToSpeechSettings() (voice string, command []string, outputDir string, enabled bool) {
+	if c == nil || c.TextToSpeech == nil {
+		return "", nil, "", false
+	}
+	voice = strings.TrimSpace(c.TextToSpeech.Voice)
+	if voice == "" {
+		voice = "kal"
+	}
+	return voice, c.TextToSpeech.Command, strings.TrimSpace(c.TextToSpeech.OutputDir), true
 }
 
 // DebugConfig is the debug/pprof endpoint configuration (see
@@ -859,6 +915,46 @@ func (c *Config) Validate() error {
 		}
 		if out := strings.TrimSpace(ig.OutputDir); out != "" && !filepath.IsAbs(out) && out != "~" && !strings.HasPrefix(out, "~/") {
 			return fmt.Errorf("config: image_generation.output_dir %q must be an absolute or ~-prefixed path", ig.OutputDir)
+		}
+	}
+	// Text-to-speech (P2-8b): absent means OFF. A present
+	// section enables the local backend; an empty section is a
+	// complete opt-in (ffmpeg flite defaults), so validation
+	// only rejects what is positively wrong — an unknown
+	// backend, an unsafe voice name, a command template that
+	// cannot work ({output} missing, unknown placeholder,
+	// empty element), or a relative output_dir — at load, with
+	// the field named, never mid-turn.
+	if tts := c.TextToSpeech; tts != nil {
+		if backend := strings.ToLower(strings.TrimSpace(tts.Backend)); backend != "" && backend != "local" {
+			return fmt.Errorf("config: text_to_speech.backend %q is not supported (only \"local\" — a local synthesizer command; remove the text_to_speech section to keep text-to-speech off)", tts.Backend)
+		}
+		if voice := strings.TrimSpace(tts.Voice); voice != "" && !ttsVoicePattern.MatchString(voice) {
+			return fmt.Errorf("config: text_to_speech.voice %q is not a valid voice name (letters, digits, - and _ only)", tts.Voice)
+		}
+		if len(tts.Command) > 0 {
+			hasOutput := false
+			for _, elem := range tts.Command {
+				if strings.TrimSpace(elem) == "" {
+					return errors.New("config: text_to_speech.command must not contain empty elements (it is an argv template, exec'd without a shell)")
+				}
+				if strings.Contains(elem, "{output}") {
+					hasOutput = true
+				}
+				rest := elem
+				for _, known := range []string{"{textfile}", "{output}", "{voice}"} {
+					rest = strings.ReplaceAll(rest, known, "")
+				}
+				if strings.ContainsAny(rest, "{}") {
+					return fmt.Errorf("config: text_to_speech.command element %q contains an unknown placeholder (known placeholders: {textfile}, {output}, {voice} — the text itself is never an argv element; it is in {textfile} and on stdin)", elem)
+				}
+			}
+			if !hasOutput {
+				return errors.New("config: text_to_speech.command must contain the {output} placeholder (the path the synthesizer writes WAV audio to)")
+			}
+		}
+		if out := strings.TrimSpace(tts.OutputDir); out != "" && !filepath.IsAbs(out) && out != "~" && !strings.HasPrefix(out, "~/") {
+			return fmt.Errorf("config: text_to_speech.output_dir %q must be an absolute or ~-prefixed path", tts.OutputDir)
 		}
 	}
 	// Every trusted egress CIDR must parse: a typo here would
