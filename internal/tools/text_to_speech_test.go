@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,22 +21,26 @@ import (
 
 // testWAV is a minimal valid WAV: 1s of silence, 8 kHz 16-bit mono
 // (the shape ffmpeg's flite filter produces).
-func testWAV() []byte {
-	const dataLen = 16000
+func testWAV() []byte { return testWAVRate(8000) }
+
+// testWAVRate is testWAV at an arbitrary sample rate (24000 for
+// the Indic Tiny TTS backend).
+func testWAVRate(rate uint32) []byte {
+	dataLen := int(rate) * 2
 	buf := make([]byte, 44+dataLen)
 	copy(buf[0:4], "RIFF")
 	binary.LittleEndian.PutUint32(buf[4:8], uint32(36+dataLen))
 	copy(buf[8:12], "WAVE")
 	copy(buf[12:16], "fmt ")
 	binary.LittleEndian.PutUint32(buf[16:20], 16)
-	binary.LittleEndian.PutUint16(buf[20:22], 1)     // PCM
-	binary.LittleEndian.PutUint16(buf[22:24], 1)     // mono
-	binary.LittleEndian.PutUint32(buf[24:28], 8000)  // sample rate
-	binary.LittleEndian.PutUint32(buf[28:32], 16000) // byte rate
-	binary.LittleEndian.PutUint16(buf[32:34], 2)     // block align
-	binary.LittleEndian.PutUint16(buf[34:36], 16)    // bits
+	binary.LittleEndian.PutUint16(buf[20:22], 1)      // PCM
+	binary.LittleEndian.PutUint16(buf[22:24], 1)      // mono
+	binary.LittleEndian.PutUint32(buf[24:28], rate)   // sample rate
+	binary.LittleEndian.PutUint32(buf[28:32], rate*2) // byte rate
+	binary.LittleEndian.PutUint16(buf[32:34], 2)      // block align
+	binary.LittleEndian.PutUint16(buf[34:36], 16)     // bits
 	copy(buf[36:40], "data")
-	binary.LittleEndian.PutUint32(buf[40:44], dataLen)
+	binary.LittleEndian.PutUint32(buf[40:44], uint32(dataLen))
 	return buf
 }
 
@@ -66,6 +71,7 @@ func ttsToolForTest(t *testing.T, command []string) (*textToSpeechTool, string) 
 	out := filepath.Join(t.TempDir(), "generated")
 	return newTextToSpeechTool(TTSDeps{
 		Enabled:   true,
+		Backend:   "local",
 		Voice:     "kal",
 		Command:   command,
 		OutputDir: out,
@@ -75,8 +81,8 @@ func ttsToolForTest(t *testing.T, command []string) (*textToSpeechTool, string) 
 func TestTextToSpeechGatedOffByDefault(t *testing.T) {
 	tool := newTextToSpeechTool(TTSDeps{})
 	_, err := tool.Execute(context.Background(), json.RawMessage(`{"text":"hello"}`))
-	if err == nil || !strings.Contains(err.Error(), "not configured") {
-		t.Fatalf("Execute gated off err = %v, want not configured", err)
+	if err == nil || !strings.Contains(err.Error(), "disabled") {
+		t.Fatalf("Execute gated off err = %v, want disabled", err)
 	}
 	// Registered + deferred + destructive in the default registry:
 	// catalogued (discoverable) but never in the core set, and
@@ -304,5 +310,265 @@ func TestTextToSpeechTimeoutBounded(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 3*time.Second {
 		t.Fatalf("timeout took %v, want bounded near 100ms", elapsed)
+	}
+}
+
+// --- Indic Tiny TTS backend (owner order 2026-12-11) ---
+
+// writeFakeIndicModel creates the model-dir shape the tool
+// pre-checks: config.json, the indic_tiny_tts package dir and
+// the three ONNX graphs (dummy bytes — the fake runtime never
+// loads them).
+func writeFakeIndicModel(t *testing.T, dir string) string {
+	t.Helper()
+	model := filepath.Join(dir, "indic-tiny-tts-bengali")
+	for _, sub := range []string{"onnx", "indic_tiny_tts"} {
+		if err := os.MkdirAll(filepath.Join(model, sub), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files := []string{"config.json", "onnx/text_encoder.onnx", "onnx/flow_decoder.onnx", "onnx/vocoder.onnx"}
+	for _, f := range files {
+		if err := os.WriteFile(filepath.Join(model, f), []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return model
+}
+
+// writeFakePython writes a fake venv interpreter: it records
+// argv + stdin, saves the runner script it was handed, and
+// copies a 24 kHz fixture WAV to the output argument
+// (argv: runner model_dir output voice).
+func writeFakePython(t *testing.T, dir string, wav []byte) string {
+	t.Helper()
+	fixture := filepath.Join(dir, "fixture24k.wav")
+	if err := os.WriteFile(fixture, wav, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(dir, "fake-python")
+	body := "#!/bin/sh\n" +
+		"printf '%s\\n' \"$@\" > \"" + dir + "/argv.txt\"\n" +
+		"cat > \"" + dir + "/stdin.txt\"\n" +
+		"cat \"$1\" > \"" + dir + "/runner.py\"\n" +
+		"cp \"" + fixture + "\" \"$3\"\n"
+	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return script
+}
+
+func indicToolForTest(t *testing.T, python, model string) (*textToSpeechTool, string) {
+	t.Helper()
+	out := filepath.Join(t.TempDir(), "generated")
+	return newTextToSpeechTool(TTSDeps{
+		Enabled:   true,
+		Backend:   "indic",
+		Voice:     "female",
+		ModelDir:  model,
+		Python:    python,
+		OutputDir: out,
+	}), out
+}
+
+func TestTextToSpeechIndicFakeRuntime(t *testing.T) {
+	dir := t.TempDir()
+	model := writeFakeIndicModel(t, dir)
+	python := writeFakePython(t, dir, testWAVRate(24000))
+	tool, out := indicToolForTest(t, python, model)
+
+	text := "হ্যালো, কেমন আছো?"
+	res, err := tool.Execute(context.Background(), mustJSON(t, map[string]any{"text": text}))
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if !strings.Contains(res, "MEDIA:") || !strings.Contains(res, out) {
+		t.Fatalf("result = %q, want path + MEDIA line", res)
+	}
+	argv, _ := os.ReadFile(filepath.Join(dir, "argv.txt"))
+	if strings.Contains(string(argv), "হ্যালো") {
+		t.Fatalf("argv contains user text: %q", argv)
+	}
+	lines := strings.Split(strings.TrimSpace(string(argv)), "\n")
+	if len(lines) != 4 || lines[1] != model || lines[3] != "female" {
+		t.Fatalf("argv = %q, want [runner model output female]", argv)
+	}
+	if !strings.HasSuffix(lines[2], ".wav") || !strings.HasPrefix(lines[2], out) {
+		t.Fatalf("output arg = %q, want a .wav under %s", lines[2], out)
+	}
+	stdin, _ := os.ReadFile(filepath.Join(dir, "stdin.txt"))
+	if string(stdin) != text {
+		t.Fatalf("stdin = %q, want the exact text", stdin)
+	}
+	runner, _ := os.ReadFile(filepath.Join(dir, "runner.py"))
+	if !strings.Contains(string(runner), "TinyTTSOnnx") {
+		t.Fatalf("runner script does not drive TinyTTSOnnx:\n%s", runner)
+	}
+	entries, err := os.ReadDir(out)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("output dir entries = %v (err %v), want exactly 1 file", entries, err)
+	}
+	if info, _ := entries[0].Info(); info.Size() != int64(len(testWAVRate(24000))) {
+		t.Fatalf("saved size = %d, want %d", info.Size(), len(testWAVRate(24000)))
+	}
+}
+
+func TestTextToSpeechIndicModelMissing(t *testing.T) {
+	dir := t.TempDir()
+	python := writeFakePython(t, dir, testWAVRate(24000))
+	missing := filepath.Join(dir, "no-such-model")
+	tool, out := indicToolForTest(t, python, missing)
+	_, err := tool.Execute(context.Background(), json.RawMessage(`{"text":"হ্যালো"}`))
+	if err == nil || !strings.Contains(err.Error(), "model") || !strings.Contains(err.Error(), missing) {
+		t.Fatalf("missing model err = %v, want clear model-missing error naming the path", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "argv.txt")); !os.IsNotExist(err) {
+		t.Fatal("runtime ran despite missing model")
+	}
+	if entries, _ := os.ReadDir(out); len(entries) != 0 {
+		t.Fatalf("output dir has %d entries, want 0", len(entries))
+	}
+}
+
+func TestTextToSpeechIndicPythonMissing(t *testing.T) {
+	dir := t.TempDir()
+	model := writeFakeIndicModel(t, dir)
+	tool, _ := indicToolForTest(t, filepath.Join(dir, "no-python"), model)
+	_, err := tool.Execute(context.Background(), json.RawMessage(`{"text":"হ্যালো"}`))
+	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "python") {
+		t.Fatalf("missing python err = %v, want clear runtime-missing error", err)
+	}
+}
+
+func TestTextToSpeechIndicRejectsWrongSampleRate(t *testing.T) {
+	dir := t.TempDir()
+	model := writeFakeIndicModel(t, dir)
+	python := writeFakePython(t, dir, testWAVRate(8000)) // flite-shaped, wrong for indic
+	tool, out := indicToolForTest(t, python, model)
+	_, err := tool.Execute(context.Background(), json.RawMessage(`{"text":"হ্যালো"}`))
+	if err == nil || !strings.Contains(err.Error(), "24000") {
+		t.Fatalf("wrong-rate err = %v, want 24000 Hz expectation named", err)
+	}
+	if entries, _ := os.ReadDir(out); len(entries) != 0 {
+		t.Fatalf("output dir has %d entries after rejection, want 0", len(entries))
+	}
+}
+
+func TestTextToSpeechIndicVoiceValidation(t *testing.T) {
+	dir := t.TempDir()
+	model := writeFakeIndicModel(t, dir)
+	python := writeFakePython(t, dir, testWAVRate(24000))
+	tool, _ := indicToolForTest(t, python, model)
+	_, err := tool.Execute(context.Background(), json.RawMessage(`{"text":"হ্যালো","voice":"kal"}`))
+	if err == nil || !strings.Contains(err.Error(), "female") {
+		t.Fatalf("indic voice err = %v, want female/male named", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "argv.txt")); !os.IsNotExist(err) {
+		t.Fatal("runtime ran despite invalid indic voice")
+	}
+}
+
+func TestTextToSpeechExplicitlyDisabledExecsNothing(t *testing.T) {
+	dir := t.TempDir()
+	model := writeFakeIndicModel(t, dir)
+	python := writeFakePython(t, dir, testWAVRate(24000))
+	out := filepath.Join(t.TempDir(), "generated")
+	tool := newTextToSpeechTool(TTSDeps{
+		Enabled:   false,
+		Backend:   "indic",
+		Voice:     "female",
+		ModelDir:  model,
+		Python:    python,
+		OutputDir: out,
+	})
+	_, err := tool.Execute(context.Background(), json.RawMessage(`{"text":"হ্যালো"}`))
+	if err == nil || !strings.Contains(err.Error(), "disabled") || !strings.Contains(err.Error(), "enabled") {
+		t.Fatalf("disabled err = %v, want disabled + how to enable", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "argv.txt")); !os.IsNotExist(err) {
+		t.Fatal("runtime ran despite explicit disable")
+	}
+}
+
+// --- Loudness normalisation (owner live-playback finding
+// 2026-12-11: Indic output barely audible at 77% sink volume;
+// loudnorm I=-14 fixed it) ---
+
+// testWAVSine is a 1s mono PCM16 sine WAV at the given rate
+// and peak amplitude (fraction of full scale).
+func testWAVSine(rate uint32, amp float64) []byte {
+	buf := testWAVRate(rate)
+	n := int(rate)
+	for i := 0; i < n; i++ {
+		v := int16(amp * 32767 * math.Sin(2*math.Pi*440*float64(i)/float64(rate)))
+		binary.LittleEndian.PutUint16(buf[44+2*i:46+2*i], uint16(v))
+	}
+	return buf
+}
+
+func wavRMSPeak(t *testing.T, path string) (rms, peak float64) {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) <= 44 {
+		t.Fatalf("wav too small: %d bytes", len(raw))
+	}
+	var sum float64
+	count := 0
+	for off := 44; off+2 <= len(raw); off += 2 {
+		v := float64(int16(binary.LittleEndian.Uint16(raw[off:off+2]))) / 32768
+		sum += v * v
+		if a := math.Abs(v); a > peak {
+			peak = a
+		}
+		count++
+	}
+	return math.Sqrt(sum / float64(count)), peak
+}
+
+func TestTextToSpeechNormalizesQuietOutput(t *testing.T) {
+	dir := t.TempDir()
+	model := writeFakeIndicModel(t, dir)
+	// Quiet like the real Indic output: peak ~-30 dBFS.
+	python := writeFakePython(t, dir, testWAVSine(24000, 0.03))
+	tool, out := indicToolForTest(t, python, model)
+	if _, err := tool.Execute(context.Background(), json.RawMessage(`{"text":"হ্যালো"}`)); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	entries, err := os.ReadDir(out)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("output entries = %v err %v, want 1", entries, err)
+	}
+	rms, peak := wavRMSPeak(t, filepath.Join(out, entries[0].Name()))
+	// Target RMS -16 dBFS = 0.158; allow a generous band.
+	if rms < 0.10 || rms > 0.22 {
+		t.Fatalf("output RMS = %.3f, want ~0.158 (-16 dBFS) after normalisation", rms)
+	}
+	if peak > 0.90 {
+		t.Fatalf("output peak = %.3f, want <= 0.90 (no clipping above -1 dBFS ceiling)", peak)
+	}
+}
+
+func TestTextToSpeechLeavesLoudOutputAlone(t *testing.T) {
+	dir := t.TempDir()
+	model := writeFakeIndicModel(t, dir)
+	loud := testWAVSine(24000, 0.9)
+	python := writeFakePython(t, dir, loud)
+	tool, out := indicToolForTest(t, python, model)
+	if _, err := tool.Execute(context.Background(), json.RawMessage(`{"text":"হ্যালো"}`)); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	entries, _ := os.ReadDir(out)
+	if len(entries) != 1 {
+		t.Fatalf("output entries = %v, want 1", entries)
+	}
+	got, err := os.ReadFile(filepath.Join(out, entries[0].Name()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(loud) {
+		t.Fatal("already-loud output was modified, want byte-identical (gain only ever goes up)")
 	}
 }

@@ -5,9 +5,9 @@ subagents — built in Go, local-first, Linux/macOS first.
 
 > **Status: v0.2.0-rc25.** The Go core, agent loop, tools, memory, security,
 > Telegram gateway, CLI channel, subagents, skills, and CLI are fully
-> built and tested (2,226 tests total — 2,222 pass, 0 fail, 4 skip;
+> built and tested (2,238 tests total — 2,234 pass, 0 fail, 4 skip;
 > 24/24 packages; recount in the working tree after the
-> Audit 22 fix batch, the provider-auto context-window change, the cron tool, the behavior fix, the busy-input acknowledgement, the computer-use M3 input tool (2026-11-15) and the Audit 23 fix batch (2026-11-16) and the Audit 23 fix follow-up batch (2026-11-17) and the Audit 23 F-A23W2-9 element re-check (2026-11-17) and the provider-switching fallback chain (2026-11-19) and the M-A1 per-turn usage logging fix (2026-12-11) and the M-B1b config-show fallback_providers line (2026-12-11) and the M-B3b config-show budget lines (2026-12-11) the M-B4b config-show debug_pprof line (2026-12-11) and the M-C1 generic custom provider (2026-12-11) and the M-C2 live context-window detection (2026-12-11) and the M-C3 credential pool / rotation (2026-12-11) and the M-C4 Telegram reply streaming (2026-12-11) and the M-C6 session-persistent tool reveals (2026-12-11) and the M-C7 head+tail tool-result truncation (2026-12-11) and the M-C8 answer-from-search fetch budget (2026-12-11) and the M-C9a image generation tool (2026-12-11) — see CHANGELOG for the rc25 audit fixes).
+> Audit 22 fix batch, the provider-auto context-window change, the cron tool, the behavior fix, the busy-input acknowledgement, the computer-use M3 input tool (2026-11-15) and the Audit 23 fix batch (2026-11-16) and the Audit 23 fix follow-up batch (2026-11-17) and the Audit 23 F-A23W2-9 element re-check (2026-11-17) and the provider-switching fallback chain (2026-11-19) and the M-A1 per-turn usage logging fix (2026-12-11) and the M-B1b config-show fallback_providers line (2026-12-11) and the M-B3b config-show budget lines (2026-12-11) the M-B4b config-show debug_pprof line (2026-12-11) and the M-C1 generic custom provider (2026-12-11) and the M-C2 live context-window detection (2026-12-11) and the M-C3 credential pool / rotation (2026-12-11) and the M-C4 Telegram reply streaming (2026-12-11) and the M-C6 session-persistent tool reveals (2026-12-11) and the M-C7 head+tail tool-result truncation (2026-12-11) and the M-C8 answer-from-search fetch budget (2026-12-11) and the M-C9a image generation tool (2026-12-11) and the TTS explicit toggle + Indic Bengali backend (2026-12-11) — see CHANGELOG for the rc25 audit fixes).
 > The model can now delegate to subagents (`subagent_spawn` /
 > `list` / `result` / `stop`), and the footer token count is honest
 > (the 59k-token turn was a real prompt bloat — a stale news feed in
@@ -131,9 +131,9 @@ fresh binaries in `bin/`.
 
 ## Tests
 
-24/24 packages, 2,226 tests total (2,222 passing, 0 failing, 4 skipped)
+24/24 packages, 2,238 tests total (2,234 passing, 0 failing, 4 skipped)
 (recount in the working tree after the Audit 22 fix batch, the
-provider-auto context-window change, the cron tool, the behavior fix, the busy-input acknowledgement, the computer-use M3 input tool, 2026-11-15, and the Audit 23 fix batch, 2026-11-16, and the Audit 23 fix follow-up batch, 2026-11-17, and the Audit 23 F-A23W2-9 element re-check, 2026-11-17, and the provider-switching fallback chain, 2026-11-19, and the M-A1 per-turn usage logging fix, 2026-12-11, and the M-B1b config-show fallback_providers line, 2026-12-11, and the M-B3b config-show budget lines, 2026-12-11, the M-B4b config-show debug_pprof line, 2026-12-11, and the M-C1 generic custom provider, 2026-12-11, and the M-C2 live context-window detection, 2026-12-11, and the M-C3 credential pool / rotation, 2026-12-11, and the M-C4 Telegram reply streaming, 2026-12-11, and the M-C6 session-persistent tool reveals, 2026-12-11, and the M-C7 head+tail tool-result truncation, 2026-12-11, and the M-C8 answer-from-search fetch budget, 2026-12-11, and the M-C9a image generation tool, 2026-12-11; rc25 clean-clone baseline was 1,389 total / 1,385 passing).
+provider-auto context-window change, the cron tool, the behavior fix, the busy-input acknowledgement, the computer-use M3 input tool, 2026-11-15, and the Audit 23 fix batch, 2026-11-16, and the Audit 23 fix follow-up batch, 2026-11-17, and the Audit 23 F-A23W2-9 element re-check, 2026-11-17, and the provider-switching fallback chain, 2026-11-19, and the M-A1 per-turn usage logging fix, 2026-12-11, and the M-B1b config-show fallback_providers line, 2026-12-11, and the M-B3b config-show budget lines, 2026-12-11, the M-B4b config-show debug_pprof line, 2026-12-11, and the M-C1 generic custom provider, 2026-12-11, and the M-C2 live context-window detection, 2026-12-11, and the M-C3 credential pool / rotation, 2026-12-11, and the M-C4 Telegram reply streaming, 2026-12-11, and the M-C6 session-persistent tool reveals, 2026-12-11, and the M-C7 head+tail tool-result truncation, 2026-12-11, and the M-C8 answer-from-search fetch budget, 2026-12-11, and the M-C9a image generation tool, 2026-12-11, and the TTS explicit toggle + Indic Bengali backend, 2026-12-11; rc25 clean-clone baseline was 1,389 total / 1,385 passing).
 Run the suite with
 `go test ./...` or `make test`.
 
@@ -172,13 +172,19 @@ Run the suite with
   // OpenAI-compatible image service, keyless) and "output_dir"
   // overrides ~/Pictures/orion-generated.
   //   "image_generation": { "provider": "openai", "model": "gpt-image-1" },
-  // Text-to-speech (off unless this section is present): an empty
-  // section enables the local ffmpeg flite synthesizer (voice
-  // "kal"; WAV files under ~/Music/orion-generated). Optional
-  // "voice", "output_dir", and "command" (an argv template with
-  // {textfile}/{output}/{voice} placeholders, e.g. espeak-ng or
-  // piper; the text is also fed on stdin).
-  //   "text_to_speech": {},
+  // Text-to-speech (OFF unless "enabled": true — an absent
+  // section or absent enabled field means off). The default
+  // backend is "indic": Indic Tiny TTS Bengali, a local ONNX
+  // model (24 kHz mono WAV, voices "female"/"male") run by the
+  // Python at "python" (default ~/.orion/tts-venv/bin/python,
+  // needs onnxruntime+numpy) against "model_dir" (default
+  // ~/.orion/models/indic-tiny-tts-bengali). "flite" selects
+  // ffmpeg's flite filter as an emergency fallback; "local"
+  // with "command" runs a custom argv template with
+  // {textfile}/{output}/{voice} placeholders (text also fed on
+  // stdin). WAV files land under ~/Music/orion-generated
+  // unless "output_dir" says otherwise.
+  //   "text_to_speech": {"enabled": false, "backend": "indic", "voice": "female"},
   // Browser (off unless this section is present): an empty section
   // enables the one-shot headless Chromium tool (binary
   // auto-discovered in PATH). Optional "binary" names the
@@ -570,12 +576,13 @@ OpenAI-compatible `/images/generations` endpoint, saved under
 approval-gated as a network tool; **off by default** — enabled only by an
 image_generation config section naming a provider + image model, whose
 base URL and API key are reused), `text_to_speech`
-(convert text to spoken audio with a local synthesizer — ffmpeg's
-flite filter by default, or a configured command such as espeak-ng
-or piper — saved as a WAV under `~/Music/orion-generated` for
+(convert text to spoken audio with a local synthesizer — Indic
+Tiny TTS Bengali ONNX by default, ffmpeg's flite filter as the
+fallback backend, or a configured command such as espeak-ng or
+piper — saved as a WAV under `~/Music/orion-generated` for
 `MEDIA:` delivery; deferred and approval-gated as a destructive
-(exec + file write) tool; **off by default** — enabled only by a
-text_to_speech config section), `browser` (open a page in a
+(exec + file write) tool; **off by default** — enabled only by
+`"enabled": true` in the text_to_speech config section), `browser` (open a page in a
 one-shot headless Chromium via CDP and return its title, visible
 text and links — for JS-rendered pages web_fetch cannot read;
 throwaway profile per call, fixed extraction script, SSRF guard

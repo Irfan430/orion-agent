@@ -490,19 +490,27 @@ func cmdConfig(args []string) error {
 		} else {
 			fmt.Printf("image_generation: provider=%s model=%s\n", cfg.ImageGeneration.Provider, cfg.ImageGeneration.Model)
 		}
-		// M-C9b (P2-8b): text-to-speech state, as configured.
-		// Absent means the text_to_speech tool is gated off.
-		// Only the backend/voice print; a custom command is
-		// reported as such, never echoed.
-		if cfg.TextToSpeech == nil {
-			fmt.Printf("text_to_speech: (disabled)\n")
+		// Text-to-speech state (P2-8b; explicit toggle + Indic
+		// backend, owner order 2026-12-11): the enabled state
+		// plus the configured backend and model/voice print
+		// even while disabled, so the owner can see what
+		// flipping "enabled": true would turn on. A custom
+		// command is reported as such, never echoed.
+		if s := cfg.TextToSpeechSettings(); !s.Configured {
+			fmt.Printf("text_to_speech: disabled (not configured)\n")
 		} else {
-			voice, command, _, _ := cfg.TextToSpeechSettings()
-			synth := "ffmpeg-flite"
-			if len(command) > 0 {
-				synth = "custom command"
+			state := "disabled"
+			if s.Enabled {
+				state = "enabled"
 			}
-			fmt.Printf("text_to_speech: backend=local voice=%s synthesizer=%s\n", voice, synth)
+			switch {
+			case len(s.Command) > 0:
+				fmt.Printf("text_to_speech: %s backend=%s voice=%s synthesizer=custom command\n", state, s.Backend, s.Voice)
+			case s.Backend == "indic":
+				fmt.Printf("text_to_speech: %s backend=indic model=%s voice=%s\n", state, s.ModelDir, s.Voice)
+			default:
+				fmt.Printf("text_to_speech: %s backend=%s voice=%s synthesizer=ffmpeg-flite\n", state, s.Backend, s.Voice)
+			}
 		}
 		// M-C9c (P2-8c): browser tool state, as configured.
 		// Absent means the browser tool is gated off. Only the

@@ -1,26 +1,25 @@
 // Package tools — text_to_speech (P2-8b): text-to-speech via a
-// LOCAL synthesizer command.
+// LOCAL synthesizer.
 //
-// The tool is config-gated OFF by default: with no
-// text_to_speech section in config the deps are zero, the tool
-// stays registered and catalogued (deferred — only its catalog
-// line costs tokens per call), and every call returns a clear
-// "not configured" error without exec'ing anything. Enabling it
-// is explicit operator config, exactly like image_generate
-// (P2-8a), even though the local backend spends no money: it
-// execs a binary and writes a file, so it is opt-in, never a
-// surprise on deploy.
+// The tool is OFF unless config sets text_to_speech.enabled:
+// true (explicit toggle, owner order 2026-12-11 — an absent
+// section and an absent enabled field both mean OFF). While
+// off the tool stays registered and catalogued (deferred —
+// only its catalog line costs tokens per call) and every call
+// returns a clear "disabled" error without exec'ing anything.
+// Enabling is explicit operator config, exactly like
+// image_generate (P2-8a), even though the local backends spend
+// no money: it execs a binary and writes a file, so it is
+// opt-in, never a surprise on deploy.
 //
-// Backend: local only. The default command is ffmpeg's flite
-// filter (libflite), which the deploy laptop already ships
-// (ffmpeg 8.0.1, voices awb/kal/kal16/rms/slt, verified
-// 2026-12-11 by a silent file-output smoke test — no audio was
-// played). No provider /audio/speech backend: with a working
-// free local path, a second spend-bearing surface would be
-// gold-plating; the config shape (backend field) leaves room
-// for one later without breaking existing config. An operator
-// with a better synthesizer (espeak-ng, piper, ...) points
-// text_to_speech.command at it instead.
+// Backends, all local: "indic" (default) is Indic Tiny TTS
+// Bengali — a local ONNX model run through its TinyTTSOnnx
+// Python runtime (numpy + onnxruntime, no torch), 24 kHz mono
+// WAV, female/male voices; "flite" is ffmpeg's flite filter,
+// kept as the emergency fallback; "local" is a configured
+// custom command (or flite when none is set). No provider
+// /audio/speech backend: with working free local paths, a
+// spend-bearing surface would be gold-plating.
 //
 // Injection safety: the command is an argv array exec'd directly
 // — never a shell string. The user text is NEVER in argv: it is
@@ -48,13 +47,13 @@
 package tools
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -77,16 +76,21 @@ func init() {
 // TTSDeps is the resolved local synthesizer the app hands the
 // tool through ToolDeps (converted from config; this package
 // does not import config). Enabled false — the zero value —
-// means text-to-speech is OFF. Voice empty means the default
-// flite voice. Command empty means the default ffmpeg flite
-// argv; a configured command is an argv template with
+// means text-to-speech is OFF. Backend is "indic" (default),
+// "flite" or "local". Voice empty means the backend default
+// (female for indic, kal otherwise). ModelDir/Python locate
+// the Indic model and its Python runtime. Command, when set,
+// overrides the synthesizer with an argv template with
 // {textfile}/{output}/{voice} placeholders (config validation
 // has already required {output} and rejected unknown
 // placeholders). OutputDir empty means the default
 // ~/Music/orion-generated.
 type TTSDeps struct {
 	Enabled   bool
+	Backend   string
 	Voice     string
+	ModelDir  string
+	Python    string
 	Command   []string
 	OutputDir string
 }
@@ -103,13 +107,23 @@ const (
 	maxTTSOutputBytes = 50 << 20
 	// defaultTTSVoice is ffmpeg flite's own default voice.
 	defaultTTSVoice = "kal"
+	// defaultIndicVoice is the Bengali model's default voice.
+	defaultIndicVoice = "female"
+	// indicSampleRate is the Indic model's output rate; the
+	// tool verifies it so a wrong backend/model can never
+	// silently deliver mislabelled audio.
+	indicSampleRate = 24000
 )
 
 // ttsTimeout bounds one synthesis. Local synthesis of a bounded
 // text is seconds; the cap exists so a wedged synthesizer
 // cannot hang the turn (the step context remains the outer
-// bound). A var so tests can shrink it.
+// bound). A var so tests can shrink it. The Indic backend gets
+// indicTTSTimeout instead: model load plus a maximum-length
+// Bengali utterance at ~3.7x real-time (laptop measurement)
+// needs more headroom than flite.
 var ttsTimeout = 60 * time.Second
+var indicTTSTimeout = 180 * time.Second
 
 // ttsVoicePattern is the only voice shape passed through: it
 // keeps the voice safe inside the ffmpeg filter string and as
@@ -144,7 +158,7 @@ func (t *textToSpeechTool) Name() string { return "text_to_speech" }
 func (t *textToSpeechTool) RiskClass() permissions.Class { return permissions.ClassDestructive }
 
 func (t *textToSpeechTool) Description() string {
-	return "Convert text to spoken audio with the configured local speech synthesizer and save it as a WAV file; returns the saved file path. Send the audio to the user with a MEDIA:<path> line in your reply. Requires text_to_speech config; without it the tool reports not configured. One utterance per call, up to 2000 characters."
+	return "Convert text to spoken audio with the configured local speech synthesizer (Indic Tiny TTS Bengali by default) and save it as a WAV file; returns the saved file path. Send the audio to the user with a MEDIA:<path> line in your reply. Requires text_to_speech enabled in config; while disabled the tool reports so. One utterance per call, up to 2000 characters."
 }
 
 func (t *textToSpeechTool) Definition() model.ToolDefinition {
@@ -160,7 +174,7 @@ func (t *textToSpeechTool) Definition() model.ToolDefinition {
 				},
 				"voice": map[string]any{
 					"type":        "string",
-					"description": "Optional voice name for the synthesizer (default from config; ffmpeg flite voices include kal, kal16, slt, awb, rms).",
+					"description": "Optional voice name for the synthesizer (default from config; Indic Bengali voices are female and male; ffmpeg flite voices include kal, kal16, slt, awb, rms).",
 				},
 			},
 			"required": []string{"text"},
@@ -175,7 +189,7 @@ func (t *textToSpeechTool) Definition() model.ToolDefinition {
 func (t *textToSpeechTool) Execute(ctx context.Context, args json.RawMessage) (string, error) {
 	if !t.deps.Enabled {
 		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: fmt.Errorf(
-			"text-to-speech is not configured: add a text_to_speech section to ~/.orion/config.json (\"text_to_speech\": {} enables the local ffmpeg flite synthesizer) to enable it")}
+			"text-to-speech is disabled: set \"enabled\": true in the text_to_speech section of ~/.orion/config.json to enable it (backend %s is configured)", t.backend())}
 	}
 	var parsed struct {
 		Text  string `json:"text"`
@@ -197,9 +211,15 @@ func (t *textToSpeechTool) Execute(ctx context.Context, args json.RawMessage) (s
 	}
 	if voice == "" {
 		voice = defaultTTSVoice
+		if t.backend() == "indic" && len(t.deps.Command) == 0 {
+			voice = defaultIndicVoice
+		}
 	}
 	if !ValidTTSVoice(voice) {
 		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: fmt.Errorf("voice %q is not a valid voice name (letters, digits, - and _ only)", voice)}
+	}
+	if t.backend() == "indic" && len(t.deps.Command) == 0 && voice != "female" && voice != "male" {
+		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: fmt.Errorf("voice %q is not an Indic Bengali voice (choose female or male)", voice)}
 	}
 	outDir, err := resolveMediaOutputDir(t.deps.OutputDir, []string{"Music", "orion-generated"}, "audio", "text_to_speech.output_dir")
 	if err != nil {
@@ -243,20 +263,34 @@ func (t *textToSpeechTool) synthesize(ctx context.Context, text, voice, outDir s
 	finalPath := filepath.Join(outDir, "speech-"+stamp+"-"+hex.EncodeToString(suffix[:])+".wav")
 	defer os.Remove(tmpPath) // no-op after a successful rename
 
-	argv, stdinText := t.argv(voice, textPath, tmpPath)
+	argv, stdinText, err := t.argv(voice, textPath, tmpPath, scratch)
+	if err != nil {
+		return "", 0, 0, err
+	}
 	bin, err := exec.LookPath(argv[0])
 	if err != nil {
-		return "", 0, 0, fmt.Errorf("speech synthesizer %q not found in PATH: install it (the default backend needs ffmpeg built with libflite) or set text_to_speech.command to an installed synthesizer", argv[0])
+		if t.backend() == "indic" && len(t.deps.Command) == 0 {
+			return "", 0, 0, fmt.Errorf("Indic TTS python runtime %q not found: create the venv (python3 -m venv ~/.orion/tts-venv && ~/.orion/tts-venv/bin/pip install onnxruntime numpy) or set text_to_speech.python", argv[0])
+		}
+		return "", 0, 0, fmt.Errorf("speech synthesizer %q not found in PATH: install it (the flite backend needs ffmpeg built with libflite) or set text_to_speech.command to an installed synthesizer", argv[0])
 	}
-	runCtx, cancel := context.WithTimeout(ctx, ttsTimeout)
+	timeout := ttsTimeout
+	if t.backend() == "indic" && len(t.deps.Command) == 0 {
+		timeout = indicTTSTimeout
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, bin, argv[1:]...)
 	cmd.Dir = scratch
+	// Scrubbed environment (M-C9b review minor): env-supplied
+	// secrets must not reach the synthesizer, matching
+	// shell_exec/hooks/MCP.
+	cmd.Env = scrubEnv()
 	if stdinText {
 		cmd.Stdin = strings.NewReader(text)
 	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	stderr := &cappedBuffer{cap: 4096}
+	cmd.Stderr = stderr
 	// Stdout is discarded: the audio contract is the output
 	// file. A synthesizer chatting on stdout must not pollute
 	// the tool result.
@@ -276,7 +310,7 @@ func (t *textToSpeechTool) synthesize(ctx context.Context, text, voice, outDir s
 	cmd.WaitDelay = 2 * time.Second
 	if err := cmd.Run(); err != nil {
 		if runCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
-			return "", 0, 0, fmt.Errorf("speech synthesizer %q timed out after %s; nothing saved", argv[0], ttsTimeout)
+			return "", 0, 0, fmt.Errorf("speech synthesizer %q timed out after %s; nothing saved", argv[0], timeout)
 		}
 		msg := strings.TrimSpace(stderr.String())
 		if len(msg) > 300 {
@@ -302,10 +336,20 @@ func (t *textToSpeechTool) synthesize(ctx context.Context, text, voice, outDir s
 	}
 	n, _ := f.Read(head)
 	f.Close()
-	duration, ok := wavDuration(head[:n], info.Size())
+	duration, sampleRate, channels, ok := wavInfo(head[:n], info.Size())
 	if !ok {
 		return "", 0, 0, fmt.Errorf("speech synthesizer %q did not produce a WAV file; nothing saved (the command must write WAV audio to {output})", argv[0])
 	}
+	if t.backend() == "indic" && len(t.deps.Command) == 0 && sampleRate != 0 &&
+		(sampleRate != indicSampleRate || channels != 1) {
+		return "", 0, 0, fmt.Errorf("Indic TTS produced %d Hz %d-channel WAV, want %d Hz mono; nothing saved (wrong model or runtime?)", sampleRate, channels, indicSampleRate)
+	}
+	// Loudness-normalise before delivery (owner live-playback
+	// finding 2026-12-11: Indic output barely audible at 77%
+	// sink volume; loudnorm I=-14 made it clearly audible).
+	// Best-effort: a normalisation failure must not lose the
+	// synthesis, so errors leave the original WAV in place.
+	_ = normalizeWAVLoudness(tmpPath)
 	if err := os.Chmod(tmpPath, 0o600); err != nil {
 		return "", 0, 0, fmt.Errorf("save speech audio: %w", err)
 	}
@@ -315,43 +359,116 @@ func (t *textToSpeechTool) synthesize(ctx context.Context, text, voice, outDir s
 	return finalPath, info.Size(), duration, nil
 }
 
-// argv builds the synthesizer argv. With no configured command
-// it is the default ffmpeg flite invocation: the textfile is
-// the relative text.txt (cwd is the scratch dir) so no path
-// enters the filter string, and stdin is not fed (-nostdin).
-// A configured command gets {textfile} (absolute), {output}
-// and {voice} substituted into its elements, and the text on
-// stdin for synthesizers that read it there (piper). The user
-// text itself is never an argv element either way.
-func (t *textToSpeechTool) argv(voice, textPath, outputPath string) (argv []string, stdinText bool) {
-	if len(t.deps.Command) == 0 {
-		return []string{
-			"ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
-			"-f", "lavfi",
-			"-i", "flite=textfile=text.txt:voice=" + voice,
-			"-y", outputPath,
-		}, false
+// backend resolves the configured backend name; empty means
+// the Indic default (config normally resolves this already).
+func (t *textToSpeechTool) backend() string {
+	if b := strings.ToLower(strings.TrimSpace(t.deps.Backend)); b != "" {
+		return b
 	}
-	replacer := strings.NewReplacer(
-		"{textfile}", textPath,
-		"{output}", outputPath,
-		"{voice}", voice,
-	)
-	argv = make([]string, len(t.deps.Command))
-	for i, elem := range t.deps.Command {
-		argv[i] = replacer.Replace(elem)
+	if len(t.deps.Command) > 0 {
+		return "local"
 	}
-	return argv, true
+	return "indic"
 }
 
-// wavDuration validates the RIFF/WAVE magic and, when the fmt
-// and data chunk headers are in the head bytes, computes the
-// duration from the data chunk size and byte rate. ok is
-// false when the bytes are not a WAV at all; duration is 0
-// when it is a WAV whose headers sit beyond the head window.
-func wavDuration(head []byte, fileSize int64) (time.Duration, bool) {
+// indicRunner is the embedded Python driver for the Indic
+// backend: argv is [model_dir, output, voice] and the text
+// arrives on stdin — never argv. It loads TinyTTSOnnx from the
+// model dir (the package ships inside it) and writes 24 kHz
+// mono WAV via the runtime's own save_wav.
+const indicRunner = `import sys
+
+model_dir, output, voice = sys.argv[1], sys.argv[2], sys.argv[3]
+text = sys.stdin.read()
+if not text.strip():
+    sys.exit("empty text")
+sys.path.insert(0, model_dir)
+from indic_tiny_tts import TinyTTSOnnx
+
+tts = TinyTTSOnnx.from_pretrained(model_dir)
+wav = tts.synthesize(text, voice=voice)
+if len(wav) == 0:
+    sys.exit("synthesis produced no audio")
+tts.save_wav(wav, output)
+`
+
+// checkIndicModel verifies the model dir shape before exec so
+// a missing model is a clear unavailable error, not a Python
+// traceback. Existence is checked here, at call time — never
+// at config load, so a missing model cannot stop the daemon.
+func (t *textToSpeechTool) checkIndicModel() error {
+	model := strings.TrimSpace(t.deps.ModelDir)
+	if model == "" {
+		return fmt.Errorf("Indic TTS model dir is not configured: set text_to_speech.model_dir to the indic-tiny-tts-bengali model directory")
+	}
+	for _, rel := range []string{
+		"config.json",
+		filepath.Join("onnx", "text_encoder.onnx"),
+		filepath.Join("onnx", "flow_decoder.onnx"),
+		filepath.Join("onnx", "vocoder.onnx"),
+		"indic_tiny_tts",
+	} {
+		if _, err := os.Stat(filepath.Join(model, rel)); err != nil {
+			return fmt.Errorf("Indic TTS model not found at %s (missing %s): download indic-tiny-tts-bengali there or set text_to_speech.model_dir", model, rel)
+		}
+	}
+	return nil
+}
+
+// argv builds the synthesizer argv. A configured command gets
+// {textfile} (absolute), {output} and {voice} substituted into
+// its elements, and the text on stdin for synthesizers that
+// read it there (piper). The indic backend execs the Python
+// runtime with the embedded runner (written into the scratch
+// dir) and the text on stdin. The flite/local default is the
+// ffmpeg flite invocation: the textfile is the relative
+// text.txt (cwd is the scratch dir) so no path enters the
+// filter string, and stdin is not fed (-nostdin). The user
+// text itself is never an argv element in any backend.
+func (t *textToSpeechTool) argv(voice, textPath, outputPath, scratch string) (argv []string, stdinText bool, err error) {
+	if len(t.deps.Command) > 0 {
+		replacer := strings.NewReplacer(
+			"{textfile}", textPath,
+			"{output}", outputPath,
+			"{voice}", voice,
+		)
+		argv = make([]string, len(t.deps.Command))
+		for i, elem := range t.deps.Command {
+			argv[i] = replacer.Replace(elem)
+		}
+		return argv, true, nil
+	}
+	if t.backend() == "indic" {
+		if err := t.checkIndicModel(); err != nil {
+			return nil, false, err
+		}
+		python := strings.TrimSpace(t.deps.Python)
+		if python == "" {
+			return nil, false, fmt.Errorf("Indic TTS python runtime is not configured: set text_to_speech.python to a Python with onnxruntime+numpy (e.g. ~/.orion/tts-venv/bin/python)")
+		}
+		runner := filepath.Join(scratch, "indic_runner.py")
+		if err := os.WriteFile(runner, []byte(indicRunner), 0o600); err != nil {
+			return nil, false, fmt.Errorf("write Indic TTS runner: %w", err)
+		}
+		return []string{python, runner, strings.TrimSpace(t.deps.ModelDir), outputPath, voice}, true, nil
+	}
+	return []string{
+		"ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+		"-f", "lavfi",
+		"-i", "flite=textfile=text.txt:voice=" + voice,
+		"-y", outputPath,
+	}, false, nil
+}
+
+// wavInfo validates the RIFF/WAVE magic and, when the fmt and
+// data chunk headers are in the head bytes, computes the
+// duration from the data chunk size and byte rate and reports
+// the sample rate and channel count. ok is false when the
+// bytes are not a WAV at all; duration/rate are 0 when it is a
+// WAV whose headers sit beyond the head window.
+func wavInfo(head []byte, fileSize int64) (duration time.Duration, sampleRate uint32, channels uint16, ok bool) {
 	if len(head) < 44 || string(head[0:4]) != "RIFF" || string(head[8:12]) != "WAVE" {
-		return 0, false
+		return 0, 0, 0, false
 	}
 	var byteRate uint32
 	off := 12
@@ -361,6 +478,8 @@ func wavDuration(head []byte, fileSize int64) (time.Duration, bool) {
 		switch chunkID {
 		case "fmt ":
 			if off+8+16 <= len(head) {
+				channels = binary.LittleEndian.Uint16(head[off+8+2 : off+8+4])
+				sampleRate = binary.LittleEndian.Uint32(head[off+8+4 : off+8+8])
 				byteRate = binary.LittleEndian.Uint32(head[off+8+8 : off+8+12])
 			}
 		case "data":
@@ -372,12 +491,90 @@ func wavDuration(head []byte, fileSize int64) (time.Duration, bool) {
 				if avail := fileSize - int64(off+8); avail >= 0 && avail < dataBytes {
 					dataBytes = avail
 				}
-				return time.Duration(float64(dataBytes) / float64(byteRate) * float64(time.Second)), true
+				return time.Duration(float64(dataBytes) / float64(byteRate) * float64(time.Second)), sampleRate, channels, true
 			}
-			return 0, true
+			return 0, sampleRate, channels, true
 		}
 		// Chunks are word-aligned.
 		off += 8 + int(chunkSize) + int(chunkSize%2)
 	}
-	return 0, true
+	return 0, sampleRate, channels, true
+}
+
+// Loudness targets for normalizeWAVLoudness: RMS -16 dBFS
+// (near the loudnorm I=-14 the owner confirmed clearly
+// audible; speech RMS sits a little under integrated
+// loudness), peak ceiling -1 dBFS, gain capped at +30 dB so
+// near-silence is never amplified into noise.
+const (
+	ttsTargetRMS   = 0.158 // -16 dBFS
+	ttsPeakCeiling = 0.89  // -1 dBFS
+	ttsMaxGain     = 32.0  // +30 dB
+)
+
+// normalizeWAVLoudness gains a PCM16 WAV file in place toward
+// the target RMS so voice replies are clearly audible without
+// maxing system volume. Gain only ever goes up: an already
+// loud file is left byte-identical, silence is left alone,
+// and peaks are soft-clipped (tanh) at the ceiling instead of
+// hard-clipping above 0 dBFS. Non-PCM16 WAVs are skipped.
+// The file size never changes.
+func normalizeWAVLoudness(path string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if len(raw) < 44 || string(raw[0:4]) != "RIFF" || string(raw[8:12]) != "WAVE" {
+		return fmt.Errorf("not a WAV file")
+	}
+	var audioFormat, bitsPerSample uint16
+	dataOff, dataLen := -1, 0
+	off := 12
+	for off+8 <= len(raw) {
+		chunkID := string(raw[off : off+4])
+		chunkSize := int(binary.LittleEndian.Uint32(raw[off+4 : off+8]))
+		body := off + 8
+		if body+chunkSize > len(raw) {
+			chunkSize = len(raw) - body
+		}
+		switch chunkID {
+		case "fmt ":
+			if chunkSize >= 16 {
+				audioFormat = binary.LittleEndian.Uint16(raw[body : body+2])
+				bitsPerSample = binary.LittleEndian.Uint16(raw[body+14 : body+16])
+			}
+		case "data":
+			dataOff, dataLen = body, chunkSize
+		}
+		off = body + chunkSize + chunkSize%2
+	}
+	if audioFormat != 1 || bitsPerSample != 16 || dataOff < 0 || dataLen < 2 {
+		return nil // not PCM16: leave it exactly as synthesized
+	}
+	data := raw[dataOff : dataOff+dataLen]
+	var sum float64
+	count := 0
+	for i := 0; i+2 <= len(data); i += 2 {
+		v := float64(int16(binary.LittleEndian.Uint16(data[i:i+2]))) / 32768
+		sum += v * v
+		count++
+	}
+	if count == 0 {
+		return nil
+	}
+	rms := math.Sqrt(sum / float64(count))
+	if rms < 1e-4 || rms >= ttsTargetRMS {
+		return nil // silence or already loud enough
+	}
+	gain := ttsTargetRMS / rms
+	if gain > ttsMaxGain {
+		gain = ttsMaxGain
+	}
+	for i := 0; i+2 <= len(data); i += 2 {
+		v := float64(int16(binary.LittleEndian.Uint16(data[i:i+2]))) / 32768
+		y := ttsPeakCeiling * math.Tanh(gain*v/ttsPeakCeiling)
+		s := int16(math.Round(y * 32767))
+		binary.LittleEndian.PutUint16(data[i:i+2], uint16(s))
+	}
+	return os.WriteFile(path, raw, 0o600)
 }

@@ -493,19 +493,20 @@ func imageGenDeps(cfg *config.Config) tools.ImageGenDeps {
 }
 
 // ttsDeps converts the config's text_to_speech section to the
-// tools-side local synthesizer (P2-8b). Absent config converts
-// to the zero deps: text_to_speech stays registered but gated
-// off, and nothing is ever exec'd.
+// tools-side local synthesizer (P2-8b). The backend/model stay
+// resolved while the toggle is OFF so the tool's disabled
+// error can name the configured backend; Enabled is the
+// explicit toggle and nothing execs while it is false.
 func ttsDeps(cfg *config.Config) tools.TTSDeps {
-	voice, command, outputDir, enabled := cfg.TextToSpeechSettings()
-	if !enabled {
-		return tools.TTSDeps{}
-	}
+	s := cfg.TextToSpeechSettings()
 	return tools.TTSDeps{
-		Enabled:   true,
-		Voice:     voice,
-		Command:   command,
-		OutputDir: outputDir,
+		Enabled:   s.Enabled,
+		Backend:   s.Backend,
+		Voice:     s.Voice,
+		ModelDir:  s.ModelDir,
+		Python:    s.Python,
+		Command:   s.Command,
+		OutputDir: s.OutputDir,
 	}
 }
 

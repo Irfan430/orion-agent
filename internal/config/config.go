@@ -329,11 +329,13 @@ type Config struct {
 	ImageGeneration *ImageGenerationConfig `json:"image_generation,omitempty"`
 
 	// TextToSpeech configures the text_to_speech tool (P2-8b).
-	// Nil (absent — the default) means the tool is OFF: it stays
+	// OFF unless the section sets "enabled": true — an absent
+	// section and an absent enabled field both mean OFF (the
+	// explicit toggle, owner order 2026-12-11): the tool stays
 	// registered and catalogued, but every call returns a clear
-	// "not configured" error and nothing is exec'd. When set, a
-	// local synthesizer is enabled (default: ffmpeg's flite
-	// filter); see TextToSpeechConfig.
+	// "disabled" error and nothing is exec'd. When enabled, the
+	// configured local backend synthesizes (default: Indic Tiny
+	// TTS Bengali ONNX); see TextToSpeechConfig.
 	TextToSpeech *TextToSpeechConfig `json:"text_to_speech,omitempty"`
 
 	// Browser configures the browser tool (P2-8c). Nil (absent —
@@ -424,14 +426,29 @@ func (c *Config) ImageGenerationEndpoint() (provider, baseURL, model string, key
 }
 
 // TextToSpeechConfig is the text_to_speech tool's configuration
-// (P2-8b). Backend is "local" — the only backend; the field
-// exists so a future provider backend is a config addition, not
-// a shape change. An empty section ("text_to_speech": {}) is a
-// complete opt-in: the local backend with the default voice
-// and the default command, ffmpeg's flite filter
-// (flite=textfile=...:voice=kal), which needs no key and spends
-// nothing. Voice names the synthesizer voice (empty means
-// "kal", flite's default). Command optionally overrides the
+// (P2-8b; explicit toggle + Indic backend, owner order
+// 2026-12-11).
+//
+// Enabled is the on/off switch: absent block = OFF, absent
+// field = OFF, {"enabled": true} = on with the configured
+// backend. (M-C9b's "{} = enabled" is gone — the live config
+// was the only consumer and the owner wants it OFF; the
+// backend/model stay configured while disabled so flipping one
+// field turns it on.)
+//
+// Backend: "indic" (default) is Indic Tiny TTS Bengali, a
+// local ONNX model (TinyTTSOnnx runtime, 24 kHz mono WAV,
+// voices female/male) run by a Python interpreter with
+// onnxruntime+numpy; "flite" is ffmpeg's flite filter, kept as
+// the emergency fallback; "local" is the M-C9b shape (custom
+// Command, or flite when no command is set). ModelDir is the
+// indic-tiny-tts-bengali model directory (empty means
+// ~/.orion/models/indic-tiny-tts-bengali) and Python the
+// interpreter that runs it (empty means
+// ~/.orion/tts-venv/bin/python); both must be absolute or
+// ~-prefixed (Python may also be a bare PATH name). Voice
+// names the synthesizer voice (empty means "female" for
+// indic, "kal" otherwise). Command optionally overrides the
 // synthesizer with an argv template — exec'd directly, never
 // through a shell — with {textfile}, {output} and {voice}
 // placeholders; the text is also fed on stdin (piper-style).
@@ -441,9 +458,17 @@ func (c *Config) ImageGenerationEndpoint() (provider, baseURL, model string, key
 // (empty means ~/Music/orion-generated); it must be absolute or
 // ~-prefixed, and the tool refuses a dir the MEDIA denylist
 // can never send from (~/.orion and friends).
+//
+// Model/runtime existence is deliberately NOT validated at
+// load: a missing model must never stop the daemon starting
+// (the toggle may be flipped before the model lands). The tool
+// checks at call time and returns a clear unavailable error.
 type TextToSpeechConfig struct {
+	Enabled   bool     `json:"enabled,omitempty"`
 	Backend   string   `json:"backend,omitempty"`
 	Voice     string   `json:"voice,omitempty"`
+	ModelDir  string   `json:"model_dir,omitempty"`
+	Python    string   `json:"python,omitempty"`
 	Command   []string `json:"command,omitempty"`
 	OutputDir string   `json:"output_dir,omitempty"`
 }
@@ -453,22 +478,79 @@ type TextToSpeechConfig struct {
 // ffmpeg filter string or a command argv. Keep in sync.
 var ttsVoicePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,32}$`)
 
+// TTSSettings is the resolved text_to_speech configuration:
+// defaults applied, ~ expanded. Configured reports whether the
+// section is present at all (config show distinguishes "not
+// configured" from an explicit OFF); Enabled is the toggle.
+type TTSSettings struct {
+	Configured bool
+	Enabled    bool
+	Backend    string
+	Voice      string
+	ModelDir   string
+	Python     string
+	Command    []string
+	OutputDir  string
+}
+
+// expandHomePath expands a leading ~ or ~/ to the home dir.
+// Anything else is returned unchanged.
+func expandHomePath(p string) string {
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			if p == "~" {
+				return home
+			}
+			return filepath.Join(home, p[2:])
+		}
+	}
+	return p
+}
+
 // TextToSpeechSettings resolves the text_to_speech settings
-// from the config: the voice (defaulted to "kal"), the command
-// argv template (empty means the tool's default ffmpeg flite
-// argv), and the output dir ("" means the tool's default).
-// enabled is false when text_to_speech is absent — the tool is
-// off and must not exec anything. Validate has already
-// rejected a malformed section at load.
-func (c *Config) TextToSpeechSettings() (voice string, command []string, outputDir string, enabled bool) {
+// from the config. Absent section: Configured and Enabled are
+// both false. Present section: Enabled is the explicit toggle
+// (absent field = false), Backend defaults to "indic" (or
+// "local" when a custom command is set without a backend —
+// the M-C9b shape), Voice defaults per backend, and
+// ModelDir/Python default under ~/.orion. Validate has
+// already rejected a malformed section at load.
+func (c *Config) TextToSpeechSettings() TTSSettings {
 	if c == nil || c.TextToSpeech == nil {
-		return "", nil, "", false
+		return TTSSettings{}
 	}
-	voice = strings.TrimSpace(c.TextToSpeech.Voice)
-	if voice == "" {
-		voice = "kal"
+	tts := c.TextToSpeech
+	s := TTSSettings{
+		Configured: true,
+		Enabled:    tts.Enabled,
+		Backend:    strings.ToLower(strings.TrimSpace(tts.Backend)),
+		Voice:      strings.TrimSpace(tts.Voice),
+		Command:    tts.Command,
+		OutputDir:  strings.TrimSpace(tts.OutputDir),
 	}
-	return voice, c.TextToSpeech.Command, strings.TrimSpace(c.TextToSpeech.OutputDir), true
+	if s.Backend == "" {
+		if len(s.Command) > 0 {
+			s.Backend = "local"
+		} else {
+			s.Backend = "indic"
+		}
+	}
+	if s.Voice == "" {
+		if s.Backend == "indic" && len(s.Command) == 0 {
+			s.Voice = "female"
+		} else {
+			s.Voice = "kal"
+		}
+	}
+	s.ModelDir = expandHomePath(strings.TrimSpace(tts.ModelDir))
+	if s.ModelDir == "" {
+		s.ModelDir = expandHomePath("~/.orion/models/indic-tiny-tts-bengali")
+	}
+	s.Python = expandHomePath(strings.TrimSpace(tts.Python))
+	if s.Python == "" {
+		s.Python = expandHomePath("~/.orion/tts-venv/bin/python")
+	}
+	return s
 }
 
 // BrowserConfig is the browser tool's configuration (P2-8c). An
@@ -951,22 +1033,31 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("config: image_generation.output_dir %q must be an absolute or ~-prefixed path", ig.OutputDir)
 		}
 	}
-	// Text-to-speech (P2-8b): absent means OFF. A present
-	// section enables the local backend; an empty section is a
-	// complete opt-in (ffmpeg flite defaults), so validation
-	// only rejects what is positively wrong — an unknown
-	// backend, an unsafe voice name, a command template that
-	// cannot work ({output} missing, unknown placeholder,
-	// empty element), or a relative output_dir — at load, with
-	// the field named, never mid-turn.
+	// Text-to-speech (P2-8b): OFF unless "enabled": true. A
+	// present section only configures the backend; validation
+	// rejects what is positively wrong — an unknown backend,
+	// an unsafe voice name, a command template that cannot
+	// work ({output} missing, unknown placeholder, empty
+	// element, placeholder as the binary), or a relative
+	// output_dir/model_dir/python — at load, with the field
+	// named, never mid-turn. Model/runtime existence is a
+	// call-time check in the tool, not a load failure.
 	if tts := c.TextToSpeech; tts != nil {
-		if backend := strings.ToLower(strings.TrimSpace(tts.Backend)); backend != "" && backend != "local" {
-			return fmt.Errorf("config: text_to_speech.backend %q is not supported (only \"local\" — a local synthesizer command; remove the text_to_speech section to keep text-to-speech off)", tts.Backend)
+		switch backend := strings.ToLower(strings.TrimSpace(tts.Backend)); backend {
+		case "", "indic", "flite", "local":
+		default:
+			return fmt.Errorf("config: text_to_speech.backend %q is not supported (\"indic\" — Indic Tiny TTS Bengali local ONNX, \"flite\" — ffmpeg flite fallback, or \"local\" — a custom synthesizer command; set \"enabled\": false to keep text-to-speech off)", tts.Backend)
 		}
 		if voice := strings.TrimSpace(tts.Voice); voice != "" && !ttsVoicePattern.MatchString(voice) {
 			return fmt.Errorf("config: text_to_speech.voice %q is not a valid voice name (letters, digits, - and _ only)", tts.Voice)
 		}
 		if len(tts.Command) > 0 {
+			// The binary itself must be operator-chosen, never
+			// a placeholder the model-influenced voice (or a
+			// generated path) could fill (M-C9b review minor).
+			if strings.ContainsAny(tts.Command[0], "{}") {
+				return fmt.Errorf("config: text_to_speech.command first element %q must be the synthesizer binary, not a placeholder", tts.Command[0])
+			}
 			hasOutput := false
 			for _, elem := range tts.Command {
 				if strings.TrimSpace(elem) == "" {
@@ -989,6 +1080,12 @@ func (c *Config) Validate() error {
 		}
 		if out := strings.TrimSpace(tts.OutputDir); out != "" && !filepath.IsAbs(out) && out != "~" && !strings.HasPrefix(out, "~/") {
 			return fmt.Errorf("config: text_to_speech.output_dir %q must be an absolute or ~-prefixed path", tts.OutputDir)
+		}
+		if dir := strings.TrimSpace(tts.ModelDir); dir != "" && !filepath.IsAbs(dir) && dir != "~" && !strings.HasPrefix(dir, "~/") {
+			return fmt.Errorf("config: text_to_speech.model_dir %q must be an absolute or ~-prefixed path", tts.ModelDir)
+		}
+		if py := strings.TrimSpace(tts.Python); py != "" && strings.Contains(py, "/") && !filepath.IsAbs(py) && py != "~" && !strings.HasPrefix(py, "~/") {
+			return fmt.Errorf("config: text_to_speech.python %q must be a PATH name or an absolute or ~-prefixed path", tts.Python)
 		}
 	}
 	// Browser (P2-8c): absent means OFF. A present section enables
