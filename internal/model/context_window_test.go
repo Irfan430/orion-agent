@@ -70,6 +70,7 @@ func TestContextWindowTables(t *testing.T) {
 		// or-free: OpenRouter free tier (google/gemma-4-31b-it:free,
 		// 262,144 — openrouter.ai/api/v1/models, checked 2026-12-11).
 		{"or-free", "google/gemma-4-31b-it:free", 262144},
+		{"or-free", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", 256000},
 		{"or-free", "something-unknown", 128000}, // unknown -> OpenRouter fallback
 		// Ollama.
 		{"ollama", "llama3.1", 131072},

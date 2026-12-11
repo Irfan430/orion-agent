@@ -121,6 +121,9 @@ var openRouterContextWindows = map[string]int{
 	// google/gemma-4-31b-it:free: 262,144 (openrouter.ai/api/v1/models,
 	// top_provider context_length, checked 2026-12-11).
 	"google/gemma-4-31b-it:free": 262144,
+	// nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free: 256,000
+	// (same source, checked 2026-12-11).
+	"nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free": 256000,
 }
 
 const openRouterUnknownModelWindow = 128000

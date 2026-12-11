@@ -119,9 +119,12 @@ func TestNewProviderDefaults(t *testing.T) {
 		t.Fatalf("or-free Model = %q, want %q", got, defaultORFreeModel)
 	}
 	// The or-free default must be a :free model id — a paid model
-	// here would bill the free provider's key.
-	if defaultORFreeModel != "google/gemma-4-31b-it:free" {
-		t.Fatalf("defaultORFreeModel = %q, want google/gemma-4-31b-it:free", defaultORFreeModel)
+	// here would bill the free provider's key. It is the NVIDIA
+	// Nemotron reasoning model, not Gemma: Gemma-4-31b's shared
+	// pool was rate-limited (429) on 2026-12-11 while Nemotron
+	// answered live (English "ok" + Bengali "হ্যালো").
+	if defaultORFreeModel != "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free" {
+		t.Fatalf("defaultORFreeModel = %q, want nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", defaultORFreeModel)
 	}
 
 	// Ollama needs no API key and gets a local default.

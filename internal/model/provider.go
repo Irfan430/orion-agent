@@ -30,7 +30,7 @@ const (
 	defaultDeepSeekModel   = "deepseek-flash"
 	defaultAnthropicModel  = "claude-sonnet-4-5"
 	defaultOpenRouterModel = "deepseek/deepseek-chat"
-	defaultORFreeModel     = "google/gemma-4-31b-it:free"
+	defaultORFreeModel     = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
 	defaultOllamaModel     = "llama3.1"
 
 	maxAttempts    = 3
