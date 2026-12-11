@@ -94,3 +94,76 @@ i.e. **5,094/call (~51%)**, ~4,400/call provider-realised —
 ~22,000 prompt tokens over a 5-call turn (~40% of the prompt
 sum). A turn that needs a deferred tool pays one tool_search
 round-trip instead.
+
+## Live re-run on the deferral binary (M-A2, 2026-12-11)
+
+The claimed live saving (49,619 → 40,328) had no source in the
+worktree. Re-run on the M-A1 binary (commit `53fa66a`, deferral +
+per-turn usage logging), same question, same method.
+
+Question (doc wording, per the brief — the brief's wording
+"আজকে বাংলাদেশ এর আবহাওয়া কেমন" differs; the measurement doc's
+wording was used): `আজ ঢাকার আবহাওয়া কেমন?`
+
+Method: laptop, CLI binary `/tmp/orion-ma2-bin/orion` rebuilt
+from the worktree synced at commit `53fa66a` (same 16,434,006
+bytes as the M-A1 binary); scratch HOME `/tmp/orion-ma2-test`
+with the M-A1 scratch config copied verbatim (provider `or-free`
+at `http://127.0.0.1:8791/v1`, model `or-free`, no key, budget
+100,000); no personality file, no skills, no permission gate.
+Live bot (pid 133858) and live config (`~/.orion`) untouched.
+Run: `HOME=/tmp/orion-ma2-test /tmp/orion-ma2-bin/orion run
+"আজ ঢাকার আবহাওয়া কেমন?"`, exit 0, ~24 s wall clock.
+Scratch log: `/tmp/orion-ma2-test/.orion/oriond.log`.
+Session: `/tmp/orion-ma2-test/.orion/sessions/20261211-064935-d0e62c55.jsonl`.
+
+`turn usage` line (exactly 1 in the scratch log), verbatim:
+
+```
+orion: 2026/12/11 14:49:55 app: chat 0: turn usage tokens=36640 prompt=35535 completion=1105 cached=27192 steps=6 latency=20.841824106s model=or-free provider=or-free
+```
+
+### Before / after (provider-reported)
+
+| | BASE (pre-deferral, 32 defs) | Re-run (deferral binary) | Change |
+|---|---|---|---|
+| Total tokens | 49,619 | **36,640** | −12,979 (−26%) |
+| Prompt tokens | 48,619 | **35,535** | −13,084 (−27%) |
+| Cached tokens | 44,740 (92% of prompt) | **27,192** (77% of prompt) | −17,548 |
+| Completion tokens | — (not recorded for BASE) | **1,105** | — |
+| Steps / provider calls | 5 | **6** | +1 |
+| Latency | 36.0 s | **20.8 s** | −15.2 s |
+| Avg prompt per call | 9,724 | **5,922** | −3,802 (−39%) |
+
+Turn behaviour (from the session file): 5 tool calls, all core
+tools — `web_search`, `web_fetch`, `web_fetch`, `web_search`,
+`web_fetch` — then the final Bengali answer (24.7°C, max 24.9°C,
+min 16°C, humidity 51%, wind 4.1 km/h, rain 0%). No `tool_search`
+call and no deferred tool was needed, so the deferral cost zero
+extra round-trips on this turn.
+
+### Verdict
+
+**The exact figure 40,328 is NOT confirmed** — the re-run
+measured **36,640 total tokens**, lower than claimed. **The
+saving the claim stands for IS confirmed**: prompt tokens fell
+27% in total and 39% per call despite one extra step, and the
+per-call prompt (5,922) is in line with the projected static
+saving (10,010 → 4,916 CountTokens, ~4,400 provider-realised).
+The realised per-call saving (3,802) is below the projected
+4,400 because this run fetched bulkier pages — estimated
+results+history share ~29% of the prompt sum vs 12% in BASE
+(estimate: static ≈ 4,200/call provider-realised × 6 calls;
+per-call figures are not in the `turn usage` line, only totals).
+Point figures for a live turn are not reproducible run-to-run:
+the re-run took 6 steps vs BASE's 5, fetched different pages,
+and the or-free aggregator may serve a different underlying
+:free model each run. Treat 36,640 as one measured data point,
+not a new canonical figure.
+
+### Telegram re-run: PENDING
+
+Not run: the daily budget for chat 7429947930 is exceeded
+(103,054/100,000) until the reset at **08:00 SGT Dec 12**.
+To be run after the reset, on the live (deferral) bot, same
+question; record its `turn usage` line here when done.
