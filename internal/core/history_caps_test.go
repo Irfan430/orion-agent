@@ -119,8 +119,12 @@ func TestTrimHistoryKeepsSystemAndLatestUser(t *testing.T) {
 func TestTrimHistoryPreservesToolPairing(t *testing.T) {
 	// A budget that forces dropping several whole turns: every
 	// surviving tool result must still have its assistant call,
-	// and every surviving call its result.
-	for _, budget := range []int{3000, 1500, 1200} {
+	// and every surviving call its result. Budgets are relative to
+	// the system prompt's size (it is never dropped, so an absolute
+	// budget below it cannot be met): prompt growth — e.g. the
+	// P2-9 answer-from-search guidance — must not break this test.
+	sysTokens := totalTokens([]model.Message{{Role: "system", Content: systemPrompt}})
+	for _, budget := range []int{sysTokens + 1850, sysTokens + 350, sysTokens + 100} {
 		trimmed, _ := trimHistoryToBudget(longHistory(), budget)
 		if totalTokens(trimmed) > budget {
 			t.Fatalf("budget %d: trimmed history %d tokens, over budget", budget, totalTokens(trimmed))
@@ -208,7 +212,7 @@ func TestNewAgentAppliesCapsToRegistry(t *testing.T) {
 func TestRunContinuesAfterMultiMBToolResult(t *testing.T) {
 	// End to end: a 3 MiB file is read, the result is capped by the
 	// registry (256 KiB) and then truncated again to the history
-	// budget (1500 tokens), and the loop still completes the turn
+	// budget (system prompt + 500 tokens), and the loop still completes
 	// normally instead of failing.
 	dir := t.TempDir()
 	path := filepath.Join(dir, "big.txt")
@@ -245,7 +249,12 @@ func TestRunContinuesAfterMultiMBToolResult(t *testing.T) {
 		return toolCallResponse("call-1", "file_read", string(args)), nil
 	}}
 	cfg := testConfig(5)
-	cfg.MaxHistoryTokens = 1500
+	// Budget relative to the assembled system prompt (never
+	// dropped): an absolute number silently assumes a prompt size
+	// and breaks when the prompt grows (P2-9 guidance). The +500
+	// covers the personality header and the working headroom.
+	budget := model.CountTokens(systemPrompt) + model.CountTokens(defaultPersonality) + 500
+	cfg.MaxHistoryTokens = budget
 	agent := newTestAgent(t, cfg, prov, reg, mem)
 	out, err := agent.Run(context.Background(), "read the big file and summarise it")
 	if err != nil {
@@ -257,8 +266,8 @@ func TestRunContinuesAfterMultiMBToolResult(t *testing.T) {
 	// The provider's second call saw a window within budget, with
 	// the tool result truncated for the budget, and pairing intact.
 	req := prov.lastReq
-	if totalTokens(req.Messages) > 1500 {
-		t.Fatalf("provider request %d tokens, over the 1500-token budget", totalTokens(req.Messages))
+	if totalTokens(req.Messages) > budget {
+		t.Fatalf("provider request %d tokens, over the %d-token budget", totalTokens(req.Messages), budget)
 	}
 	// The run must not modify the system prompt: the provider request
 	// carries exactly the agent's assembled prompt (core instructions
@@ -307,7 +316,10 @@ func TestRunTrimsRecallWithinBudget(t *testing.T) {
 	prov := &fakeProvider{}
 	reg := tools.NewRegistry()
 	cfg := testConfig(5)
-	cfg.MaxHistoryTokens = 1500
+	// Budget relative to the assembled system prompt, as in
+	// TestRunContinuesAfterMultiMBToolResult.
+	budget := model.CountTokens(systemPrompt) + model.CountTokens(defaultPersonality) + 500
+	cfg.MaxHistoryTokens = budget
 	agent := newTestAgent(t, cfg, prov, reg, mem)
 	out, err := agent.Run(context.Background(), "what is my favourite number times 3")
 	if err != nil {
@@ -317,8 +329,8 @@ func TestRunTrimsRecallWithinBudget(t *testing.T) {
 		t.Fatalf("Run = %q, want canned answer", out)
 	}
 	req := prov.lastReq
-	if totalTokens(req.Messages) > 1500 {
-		t.Fatalf("provider request %d tokens, over the 1500-token budget", totalTokens(req.Messages))
+	if totalTokens(req.Messages) > budget {
+		t.Fatalf("provider request %d tokens, over the %d-token budget", totalTokens(req.Messages), budget)
 	}
 	if !strings.Contains(systemMessageOf(t, prov), "17") {
 		t.Fatal("recall fact did not survive trimming in the system message")

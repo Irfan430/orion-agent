@@ -919,7 +919,7 @@ func (t *webSearchTool) Name() string { return "web_search" }
 func (t *webSearchTool) RiskClass() permissions.Class { return permissions.ClassNetwork }
 
 func (t *webSearchTool) Description() string {
-	return "Search the web (DuckDuckGo) and return numbered results with titles and links. The Instant Answer API and the lite and html results pages are queried concurrently and merged (deduplicated, ranked by corroboration); if a backend fails, the reply says which one and how, instead of claiming no results."
+	return "Search the web (DuckDuckGo) and return numbered results with titles, links and snippets — the snippets often answer the question directly, so fetch a result page only when they do not. The Instant Answer API and the lite and html results pages are queried concurrently and merged (deduplicated, ranked by corroboration); if a backend fails, the reply says which one and how, instead of claiming no results."
 }
 
 func (t *webSearchTool) Definition() model.ToolDefinition {

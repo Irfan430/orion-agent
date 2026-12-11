@@ -489,14 +489,21 @@ func hasUnrecognizedResultLinks(toks []htmlToken) bool {
 // and protocol-relative URLs gain https:.
 func normalizeDDGResultHref(href string) string {
 	href = strings.TrimSpace(href)
-	if strings.HasPrefix(href, "/l/?") {
-		if parsed, err := url.Parse(href); err == nil {
-			if target := parsed.Query().Get("uddg"); target != "" {
-				href = target
-			}
-		}
-	} else if strings.HasPrefix(href, "//") {
+	if strings.HasPrefix(href, "//") {
 		href = "https:" + href
+	}
+	// DDG wraps result links as /l/?uddg=<target>&rut=<hash> —
+	// relative on some endpoints, absolute
+	// (https://duckduckgo.com/l/?uddg=...) on lite (verified live
+	// 2026-12-11, P2-9). Unwrap both: the wrapper URL wastes
+	// ~100 chars per result and forces the model to guess the
+	// real page URL before fetching.
+	if parsed, err := url.Parse(href); err == nil &&
+		(parsed.Host == "" || parsed.Host == "duckduckgo.com" || parsed.Host == "www.duckduckgo.com") &&
+		parsed.Path == "/l/" {
+		if target := parsed.Query().Get("uddg"); target != "" {
+			href = target
+		}
 	}
 	return href
 }
@@ -505,7 +512,8 @@ func normalizeDDGResultHref(href string) string {
 // anchors with class token "result-link" (any quote style, any
 // attribute order — the tokenizer never sees quotes). A result whose
 // href is missing is skipped, never fatal; a following
-// "result-snippet" anchor becomes the result's snippet text. At most
+// "result-snippet" element (a <td> cell in live markup) becomes the
+// result's snippet text. At most
 // count results are returned.
 func parseLiteResults(toks []htmlToken, count int) []searchResult {
 	var results []searchResult
@@ -528,19 +536,24 @@ func parseLiteResults(toks []htmlToken, count int) []searchResult {
 			continue
 		}
 		r := searchResult{Title: title, URL: href}
-		// Snippet: the next result-snippet anchor before the next
+		// Snippet: the next result-snippet element before the next
 		// result-link anchor (bounded scan — a snippet belongs to
-		// the result directly above it).
+		// the result directly above it). Live lite markup puts the
+		// snippet in a <td class='result-snippet'> cell, not an
+		// anchor (verified 2026-12-11, P2-9: the anchor-only scan
+		// dropped every lite snippet, so results reached the model
+		// as titles+links only); accept any element carrying the
+		// class.
 		for k := after; k < len(toks) && k < after+40; k++ {
 			nt := toks[k]
-			if nt.kind != htmlTokenStartTag || nt.name != "a" {
+			if nt.kind != htmlTokenStartTag {
 				continue
 			}
-			if hasClass(nt.attrs["class"], "result-link") {
+			if nt.name == "a" && hasClass(nt.attrs["class"], "result-link") {
 				break
 			}
 			if hasClass(nt.attrs["class"], "result-snippet") {
-				if snip, _ := anchorInnerText(toks, k); snip != "" {
+				if snip, _ := elementInnerText(toks, k, nt.name); snip != "" {
 					r.Text = snip
 				}
 				break

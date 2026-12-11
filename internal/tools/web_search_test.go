@@ -531,3 +531,32 @@ func TestIsDDGChallengeBodyStructural(t *testing.T) {
 		t.Error("plain non-results page misread as a challenge page")
 	}
 }
+
+// TestWebSearchLiteSnippetCellAndWrapperURL (P2-9, M-C8): live DDG
+// lite markup (verified 2026-12-11) puts the snippet in a
+// <td class='result-snippet'> cell, not an anchor, and result hrefs
+// are absolute duckduckgo.com/l/?uddg= wrappers. The parser dropped
+// every lite snippet and handed the model wrapper URLs, so search
+// results arrived as titles+links only and the model had to fetch
+// pages to learn anything.
+func TestWebSearchLiteSnippetCellAndWrapperURL(t *testing.T) {
+	toks := tokenizeHTML([]byte(`<html><body><table>
+		<tr><td><a href="https://duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fweather&amp;rut=abc123" class='result-link'>Dhaka Weather</a></td></tr>
+		<tr><td class='result-snippet'>Hourly <b>weather</b> forecast in Dhaka. Check current conditions.</td></tr>
+		<tr><td><a href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Ftwo&amp;rut=def" class='result-link'>Two</a></td></tr>
+		<tr><td class='result-snippet'>Second snippet.</td></tr>
+	</table></body></html>`))
+	results := parseLiteResults(toks, 10)
+	if len(results) != 2 {
+		t.Fatalf("parseLiteResults = %+v, want 2 results", results)
+	}
+	if results[0].URL != "https://example.com/weather" {
+		t.Errorf("first URL = %q, want unwrapped https://example.com/weather", results[0].URL)
+	}
+	if results[0].Text != "Hourly weather forecast in Dhaka. Check current conditions." {
+		t.Errorf("first snippet = %q, want the td result-snippet text", results[0].Text)
+	}
+	if results[1].URL != "https://example.com/two" || results[1].Text != "Second snippet." {
+		t.Errorf("second result = %+v, want unwrapped URL + snippet", results[1])
+	}
+}
