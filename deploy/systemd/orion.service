@@ -1,0 +1,108 @@
+# orion.service — systemd user unit for the Orion daemon (M-B2, P1-2).
+#
+# The daemon serves the Telegram gateway (polling) until interrupted.
+# It needs a Telegram bot token: set telegram_token in
+# ~/.orion/config.json or ORION_TELEGRAM_TOKEN in the environment
+# (never put the token in this file).
+#
+# Install (on the laptop, irfan-x):
+#   mkdir -p ~/.config/systemd/user
+#   cp deploy/systemd/orion.service ~/.config/systemd/user/orion.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable orion
+#   systemctl --user start orion
+#
+# Manage:
+#   systemctl --user status orion
+#   systemctl --user restart orion
+#   systemctl --user stop orion
+#   journalctl --user -u orion -f
+#
+# Notes:
+# - Runs as a user unit (no root needed); oriond reads its config
+#   from ~/.orion/config.json. The binary lives at the durable
+#   home-directory path /home/irfan/.orion/bin/oriond (NOT /tmp).
+# - Restart policy — COORDINATOR RULING (M-B2, overrides the plan's
+#   parenthetical Restart=on-failure + SuccessExitStatus=42, which
+#   would NOT restart on exit 42): Restart=always +
+#   SuccessExitStatus=42. Under systemd semantics, 42 counts as a
+#   success exit, so on-failure would leave the bot down after
+#   /restart (oriond exits 42 on /restart, exitRestartRequested in
+#   cmd/oriond/main.go). `always` restarts on any exit, and listing
+#   42 as a success exit keeps /restart cycles from counting toward
+#   the failure rate limit. A clean exit 0 also restarts — harmless
+#   for a daemon meant to be always up; StartLimitBurst still guards
+#   a crash loop.
+# - This unit is NOT the legacy oriond.service (repo root, and
+#   systemd/oriond.service): that unit keeps Restart=on-failure +
+#   RestartForceExitStatus=42, pinned by the drift-guard test in
+#   cmd/oriond/rc22_teama_test.go. The two units intentionally
+#   disagree pending a coordinator decision on which policy wins;
+#   do NOT "fix" one to match the other without that decision.
+#   install.sh --systemd still installs the legacy oriond.service.
+# - Hardening (F-A18-4, rc24 — same three directives as the legacy
+#   unit, verified not to break the daemon): NoNewPrivileges=true,
+#   ProtectSystem=true, PrivateTmp=true. ProtectSystem=true — NOT
+#   strict/full: the data dir (~/.orion) lives under /home, and
+#   strict would make /home read-only. Do NOT add ProtectHome (the
+#   data dir is in $HOME) and do NOT add CapabilityBoundingSet (any
+#   restriction breaks the sandbox's `unshare --user
+#   --map-root-user` uid_map write).
+# - SANDBOX CAVEAT (M-B2, verified live 2026-12-11 on irfan-x):
+#   ProtectSystem=true and PrivateTmp=true are NOT in this unit,
+#   although the legacy oriond.service carries them. Both create a
+#   mount namespace for the service, and on this host (Ubuntu
+#   26.04, kernel.apparmor_restrict_unprivileged_userns=1) a process
+#   inside such a namespace cannot create a nested unprivileged
+#   user namespace — the bwrap sandbox probe then fails ("No
+#   permissions to create a new namespace") and oriond reports
+#   "sandbox unavailable", so shell_exec refuses every command.
+#   Isolated with systemd-run --user on 2026-12-11: bwrap probe
+#   passes plain and under NoNewPrivileges=true alone, fails under
+#   PrivateTmp=true alone and under ProtectSystem=true alone. The
+#   legacy unit's header claims the three directives were "verified
+#   not to break the daemon", but that verification was
+#   systemd-analyze verify (which never runs the sandbox probe) and
+#   the live bot on this laptop was always nohup, never the unit —
+#   so the claim does not hold for this host. bwrap is the ONLY
+#   working sandbox backend here: the two unshare orderings fail
+#   even outside systemd (uid_map: Operation not permitted, the
+#   AppArmor userns restriction). Only NoNewPrivileges=true is
+#   kept; it was verified harmless to the bwrap probe.
+# - Linger: `loginctl show-user irfan -p Linger` is `yes` (verified
+#   2026-12-11), so the unit starts at boot and survives logout.
+# - Logger: oriond writes all log lines to stderr
+#   (cmd/oriond/main.go uses fmt.Fprintln(os.Stderr)); under this
+#   unit stderr goes to the journal — use
+#   `journalctl --user -u orion` for the polling check and the
+#   per-turn usage lines. There is no log file under systemd.
+# - No watchdog (WatchdogSec): a real watchdog needs sd_notify
+#   support in the daemon, which oriond does not have yet.
+
+[Unit]
+Description=Orion daemon — model-agnostic OS agent (Telegram gateway)
+After=network-online.target
+Wants=network-online.target
+# Give up (and surface the failure) instead of restarting forever on
+# a persistent fault such as a revoked token: 12 restarts in 60s, then
+# systemd stops trying until the unit is reset/started by hand.
+StartLimitIntervalSec=60s
+StartLimitBurst=12
+
+[Service]
+Type=simple
+ExecStart=/home/irfan/.orion/bin/oriond
+WorkingDirectory=%h
+Restart=always
+RestartSec=5
+SuccessExitStatus=42
+# F-A18-4 (partial, M-B2): only NoNewPrivileges=true is kept —
+# ProtectSystem and PrivateTmp break the bwrap sandbox probe on
+# this host (see header). Do NOT add ProtectHome, and do NOT add
+# CapabilityBoundingSet: any restriction breaks the sandbox's
+# `unshare --user --map-root-user` uid_map write (see the live
+# unit's header for the 9-unit matrix that proved it).
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
