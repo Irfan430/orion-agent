@@ -665,7 +665,45 @@ func (a *App) Handle(ctx context.Context, input string) (string, error) {
 	// non-vision model instead of returning an unusable image
 	// as a coverage mode.
 	ctx = tools.WithVisionSupport(ctx, model.SupportsVision(a.defaultProviderName(), a.activeModel()))
-	reply, err := a.agent().Run(ctx, input)
+	// M-A1 (P1-4, P2-20): capture the TurnFinished stats with a
+	// per-run handler — exactly the mechanism HandleStream uses —
+	// so this global path (`orion run`, `orion chat`) logs the
+	// turn's usage like the per-chat path. The handler only
+	// observes: RunWithEventHandler behaves exactly like Run
+	// otherwise, and no agent-wide handler is installed on the
+	// global agent in production, so no events are diverted.
+	var stats *core.TurnStats
+	reply, err := a.agent().RunWithEventHandler(ctx, input, func(ev core.ProgressEvent) {
+		if ev.Kind == core.EventTurnFinished {
+			servingProvider, servingModel := ev.ServingProvider, ev.ServingModel
+			if servingProvider == "" {
+				servingProvider = providerName
+			}
+			if servingModel == "" {
+				servingModel = a.activeModel()
+			}
+			stats = &core.TurnStats{
+				Provider:         servingProvider,
+				Model:            servingModel,
+				Tokens:           ev.Usage.TotalTokens,
+				PromptTokens:     ev.Usage.PromptTokens,
+				CompletionTokens: ev.Usage.CompletionTokens,
+				SubagentTokens:   ev.SubagentTokens,
+				CacheHitTokens:   ev.Usage.CacheHit(),
+				CacheReported:    ev.Usage.CacheReported,
+				Steps:            ev.Step,
+				Duration:         ev.Duration,
+				MemoriesUsed:     ev.MemoriesUsed,
+				ToolCalls:        ev.ToolCalls,
+				GateDeniedCalls:  ev.GateDeniedCalls,
+				FallbackHops:     ev.FallbackHops,
+				ProviderUsage:    ev.ProviderUsage,
+			}
+		}
+	})
+	// Chat 0 is the global (non-chat) turn path: `orion run` and
+	// `orion chat` have no chat ID.
+	a.logTurnUsage(0, stats)
 	if a.Audit != nil {
 		_, _ = a.Audit.Append("user", "agent_run", truncateRunes(security.RedactSecrets(input), 200))
 	}

@@ -125,6 +125,9 @@ func (a *App) HandleStream(ctx context.Context, input string, emit func(core.Pro
 		}
 	}
 	reply, err := agent.RunWithEventHandler(ctx, input, wrapped)
+	// M-A1 (P1-4, P2-20): the streaming global path logs its
+	// turn usage like every other finished turn (chat 0: no chat).
+	a.logTurnUsage(0, stats)
 	if stats != nil && err == nil && len(stats.FallbackHops) > 0 {
 		reply = appendFallbackNotice(reply, stats.FallbackHops)
 	}

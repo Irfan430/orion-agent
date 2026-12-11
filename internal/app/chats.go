@@ -729,6 +729,15 @@ func (a *App) runChatTurnWithImages(ctx context.Context, chatID int64, input str
 		// maybeAlertBudget and retried on the next record.
 		a.maybeAlertBudget(ctx, chatID)
 	}
+	// M-A1 (P1-4, P2-20): log every finished turn's usage
+	// unconditionally — a normal turn's footer numbers must be
+	// verifiable in the daemon log, not only an over-budget
+	// turn's. One line per turn, from the turn's own usage
+	// record (no re-counting); placed after the subagent sweep
+	// and the budget record so the numbers match the footer
+	// and the recorded spend. The over-budget warning above
+	// stays a separate line when recording fails.
+	a.logTurnUsage(chatID, stats)
 	// A turn that succeeded after a provider switch says so: the
 	// user sees which provider took over and why, instead of a
 	// silent change of model under them. A failed turn carries
@@ -740,6 +749,22 @@ func (a *App) runChatTurnWithImages(ctx context.Context, chatID int64, input str
 		_, _ = a.Audit.Append("user", "agent_run", truncateRunes(security.RedactSecrets(input), 200))
 	}
 	return reply, stats, err
+}
+
+// logTurnUsage writes the M-A1 structured per-turn usage line:
+// one "turn usage" line per finished turn, unconditionally, from
+// the turn's own usage record (no re-counting). A nil logger or
+// nil stats logs nothing. chatID 0 is the global (non-chat) path
+// (`orion run`, `orion chat`, HandleStream); per-chat turns pass
+// their Telegram chat ID. The line carries total tokens, prompt
+// tokens, cached tokens, steps, latency, model and provider, so a
+// reply footer's numbers are verifiable in the daemon log.
+func (a *App) logTurnUsage(chatID int64, stats *core.TurnStats) {
+	if a == nil || a.Logger == nil || stats == nil {
+		return
+	}
+	a.Logger.Printf("app: chat %d: turn usage tokens=%d prompt=%d completion=%d cached=%d steps=%d latency=%s model=%s provider=%s",
+		chatID, stats.Tokens, stats.PromptTokens, stats.CompletionTokens, stats.CacheHitTokens, stats.Steps, stats.Duration, stats.Model, stats.Provider)
 }
 
 // recordTurnUsage records a turn's spend in the budget. A turn
