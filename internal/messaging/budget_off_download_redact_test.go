@@ -68,6 +68,23 @@ func (failingDownloadTransport) RoundTrip(req *http.Request) (*http.Response, er
 	return nil, errors.New("dial tcp: connection refused")
 }
 
+// controlCharFilePathTransport answers getFile with a file_path
+// carrying a control character. downloadFile splices that path into
+// the token-bearing download URL, so http.NewRequestWithContext
+// fails at request-build time with a *url.Error quoting the whole
+// URL — the build-path twin of the transport failure above.
+type controlCharFilePathTransport struct{}
+
+func (controlCharFilePathTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	body := "{\"ok\":true,\"result\":{\"file_path\":\"voice/\\u0001file.ogg\"}}"
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader(body)),
+		Request:    req,
+	}, nil
+}
+
 func TestDownloadFileErrorRedactsToken(t *testing.T) {
 	const token = "123456:SECRET-BOT-TOKEN-xyz"
 	g, err := NewTelegramGateway(token,
@@ -102,5 +119,30 @@ func TestDownloadFileErrorRedactsToken(t *testing.T) {
 		if u := errors.Unwrap(err); u != nil && strings.Contains(u.Error(), token) {
 			t.Errorf("%s: unwrapped download error leaks the bot token: %v", tc.name, u)
 		}
+	}
+
+	// Request-build path: a control character in the
+	// server-supplied file_path makes NewRequestWithContext fail
+	// before any transport runs, quoting the token-bearing URL.
+	// The returned error (and its unwrap) must be token-free.
+	g2, err := NewTelegramGateway(token,
+		WithBaseURL("https://telegram.invalid"),
+		WithHTTPClient(&http.Client{Transport: controlCharFilePathTransport{}}),
+	)
+	if err != nil {
+		t.Fatalf("NewTelegramGateway (build path): %v", err)
+	}
+	_, _, err = g2.downloadVoice(context.Background(), "file-id")
+	if err == nil {
+		t.Fatal("build path: expected download error, got nil")
+	}
+	if strings.Contains(err.Error(), token) || strings.Contains(err.Error(), "SECRET-BOT-TOKEN") {
+		t.Errorf("build path: download error leaks the bot token: %v", err)
+	}
+	if !strings.Contains(err.Error(), "[redacted]") {
+		t.Errorf("build path: download error does not show the redaction marker: %v", err)
+	}
+	if u := errors.Unwrap(err); u != nil && strings.Contains(u.Error(), token) {
+		t.Errorf("build path: unwrapped download error leaks the bot token: %v", u)
 	}
 }

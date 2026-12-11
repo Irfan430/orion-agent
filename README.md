@@ -7,7 +7,7 @@ subagents — built in Go, local-first, Linux/macOS first.
 > Telegram gateway, CLI channel, subagents, skills, and CLI are fully
 > built and tested (2,270 tests total — 2,266 pass, 0 fail, 4 skip;
 > 24/24 packages; recount in the working tree after the
-> Audit 22 fix batch, the provider-auto context-window change, the cron tool, the behavior fix, the busy-input acknowledgement, the computer-use M3 input tool (2026-11-15) and the Audit 23 fix batch (2026-11-16) and the Audit 23 fix follow-up batch (2026-11-17) and the Audit 23 F-A23W2-9 element re-check (2026-11-17) and the provider-switching fallback chain (2026-11-19) and the M-A1 per-turn usage logging fix (2026-12-11) and the M-B1b config-show fallback_providers line (2026-12-11) and the M-B3b config-show budget lines (2026-12-11) the M-B4b config-show debug_pprof line (2026-12-11) and the M-C1 generic custom provider (2026-12-11) and the M-C2 live context-window detection (2026-12-11) and the M-C3 credential pool / rotation (2026-12-11) and the M-C4 Telegram reply streaming (2026-12-11) and the M-C6 session-persistent tool reveals (2026-12-11) and the M-C7 head+tail tool-result truncation (2026-12-11) and the M-C8 answer-from-search fetch budget (2026-12-11) and the M-C9a image generation tool (2026-12-11) and the TTS explicit toggle + Indic Bengali backend (2026-12-11) and the STT Groq Whisper voice input (2026-12-11) and the /budget off form + download-log token redaction (2026-12-11) — see CHANGELOG for the rc25 audit fixes).
+> Audit 22 fix batch, the provider-auto context-window change, the cron tool, the behavior fix, the busy-input acknowledgement, the computer-use M3 input tool (2026-11-15) and the Audit 23 fix batch (2026-11-16) and the Audit 23 fix follow-up batch (2026-11-17) and the Audit 23 F-A23W2-9 element re-check (2026-11-17) and the provider-switching fallback chain (2026-11-19) and the M-A1 per-turn usage logging fix (2026-12-11) and the M-B1b config-show fallback_providers line (2026-12-11) and the M-B3b config-show budget lines (2026-12-11) the M-B4b config-show debug_pprof line (2026-12-11) and the M-C1 generic custom provider (2026-12-11) and the M-C2 live context-window detection (2026-12-11) and the M-C3 credential pool / rotation (2026-12-11) and the M-C4 Telegram reply streaming (2026-12-11) and the M-C6 session-persistent tool reveals (2026-12-11) and the M-C7 head+tail tool-result truncation (2026-12-11) and the M-C8 answer-from-search fetch budget (2026-12-11) and the M-C9a image generation tool (2026-12-11) and the TTS explicit toggle + Indic Bengali backend (2026-12-11) and the STT Groq Whisper voice input (2026-12-11) and the /budget off form + download-log token redaction (2026-12-11) and the unlimited-by-default daily budget + download build-path redaction pin (2026-12-11) — see CHANGELOG for the rc25 audit fixes).
 > The model can now delegate to subagents (`subagent_spawn` /
 > `list` / `result` / `stop`), and the footer token count is honest
 > (the 59k-token turn was a real prompt bloat — a stale news feed in
@@ -133,7 +133,7 @@ fresh binaries in `bin/`.
 
 24/24 packages, 2,270 tests total (2,266 passing, 0 failing, 4 skipped)
 (recount in the working tree after the Audit 22 fix batch, the
-provider-auto context-window change, the cron tool, the behavior fix, the busy-input acknowledgement, the computer-use M3 input tool, 2026-11-15, and the Audit 23 fix batch, 2026-11-16, and the Audit 23 fix follow-up batch, 2026-11-17, and the Audit 23 F-A23W2-9 element re-check, 2026-11-17, and the provider-switching fallback chain, 2026-11-19, and the M-A1 per-turn usage logging fix, 2026-12-11, and the M-B1b config-show fallback_providers line, 2026-12-11, and the M-B3b config-show budget lines, 2026-12-11, the M-B4b config-show debug_pprof line, 2026-12-11, and the M-C1 generic custom provider, 2026-12-11, and the M-C2 live context-window detection, 2026-12-11, and the M-C3 credential pool / rotation, 2026-12-11, and the M-C4 Telegram reply streaming, 2026-12-11, and the M-C6 session-persistent tool reveals, 2026-12-11, and the M-C7 head+tail tool-result truncation, 2026-12-11, and the M-C8 answer-from-search fetch budget, 2026-12-11, and the M-C9a image generation tool, 2026-12-11, and the TTS explicit toggle + Indic Bengali backend, 2026-12-11, and the M-C9d sandboxed code_exec tool, 2026-12-11, and the STT Groq Whisper voice input, 2026-12-11, and the /budget off form + download-log token redaction, 2026-12-11; rc25 clean-clone baseline was 1,389 total / 1,385 passing).
+provider-auto context-window change, the cron tool, the behavior fix, the busy-input acknowledgement, the computer-use M3 input tool, 2026-11-15, and the Audit 23 fix batch, 2026-11-16, and the Audit 23 fix follow-up batch, 2026-11-17, and the Audit 23 F-A23W2-9 element re-check, 2026-11-17, and the provider-switching fallback chain, 2026-11-19, and the M-A1 per-turn usage logging fix, 2026-12-11, and the M-B1b config-show fallback_providers line, 2026-12-11, and the M-B3b config-show budget lines, 2026-12-11, the M-B4b config-show debug_pprof line, 2026-12-11, and the M-C1 generic custom provider, 2026-12-11, and the M-C2 live context-window detection, 2026-12-11, and the M-C3 credential pool / rotation, 2026-12-11, and the M-C4 Telegram reply streaming, 2026-12-11, and the M-C6 session-persistent tool reveals, 2026-12-11, and the M-C7 head+tail tool-result truncation, 2026-12-11, and the M-C8 answer-from-search fetch budget, 2026-12-11, and the M-C9a image generation tool, 2026-12-11, and the TTS explicit toggle + Indic Bengali backend, 2026-12-11, and the M-C9d sandboxed code_exec tool, 2026-12-11, and the STT Groq Whisper voice input, 2026-12-11, and the /budget off form + download-log token redaction, 2026-12-11, and the unlimited-by-default daily budget + download build-path redaction pin, 2026-12-11; rc25 clean-clone baseline was 1,389 total / 1,385 passing).
 Run the suite with
 `go test ./...` or `make test`.
 
@@ -477,14 +477,15 @@ Consequences the operator must know:
 
 ## Per-chat budget and USD cost
 
-One Telegram chat cannot spend the daemon's whole allowance. Each
-chat gets its own daily token budget — default **100,000 tokens per
-UTC day** (`per_chat_daily_token_budget` in `config.json`, 0 =
-unlimited, 1,000–10,000,000) — enforced in `runChatTurn`
-(`internal/app`): a pre-flight check refuses a turn whose projected
-input would exceed the remaining budget, a mid-turn check aborts
-after a provider response that crosses it (it reads the main
-agent's usage; subagent spend is charged at turn end by the sweep
+Each chat gets its own daily token budget, **unlimited by default**
+(`per_chat_daily_token_budget` in `config.json`, 0 = unlimited — the
+default; a finite cap of 1,000–10,000,000 tokens per UTC day is
+opt-in, so one Telegram chat cannot spend the daemon's whole
+allowance when a cap is set). A set budget is enforced in
+`runChatTurn` (`internal/app`): a pre-flight check refuses a turn
+whose projected input would exceed the remaining budget, a
+mid-turn check aborts after a provider response that crosses it
+(it reads the main agent's usage; subagent spend is charged at turn end by the sweep
 — Audit 6, F-A6-P2-6), and the turn's spend is
 recorded even when the turn fails (so an over-budget turn is logged,
 and the *next* turn is the one refused). Spend is persisted to

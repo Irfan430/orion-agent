@@ -549,9 +549,10 @@ in a running deployment.
 
 ### Per-chat daily budget (`internal/budget`, `internal/app`, `internal/cost`)
 
-Each chat gets its own token budget per UTC day — default **100,000
-tokens** (`per_chat_daily_token_budget` in config, 0 = unlimited,
-1,000–10,000,000). Enforcement lives in `runChatTurn`: a pre-flight
+Each chat gets its own token budget per UTC day — **unlimited by
+default** (`per_chat_daily_token_budget` in config, 0 = unlimited,
+the default; a finite cap of 1,000–10,000,000 tokens is opt-in).
+Enforcement of a set budget lives in `runChatTurn`: a pre-flight
 check refuses a turn whose projected input would exceed the remaining
 budget, a mid-turn check aborts after a provider response that
 crosses it, and the turn's spend is recorded even for failed turns

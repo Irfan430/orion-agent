@@ -14,7 +14,7 @@ internal/app   Wiring: config -> provider -> tools -> memory -> agent
                used by both entrypoints. Per-chat agents, sessions
                (JSONL transcripts), the permission gate, and the
                per-chat budget live here.
-internal/budget  Per-chat daily token budget (default 100,000/UTC day),
+internal/budget  Per-chat daily token budget (default unlimited/UTC day),
                persisted to <DataDir>/budget.json; pre-flight check,
                mid-turn abort, turn-end recording.
 internal/config  JSON config + env overrides + validation (0600 file)

@@ -47,9 +47,12 @@ const (
 	// DefaultPerChatDailyTokenBudget is the per-chat daily token
 	// budget (P2-O9): one Telegram chat may consume this many tokens
 	// per UTC day before the budget check refuses further turns.
-	// 100K is ~30 trivial turns a day; a chat doing real work can
-	// raise it in config, and 0 disables the budget (unlimited).
-	DefaultPerChatDailyTokenBudget = 100000
+	// The default is 0 (unlimited) — owner order 2026-12-11: no
+	// daily limit by default, like Hermes. A finite cap is opt-in
+	// via per_chat_daily_token_budget in config or /budget <number>
+	// (1000-10000000); the usage alert threshold stays a separate,
+	// info-only knob that never refuses a turn.
+	DefaultPerChatDailyTokenBudget = 0
 	// DefaultAllowAllTelegramWindowMinutes is how long the
 	// allow_all_telegram_chats opt-in stays effective (P2-O5): 10
 	// minutes from daemon start, per the audit's suggestion — long
@@ -250,7 +253,8 @@ type Config struct {
 	MaxHistoryTokens int `json:"max_history_tokens"`
 	// PerChatDailyTokenBudget caps the tokens one Telegram chat may
 	// consume per UTC day (P2-O9; enforced by internal/budget). The
-	// default is DefaultPerChatDailyTokenBudget (100000). 0 disables
+	// default is DefaultPerChatDailyTokenBudget (0, unlimited —
+	// owner order 2026-12-11); a finite cap is opt-in. 0 disables
 	// the budget for every chat (unlimited); the valid range for a
 	// set budget is 1000-10000000. The budget is per chat, so one
 	// chat cannot spend the daemon's whole allowance, and it resets
@@ -777,8 +781,9 @@ func defaultConfig(dataDir string) *Config {
 		TimeoutSeconds:     120,
 		MaxToolResultBytes: DefaultMaxToolResultBytes,
 		MaxHistoryTokens:   0, // auto: half the provider's window
-		// P2-O5/P2-O9 defaults: a 10-minute allow-all window and a
-		// 100K-token per-chat daily budget.
+		// P2-O5/P2-O9 defaults: a 10-minute allow-all window and an
+		// unlimited (0) per-chat daily budget (owner order
+		// 2026-12-11; a finite cap is opt-in).
 		AllowAllTelegramChatsWindowMinutes: DefaultAllowAllTelegramWindowMinutes,
 		PerChatDailyTokenBudget:            DefaultPerChatDailyTokenBudget,
 	}

@@ -55,10 +55,13 @@ them before running.
 3. **Fallbacks before replacement.** Keep the previous binaries (or a config
    backup, or the installed unit file, §8) *before* touching the live ones,
    so rollback (§9) is always a restore, never a rebuild.
-4. **Budget.** Telegram verification turns spend the per-chat daily budget
-   (100,000 tokens; owner alert at 80,000). Do not burn it on checks the
-   journal/CLI can answer. For verification turns, use the CLI with a
-   scratch `HOME` instead of Telegram.
+4. **Budget.** The per-chat daily budget is unlimited by default
+   (`per_chat_daily_token_budget` 0; a finite cap is opt-in) and the
+   usage alert threshold is info-only — it never refuses a turn.
+   Telegram verification turns still spend real provider tokens, so
+   do not burn them on checks the journal/CLI can answer. For
+   verification turns, use the CLI with a scratch `HOME` instead of
+   Telegram.
 5. **Sandbox hardening.** Do **not** add `ProtectSystem` or `PrivateTmp` to
    the user unit: both create a mount namespace in which the bwrap sandbox
    probe fails on this host (Ubuntu 26.04,
@@ -267,8 +270,9 @@ The new pid's startup lines must include:
 - `oriond: sandbox available (ordering bwrap)` — if this instead says
   `sandbox unavailable`, the deploy is not healthy even if polling works;
   see hard rule 5 before anything else.
-- `budget: daily usage alert threshold 80000 tokens per chat (owner notified once per chat per day)`
-  (when the threshold is configured, as it currently is).
+- `budget: daily usage alert threshold <threshold> tokens per chat (owner notified once per chat per day)`
+  (when the threshold is configured, as it currently is; the number
+  is whatever `daily_budget_alert_threshold_tokens` is set to).
 - `oriond: debug pprof listening on 127.0.0.1:6060` (when
   `debug.pprof_enabled` is true, as it currently is; a bind failure logs a
   warning and the bot keeps running without the endpoint — treat a missing
