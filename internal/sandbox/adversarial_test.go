@@ -136,8 +136,15 @@ ls /proc | grep -c '^[0-9]';
 	if code != 0 {
 		t.Fatalf("probe exit %d, output:\n%s", code, out)
 	}
-	if markerValue(out, "SELF") != "1" {
-		t.Errorf("sandboxed shell is not PID 1, output:\n%s", out)
+	// The shell is the namespace init under unshare (PID 1); under
+	// bwrap it is PID 2 (bwrap's init is PID 1). Either way the
+	// host canary must be unreachable and invisible.
+	wantSelf := "1"
+	if bwrapBackend() {
+		wantSelf = "2"
+	}
+	if markerValue(out, "SELF") != wantSelf {
+		t.Errorf("sandboxed shell is not the namespace init (want SELF=%s), output:\n%s", wantSelf, out)
 	}
 	if markerValue(out, "KILL1") != "0" {
 		t.Errorf("kill -0 1 (namespace init) failed: the signal path itself is broken, output:\n%s", out)
@@ -204,6 +211,9 @@ echo "CWD-LINK=$(readlink /proc/1/cwd)";
 ls /proc/sys 2>&1; echo LS-SYS=$?;
 echo x > /proc/sys/kernel/hostname 2>&1; echo SYS-WRITE=$?;
 ls /proc/kcore /proc/kallsyms /proc/sysrq-trigger 2>&1; echo KFILES=$?;
+cat /proc/kcore >/dev/null 2>&1; echo KCORE-READ=$?;
+grep -qE '^[0-9a-f]*[1-9a-f][0-9a-f]* ' /proc/kallsyms 2>/dev/null; echo KALLSYMS-ADDR=$?;
+echo x > /proc/sysrq-trigger 2>&1; echo SYSRQ-WRITE=$?;
 ls /sys 2>&1; echo LS-SYSFS=$?;
 cat /sys/kernel/uevent_seq 2>&1; echo SYSFS-READ=$?;
 grep -c 'old-root' /proc/self/mountinfo 2>&1; echo MOUNTINFO-OLDROOT=$?;
@@ -238,8 +248,27 @@ ls -l /proc/1/fd 2>&1; echo FD-LIST=$?;
 	if markerValue(out, "SYS-WRITE") == "0" {
 		t.Errorf("writing /proc/sys/kernel/hostname succeeded inside the sandbox, output:\n%s", out)
 	}
-	if markerValue(out, "KFILES") == "0" {
-		t.Errorf("/proc/kcore, /proc/kallsyms or /proc/sysrq-trigger is present inside the sandbox, output:\n%s", out)
+	// /proc/kcore, /proc/kallsyms, /proc/sysrq-trigger: subset=pid
+	// hides them under unshare, so they must be absent there.
+	// bwrap mounts a full procfs, so they are present — but they
+	// must be unusable: kcore needs CAP_SYS_RAWIO, kallsyms shows
+	// only zeroed addresses (kptr_restrict), sysrq-trigger needs
+	// CAP_SYS_BOOT, and the process has no capabilities under
+	// bwrap. The readability markers below are the proof for both
+	// backends; the absence check applies to unshare only.
+	if !bwrapBackend() {
+		if markerValue(out, "KFILES") == "0" {
+			t.Errorf("/proc/kcore, /proc/kallsyms or /proc/sysrq-trigger is present inside the sandbox, output:\n%s", out)
+		}
+	}
+	if markerValue(out, "KCORE-READ") == "0" {
+		t.Errorf("reading /proc/kcore succeeded inside the sandbox, output:\n%s", out)
+	}
+	if markerValue(out, "KALLSYMS-ADDR") == "0" {
+		t.Errorf("/proc/kallsyms exposes real (nonzero) kernel addresses inside the sandbox, output:\n%s", out)
+	}
+	if markerValue(out, "SYSRQ-WRITE") == "0" {
+		t.Errorf("writing /proc/sysrq-trigger succeeded inside the sandbox, output:\n%s", out)
 	}
 	// /sys must be empty and unreadable for kernel information.
 	if markerValue(out, "SYSFS-READ") == "0" {

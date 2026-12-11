@@ -604,7 +604,14 @@ func TestSeccompControlWithoutFilter(t *testing.T) {
 	}
 	// And the mount/unshare CLIs must SUCCEED without the filter
 	// (mounting a tmpfs over /tmp inside the sandbox's own mount
-	// namespace is harmless and vanishes with it).
+	// namespace is harmless and vanishes with it). Under bwrap
+	// this premise does not hold: the process has no capabilities
+	// at all, so mount/unshare fail even without the filter — the
+	// CLI control is skipped there, and the syscall-probe
+	// comparison above is the proof that unfiltered matches host.
+	if bwrapBackend() {
+		return
+	}
 	out, code := runSandboxedCfg(t, cfg, "mount -t tmpfs none /tmp && echo mount-ok; unshare -m true && echo unshare-ok")
 	if code != 0 || !strings.Contains(out, "mount-ok") || !strings.Contains(out, "unshare-ok") {
 		t.Errorf("mount/unshare without the filter: want both to succeed, code %d, output:\n%s", code, out)
@@ -676,10 +683,26 @@ func TestSeccompMissingLauncherOptInRuns(t *testing.T) {
 	if got := cfg.findSeccompLauncher(); got != "" {
 		t.Fatalf("findSeccompLauncher() = %q, want empty (no launcher discoverable)", got)
 	}
+	host := hostSeccompFilters(t)
 	logged := captureLog(t)
-	out, code := runSandboxedCfg(t, cfg, "echo optin-ok; mount -t tmpfs none /tmp && echo mount-ok")
-	if code != 0 || !strings.Contains(out, "optin-ok") || !strings.Contains(out, "mount-ok") {
+	// Seccomp_filters must equal the host count (no filter
+	// installed — the proof the run is unfiltered, on both
+	// backends). mount must succeed unfiltered under unshare;
+	// under bwrap it cannot (the process has no capabilities),
+	// so mount-blocked is the expected shape there.
+	out, code := runSandboxedCfg(t, cfg, "echo optin-ok; grep Seccomp_filters /proc/self/status; mount -t tmpfs none /tmp && echo mount-ok || echo mount-blocked")
+	if code != 0 || !strings.Contains(out, "optin-ok") {
 		t.Fatalf("opt-in run: want the command to run unfiltered, code %d, output:\n%s", code, out)
+	}
+	if !strings.Contains(out, fmt.Sprintf("Seccomp_filters:\t%d", host)) {
+		t.Fatalf("opt-in run: want Seccomp_filters=%d (host count, unfiltered), output:\n%s", host, out)
+	}
+	if bwrapBackend() {
+		if !strings.Contains(out, "mount-blocked") {
+			t.Fatalf("opt-in run under bwrap: want mount to fail (no capabilities), output:\n%s", out)
+		}
+	} else if !strings.Contains(out, "mount-ok") {
+		t.Fatalf("opt-in run: want mount to succeed unfiltered, output:\n%s", out)
 	}
 	if !strings.Contains(logged.String(), "WITHOUT syscall filtering") || !strings.Contains(logged.String(), "allow_without_seccomp=true") {
 		t.Fatalf("opt-in run: want a per-command degraded warning in the log, got:\n%s", logged.String())
@@ -695,10 +718,24 @@ func TestSeccompDisabledRunsWithoutLauncher(t *testing.T) {
 	requireSandbox(t)
 	hermeticLauncherEnv(t)
 	cfg := Config{Enabled: true, Root: filepath.Join(t.TempDir(), "root"), DisableSeccomp: true}
+	host := hostSeccompFilters(t)
 	logged := captureLog(t)
-	out, code := runSandboxedCfg(t, cfg, "echo disabled-ok; mount -t tmpfs none /tmp && echo mount-ok")
-	if code != 0 || !strings.Contains(out, "disabled-ok") || !strings.Contains(out, "mount-ok") {
+	// Seccomp_filters must equal the host count (no filter
+	// installed). mount must succeed unfiltered under unshare;
+	// under bwrap it cannot (the process has no capabilities).
+	out, code := runSandboxedCfg(t, cfg, "echo disabled-ok; grep Seccomp_filters /proc/self/status; mount -t tmpfs none /tmp && echo mount-ok || echo mount-blocked")
+	if code != 0 || !strings.Contains(out, "disabled-ok") {
 		t.Fatalf("disabled-filter run: want the command to run unfiltered, code %d, output:\n%s", code, out)
+	}
+	if !strings.Contains(out, fmt.Sprintf("Seccomp_filters:\t%d", host)) {
+		t.Fatalf("disabled-filter run: want Seccomp_filters=%d (host count, unfiltered), output:\n%s", host, out)
+	}
+	if bwrapBackend() {
+		if !strings.Contains(out, "mount-blocked") {
+			t.Fatalf("disabled-filter run under bwrap: want mount to fail (no capabilities), output:\n%s", out)
+		}
+	} else if !strings.Contains(out, "mount-ok") {
+		t.Fatalf("disabled-filter run: want mount to succeed unfiltered, output:\n%s", out)
 	}
 	if strings.Contains(logged.String(), "seccomp filter unavailable") {
 		t.Fatalf("disabled-filter run: want no missing-filter warning, log:\n%s", logged.String())
@@ -737,7 +774,9 @@ func TestSeccompCloneFlagProbe(t *testing.T) {
 	runWith := func(cfg Config, command string) string {
 		t.Helper()
 		cmd := prepareSandboxed(t, cfg, command)
-		copyFileMode(t, probe, filepath.Join(cfg.Root, ".orion-root", "cloneprobe"), 0o755)
+		// Stage the probe into /work (visible under both
+		// backends — .orion-root is not bound into bwrap's view).
+		copyFileMode(t, probe, filepath.Join(cfg.Root, "work", "cloneprobe"), 0o755)
 		out, _ := runPrepared(t, cmd)
 		return out
 	}
@@ -747,10 +786,11 @@ func TestSeccompCloneFlagProbe(t *testing.T) {
 	const plain = "17"
 	const newNS = "131089"
 	const newUser = "268435473"
+	const probeBin = "/work/cloneprobe"
 
 	root := filepath.Join(t.TempDir(), "root")
 	cfg := Config{Enabled: true, Root: root, SeccompLauncher: launcher}
-	out := runWith(cfg, "/cloneprobe "+plain+"; echo plain-exit=$?; /cloneprobe "+newNS+"; echo ns-exit=$?; /cloneprobe "+newUser+"; echo user-exit=$?")
+	out := runWith(cfg, probeBin+" "+plain+"; echo plain-exit=$?; "+probeBin+" "+newNS+"; echo ns-exit=$?; "+probeBin+" "+newUser+"; echo user-exit=$?")
 	if !strings.Contains(out, "clone ok status=42") || !strings.Contains(out, "plain-exit=0") {
 		t.Errorf("plain clone under the filter: want success, output:\n%s", out)
 	}
@@ -761,9 +801,17 @@ func TestSeccompCloneFlagProbe(t *testing.T) {
 		t.Errorf("namespace clones under the filter: want EPERM, output:\n%s", out)
 	}
 
+	// Without the filter all three clones must succeed — under
+	// unshare. Under bwrap the process has no capabilities, so
+	// namespace clones fail even without the filter (the no-filter
+	// control cannot pass there); the filtered half above is the
+	// proof the filter blocks them under bwrap.
+	if bwrapBackend() {
+		return
+	}
 	root2 := filepath.Join(t.TempDir(), "root")
 	cfg2 := Config{Enabled: true, Root: root2, SeccompLauncher: launcher, DisableSeccomp: true}
-	out = runWith(cfg2, "/cloneprobe "+plain+"; echo plain-exit=$?; /cloneprobe "+newNS+"; echo ns-exit=$?; /cloneprobe "+newUser+"; echo user-exit=$?")
+	out = runWith(cfg2, probeBin+" "+plain+"; echo plain-exit=$?; "+probeBin+" "+newNS+"; echo ns-exit=$?; "+probeBin+" "+newUser+"; echo user-exit=$?")
 	if strings.Count(out, "clone ok status=42") != 3 {
 		t.Errorf("clones without the filter: want all three to succeed, output:\n%s", out)
 	}

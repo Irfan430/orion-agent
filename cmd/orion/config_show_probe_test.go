@@ -24,7 +24,10 @@ func TestConfigShowPrintsSandboxProbeResult(t *testing.T) {
 		t.Errorf("config show has no sandbox_probe line, output:\n%s", out)
 	}
 	if strings.Contains(out, "sandbox_probe:   available") {
-		if !strings.Contains(out, "ordering userns-") {
+		// The ordering is named on the line: a userns ordering
+		// ("userns-after-clone"/"userns-at-clone") or the bwrap
+		// backend ("bwrap").
+		if !strings.Contains(out, "ordering userns-") && !strings.Contains(out, "ordering bwrap") {
 			t.Errorf("available probe line does not name the ordering, output:\n%s", out)
 		}
 	} else if strings.Contains(out, "sandbox_probe:   unavailable:") {
