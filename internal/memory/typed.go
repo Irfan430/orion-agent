@@ -39,6 +39,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -155,6 +156,21 @@ type TypedMemory struct {
 	// recall renders non-user provenance as data, never as an
 	// instruction.
 	Provenance MemoryProvenance
+	// Source is the precise origin reference for backfilled
+	// memories, e.g. "v1-migration:memory.json#deploy-day" or
+	// "session-extraction:session-memory.md@2026-12-01 11:45:02 UTC"
+	// (M-D3). Empty for memories saved directly.
+	Source string
+	// Confidence is a source-based prior in (0,1] recorded at
+	// backfill time: an explicitly stored v1 fact outranks a
+	// model-written summary section. 0 means unset (direct saves).
+	// It is a ranking hint for recall, never a measured probability.
+	Confidence float64
+	// ContentHash is the hex SHA-256 of the normalised body content
+	// the memory was backfilled from (before the provenance note).
+	// Backfill dedups on slug + this hash, so re-runs are idempotent
+	// even across sources. Empty for direct saves.
+	ContentHash string
 	// UpdatedAt is the file's modification time when loaded from disk
 	// (zero when the memory was constructed in memory and not saved).
 	UpdatedAt time.Time
@@ -180,6 +196,9 @@ func (m TypedMemory) Validate() error {
 	}
 	if strings.TrimSpace(m.Body) == "" {
 		return ErrEmptyMemoryBody
+	}
+	if m.Confidence < 0 || m.Confidence > 1 {
+		return fmt.Errorf("memory: confidence %v out of range [0,1]", m.Confidence)
 	}
 	if m.Type == TypeFeedback {
 		if err := ValidateFeedback(m); err != nil {
@@ -607,6 +626,19 @@ func ParseTypedMemory(data []byte) (TypedMemory, error) {
 		}
 		m.Provenance = p
 	}
+	if v, ok := fields["source"]; ok {
+		m.Source = strings.TrimSpace(v)
+	}
+	if v, ok := fields["confidence"]; ok {
+		c, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+		if err != nil || c < 0 || c > 1 {
+			return TypedMemory{}, fmt.Errorf("memory: frontmatter confidence value %q is not a number in [0,1]", v)
+		}
+		m.Confidence = c
+	}
+	if v, ok := fields["hash"]; ok {
+		m.ContentHash = strings.TrimSpace(v)
+	}
 	body := strings.Trim(strings.Join(lines[end+1:], "\n"), "\n")
 	// Keep the body's internal blank lines; only the surrounding
 	// newlines are trimmed. A body that is only whitespace is empty.
@@ -631,6 +663,15 @@ func MarshalTypedMemory(m TypedMemory) ([]byte, error) {
 	fmt.Fprintf(&b, "type: %s\n", string(m.Type))
 	if m.Provenance != "" {
 		fmt.Fprintf(&b, "provenance: %s\n", string(m.Provenance))
+	}
+	if strings.TrimSpace(m.Source) != "" {
+		fmt.Fprintf(&b, "source: %s\n", quoteValue(strings.TrimSpace(m.Source)))
+	}
+	if m.Confidence > 0 {
+		fmt.Fprintf(&b, "confidence: %.2f\n", m.Confidence)
+	}
+	if strings.TrimSpace(m.ContentHash) != "" {
+		fmt.Fprintf(&b, "hash: %s\n", strings.TrimSpace(m.ContentHash))
 	}
 	if m.Stale {
 		b.WriteString("stale: true\n")
