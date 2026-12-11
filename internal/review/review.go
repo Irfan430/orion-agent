@@ -138,13 +138,27 @@ type Proposal struct {
 	// Tools is set for KindSkill: the skill's ## Tools list.
 	Tools []string `json:"tools,omitempty"`
 	// Provenance: the session and the exact turns cited.
-	SessionID  string    `json:"session_id"`
-	TurnRefs   []int     `json:"turn_refs"`
-	Confidence float64   `json:"confidence"`
-	DedupHash  string    `json:"dedup_hash"`
-	Status     Status    `json:"status"`
-	CreatedAt  time.Time `json:"created_at"`
-	DecidedAt  time.Time `json:"decided_at,omitempty"`
+	SessionID  string  `json:"session_id"`
+	TurnRefs   []int   `json:"turn_refs"`
+	Confidence float64 `json:"confidence"`
+	// Source says who proposed this: "" for a model background
+	// review, ProposalSourceMistakeLedger for the deterministic
+	// mistake ledger (M-D4). Ledger proposals cite occurrence
+	// refs (distinct session/chat sources) instead of turn refs.
+	Source string `json:"source,omitempty"`
+	// Fingerprint/Occurrences/OccurrenceCount are set for
+	// mistake-ledger proposals: the finding's deterministic
+	// fingerprint, the distinct sources it was seen in, and the
+	// live distinct-source count (updated as it recurs, while
+	// the proposal stays pending). None of them feed the dedup
+	// hash, so updating the count never forks the proposal.
+	Fingerprint     string    `json:"fingerprint,omitempty"`
+	Occurrences     []string  `json:"occurrences,omitempty"`
+	OccurrenceCount int       `json:"occurrence_count,omitempty"`
+	DedupHash       string    `json:"dedup_hash"`
+	Status          Status    `json:"status"`
+	CreatedAt       time.Time `json:"created_at"`
+	DecidedAt       time.Time `json:"decided_at,omitempty"`
 	// AppliedTarget names what apply created (memory name / skill path).
 	AppliedTarget string `json:"applied_target,omitempty"`
 }
@@ -227,7 +241,13 @@ func validateProposal(p Proposal, validRefs, userRefs map[int]bool, knownTools m
 		return fmt.Errorf("confidence %v outside (0,1]", p.Confidence)
 	}
 	if len(p.TurnRefs) == 0 {
-		return fmt.Errorf("no turn_refs: provenance is required")
+		// Mistake-ledger proposals (M-D4) have no turns to cite:
+		// their provenance is the occurrence refs — the distinct
+		// sessions/chats the deterministic finding recurred in.
+		// Anything else without turn refs has no provenance.
+		if p.Source != ProposalSourceMistakeLedger || len(p.Occurrences) == 0 || p.Fingerprint == "" {
+			return fmt.Errorf("no turn_refs: provenance is required")
+		}
 	}
 	citesUser := userRefs == nil
 	for _, ref := range p.TurnRefs {

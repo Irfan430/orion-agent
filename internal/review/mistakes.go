@@ -1,0 +1,508 @@
+package review
+
+// Deterministic mistake ledger (M-D4, P3-3): the feedback loop
+// from repeated mistakes.
+//
+// The reference design (Hermes background review) lets a model
+// notice repeated patterns post-session and silently rewrite
+// skills/memory. Orion's ledger is stricter and deterministic —
+// no model call is involved in detection at all:
+//
+//   - Every finding from a wired source (today: drift
+//     verification in core recall, and the session-extraction
+//     save gate dropping a summary whole) is fingerprinted by
+//     normalised kind+subject+rule, so case/whitespace variants
+//     of the same finding are the same mistake.
+//   - Occurrences count per DISTINCT source (session/chat):
+//     repeats inside one session count once, so one bad turn
+//     cannot manufacture a "pattern".
+//   - At >= MistakeThreshold distinct sources the ledger creates
+//     exactly ONE pending feedback proposal in the M-D1 store —
+//     owner approve/reject, never applied silently. Further
+//     distinct occurrences update that proposal's occurrence
+//     refs, count and confidence in place; they never fork a
+//     duplicate.
+//   - A rejected fingerprint stays suppressed (no re-proposal
+//     spam) until its distinct-source count doubles past the
+//     count at rejection; then it is re-proposed exactly once,
+//     with the re-proposal stated in the Why. An applied
+//     fingerprint is never re-proposed: the rule is already
+//     standing guidance.
+//   - Confidence is a deterministic function of the count
+//     (0.5 + 0.1 per distinct source, capped at 0.95), not a
+//     model estimate.
+//   - The ledger persists atomically at 0600 next to the
+//     proposals (<dataDir>/review/mistake-ledger.json). A
+//     corrupt ledger is an error, never a silent wipe.
+//
+// Finding sources NOT wired, deliberately: user corrections and
+// repeated tool failures have no clean deterministic hook today.
+// DetectSignals recognises correction phrases at session-review
+// scope, but a signal alone identifies neither subject nor rule
+// without a model, and scanning every user turn for "never" /
+// "instead" would fingerprint ordinary requests as mistakes.
+// Those stay with the opt-in model review (Engine.Run); the
+// ledger wires only findings whose kind/subject/rule are known
+// exactly at the point they are produced.
+//
+// Concurrency: the mutex is in-process, like Store's. The owner
+// rejecting a proposal from a second process (orion review
+// reject) is picked up by status sync on the next Record; the
+// read-modify-write of a pending proposal's count re-checks the
+// status immediately before writing, so a rejection landing
+// mid-update is honoured except for a residual sub-millisecond
+// race of the same class Store already documents.
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+)
+
+// ProposalSourceMistakeLedger marks a proposal created by the
+// deterministic mistake ledger rather than a model review.
+const ProposalSourceMistakeLedger = "mistake-ledger"
+
+// MistakeThreshold is the number of DISTINCT sources a finding
+// must recur in before it becomes a feedback proposal.
+const MistakeThreshold = 2
+
+// maxLedgerSources caps the distinct-source refs retained per
+// fingerprint. Beyond it, occurrences still count (Overflow) but
+// their refs are not retained, so a repeat from an overflowed
+// source can count twice — a bounded, documented trade against
+// unbounded ledger growth from pathological source ids.
+const maxLedgerSources = 200
+
+// Finding is one deterministic mistake observation from a wired
+// source. Kind/Subject/Rule identify the mistake (they form the
+// fingerprint); Source identifies where it was seen (a session or
+// chat ref — repeats from the same Source count once); How is
+// optional application guidance for the eventual proposal (the
+// first non-empty How wins; it is not part of the fingerprint).
+type Finding struct {
+	Kind    string
+	Subject string
+	Rule    string
+	How     string
+	Source  string
+}
+
+// LedgerResult is one Record's outcome.
+type LedgerResult struct {
+	Fingerprint string
+	// Count is the distinct-source count after this Record.
+	Count int
+	// NewSource reports whether Source was not seen before for
+	// this fingerprint (same-session repeats are not new).
+	NewSource bool
+	// ProposalID is the live proposal for this fingerprint, if
+	// one exists (pending, or the rejected/applied one).
+	ProposalID string
+	// Proposed reports whether THIS Record created a proposal
+	// (first crossing, or a re-proposal after doubling).
+	Proposed bool
+	// Suppressed, when non-empty, says why a threshold-crossing
+	// finding did not (re-)propose.
+	Suppressed string
+}
+
+// ledgerEntry is one fingerprint's persisted state.
+type ledgerEntry struct {
+	Kind    string   `json:"kind"`
+	Subject string   `json:"subject"`
+	Rule    string   `json:"rule"`
+	How     string   `json:"how,omitempty"`
+	Sources []string `json:"sources"`
+	// Overflow counts distinct sources beyond maxLedgerSources
+	// whose refs were not retained.
+	Overflow  int       `json:"overflow,omitempty"`
+	FirstSeen time.Time `json:"first_seen"`
+	LastSeen  time.Time `json:"last_seen"`
+	// ProposalID is the current proposal for this fingerprint.
+	ProposalID string `json:"proposal_id,omitempty"`
+	// Epoch counts re-proposals after rejection (0 = original).
+	Epoch int `json:"epoch,omitempty"`
+	// RejectedAtCount is the distinct-source count when the
+	// current proposal's rejection was first observed; the
+	// fingerprint re-proposes when Count reaches twice it.
+	RejectedAtCount int `json:"rejected_at_count,omitempty"`
+	// Applied records that the owner applied the proposal: the
+	// rule is standing guidance and is never re-proposed.
+	Applied bool `json:"applied,omitempty"`
+}
+
+func (e *ledgerEntry) count() int { return len(e.Sources) + e.Overflow }
+
+// ledgerFile is the on-disk shape.
+type ledgerFile struct {
+	Version int                     `json:"version"`
+	Entries map[string]*ledgerEntry `json:"entries"`
+}
+
+// Ledger is the deterministic mistake ledger over a proposal
+// Store. Construct with NewLedger; Record is safe for concurrent
+// use within the process.
+type Ledger struct {
+	mu      sync.Mutex
+	store   *Store
+	path    string
+	now     func() time.Time
+	entries map[string]*ledgerEntry
+}
+
+// NewLedger opens (creating if needed) the mistake ledger in the
+// store's review directory. An absent file is an empty ledger; a
+// corrupt file is an error and is left untouched.
+func NewLedger(store *Store) (*Ledger, error) {
+	if store == nil {
+		return nil, errors.New("review: mistake ledger needs a proposal store")
+	}
+	l := &Ledger{
+		store:   store,
+		path:    filepath.Join(store.Dir(), "mistake-ledger.json"),
+		now:     time.Now,
+		entries: map[string]*ledgerEntry{},
+	}
+	data, err := os.ReadFile(l.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return l, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("review: read mistake ledger: %w", err)
+	}
+	var f ledgerFile
+	if err := json.Unmarshal(data, &f); err != nil {
+		return nil, fmt.Errorf("review: mistake ledger %q is corrupt (left untouched): %w", l.path, err)
+	}
+	if f.Version != 1 {
+		return nil, fmt.Errorf("review: mistake ledger %q has unsupported version %d (left untouched)", l.path, f.Version)
+	}
+	if f.Entries != nil {
+		l.entries = f.Entries
+	}
+	return l, nil
+}
+
+// MistakeFingerprint is the deterministic identity of a finding:
+// sha256 over normalised kind, subject and rule. Normalisation
+// lowercases and collapses whitespace, so the same finding
+// reported with different casing or spacing is one mistake.
+func MistakeFingerprint(kind, subject, rule string) string {
+	h := sha256.Sum256([]byte(strings.Join([]string{
+		normaliseFinding(kind), normaliseFinding(subject), normaliseFinding(rule),
+	}, "\x00")))
+	return hex.EncodeToString(h[:])
+}
+
+func normaliseFinding(s string) string {
+	return strings.Join(strings.Fields(strings.ToLower(s)), " ")
+}
+
+// confidenceForCount scales deterministically with the
+// distinct-source count: 0.7 at the threshold of 2, +0.1 per
+// further source, capped at 0.95. Integer arithmetic keeps the
+// stored float exact (0.7, not 0.7000000000000001).
+func confidenceForCount(count int) float64 {
+	c := 50 + 10*count
+	if c > 95 {
+		c = 95
+	}
+	return float64(c) / 100
+}
+
+// Record folds one finding into the ledger: it counts the
+// occurrence if Source is new for this fingerprint, creates the
+// single feedback proposal when the distinct-source threshold is
+// crossed (or re-proposes after a rejection's count doubles),
+// and updates the pending proposal's provenance as the finding
+// recurs. It never applies anything and never calls a model.
+func (l *Ledger) Record(f Finding) (LedgerResult, error) {
+	kind := strings.TrimSpace(f.Kind)
+	subject := strings.TrimSpace(f.Subject)
+	rule := strings.TrimSpace(f.Rule)
+	source := strings.TrimSpace(f.Source)
+	if kind == "" || subject == "" || rule == "" || source == "" {
+		return LedgerResult{}, fmt.Errorf("review: mistake finding needs kind, subject, rule and source (got kind=%q subject=%q rule=%q source=%q)",
+			kind, subject, rule, source)
+	}
+	fp := MistakeFingerprint(kind, subject, rule)
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now().UTC()
+	entry, ok := l.entries[fp]
+	changed := false
+	if !ok {
+		entry = &ledgerEntry{
+			Kind: kind, Subject: subject, Rule: rule,
+			How: strings.TrimSpace(f.How), FirstSeen: now, LastSeen: now,
+		}
+		l.entries[fp] = entry
+		changed = true
+	} else if entry.How == "" && strings.TrimSpace(f.How) != "" {
+		entry.How = strings.TrimSpace(f.How)
+		changed = true
+	}
+
+	// Same-source repeat of a known fingerprint: nothing counts,
+	// nothing is written, and the proposal store is not even read
+	// (drift findings can fire every turn of a session). Owner
+	// decisions are observed on the next DISTINCT source instead,
+	// before that occurrence is counted — the rejection snapshot
+	// below is still exact, because only distinct sources move
+	// the count.
+	if ok && !changed {
+		for _, s := range entry.Sources {
+			if s == source {
+				return LedgerResult{
+					Fingerprint: fp, Count: entry.count(),
+					ProposalID: entry.ProposalID,
+				}, nil
+			}
+		}
+	}
+
+	// Sync the proposal's owner-decided status first: a reject or
+	// apply from `orion review ...` (another process) is observed
+	// here, before this occurrence is counted, so RejectedAtCount
+	// snapshots the count as it stood at rejection.
+	status := Status("")
+	if entry.ProposalID != "" && !entry.Applied {
+		p, err := l.store.Get(entry.ProposalID)
+		if err != nil {
+			// The proposal file is gone (owner deleted it) or
+			// unreadable: forget the link and let the threshold
+			// logic below re-propose if warranted. Store.Add
+			// surfaces any real store corruption.
+			entry.ProposalID = ""
+			entry.RejectedAtCount = 0
+			changed = true
+		} else {
+			status = p.Status
+			switch p.Status {
+			case StatusRejected:
+				if entry.RejectedAtCount == 0 {
+					entry.RejectedAtCount = entry.count()
+					changed = true
+				}
+			case StatusApplied:
+				entry.Applied = true
+				changed = true
+			}
+		}
+	}
+
+	newSource := true
+	for _, s := range entry.Sources {
+		if s == source {
+			newSource = false
+			break
+		}
+	}
+	if newSource {
+		if len(entry.Sources) < maxLedgerSources {
+			entry.Sources = append(entry.Sources, source)
+		} else {
+			entry.Overflow++
+		}
+		entry.LastSeen = now
+		changed = true
+	}
+	count := entry.count()
+	res := LedgerResult{
+		Fingerprint: fp, Count: count, NewSource: newSource,
+		ProposalID: entry.ProposalID,
+	}
+
+	propose := false
+	switch {
+	case count < MistakeThreshold:
+		// One distinct source is an incident, not a pattern.
+	case entry.Applied:
+		res.Suppressed = "already applied: the rule is standing guidance"
+	case entry.ProposalID == "":
+		propose = true
+	case status == StatusRejected:
+		if entry.RejectedAtCount > 0 && count >= 2*entry.RejectedAtCount {
+			propose = true
+		} else {
+			res.Suppressed = fmt.Sprintf("rejected at count %d; suppressed until the count doubles to %d",
+				entry.RejectedAtCount, 2*entry.RejectedAtCount)
+		}
+	case status == StatusPending && newSource:
+		// Recurrence while pending: update provenance/count/
+		// confidence on the one proposal, never fork another.
+		if err := l.updatePendingLocked(entry); err != nil {
+			return res, err
+		}
+		changed = true
+	}
+
+	if propose {
+		p, err := l.createProposalLocked(fp, entry)
+		if err != nil {
+			// Persist the counted occurrence even though the
+			// proposal failed: the next distinct occurrence
+			// retries creation (ProposalID is still unset or
+			// still the rejected one).
+			_ = l.persistLocked()
+			return res, err
+		}
+		entry.ProposalID = p.ID
+		entry.RejectedAtCount = 0
+		res.ProposalID = p.ID
+		res.Proposed = true
+		changed = true
+		if logErr := l.store.AppendLog(LogEntry{
+			Time: now, Event: "mistake-proposal", SessionID: source,
+			ProposalID: p.ID,
+			Detail: fmt.Sprintf("fingerprint %s kind %s subject %q distinct_sources %d epoch %d",
+				fp[:12], entry.Kind, entry.Subject, count, entry.Epoch),
+		}); logErr != nil {
+			_ = l.persistLocked()
+			return res, fmt.Errorf("review: mistake proposal %s stored but appending to the review log failed: %w", p.ID, logErr)
+		}
+	}
+
+	if changed {
+		if err := l.persistLocked(); err != nil {
+			return res, err
+		}
+	}
+	return res, nil
+}
+
+// createProposalLocked builds and stores the feedback proposal
+// for an entry crossing (or re-crossing) the threshold. The
+// proposal's hashed substance (title/description/rule/why/how)
+// is count-independent — the live count rides in the unhashed
+// provenance fields — except that a re-proposal after rejection
+// says so in its Why, which also makes its dedup hash differ
+// from the rejected original's, so Store.Add cannot dedup it
+// back into the rejected proposal.
+func (l *Ledger) createProposalLocked(fp string, entry *ledgerEntry) (Proposal, error) {
+	if entry.ProposalID != "" {
+		// Re-proposal after rejection: bump the epoch first so
+		// the Why (and therefore the dedup hash) is distinct.
+		entry.Epoch++
+	}
+	why := fmt.Sprintf("The same %s finding about %q was recorded deterministically in at least %d distinct sessions/chats (repeats inside one session count once), so it is a repeated pattern, not a one-off. The occurrence refs and live distinct-source count are in this proposal's provenance; no model judged this — the ledger counted it.",
+		entry.Kind, entry.Subject, MistakeThreshold)
+	if entry.Epoch > 0 {
+		why += fmt.Sprintf(" This is re-proposal %d: the previous proposal was rejected and the finding has since recurred enough to double its distinct-source count.", entry.Epoch)
+	}
+	how := entry.How
+	if how == "" {
+		how = fmt.Sprintf("Apply this rule whenever %q comes up. If the underlying cause is fixed, reject this proposal — the ledger stays quiet unless the finding's distinct-source count doubles again.", entry.Subject)
+	}
+	p := Proposal{
+		Kind:        KindFeedback,
+		Title:       truncateRunes(singleLine("Repeated "+entry.Kind+": "+entry.Subject), 120),
+		Description: "Proposed by the deterministic mistake ledger after the same finding recurred in distinct sessions.",
+		Body:        truncateRunes(entry.Rule, 2000),
+		Rule:        truncateRunes(entry.Rule, 2000),
+		Why:         truncateRunes(why, 1500),
+		How:         truncateRunes(how, 500),
+		SaveKind:    "correction",
+		SessionID:   entry.Sources[0],
+		Confidence:  confidenceForCount(entry.count()),
+		Source:      ProposalSourceMistakeLedger,
+		Fingerprint: fp,
+		Occurrences: append([]string(nil), entry.Sources...),
+		// OccurrenceCount is the full distinct count, including
+		// any overflowed sources whose refs were not retained.
+		OccurrenceCount: entry.count(),
+	}
+	if err := validateProposal(p, map[int]bool{}, nil, nil); err != nil {
+		return Proposal{}, fmt.Errorf("review: mistake proposal for %q fails validation: %w", entry.Subject, err)
+	}
+	stored, deduped, err := l.store.Add(p)
+	if err != nil {
+		return Proposal{}, fmt.Errorf("review: store mistake proposal: %w", err)
+	}
+	if deduped && stored.Fingerprint != fp {
+		return Proposal{}, fmt.Errorf("review: mistake proposal for %q collides with existing proposal %s of a different fingerprint; refusing to merge two mistakes", entry.Subject, stored.ID)
+	}
+	// deduped with our fingerprint is crash recovery: a previous
+	// Record stored the proposal but died before persisting the
+	// ledger link. Adopt it.
+	return stored, nil
+}
+
+// updatePendingLocked refreshes a pending proposal's occurrence
+// provenance, count and confidence. It re-reads the proposal
+// immediately before writing and writes only if it is still
+// pending, so an owner's reject/apply is not overwritten back
+// to pending (beyond the residual race documented above).
+func (l *Ledger) updatePendingLocked(entry *ledgerEntry) error {
+	p, err := l.store.Get(entry.ProposalID)
+	if err != nil {
+		return fmt.Errorf("review: reload mistake proposal %s: %w", entry.ProposalID, err)
+	}
+	if p.Status != StatusPending {
+		return nil // decided since sync; next Record observes it
+	}
+	p.Occurrences = append([]string(nil), entry.Sources...)
+	p.OccurrenceCount = entry.count()
+	p.Confidence = confidenceForCount(entry.count())
+	if err := l.store.Update(p); err != nil {
+		return fmt.Errorf("review: update mistake proposal %s: %w", p.ID, err)
+	}
+	return nil
+}
+
+// persistLocked writes the ledger atomically (temp + fsync +
+// rename + dir sync) at 0600, matching the proposal store.
+func (l *Ledger) persistLocked() error {
+	data, err := json.MarshalIndent(ledgerFile{Version: 1, Entries: l.entries}, "", "  ")
+	if err != nil {
+		return fmt.Errorf("review: marshal mistake ledger: %w", err)
+	}
+	data = append(data, '\n')
+	dir := filepath.Dir(l.path)
+	tmp, err := os.CreateTemp(dir, ".mistake-ledger-*.json")
+	if err != nil {
+		return fmt.Errorf("review: create temp mistake ledger: %w", err)
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName) // no-op after a successful rename
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("review: chmod temp mistake ledger: %w", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("review: write mistake ledger: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("review: sync mistake ledger: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("review: close mistake ledger: %w", err)
+	}
+	if err := os.Rename(tmpName, l.path); err != nil {
+		return fmt.Errorf("review: rename mistake ledger: %w", err)
+	}
+	return syncDir(dir)
+}
+
+func singleLine(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func truncateRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max])
+}

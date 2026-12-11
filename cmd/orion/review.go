@@ -289,6 +289,13 @@ func printProposal(engine *review.Engine, p review.Proposal) {
 	}
 	fmt.Printf("%s [%s] %s — %s (confidence %.2f, session %s, turns %s)\n",
 		p.ID, p.Status, p.Kind, p.Title, p.Confidence, p.SessionID, strings.Join(refs, ","))
+	if p.Source == review.ProposalSourceMistakeLedger {
+		// M-D4: no model proposed this and there are no turns to
+		// cite — the provenance is the distinct sessions/chats
+		// the deterministic finding recurred in.
+		fmt.Printf("  source: mistake ledger (deterministic, no model call), fingerprint %s, seen in %d distinct session(s): %s\n",
+			p.Fingerprint, p.OccurrenceCount, strings.Join(p.Occurrences, ", "))
+	}
 	if p.Description != "" {
 		fmt.Printf("  %s\n", p.Description)
 	}

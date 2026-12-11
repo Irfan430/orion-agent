@@ -5,11 +5,14 @@ package app
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/irfan/orion/internal/memory"
 	"github.com/irfan/orion/internal/model"
+	"github.com/irfan/orion/internal/review"
 )
 
 func mustTypedStoreForApp(t *testing.T, dir string) *memory.TypedStore {
@@ -180,5 +183,45 @@ func TestCompressWithSessionMemory(t *testing.T) {
 	}
 	if strings.Contains(fact.Value, "session memory") {
 		t.Fatalf("plain Compress cited session memory: %q", fact.Value)
+	}
+}
+
+// M-D4 (P3-3): the mistake ledger is wired only under the same
+// opt-in as the background-review loop (background_review.enabled,
+// default OFF). Disabled: no recorder and no review directory is
+// created. Enabled: the adapter records findings into the ledger
+// and the second distinct source creates one pending proposal.
+func TestWireMistakeLedgerOptIn(t *testing.T) {
+	dir := t.TempDir()
+	if rec := wireMistakeLedger(nil, dir, false); rec != nil {
+		t.Fatalf("disabled wiring returned recorder %v, want nil", rec)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "review")); !os.IsNotExist(err) {
+		t.Fatalf("disabled wiring created the review dir (stat err = %v)", err)
+	}
+	rec := wireMistakeLedger(nil, dir, true)
+	if rec == nil {
+		t.Fatal("enabled wiring returned nil recorder")
+	}
+	rule := "Do not rely on memory \"deploy-notes\" without re-verifying its references (flag:--old-flag) against the current tree."
+	if err := rec.RecordMistake("drift", "deploy-notes", rule, "Re-verify first.", "session:a"); err != nil {
+		t.Fatal(err)
+	}
+	store, err := review.NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if all, err := store.List(""); err != nil || len(all) != 0 {
+		t.Fatalf("proposals after one source = %v (err %v), want none", all, err)
+	}
+	if err := rec.RecordMistake("drift", "deploy-notes", rule, "Re-verify first.", "session:b"); err != nil {
+		t.Fatal(err)
+	}
+	all, err := store.List(review.StatusPending)
+	if err != nil || len(all) != 1 {
+		t.Fatalf("pending proposals after two distinct sources = %v (err %v), want 1", all, err)
+	}
+	if all[0].Source != review.ProposalSourceMistakeLedger || all[0].OccurrenceCount != 2 {
+		t.Fatalf("proposal = %+v, want mistake-ledger proposal at count 2", all[0])
 	}
 }

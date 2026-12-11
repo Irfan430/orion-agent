@@ -148,7 +148,9 @@ func (a *Agent) maybeExtractSessionMemory(ctx context.Context, turns []model.Mes
 
 	// The run's ctx may be cancelled as soon as the turn returns,
 	// so the background work gets its own timeout-bounded ctx.
-	bgCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	// WithoutCancel keeps the turn's context values (the M-D4
+	// mistake source identity) while dropping its cancellation.
+	bgCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 60*time.Second)
 	go func() {
 		defer cancel()
 		defer func() {
@@ -184,6 +186,12 @@ func (a *Agent) runSessionExtraction(ctx context.Context, turns []model.Message)
 		summary = kept
 	} else {
 		a.logf("session extraction dropped: gate found nothing worth saving")
+		// M-D4: a whole-summary gate drop is a deterministic
+		// finding for the mistake ledger — the extractor keeps
+		// summarising derivable content. Partial drops are not
+		// recorded: FilterExplicitSave does not report what it
+		// dropped, so there is no exact finding to fingerprint.
+		a.recordMistake(ctx, "extraction-gate", "session-memory extraction", extractionGateRule, extractionGateHow)
 		return
 	}
 	if err := a.sessionAppender().Append(summary); err != nil {

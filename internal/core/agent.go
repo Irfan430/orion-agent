@@ -138,11 +138,18 @@ type Agent struct {
 	// Recall v2 / drift / extraction state (see recall_v2.go,
 	// drift.go, extraction.go). typedMu guards the wired sources
 	// and roots; surfaced/stale/recentTools have their own locks.
-	typedMu               sync.RWMutex
-	typedMem              typedMemorySource
-	sessionMem            sessionMemoryAppender
-	driftRoot             string
-	memorySelector        memorySelectorFunc
+	typedMu        sync.RWMutex
+	typedMem       typedMemorySource
+	sessionMem     sessionMemoryAppender
+	driftRoot      string
+	memorySelector memorySelectorFunc
+	// mistakeRec is the M-D4 mistake-ledger sink (mistakes.go),
+	// nil unless the app wires it (background_review enabled).
+	// mistakeSourceID is this agent's lazily generated fallback
+	// source ref for findings whose turn context carries no
+	// session identity.
+	mistakeRec            mistakeRecorder
+	mistakeSourceID       string
 	surfacedMu            sync.Mutex
 	surfaced              map[string]struct{}
 	staleMu               sync.Mutex

@@ -102,6 +102,12 @@ type App struct {
 	// directory; "" means "process working directory"). It is kept
 	// so SwitchProvider can re-apply it to a replacement agent.
 	driftRoot string
+	// mistakeRecorder is the M-D4 deterministic mistake-ledger
+	// sink shared by the global and per-chat agents; nil unless
+	// background_review is enabled (see wireMistakeLedger). Kept
+	// so provider switches and per-chat agent rebuilds re-apply
+	// it instead of silently dropping the ledger.
+	mistakeRecorder *mistakeLedgerAdapter
 
 	// mu guards the Agent/Provider pair against a concurrent
 	// SwitchProvider. agent()/provider() take the read lock;
@@ -279,7 +285,7 @@ func Build(path string) (*App, error) {
 	// JSON facts), session-memory extraction, and the layers the
 	// Telegram memory commands use. Best-effort by design — see
 	// wireMemoryV2.
-	typedStore, sessionLog, typedAdapter, driftRoot := wireMemoryV2(logger, cfg.DataDir, mem, agent)
+	typedStore, sessionLog, typedAdapter, driftRoot, mistakeRecorder := wireMemoryV2(logger, cfg.DataDir, mem, agent, cfg.BackgroundReviewSettings().Enabled)
 
 	// app is declared here so the usage-sink closure below can close
 	// over it: it is assigned at the return, and the closure only runs
@@ -373,6 +379,7 @@ func Build(path string) (*App, error) {
 		captureBudget: captureBudget,
 		StartedAt:     time.Now(),
 		typedStore:    typedStore, sessionLog: sessionLog, typedAdapter: typedAdapter, driftRoot: driftRoot,
+		mistakeRecorder: mistakeRecorder,
 	}
 	// Provider fallback chain (opt-in via config): the factory
 	// resolves each chain entry through the App, so entries use
@@ -742,6 +749,9 @@ func (a *App) Handle(ctx context.Context, input string) (string, error) {
 	// hooks itself), so re-assert it here on every turn — a switch
 	// must never silently drop the hook policy.
 	a.agent().SetHooks(a.Hooks)
+	// M-D4: attribute mistake-ledger findings from this turn to
+	// the live global session.
+	ctx = a.withGlobalMistakeSource(ctx)
 	// Vision gate (F-M2R-3): mark the run context with the
 	// provider/model, so ground/screenshot refuse the capture on
 	// a model that cannot see images instead of returning an
