@@ -1,8 +1,8 @@
 # skill-authoring
 
-Write or fix a skill file in the data dir.
+Write/fix a skill file.
 
-<!-- orion-builtin: version=1 -->
+<!-- orion-builtin: version=2 -->
 
 A skill is a Markdown file in the skills folder of the data dir. Its first "# name" heading is the skill name, the first paragraph after it is the one-line description shown in the catalogue, and an optional "## Tools" section lists the tools it may use.
 

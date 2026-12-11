@@ -1,8 +1,8 @@
 # code-work
 
-Change code: read first, test, verify, report counts.
+Read, test, verify code.
 
-<!-- orion-builtin: version=1 -->
+<!-- orion-builtin: version=2 -->
 
 Understand the existing code before changing it: grep for the relevant symbols, read the surrounding code and its tests, and match the project's style.
 

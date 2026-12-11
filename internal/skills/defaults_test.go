@@ -74,14 +74,29 @@ func TestBuiltinDefaultsParseAndValidate(t *testing.T) {
 				t.Errorf("%s: unknown tool %q in ## Tools", d.Name, tool)
 			}
 		}
+		// Guidance/style defaults must not restrict the turn they
+		// guide: ## Tools is enforced (provider list filtered +
+		// hard block), so token-budget allowing only tool_search
+		// would block the very work it is meant to make cheap
+		// (M-D2 fix round 1). They omit ## Tools entirely, like
+		// bengali-replies; workflow skills keep theirs.
+		switch d.Name {
+		case "bengali-replies", "memory-hygiene", "token-budget",
+			"shell-safety", "troubleshooting", "downloads":
+			if len(parsed.Tools) > 0 {
+				t.Errorf("%s: guidance skill declares ## Tools %v, want none (must not restrict the turn)", d.Name, parsed.Tools)
+			}
+		}
 	}
 }
 
-// TestBuiltinCatalogTokenBudget pins the always-on cost of the
-// default set: core.skillSection renders one catalogue line per
-// skill (name + quoted description + allowed tools) into every
-// system prompt. The whole curated set must stay under the budget
-// below (~4 chars/token), instead of a breadth dump.
+// TestBuiltinCatalogTokenBudget pins the catalogue-lines part of
+// the default set's always-on cost: core.skillSection renders one
+// line per skill (name + quoted description + allowed tools) into
+// every system prompt. This is a sub-budget only — the FULL
+// section cost including the fixed header and untrusted-data
+// footer is pinned by core.TestBuiltinDefaultSkillSectionCost
+// (~600 tokens/turn total).
 func TestBuiltinCatalogTokenBudget(t *testing.T) {
 	defaults, err := BuiltinDefaults()
 	if err != nil {
@@ -336,6 +351,38 @@ func TestSeedDefaultsCorruptManifestFailsClosed(t *testing.T) {
 	}
 	if len(entries) != 1 {
 		t.Errorf("corrupt manifest: %d files in dir, want only the manifest (nothing seeded)", len(entries))
+	}
+}
+
+// TestSeedDefaultsBadManifestVersionFailsClosed: a manifest that
+// unmarshals but carries no usable version — JSON null, version 0
+// or negative — must fail closed like a corrupt or newer-version
+// manifest (M-D2 fix round 1). Accepting it as a first run would
+// lose the tombstones and re-seed defaults the user deleted.
+func TestSeedDefaultsBadManifestVersionFailsClosed(t *testing.T) {
+	for _, content := range []string{
+		"null",
+		`{"version":0,"skills":{}}`,
+		`{"version":-1,"skills":{}}`,
+		`{"skills":{}}`,
+	} {
+		dir := filepath.Join(t.TempDir(), "skills")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, BuiltinManifestName), []byte(content), 0o600); err != nil {
+			t.Fatalf("write manifest %s: %v", content, err)
+		}
+		if _, err := SeedDefaults(dir); err == nil {
+			t.Errorf("manifest %s: SeedDefaults want error, got nil", content)
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("readdir: %v", err)
+		}
+		if len(entries) != 1 {
+			t.Errorf("manifest %s: %d files in dir, want only the manifest (nothing seeded)", content, len(entries))
+		}
 	}
 }
 

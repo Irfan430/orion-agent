@@ -22,7 +22,8 @@ package skills
 //     manifest) is never overwritten. A seeded file left untouched
 //     is upgraded in place when a newer binary ships a new
 //     version — the hash proves it is still our copy.
-//   - A corrupt or newer-version manifest fails closed: nothing
+//   - A corrupt, newer-version, or versionless (null / version < 1)
+//     manifest fails closed: nothing
 //     is seeded or overwritten, and the caller logs the error.
 //     Deleting the manifest resets seeding (existing files are
 //     then treated as the user's own and still never overwritten;
@@ -163,9 +164,10 @@ func contentHash(content string) string {
 }
 
 // readBuiltinManifest loads the manifest in skillDir. A missing
-// manifest is an empty one (first run); a corrupt or
-// newer-version manifest is an error, so seeding fails closed
-// instead of guessing what the user deleted or edited.
+// manifest is an empty one (first run); a corrupt, newer-version,
+// or versionless (null / version < 1) manifest is an error, so
+// seeding fails closed instead of guessing what the user deleted
+// or edited.
 func readBuiltinManifest(skillDir string) (*builtinManifest, error) {
 	data, err := os.ReadFile(filepath.Join(skillDir, BuiltinManifestName))
 	if errors.Is(err, os.ErrNotExist) {
@@ -180,6 +182,14 @@ func readBuiltinManifest(skillDir string) (*builtinManifest, error) {
 	}
 	if man.Version > builtinManifestVersion {
 		return nil, fmt.Errorf("skills: builtin manifest version %d is newer than this binary supports (%d); refusing to seed", man.Version, builtinManifestVersion)
+	}
+	if man.Version < 1 {
+		// JSON null, a missing version, or version 0/negative
+		// unmarshals without error but is not a manifest this
+		// binary wrote. Fail closed like the corrupt/newer
+		// cases: accepting it as a first run would lose the
+		// tombstones and re-seed deleted defaults.
+		return nil, fmt.Errorf("skills: builtin manifest %s has no usable version (%d); refusing to seed — fix or delete it to reset", BuiltinManifestName, man.Version)
 	}
 	if man.Skills == nil {
 		man.Skills = map[string]builtinEntry{}

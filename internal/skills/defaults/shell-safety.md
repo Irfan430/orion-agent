@@ -1,8 +1,8 @@
 # shell-safety
 
-Run shell commands without breaking the machine.
+Safe shell commands.
 
-<!-- orion-builtin: version=1 -->
+<!-- orion-builtin: version=2 -->
 
 Use shell_exec for real system work, and read the full error output when a command fails instead of retrying blindly.
 
@@ -13,9 +13,3 @@ Use shell_exec for real system work, and read the full error output when a comma
 - A long-running command belongs in the background; check it with process_list instead of blocking.
 - Never print secrets from config or credential files into the reply or logs.
 - After a change, verify the result with a fresh check and report what you actually saw.
-
-## Tools
-
-- shell_exec
-- process_list
-- file_list

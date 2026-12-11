@@ -1,8 +1,8 @@
 # token-budget
 
-Answer well while spending few tokens and tool calls.
+Few tokens, few tool calls.
 
-<!-- orion-builtin: version=1 -->
+<!-- orion-builtin: version=2 -->
 
 Every tool result and every paragraph costs the user money or quota. Spend where it changes the answer, save everywhere else.
 
@@ -13,7 +13,3 @@ Every tool result and every paragraph costs the user money or quota. Spend where
 - Use tool_search to find a capability instead of guessing tool names.
 - Write tight replies: answer first, supporting detail after, no filler.
 - Quality still wins: one extra verification call beats a confident wrong answer.
-
-## Tools
-
-- tool_search

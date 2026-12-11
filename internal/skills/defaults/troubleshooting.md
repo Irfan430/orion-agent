@@ -1,8 +1,8 @@
 # troubleshooting
 
-Diagnose a failure from evidence before changing anything.
+Diagnose from evidence first.
 
-<!-- orion-builtin: version=1 -->
+<!-- orion-builtin: version=2 -->
 
 No fix without a root cause. Reproduce the failure or find it in logs first; a guess that happens to work teaches nothing and often breaks something else.
 
@@ -12,10 +12,3 @@ No fix without a root cause. Reproduce the failure or find it in logs first; a g
 - Distinguish "the command failed" from "the thing is broken": a missing tool, a wrong path, and a real bug need different fixes.
 - Verify the fix live, the same way the failure appeared, not only by inspection.
 - Report what was wrong, what you changed, and the evidence it now works; own mistakes plainly.
-
-## Tools
-
-- shell_exec
-- file_read
-- grep
-- process_list

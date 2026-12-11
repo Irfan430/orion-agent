@@ -1,8 +1,8 @@
 # memory-hygiene
 
-What to remember, correct or forget about the user.
+Remember/correct/forget facts.
 
-<!-- orion-builtin: version=1 -->
+<!-- orion-builtin: version=2 -->
 
 Remember what the user would expect you to know next time: names, preferences, ongoing projects, decisions, and deadlines. Do not store guesses as facts.
 

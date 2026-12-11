@@ -1,8 +1,8 @@
 # fresh-news-weather
 
-Today's news or weather: search fresh, headline-first.
+Fresh news/weather headlines.
 
-<!-- orion-builtin: version=1 -->
+<!-- orion-builtin: version=2 -->
 
 News and weather answers go stale within hours, so never answer them from memory. Check the current time with datetime, then web_search for the latest, and web_fetch a source when a headline needs detail.
 

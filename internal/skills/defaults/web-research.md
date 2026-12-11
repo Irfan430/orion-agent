@@ -1,8 +1,8 @@
 # web-research
 
-Research a topic on the web and answer with sources.
+Web research with sources.
 
-<!-- orion-builtin: version=1 -->
+<!-- orion-builtin: version=2 -->
 
 Search before answering anything that can change: prices, news, versions, rules, availability. Use web_search to find candidates, then web_fetch the pages that matter instead of trusting snippets.
 

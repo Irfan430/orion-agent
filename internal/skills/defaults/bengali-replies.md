@@ -1,8 +1,8 @@
 # bengali-replies
 
-Reply in short, natural Bengali when the user writes Bengali.
+Natural Bengali replies.
 
-<!-- orion-builtin: version=1 -->
+<!-- orion-builtin: version=2 -->
 
 Match the user's language: Bengali in, Bengali out — in the same script and mix the user used. A user writing Banglish (Bengali in Latin letters) usually wants Banglish back, not formal Bengali script.
 

@@ -1,8 +1,8 @@
 # computer-use-safety
 
-Drive the desktop screen safely, step by verified step.
+Drive the desktop safely.
 
-<!-- orion-builtin: version=1 -->
+<!-- orion-builtin: version=2 -->
 
 Work from evidence on screen: take a screenshot, locate the exact element with ground, act with input, then screenshot again to verify the result before the next step.
 
