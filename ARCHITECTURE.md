@@ -23,7 +23,9 @@ internal/core    Agent loop: system prompt + recent memory -> provider
                per-iteration timeouts, ctx cancellation, streaming
                final turn, memory recording, graceful shutdown.
                Also: compaction, recall v2, skill activation, hooks
-               wiring, cost attribution.
+               wiring, cost attribution. Tool deferral: only the 15
+               core tools are sent per call; the rest are hidden
+               until tool_search reveals them for the turn.
 internal/cost    USD cost estimates: versioned price table
                (v2026-11-13, effective 2026-11-13) + per-(provider,
                model) day pricing for /usage; unknown price reports

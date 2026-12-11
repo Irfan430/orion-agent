@@ -167,6 +167,7 @@ var safeTools = map[string]bool{
 	"task_list":         true,
 	"task_update":       true,
 	"todo_write":        true,
+	"tool_search":       true,
 }
 
 // NormalizeToolName is the ONE tool-name normaliser (research

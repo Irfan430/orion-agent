@@ -48,6 +48,7 @@ const (
 const systemPrompt = `You are Orion, a model-agnostic OS agent running locally on the user's machine. ` +
 	`You are local-first: you prefer local tools and data, and you never send private data anywhere the user did not ask you to. ` +
 	`You accomplish tasks by calling the tools available to you, one step at a time, and you report what you did in plain language. ` +
+	`Most tools are hidden to save context: only the common ones are listed. If you need a tool you do not see — screenshots, screen control, scheduling, planning, subagents, plan mode — call tool_search with a keyword (for example "screenshot"), then use the tool it reveals on your next step. ` +
 	`Make at most ONE tool call per message. After each tool call, wait for its result before deciding the next step. ` +
 	`Never issue a tool call whose arguments depend on the result of another tool call you have not seen yet — for example, do not write a computed value to a file in the same message as the calculation; first call the calculator, read its result, and only then call file_write with that number. ` +
 	`When a request is ambiguous, act on the most reasonable reading of it; ask for clarification only when the action is irreversible or the ambiguity changes the outcome. A direct order (for example "download it") is never ambiguous — do it. ` +
@@ -248,9 +249,14 @@ type Agent struct {
 	// (nil: no skills). skillsMu guards it. active is the skill
 	// active for the current turn, if any (see skills.go);
 	// activeMu guards it. A new turn starts with no skill active.
+	// revealed is the set of deferred tool names tool_search
+	// revealed this turn (see deferral.go); activeMu guards it
+	// too, and a new turn starts with it empty — a reveal never
+	// carries into the next turn.
 	skillsReg *skills.Registry
 	skillsMu  sync.RWMutex
 	active    *activeSkill
+	revealed  map[string]bool
 	activeMu  sync.Mutex
 }
 
@@ -1008,6 +1014,12 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 	// turn does not carry its tool restriction into this one — the
 	// model re-invokes the skill when it needs it again.
 	a.clearActiveSkill()
+
+	// A new turn starts with no tool revealed: a tool_search
+	// reveal from last turn does not carry its definitions into
+	// this one — the model re-searches when it needs a deferred
+	// tool again (see deferral.go).
+	a.clearRevealed()
 
 	// A new turn starts with a clean journal-occurrence slate
 	// (F-A9-1): the occurrence index counts calls within this
@@ -1992,11 +2004,20 @@ func (a *Agent) executeToolResult(ctx context.Context, tc model.ToolCall) (tools
 	// registry's skill tool is stateless (it just loads the body),
 	// while activation — which skill is active, which tools it
 	// allows — is agent-loop state (see executeSkillTool).
+	//
+	// Tool_search is handled here for the same structural reason:
+	// the registry's tool_search tool is stateless (it just
+	// searches), while the reveal — which deferred tools are
+	// offered for the rest of the turn — is agent-loop state
+	// (see executeToolSearchTool in deferral.go).
 	var result string
 	var images []model.ImageContent
 	var executed bool
 	if tc.Name == "skill" {
 		result = a.executeSkillTool(ctx, tc, args)
+		executed = true
+	} else if tc.Name == "tool_search" {
+		result = a.executeToolSearchTool(ctx, tc, args)
 		executed = true
 	} else if allowed, reason := a.skillAllows(tc.Name); !allowed {
 		// Skill allowed-tool enforcement: while a skill with a tool
@@ -2080,6 +2101,14 @@ var journalExcludedTools = map[string]bool{
 	"subagent_spawn": true, "subagent_list": true,
 	"subagent_result": true, "subagent_stop": true,
 	"skill": true,
+	// tool_search: same structural reason as skill — invoking it
+	// is agent-loop state (the reveal set), not a return value.
+	// A replayed search returns its recorded matches before the
+	// tool_search branch runs, so the reveal never fires on the
+	// re-delivered turn and the model is offered no deferred
+	// tool. Excluding it makes every delivery re-execute the
+	// search (a cheap, idempotent registry lookup) and re-reveal.
+	"tool_search": true,
 	// screenshot: a replayed image is stale by definition — the
 	// screen has moved on — so a re-delivered turn re-captures
 	// instead of replaying yesterday's pixels. The capture is

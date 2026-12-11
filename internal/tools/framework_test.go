@@ -371,6 +371,16 @@ func fullBuiltInToolNames(t *testing.T) []string {
 	if err := reg.Register(skill); err != nil {
 		t.Fatalf("Register skill tool: %v", err)
 	}
+	// tool_search is late-registered by app.Build like the skill
+	// tool: it belongs in the built-in set the gate maps must
+	// match, or KnownTools() gains a name the factory set lacks.
+	search, err := NewToolSearchTool(reg)
+	if err != nil {
+		t.Fatalf("NewToolSearchTool: %v", err)
+	}
+	if err := reg.Register(search); err != nil {
+		t.Fatalf("Register tool_search tool: %v", err)
+	}
 	names := make([]string, 0, len(reg.List()))
 	for _, tool := range reg.List() {
 		names = append(names, tool.Name())

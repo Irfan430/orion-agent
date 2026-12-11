@@ -323,6 +323,21 @@ func Build(path string) (*App, error) {
 	}
 	agent.SetSkills(skillReg)
 
+	// The tool_search tool is the model's discovery path for the
+	// deferred tools (see tools/tool_search.go): it needs the
+	// registry to search, so it is registered late like the skill
+	// tool. Registering after agent creation is safe for the same
+	// reason — the agent loop reads definitions fresh on every
+	// step, and the core set gains tool_search the moment it is
+	// registered. Children get their own registry (see
+	// newChildRegistry): a child without tool_search simply never
+	// reveals deferred tools, it does not break.
+	if searchTool, err := tools.NewToolSearchTool(registry); err != nil {
+		return nil, fmt.Errorf("app: tool_search tool: %w", err)
+	} else if err := registry.Register(searchTool); err != nil {
+		return nil, fmt.Errorf("app: register tool_search tool: %w", err)
+	}
+
 	var audit *security.AuditLog
 	audit, err = security.NewAuditLog(filepath.Join(cfg.DataDir, "audit.jsonl"))
 	if err != nil {

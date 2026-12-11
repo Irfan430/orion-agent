@@ -184,13 +184,21 @@ func truncateSkillDesc(s string) string {
 }
 
 // toolDefinitions returns the tool definitions for the next provider
-// call: all registered tools, or — while a skill with a tool
-// restriction is active — only the tools the skill allows, plus the
-// "skill" tool itself (so the model can switch skills or end the
-// active one). Filtering is per step, so a skill invoked mid-turn
-// takes effect on the very next provider call.
+// call: the core tools, plus the deferred tools tool_search
+// revealed this turn — or, while a skill with a tool restriction
+// is active, only the tools the skill allows (plus "skill" itself,
+// so the model can switch skills or end the active one). Filtering
+// is per step, so a tool revealed mid-turn takes effect on the very
+// next provider call, and a skill invoked mid-turn takes effect
+// the same way. Deferred tools stay registered and callable; they
+// are simply not offered until revealed (see deferral.go).
 func (a *Agent) toolDefinitions() []model.ToolDefinition {
-	defs := a.tools.Definitions()
+	defs := a.tools.CoreDefinitions()
+	for _, name := range a.revealedToolNames() {
+		if t, ok := a.tools.Get(name); ok {
+			defs = append(defs, t.Definition())
+		}
+	}
 	active, ok := a.activeSkillState()
 	if !ok || active.allowed == nil {
 		return defs
