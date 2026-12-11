@@ -67,8 +67,11 @@ func TestContextWindowTables(t *testing.T) {
 		{"anthropic", "claude-opus-4-5", 200000},
 		{"anthropic", "claude-haiku-4-5", 200000},
 		{"anthropic", "claude-unknown", 200000}, // unknown -> 200K fallback
-		// or-free: OpenRouter free tier (google/gemma-4-31b-it:free,
-		// 262,144 — openrouter.ai/api/v1/models, checked 2026-12-11).
+		// or-free: the local aggregator's virtual model (1,048,576 —
+		// the max pool ctx the aggregator reports in /v1/models,
+		// checked 2026-12-11). A specific free model addressed
+		// through or-free uses that model's own window.
+		{"or-free", "or-free", 1048576},
 		{"or-free", "google/gemma-4-31b-it:free", 262144},
 		{"or-free", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", 256000},
 		{"or-free", "something-unknown", 128000}, // unknown -> OpenRouter fallback

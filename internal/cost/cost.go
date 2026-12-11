@@ -113,11 +113,13 @@ func DefaultTable() *Table {
 	// or-free (OpenRouter :free tier, openrouter.ai/api/v1/models,
 	// checked 2026-12-11): prompt $0 and completion $0 — the models
 	// cost nothing, so the picker can cost-check a switch to them.
-	// Gemma-4-31b is the alternate; Nemotron-3-Nano-Reasoning is
-	// the default because it answered live while Gemma's shared
-	// pool was rate-limited (429) on 2026-12-11.
+	// Gemma-4-31b is an alternate; Nemotron-3-Nano-Reasoning
+	// answered live while Gemma's shared pool was rate-limited
+	// (429) on 2026-12-11; "or-free" is the local aggregator's
+	// virtual cascade id — the model the provider actually runs.
 	add("or-free", "google/gemma-4-31b-it:free", 0, 0, 0)
 	add("or-free", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", 0, 0, 0)
+	add("or-free", "or-free", 0, 0, 0)
 	// OpenAI (openai.com/api/pricing list prices): cached input is
 	// half the input price on every model.
 	add("openai", "gpt-4o", 2.50, 10.00, 1.25)

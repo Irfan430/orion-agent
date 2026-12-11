@@ -30,7 +30,8 @@ const (
 	defaultDeepSeekModel   = "deepseek-flash"
 	defaultAnthropicModel  = "claude-sonnet-4-5"
 	defaultOpenRouterModel = "deepseek/deepseek-chat"
-	defaultORFreeModel     = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
+	defaultORFreeModel     = "or-free"
+	defaultORFreeBaseURL   = "http://127.0.0.1:8791/v1"
 	defaultOllamaModel     = "llama3.1"
 
 	maxAttempts    = 3
@@ -187,15 +188,17 @@ func NewProvider(cfg ProviderConfig) (Provider, error) {
 		}
 		return &openAIProvider{name: "openrouter", cfg: cfg, client: sharedHTTPClient}, nil
 	case "or-free":
-		// or-free is OpenRouter's free tier: same OpenAI-compatible
-		// wire format and base URL as openrouter, its own name so
-		// errors and Name() are labelled correctly, and the default
-		// model is a :free model id (never a paid one).
-		if strings.TrimSpace(cfg.APIKey) == "" {
-			return nil, fmt.Errorf("or-free: API key is required (set ProviderConfig.APIKey)")
-		}
+		// or-free is the LOCAL aggregator (orfree.service on the
+		// laptop, 127.0.0.1:8791): the virtual model "or-free"
+		// cascades across all live OpenRouter free models — the
+		// aggregator rebuilds the pool from the live catalog,
+		// orders tool-capable first, cools down models that
+		// 429/402/404/5xx, and retries (server-side fallback +
+		// rotation). It holds the OpenRouter key, so Orion needs
+		// none here; the call needs no Authorization header.
+		// Like ollama, it is local and needs no API key.
 		if strings.TrimSpace(cfg.BaseURL) == "" {
-			cfg.BaseURL = defaultOpenRouterBaseURL
+			cfg.BaseURL = defaultORFreeBaseURL
 		}
 		if strings.TrimSpace(cfg.Model) == "" {
 			cfg.Model = defaultORFreeModel

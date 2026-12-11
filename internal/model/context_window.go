@@ -128,6 +128,13 @@ var openRouterContextWindows = map[string]int{
 
 const openRouterUnknownModelWindow = 128000
 
+// orFreeVirtualModelWindow is the window the local aggregator
+// reports for its virtual "or-free" model in /v1/models: the max
+// context of the live free pool (1,048,576, checked 2026-12-11).
+// The pool changes as OpenRouter adds/removes free models, so this
+// is the aggregator's advertised figure, not a per-model fact.
+const orFreeVirtualModelWindow = 1048576
+
 func openRouterContextWindow(model string) int {
 	if w, ok := openRouterContextWindows[normaliseModel(model)]; ok {
 		return w
@@ -195,7 +202,12 @@ func (p *openAIProvider) ContextWindow() int {
 		return openRouterContextWindow(p.cfg.Model)
 	}
 	if p.Name() == "or-free" {
-		// or-free is an OpenRouter route: same window table.
+		// The virtual cascade id takes the aggregator's
+		// advertised window; a specific free model addressed
+		// through or-free uses that model's own window.
+		if normaliseModel(p.cfg.Model) == "or-free" {
+			return orFreeVirtualModelWindow
+		}
 		return openRouterContextWindow(p.cfg.Model)
 	}
 	return openAIContextWindow(p.cfg.Model)

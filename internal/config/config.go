@@ -103,7 +103,7 @@ var knownProviders = map[string]bool{
 // run without an API key. Ollama is local and needs none.
 func providerNeedsAPIKey(name string) bool {
 	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "openai", "deepseek", "anthropic", "openrouter", "or-free":
+	case "openai", "deepseek", "anthropic", "openrouter":
 		return true
 	default:
 		return false
@@ -374,7 +374,7 @@ func defaultConfig(dataDir string) *Config {
 			"anthropic":  {Name: "anthropic", Model: "claude-sonnet-4-5"},
 			"ollama":     {Name: "ollama", BaseURL: "http://localhost:11434", Model: "llama3.1"},
 			"openrouter": {Name: "openrouter", BaseURL: "https://openrouter.ai/api/v1", Model: "deepseek/deepseek-chat"},
-			"or-free":    {Name: "or-free", BaseURL: "https://openrouter.ai/api/v1", Model: "google/gemma-4-31b-it:free"},
+			"or-free":    {Name: "or-free", BaseURL: "http://127.0.0.1:8791/v1", Model: "or-free"},
 		},
 		Model:   "",
 		DataDir: dataDir,

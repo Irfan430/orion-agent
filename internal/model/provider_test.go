@@ -31,9 +31,6 @@ func TestNewProviderErrors(t *testing.T) {
 	if _, err := NewProvider(ProviderConfig{Name: "openrouter"}); err == nil {
 		t.Fatal("expected error for openrouter without API key, got nil")
 	}
-	if _, err := NewProvider(ProviderConfig{Name: "or-free"}); err == nil {
-		t.Fatal("expected error for or-free without API key, got nil")
-	}
 	if _, err := NewProvider(ProviderConfig{Name: ""}); err == nil {
 		t.Fatal("expected error for empty provider name, got nil")
 	}
@@ -103,28 +100,28 @@ func TestNewProviderDefaults(t *testing.T) {
 		t.Fatalf("defaultOpenRouterModel = %q, want deepseek/deepseek-chat", defaultOpenRouterModel)
 	}
 
-	// or-free is OpenRouter's free tier: same client and endpoint,
-	// its own name and the free default model.
-	p, err = NewProvider(ProviderConfig{Name: "or-free", APIKey: testKey})
+	// or-free is the local aggregator (127.0.0.1:8791): the virtual
+	// "or-free" model cascades across all live free models, so it
+	// needs no API key of its own — the aggregator holds the
+	// OpenRouter key. It builds without a key, on the aggregator
+	// endpoint, with the virtual model id.
+	p, err = NewProvider(ProviderConfig{Name: "or-free"})
 	if err != nil {
-		t.Fatalf("or-free NewProvider: %v", err)
+		t.Fatalf("or-free NewProvider without key: %v", err)
 	}
 	if p.Name() != "or-free" {
 		t.Fatalf("Name() = %q, want or-free", p.Name())
 	}
-	if got := p.(*openAIProvider).cfg.BaseURL; got != defaultOpenRouterBaseURL {
-		t.Fatalf("or-free BaseURL = %q, want %q", got, defaultOpenRouterBaseURL)
+	if got := p.(*openAIProvider).cfg.BaseURL; got != defaultORFreeBaseURL {
+		t.Fatalf("or-free BaseURL = %q, want %q", got, defaultORFreeBaseURL)
 	}
 	if got := p.(*openAIProvider).cfg.Model; got != defaultORFreeModel {
 		t.Fatalf("or-free Model = %q, want %q", got, defaultORFreeModel)
 	}
-	// The or-free default must be a :free model id — a paid model
-	// here would bill the free provider's key. It is the NVIDIA
-	// Nemotron reasoning model, not Gemma: Gemma-4-31b's shared
-	// pool was rate-limited (429) on 2026-12-11 while Nemotron
-	// answered live (English "ok" + Bengali "হ্যালো").
-	if defaultORFreeModel != "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free" {
-		t.Fatalf("defaultORFreeModel = %q, want nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", defaultORFreeModel)
+	// The or-free default must be the virtual cascade id "or-free"
+	// — never a single real model, or the cascade is lost.
+	if defaultORFreeModel != "or-free" {
+		t.Fatalf("defaultORFreeModel = %q, want or-free", defaultORFreeModel)
 	}
 
 	// Ollama needs no API key and gets a local default.
