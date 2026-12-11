@@ -91,6 +91,7 @@ func KnownProviderNames() []string {
 }
 
 var knownProviders = map[string]bool{
+	"custom":     true,
 	"openai":     true,
 	"deepseek":   true,
 	"anthropic":  true,
@@ -100,7 +101,9 @@ var knownProviders = map[string]bool{
 }
 
 // providerNeedsAPIKey reports whether the named provider refuses to
-// run without an API key. Ollama is local and needs none.
+// run without an API key. Ollama and or-free are local and need
+// none; custom's key is optional (local endpoints need none, a
+// hosted OpenAI-compatible endpoint can be given one).
 func providerNeedsAPIKey(name string) bool {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "openai", "deepseek", "anthropic", "openrouter":
@@ -593,6 +596,22 @@ func (c *Config) Validate() error {
 		if strings.TrimSpace(p.BaseURL) != "" {
 			if err := validateBaseURL(p.BaseURL); err != nil {
 				return fmt.Errorf("config: provider %q: %w", key, err)
+			}
+		}
+		// custom (P2-1) has no shipped defaults to merge in, so
+		// an entry that exists must be complete — base_url and
+		// model both set in the entry itself (the top-level
+		// model does not complete a fallback entry, and there
+		// is no default endpoint to fall back to). This runs
+		// for a spare entry too: an incomplete custom can never
+		// become usable by switching to it, so it fails at load
+		// with the missing field named, not mid-turn.
+		if entryName == "custom" {
+			if strings.TrimSpace(p.BaseURL) == "" {
+				return errors.New("config: provider \"custom\" requires a base URL (set providers.custom.base_url to the OpenAI-compatible endpoint, e.g. http://127.0.0.1:8791/v1)")
+			}
+			if strings.TrimSpace(p.Model) == "" {
+				return errors.New("config: provider \"custom\" requires a model (set providers.custom.model)")
 			}
 		}
 	}

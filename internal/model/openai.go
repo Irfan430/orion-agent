@@ -488,10 +488,15 @@ func (p *openAIProvider) buildRequest(req ChatRequest, stream bool) openAIChatRe
 }
 
 func (p *openAIProvider) headers() map[string]string {
-	return map[string]string{
-		"Content-Type":  "application/json",
-		"Authorization": "Bearer " + p.cfg.APIKey,
+	h := map[string]string{"Content-Type": "application/json"}
+	// An empty key sends NO Authorization header, not
+	// "Bearer ": keyless providers (or-free, custom against a
+	// local endpoint) must not present an empty credential —
+	// some local servers reject a malformed Bearer outright.
+	if strings.TrimSpace(p.cfg.APIKey) != "" {
+		h["Authorization"] = "Bearer " + p.cfg.APIKey
 	}
+	return h
 }
 
 // Chat performs one OpenAI-compatible chat completion.

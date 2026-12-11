@@ -204,6 +204,23 @@ func NewProvider(cfg ProviderConfig) (Provider, error) {
 			cfg.Model = defaultORFreeModel
 		}
 		return &openAIProvider{name: "or-free", cfg: cfg, client: sharedHTTPClient}, nil
+	case "custom":
+		// custom is a generic OpenAI-compatible endpoint the
+		// operator supplies entirely by config (P2-1): base URL
+		// and model are required — there is no default endpoint
+		// or model to fall back to — and the API key is
+		// optional, so a local endpoint (e.g. the aggregator at
+		// 127.0.0.1:8791) works keyless while a hosted one can
+		// be given a key, sent as Bearer like the other
+		// OpenAI-compatible providers. Exactly one custom entry
+		// exists (config's knownProviders gates the name).
+		if strings.TrimSpace(cfg.BaseURL) == "" {
+			return nil, fmt.Errorf("custom: base_url is required (set providers.custom.base_url to the OpenAI-compatible endpoint)")
+		}
+		if strings.TrimSpace(cfg.Model) == "" {
+			return nil, fmt.Errorf("custom: model is required (set providers.custom.model)")
+		}
+		return &openAIProvider{name: "custom", cfg: cfg, client: sharedHTTPClient}, nil
 	case "anthropic":
 		if strings.TrimSpace(cfg.APIKey) == "" {
 			return nil, fmt.Errorf("anthropic: API key is required (set ProviderConfig.APIKey)")
@@ -225,7 +242,7 @@ func NewProvider(cfg ProviderConfig) (Provider, error) {
 		}
 		return &ollamaProvider{cfg: cfg, client: sharedHTTPClient}, nil
 	default:
-		return nil, fmt.Errorf("unknown provider %q: supported providers are openai, deepseek, anthropic, ollama, openrouter, or-free", cfg.Name)
+		return nil, fmt.Errorf("unknown provider %q: supported providers are openai, deepseek, anthropic, ollama, openrouter, or-free, custom", cfg.Name)
 	}
 }
 

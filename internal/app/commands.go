@@ -138,7 +138,8 @@ func (a *App) HandleStream(ctx context.Context, input string, emit func(core.Pro
 }
 
 // providerNeedsAPIKey mirrors config's rule (openai/deepseek/anthropic/
-// openrouter need a key, ollama does not). It lives here because config's
+// openrouter need a key; ollama, or-free and custom do not — custom's
+// key is optional, for local OpenAI-compatible endpoints). It lives here because config's
 // providerNeedsAPIKey is unexported and SwitchProvider must name the
 // missing key in its error before it builds anything.
 func providerNeedsAPIKey(name string) bool {

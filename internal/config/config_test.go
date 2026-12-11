@@ -560,7 +560,7 @@ func TestKnownProviderHelpers(t *testing.T) {
 		t.Error("KnownProvider must reject unknown/empty names")
 	}
 	names := KnownProviderNames()
-	want := []string{"anthropic", "deepseek", "ollama", "openai", "openrouter", "or-free"}
+	want := []string{"anthropic", "custom", "deepseek", "ollama", "openai", "openrouter", "or-free"}
 	if len(names) != len(want) {
 		t.Fatalf("KnownProviderNames() = %v, want %v", names, want)
 	}

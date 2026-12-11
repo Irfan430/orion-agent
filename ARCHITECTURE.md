@@ -49,7 +49,8 @@ internal/messaging Telegram gateway (Bot API over HTTP, long polling)
 internal/model   Provider interface {Chat, Stream} + providers:
                openai (OpenAI-compatible: OpenAI, vLLM, OpenRouter,
                Hermes-class open models), anthropic, ollama, deepseek,
-               or-free (local aggregator 127.0.0.1:8791/v1, virtual model "or-free": cascades across all live OpenRouter :free models — server-side fallback, 300 s cooldown on 429/402/404/5xx, retry up to 4; no key needed).
+               or-free (local aggregator 127.0.0.1:8791/v1, virtual model "or-free": cascades across all live OpenRouter :free models — server-side fallback, 300 s cooldown on 429/402/404/5xx, retry up to 4; no key needed),
+               custom (generic OpenAI-compatible endpoint added by config alone: providers.custom base_url + model required, api_key optional).
                NewProvider factory; retries with backoff; nested
                connect/progress/total timeouts (10s/60s/100s).
 internal/permissions Permission gate: destructive/network tool classes,
