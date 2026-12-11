@@ -961,6 +961,20 @@ func (a *Agent) RunStreamWithImages(ctx context.Context, input string, images []
 	return a.run(ctx, input, images, true, fn, nil)
 }
 
+// RunStreamWithEventHandlerWithImages is RunStreamWithImages with a
+// per-run progress-event handler: streamed chunks go to fn AND the
+// run's progress events (step/tool/turn) go to h, so a channel can
+// render both from one turn — the Telegram gateway's progressive
+// reply edits plus its terminal card (P2-3). internal/app converts
+// fn chunks into EventTextDelta events on the same emit channel h
+// feeds, preserving chunk/event order.
+func (a *Agent) RunStreamWithEventHandlerWithImages(ctx context.Context, input string, images []model.ImageContent, fn func(chunk string) error, h EventHandler) (string, error) {
+	if fn == nil {
+		return "", errors.New("core: stream callback must not be nil")
+	}
+	return a.run(ctx, input, images, true, fn, h)
+}
+
 // run is the shared loop for Run and RunStream. When stream is true
 // every step goes through provider.Stream (exactly one provider call
 // per step); otherwise every step goes through provider.Chat.

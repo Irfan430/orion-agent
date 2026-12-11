@@ -673,7 +673,28 @@ func (a *App) runChatTurnWithImages(ctx context.Context, chatID int64, input str
 	// images, so ground refuses vision_only on a non-vision model
 	// instead of returning an unusable image as a coverage mode.
 	ctx = tools.WithVisionSupport(ctx, model.SupportsVision(providerName, modelName))
-	reply, err := agent.RunWithEventHandlerWithImages(ctx, input, images, wrapped)
+	// P2-3: a turn with an emit handler streams. Provider chunks
+	// are forwarded to emit as EventTextDelta events, in order
+	// with the progress events, so the Telegram gateway can edit
+	// the reply message progressively instead of the reply
+	// arriving whole. A turn without emit (scheduled turns,
+	// HandleForChat) keeps the plain Chat path exactly as before:
+	// nobody is rendering deltas, so nobody pays streaming's
+	// failure modes. Streaming is one provider call per step
+	// (core.RunStream contract) — no double charge — and a
+	// provider whose stream delivers nothing falls back to Chat
+	// inside the provider layer. The chunk callback never errors:
+	// a rendering problem must not abort the turn (the gateway's
+	// emit is best-effort by contract).
+	var reply string
+	if emit != nil {
+		reply, err = agent.RunStreamWithEventHandlerWithImages(ctx, input, images, func(chunk string) error {
+			emit(core.ProgressEvent{Kind: core.EventTextDelta, Text: chunk})
+			return nil
+		}, wrapped)
+	} else {
+		reply, err = agent.RunWithEventHandlerWithImages(ctx, input, images, wrapped)
+	}
 	// Post-turn sync: the agent may have restored its provider in
 	// place at turn start (failover restore) or switched mid-turn;
 	// sync the session's provider name from the live agent so the

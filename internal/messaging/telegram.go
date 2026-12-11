@@ -2265,6 +2265,26 @@ func (g *TelegramGateway) EditMessageTextMarkup(ctx context.Context, chatID, mes
 	return err
 }
 
+// EditMessageTextPlain edits messageID in chatID in place with new
+// PLAIN text (no parse_mode): the streamed-reply counterpart of
+// EditMessageText. Model reply text is plain on the whole-message
+// path (SendMessage sends no parse_mode), so its progressive edits
+// are plain too — partial markup in an intermediate edit can never
+// fail with a parse error, and the final edit is byte-identical to
+// what SendMessage would have sent. The "message is not modified"
+// tolerance matches EditMessageText.
+func (g *TelegramGateway) EditMessageTextPlain(ctx context.Context, chatID, messageID int64, text string) error {
+	_, err := g.call(ctx, "editMessageText", nil, struct {
+		ChatID    int64  `json:"chat_id"`
+		MessageID int64  `json:"message_id"`
+		Text      string `json:"text"`
+	}{ChatID: chatID, MessageID: messageID, Text: text})
+	if err != nil && strings.Contains(err.Error(), "message is not modified") {
+		return nil
+	}
+	return err
+}
+
 // BotCommand is one entry of the bot's /commands menu.
 type BotCommand struct {
 	Name        string `json:"command"`
@@ -2506,13 +2526,22 @@ const typingResendInterval = 4 * time.Second
 //     last successful edit). A failed edit falls back to sending a
 //     fresh card message and editing that one instead. A turn with no
 //     tool calls sends no card at all.
+//   - Reply text streams (P2-3): EventTextDelta events feed a
+//     plain-text message edited in place as text arrives
+//     (throttled, short replies stay whole — see stream_reply.go).
+//     The final edit is the complete reply exactly as the
+//     whole-message path sends it; any streaming failure degrades
+//     to that whole-message send.
 //   - A handler error is reported to the user as
 //     "Sorry, I hit an error: <err>" (redacted, split/capped by
 //     SendMessage); polling continues. If a card exists, it gets a
-//     final edit first so the card shows the failed state.
+//     final edit first so the card shows the failed state. If reply
+//     text already streamed, the streamed message's final state is
+//     the partial text plus the error note instead.
 //   - When the handler returns stats != nil, the footer from
 //     FormatFooter(stats) is appended to the reply; nil stats means
-//     no footer. An empty reply sends nothing.
+//     no footer. An empty reply sends nothing (unless partial text
+//     already streamed, which is then marked stopped).
 //   - A transient GetUpdates error backs off (1s, doubling to a 5s max)
 //     and polling continues. A fatal one (401/403/409: revoked token,
 //     blocked bot, another poller) returns an error instead.
@@ -2924,6 +2953,12 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 	// message text, which is empty for a photo, so it returns
 	// false and the photo runs as a normal turn.
 	handleTurn := func(upd Update, text string, images []model.ImageContent) {
+		// panicStream is the running turn's reply streamer, set
+		// once the turn starts (below): a handler panic after text
+		// already streamed must finalise that message with the
+		// apology instead of leaving a dangling half reply above
+		// a separate apology message (P2-3).
+		var panicStream *replyStreamer
 		// A panic in the handler (the agent loop) must not kill the
 		// daemon: report it to the chat like any other handler error
 		// and keep polling.
@@ -2939,7 +2974,9 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 					msg = security.RedactSecrets(msg)
 				}
 				// Best effort: a failed apology must not kill polling.
-				_ = g.SendMessage(ctx, upd.Message.Chat.ID, msg)
+				if panicStream == nil || !panicStream.finishError(msg) {
+					_ = g.SendMessage(ctx, upd.Message.Chat.ID, msg)
+				}
 			}
 		}()
 		// Dispatch-time stamp (busy state + FIFO ticket), read
@@ -3058,6 +3095,15 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 		defer lock.Unlock()
 
 		// --- terminal card state (this turn only) ---
+		// Reply streaming state (P2-3): mainStream carries the
+		// main turn's progressive reply edits; curStream is the
+		// streamer emit currently feeds — a steered leftover turn
+		// swaps in its own streamer for its handler call so its
+		// deltas never mix into the main turn's message, then
+		// restores mainStream for the main reply's finalisation.
+		mainStream := newReplyStreamer(g, ctx, chatID)
+		curStream := mainStream
+		panicStream = mainStream
 		var cardMu sync.Mutex
 		// busySt is this turn's busy-input state, registered
 		// just before the handler runs (below). emit reads it
@@ -3110,6 +3156,12 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 			lastEdit = time.Now()
 		}
 		emit := func(ev core.ProgressEvent) {
+			// Streamed reply text (P2-3) goes to the current
+			// turn's reply streamer; step boundaries reset its
+			// per-step buffer. Neither touches the card.
+			if ev.Kind == core.EventTextDelta || ev.Kind == core.EventStepStarted {
+				curStream.onEvent(ev)
+			}
 			// The Add is wrapped so a panic inside it still
 			// releases cardMu (F-A9-P2-7): the deferred final
 			// card edit must be able to take the lock on the
@@ -3226,13 +3278,24 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 		// never gets media treatment: an apology must not
 		// trigger a file send. Best effort throughout: a failed
 		// send never fails the turn or polling.
-		sendTurnResult := func(reply string, stats *core.TurnStats, herr error) {
+		sendTurnResult := func(reply string, stats *core.TurnStats, herr error, stream *replyStreamer) {
 			if herr != nil {
 				msg := userErrorMessage(herr)
-				_ = g.SendMessage(ctx, chatID, msg)
+				// Mid-stream failure: the streamed message's
+				// final state is partial text + this note
+				// (finishError); with no partial it declines
+				// and the plain apology goes out whole, as
+				// before streaming (P2-3).
+				if !stream.finishError(msg) {
+					_ = g.SendMessage(ctx, chatID, msg)
+				}
 				return
 			}
 			if reply == "" {
+				// Suppressed reply (owner cancel): mark any
+				// already-visible partial stopped; nothing
+				// shown means nothing sent, as before.
+				stream.finishStopped()
 				return
 			}
 			reply, report := g.deliverMedia(ctx, chatID, reply)
@@ -3242,7 +3305,14 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 			if report != "" {
 				reply += "\n\n" + report
 			}
-			_ = g.SendMessage(ctx, chatID, reply)
+			// Final edit of the streamed message when one
+			// exists (chunk 1; later chunks as new messages —
+			// the whole-path split); otherwise, or when the
+			// final edit failed, the whole reply as a new
+			// message, exactly as before streaming (P2-3).
+			if !stream.finish(reply) {
+				_ = g.SendMessage(ctx, chatID, reply)
+			}
 		}
 
 		// Steered leftovers: messages the run did not consume
@@ -3277,13 +3347,22 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 				// no images — photos never enter the steer path),
 				// so the images argument is nil.
 				busySt.setCancel(lfCtx, lfCancel)
+				// The leftover streams into its own message
+				// (P2-3): swap the emit target for its handler
+				// call, finalise it, then restore the main
+				// turn's streamer.
+				lfStream := newReplyStreamer(g, ctx, chatID)
+				curStream = lfStream
+				panicStream = lfStream
 				lreply, lstats, lerr := handler(lfCtx, chatID, lf.Text, nil, emit)
 				lfCancel()
-				sendTurnResult(lreply, lstats, lerr)
+				curStream = mainStream
+				panicStream = mainStream
+				sendTurnResult(lreply, lstats, lerr, lfStream)
 			}
 		}
 		stopTyping()
-		sendTurnResult(reply, stats, herr)
+		sendTurnResult(reply, stats, herr, mainStream)
 	}
 
 	// handle runs one plain-text turn: the text path into

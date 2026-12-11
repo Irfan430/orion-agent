@@ -142,14 +142,21 @@ func (p *rc8ScriptedProvider) Chat(_ context.Context, _ model.ChatRequest) (*mod
 		FinishReason: "stop",
 	}, nil
 }
-func (p *rc8ScriptedProvider) Stream(_ context.Context, _ model.ChatRequest, fn func(chunk string) error) (*model.ChatResponse, error) {
-	if err := fn("done"); err != nil {
+func (p *rc8ScriptedProvider) Stream(ctx context.Context, req model.ChatRequest, fn func(chunk string) error) (*model.ChatResponse, error) {
+	// P2-3: Telegram turns stream now, so Stream must model a real
+	// provider: same script as Chat (tool call on odd calls),
+	// content delivered as one chunk. The old stub always answered
+	// "done" with no tool call, so no approval prompt ever fired.
+	resp, err := p.Chat(ctx, req)
+	if err != nil {
 		return nil, err
 	}
-	return &model.ChatResponse{
-		Message:      model.Message{Role: "assistant", Content: "done"},
-		FinishReason: "stop",
-	}, nil
+	if resp.Message.Content != "" {
+		if err := fn(resp.Message.Content); err != nil {
+			return nil, err
+		}
+	}
+	return resp, nil
 }
 
 func TestScratchProofGateAndIsolation(t *testing.T) {

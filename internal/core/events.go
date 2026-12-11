@@ -21,6 +21,17 @@ const (
 	EventCompactionWarning EventKind = "compaction_warning"
 	// EventAutoCompacted fires after a successful auto-compaction.
 	EventAutoCompacted EventKind = "auto_compacted"
+	// EventTextDelta carries one streamed content chunk of the
+	// current provider step (Text field). It fires only on a
+	// streaming run (RunStreamWithEventHandlerWithImages via
+	// internal/app): the app layer converts each provider chunk
+	// into this event so a channel that renders progress (the
+	// Telegram gateway's progressive reply edits, P2-3) receives
+	// text and tool events on the one emit channel, in order.
+	// Deltas are per-step: text from a step that ends in tool
+	// calls is the model's preamble, and the next step's deltas
+	// start a fresh text (EventStepStarted marks the boundary).
+	EventTextDelta EventKind = "text_delta"
 )
 
 // ProgressEvent is one step of an agent turn, emitted synchronously on the
@@ -35,6 +46,8 @@ type ProgressEvent struct {
 	// Arguments is the raw JSON arguments string, exactly as the model sent it.
 	ToolName  string
 	Arguments string
+	// Text is the streamed content chunk (EventTextDelta only).
+	Text string
 	// Duration is set on ToolCallFinished (wall time of that tool run) and
 	// on TurnFinished (wall time of the whole turn).
 	Duration time.Duration
