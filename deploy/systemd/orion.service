@@ -24,13 +24,15 @@
 #   home-directory path /home/irfan/.orion/bin/oriond (NOT /tmp).
 # - Restart policy — COORDINATOR RULING (M-B2, confirmed M-B2b):
 #   Restart=always + SuccessExitStatus=42 + RestartSec=5s.
-#   Under systemd semantics, 42 counts as a success exit, so the
-#   retired on-failure policy would leave the bot down after
-#   /restart (oriond exits 42 on /restart, exitRestartRequested in
-#   cmd/oriond/main.go) — and it would also leave the bot down
-#   after a clean-signal kill (SIGTERM), which the live kill test
-#   proved: Restart=always restarts on any exit (NRestarts=1
-#   observed live). A clean exit 0 also restarts — harmless for a
+#   Under systemd semantics, 42 counts as a success exit here, so
+#   on-failure + SuccessExitStatus=42 would NOT restart on 42
+#   (oriond exits 42 on /restart, exitRestartRequested in
+#   cmd/oriond/main.go). The retired policy, on-failure +
+#   RestartForceExitStatus=42, DID restart on 42, but it would
+#   leave the bot down after a clean-signal kill (SIGTERM),
+#   which the live kill test
+#   proved: Restart=always restarts on any exit, covering both
+#   42 and a clean signal (NRestarts=1 observed live). A clean exit 0 also restarts — harmless for a
 #   daemon meant to be always up, and the safer failure mode;
 #   StartLimitBurst still guards a crash loop (12-in-60s either
 #   way, and /restart cycles are operator-paced). No claim is made
