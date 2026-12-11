@@ -82,6 +82,9 @@ func (a *App) HandleStream(ctx context.Context, input string, emit func(core.Pro
 		providerName = p.Name()
 	}
 	modelName := a.activeModel()
+	// M-D4: attribute mistake-ledger findings from this turn to
+	// the live global session.
+	ctx = a.withGlobalMistakeSource(ctx)
 	// Vision gate (F-M2R-3): mark the run context with the
 	// provider/model, so ground/screenshot refuse the capture on
 	// a model that cannot see images instead of returning an

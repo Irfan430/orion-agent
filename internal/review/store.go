@@ -59,6 +59,12 @@ func NewStore(dataDir string) (*Store, error) {
 	}, nil
 }
 
+// ErrProposalNotFound is returned by Get when no proposal matches
+// the id/prefix. It is distinct from a corrupt/unreadable store:
+// callers (the mistake ledger) may treat a deleted proposal as
+// owner intent, but must keep suppression state on any other error.
+var ErrProposalNotFound = errors.New("review: proposal not found")
+
 // Dir returns the review directory.
 func (s *Store) Dir() string { return s.dir }
 
@@ -121,7 +127,7 @@ func (s *Store) Get(idOrPrefix string) (Proposal, error) {
 	case 1:
 		return matches[0], nil
 	case 0:
-		return Proposal{}, fmt.Errorf("review: no proposal %q (try: orion review list --all)", idOrPrefix)
+		return Proposal{}, fmt.Errorf("%w: %q (try: orion review list --all)", ErrProposalNotFound, idOrPrefix)
 	default:
 		return Proposal{}, fmt.Errorf("review: proposal prefix %q is ambiguous (%d matches); use the full id", idOrPrefix, len(matches))
 	}

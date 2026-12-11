@@ -271,7 +271,7 @@ func (a *App) rebuildChatAgentLocked(cs *chatSession, provider model.Provider, p
 	// Memory v2 wiring, with the CHAT's session log (not the
 	// shared one): session extraction for this chat appends to
 	// this chat's session-memory.md only.
-	applyMemoryV2WiringTo(agent, a.typedAdapter, cs.sessionLog, a.driftRoot)
+	applyMemoryV2WiringTo(agent, a.typedAdapter, cs.sessionLog, a.driftRoot, a.mistakeRecorder)
 	// Skill wiring: the rebuilt agent advertises the same skills
 	// as the app (nil-safe: a hand-built App has no Skills).
 	agent.SetSkills(a.Skills)
@@ -603,6 +603,16 @@ func (a *App) runChatTurnWithImages(ctx context.Context, chatID int64, input str
 	// case in place; this covers the --once case, which only the
 	// App can see.
 	agent = a.applyTurnStartRoute(chatID, agent)
+	// M-D4: attribute mistake-ledger findings from this turn to
+	// the chat's live session, so the same finding in two chats
+	// (or two sessions of one chat) counts as distinct sources
+	// while repeats inside one session count once. Best-effort:
+	// no session id leaves core's per-agent fallback in charge.
+	if a.mistakeRecorder != nil {
+		if sessionID, err := a.CurrentSessionIDForChat(chatID); err == nil && sessionID != "" {
+			ctx = core.WithMistakeSource(ctx, "session:"+sessionID)
+		}
+	}
 	if a.Budget != nil {
 		if err := a.Budget.Check(chatID, a.projectedTurnTokens(chatID, input)); err != nil {
 			return "", nil, err
@@ -1667,7 +1677,7 @@ func (a *App) rebuildChatAgentsForDefault() error {
 		if a.Logger != nil {
 			agent.SetLogger(a.Logger)
 		}
-		applyMemoryV2WiringTo(agent, a.typedAdapter, cs.sessionLog, a.driftRoot)
+		applyMemoryV2WiringTo(agent, a.typedAdapter, cs.sessionLog, a.driftRoot, a.mistakeRecorder)
 		// Skill wiring: the rebuilt agent advertises the same skills
 		// as the app (nil-safe: a hand-built App has no Skills).
 		agent.SetSkills(a.Skills)

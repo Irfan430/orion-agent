@@ -326,6 +326,13 @@ func parseProposals(reply string, sess Session, knownTools map[string]bool) (val
 		p.CreatedAt = time.Time{}
 		p.DecidedAt = time.Time{}
 		p.AppliedTarget = ""
+		// Mistake-ledger provenance is the deterministic ledger's
+		// alone: a model reply must not forge its trust label or a
+		// fake recurrence count (m-d4-review.md P2).
+		p.Source = ""
+		p.Fingerprint = ""
+		p.Occurrences = nil
+		p.OccurrenceCount = 0
 		if err := validateProposal(p, validRefs, userRefs, knownTools); err != nil {
 			dropped++
 			continue

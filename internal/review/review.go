@@ -138,13 +138,27 @@ type Proposal struct {
 	// Tools is set for KindSkill: the skill's ## Tools list.
 	Tools []string `json:"tools,omitempty"`
 	// Provenance: the session and the exact turns cited.
-	SessionID  string    `json:"session_id"`
-	TurnRefs   []int     `json:"turn_refs"`
-	Confidence float64   `json:"confidence"`
-	DedupHash  string    `json:"dedup_hash"`
-	Status     Status    `json:"status"`
-	CreatedAt  time.Time `json:"created_at"`
-	DecidedAt  time.Time `json:"decided_at,omitempty"`
+	SessionID  string  `json:"session_id"`
+	TurnRefs   []int   `json:"turn_refs"`
+	Confidence float64 `json:"confidence"`
+	// Source says who proposed this: "" for a model background
+	// review, ProposalSourceMistakeLedger for the deterministic
+	// mistake ledger (M-D4). Ledger proposals cite occurrence
+	// refs (distinct session/chat sources) instead of turn refs.
+	Source string `json:"source,omitempty"`
+	// Fingerprint/Occurrences/OccurrenceCount are set for
+	// mistake-ledger proposals: the finding's deterministic
+	// fingerprint, the distinct sources it was seen in, and the
+	// live distinct-source count (updated as it recurs, while
+	// the proposal stays pending). None of them feed the dedup
+	// hash, so updating the count never forks the proposal.
+	Fingerprint     string    `json:"fingerprint,omitempty"`
+	Occurrences     []string  `json:"occurrences,omitempty"`
+	OccurrenceCount int       `json:"occurrence_count,omitempty"`
+	DedupHash       string    `json:"dedup_hash"`
+	Status          Status    `json:"status"`
+	CreatedAt       time.Time `json:"created_at"`
+	DecidedAt       time.Time `json:"decided_at,omitempty"`
 	// AppliedTarget names what apply created (memory name / skill path).
 	AppliedTarget string `json:"applied_target,omitempty"`
 }
@@ -226,7 +240,15 @@ func validateProposal(p Proposal, validRefs, userRefs map[int]bool, knownTools m
 	if p.Confidence <= 0 || p.Confidence > 1 {
 		return fmt.Errorf("confidence %v outside (0,1]", p.Confidence)
 	}
-	if len(p.TurnRefs) == 0 {
+	if err := validateLedgerProvenance(p); err != nil {
+		return err
+	}
+	if len(p.TurnRefs) == 0 && p.Source != ProposalSourceMistakeLedger {
+		// Mistake-ledger proposals (M-D4) have no turns to cite:
+		// their provenance is the occurrence refs — the distinct
+		// sessions/chats the deterministic finding recurred in
+		// (shape-checked above). Anything else without turn refs
+		// has no provenance.
 		return fmt.Errorf("no turn_refs: provenance is required")
 	}
 	citesUser := userRefs == nil
@@ -294,4 +316,66 @@ func validateProposal(p Proposal, validRefs, userRefs map[int]bool, knownTools m
 		return fmt.Errorf("unknown kind %q", p.Kind)
 	}
 	return nil
+}
+
+// validateLedgerProvenance shape-checks the mistake-ledger
+// provenance fields wherever they appear (m-d4-review.md P2,
+// defence in depth behind parseProposals clearing them from model
+// replies): the ledger source is feedback-only, its fingerprint is
+// the 64-char lowercase hex MistakeFingerprint produces, and its
+// occurrence refs are at least MistakeThreshold distinct non-empty
+// sources with a count consistent with the retained list (the
+// count may exceed it only by overflowed, unretained sources).
+// Ledger fields without the ledger source, and unknown sources,
+// are rejected outright — provenance is never half-claimed.
+func validateLedgerProvenance(p Proposal) error {
+	switch p.Source {
+	case "":
+		if p.Fingerprint != "" || len(p.Occurrences) != 0 || p.OccurrenceCount != 0 {
+			return fmt.Errorf("mistake-ledger provenance fields set without source %q", ProposalSourceMistakeLedger)
+		}
+		return nil
+	case ProposalSourceMistakeLedger:
+	default:
+		return fmt.Errorf("unknown proposal source %q", p.Source)
+	}
+	if p.Kind != KindFeedback {
+		return fmt.Errorf("mistake-ledger proposals are feedback-only, not %q", p.Kind)
+	}
+	if !isLowerHex64(p.Fingerprint) {
+		return fmt.Errorf("mistake-ledger fingerprint %q is not 64 lowercase hex chars", p.Fingerprint)
+	}
+	if len(p.Occurrences) < MistakeThreshold {
+		return fmt.Errorf("mistake-ledger proposal needs at least %d occurrence refs, got %d",
+			MistakeThreshold, len(p.Occurrences))
+	}
+	seen := make(map[string]bool, len(p.Occurrences))
+	for _, occ := range p.Occurrences {
+		if occ == "" || occ != strings.TrimSpace(occ) {
+			return fmt.Errorf("mistake-ledger occurrence ref %q is empty or padded", occ)
+		}
+		if seen[occ] {
+			return fmt.Errorf("mistake-ledger occurrence ref %q is duplicated; occurrences are distinct sources", occ)
+		}
+		seen[occ] = true
+	}
+	if p.OccurrenceCount < len(p.Occurrences) {
+		return fmt.Errorf("mistake-ledger occurrence_count %d is below its %d occurrence refs",
+			p.OccurrenceCount, len(p.Occurrences))
+	}
+	return nil
+}
+
+// isLowerHex64 reports whether s is exactly 64 lowercase hex
+// chars — the shape of a sha256 hex digest (MistakeFingerprint).
+func isLowerHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for _, c := range s {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }

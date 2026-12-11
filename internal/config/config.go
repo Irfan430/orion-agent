@@ -713,7 +713,10 @@ func (c *Config) BrowserSettings() (binary string, noSandbox bool, enabled bool)
 // Even when enabled, a deterministic signal pre-filter skips the
 // model call entirely for sessions with nothing durable in them,
 // and proposals are never applied without the owner's explicit
-// `orion review apply`.
+// `orion review apply`. Enabled also wires the deterministic
+// mistake ledger (M-D4, internal/review mistakes.go): repeated
+// drift/extraction-gate findings across distinct sessions become
+// pending feedback proposals with no model call at all.
 type BackgroundReviewConfig struct {
 	Enabled     bool `json:"enabled,omitempty"`
 	TokenBudget int  `json:"token_budget,omitempty"`
