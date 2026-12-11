@@ -478,8 +478,16 @@ func TestSandboxPIDNamespaceIsolatesHost(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("probe exit %d, output:\n%s", code, out)
 	}
-	if !strings.Contains(out, "SELF=1") {
-		t.Errorf("sandboxed shell is not PID 1, output:\n%s", out)
+	// The shell is the namespace init under unshare (PID 1); under
+	// bwrap it is PID 2 (bwrap's init is PID 1). Either way it is
+	// the first user process in the namespace, and the host
+	// canary must be unreachable.
+	wantSelf := "SELF=1"
+	if bwrapBackend() {
+		wantSelf = "SELF=2"
+	}
+	if !strings.Contains(out, wantSelf) {
+		t.Errorf("sandboxed shell is not the namespace init (want %s), output:\n%s", wantSelf, out)
 	}
 	if strings.Contains(out, "KILL_EXIT=0") {
 		t.Errorf("kill -0 on host canary pid %d succeeded inside the sandbox; host processes must be unreachable, output:\n%s", pid, out)
@@ -495,10 +503,12 @@ func TestSandboxPIDNamespaceIsolatesHost(t *testing.T) {
 
 // TestSandboxProcReflectsNamespace proves /proc inside is a real
 // procfs for the new PID namespace, not the host's and not an empty
-// directory: it lists PID 1 and self, /proc/1/comm names the shell,
-// /proc/self/status is readable, and /proc/sys cannot be written
-// (subset=pid hides it entirely; the plain-mount fallback binds it
-// read-only — either way the write must fail).
+// directory: it lists PID 1 and self, /proc/1/comm names the
+// namespace init (the shell under unshare, bwrap's init under
+// bwrap), /proc/self/status is readable, and /proc/sys cannot be
+// written (subset=pid hides it entirely; the plain-mount fallback
+// binds it read-only; bwrap mounts a full procfs but the process
+// has no capabilities — either way the write must fail).
 func TestSandboxProcReflectsNamespace(t *testing.T) {
 	requireSandbox(t)
 	root := filepath.Join(t.TempDir(), "root")
@@ -517,8 +527,14 @@ func TestSandboxProcReflectsNamespace(t *testing.T) {
 	for _, line := range strings.Split(out, "\n") {
 		lines[strings.TrimSpace(line)] = true
 	}
-	if !lines["sh"] {
-		t.Errorf("/proc/1/comm is not the shell, output:\n%s", out)
+	// PID 1 is the shell under unshare and bwrap's init under
+	// bwrap; /proc/1/comm names whichever it is.
+	wantComm := "sh"
+	if bwrapBackend() {
+		wantComm = "bwrap"
+	}
+	if !lines[wantComm] {
+		t.Errorf("/proc/1/comm is not %q, output:\n%s", wantComm, out)
 	}
 	if !strings.Contains(out, "SELF-STATUS-OK") {
 		t.Errorf("/proc/self/status is not readable, output:\n%s", out)
@@ -563,7 +579,23 @@ var (
 	nestedProcProbeOnce sync.Once
 	nestedProcBlocked   bool
 	nestedProcProbed    bool
+	unshareRunsOnce     sync.Once
+	unshareRunsResult   bool
 )
+
+// unshareRuns reports whether `unshare -Urm` can even start on this
+// host. On hosts where AppArmor blocks unprivileged user namespaces
+// (the laptop), it cannot — the unshare construction of the
+// wrapper-failure test is unusable there, and the bwrap
+// construction carries the test instead.
+func unshareRuns(t *testing.T) bool {
+	t.Helper()
+	unshareRunsOnce.Do(func() {
+		cmd := exec.Command("unshare", "-Urm", "/bin/sh", "-c", "true")
+		unshareRunsResult = cmd.Run() == nil
+	})
+	return unshareRunsResult
+}
 
 // procMountBlockedInNestedUserNS probes the host fact the fail-closed
 // test depends on: whether a procfs mount is refused from inside a
@@ -591,15 +623,26 @@ func procMountBlockedInNestedUserNS(t *testing.T) bool {
 
 // TestSandboxWrapperRefusesWithoutProc is the fail-closed proof for
 // the /proc mount: if the wrapper cannot mount procfs, it must exit
-// 126 before running any user code. The wrapper is run directly
-// inside a nested user namespace (via unshare -Urm, no PID
-// namespace), where this host refuses the mount — the marker command
-// must never run, so the marker file must not exist. The root tree
-// is built by Prepare first, exactly as for a real run.
+// 126 before running any user code. The scenario needs a user
+// namespace WITHOUT a PID namespace, so the proc mount is refused
+// (the host PID namespace is not owned by the new user namespace).
+// Two constructions of that scenario exist:
+//
+//	(a) unshare -Urm (the original; needs working unshare — the
+//	    wrapper runs directly inside the nested user namespace,
+//	    where this host refuses the mount);
+//	(b) bwrap --unshare-user WITHOUT --unshare-pid (needs bwrap;
+//	    used on hosts like the laptop where AppArmor blocks unshare
+//	    entirely — the wrapper still exits 126 before user code,
+//	    failing at its first mount: the bwrap user namespace grants
+//	    no capabilities, so no in-namespace mount can succeed).
+//
+// At least one construction must run; when neither mechanism exists
+// the test skips (the no-backend refusal is then covered by
+// TestSelectOrderingAllBackendsFailNamesAll and
+// TestBwrapRefusesOnSetupFailure). The root tree is built by
+// Prepare first, exactly as for a real run.
 func TestSandboxWrapperRefusesWithoutProc(t *testing.T) {
-	if !procMountBlockedInNestedUserNS(t) {
-		t.Skip("this host allows procfs mounts inside a nested user namespace, so the wrapper-failure path is not exercisable here")
-	}
 	root := filepath.Join(t.TempDir(), "root")
 	// Prepare only builds the root tree here (the wrapper is run
 	// directly below); the filter is out of scope, so disable it.
@@ -610,17 +653,48 @@ func TestSandboxWrapperRefusesWithoutProc(t *testing.T) {
 		t.Fatalf("Prepare (build root tree): %v", err)
 	}
 	marker := filepath.Join(root, "work", "marker.txt")
-	wcmd := exec.Command("unshare", "-Urm", "/bin/sh", "-c", wrapperScript, "orion-sandbox", root, "echo MARKER > /work/marker.txt")
+	markerCmd := "echo MARKER > /work/marker.txt"
+	ran := false
+	if unshareRuns(t) && procMountBlockedInNestedUserNS(t) {
+		ran = true
+		t.Run("unshare", func(t *testing.T) {
+			runWrapperExpect126(t, marker, []string{"unshare", "-Urm", "/bin/sh", "-c", wrapperScript, "orion-sandbox", root, markerCmd})
+		})
+	}
+	if _, err := exec.LookPath("bwrap"); err == nil {
+		ran = true
+		t.Run("bwrap", func(t *testing.T) {
+			newRoot := filepath.Join(root, ".orion-root")
+			args, err := bwrapBaseArgs(Config{}, root, newRoot, false)
+			if err != nil {
+				t.Fatalf("bwrapBaseArgs: %v", err)
+			}
+			argv := append([]string{"bwrap"}, args...)
+			argv = append(argv, "/bin/sh", "-c", wrapperScript, "orion-sandbox", root, markerCmd)
+			runWrapperExpect126(t, marker, argv)
+		})
+	}
+	if !ran {
+		t.Skip("neither unshare nor bwrap can construct the nested-userns scenario on this host")
+	}
+}
+
+// runWrapperExpect126 runs the wrapper directly (argv) and asserts
+// it exits 126 before running any user code: the marker file must
+// not exist afterwards.
+func runWrapperExpect126(t *testing.T, marker string, argv []string) {
+	t.Helper()
+	cmd := exec.Command(argv[0], argv[1:]...)
 	var buf bytes.Buffer
-	wcmd.Stdout = &buf
-	wcmd.Stderr = &buf
-	err := wcmd.Run()
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	err := cmd.Run()
 	code := 0
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
 			code = exitErr.ExitCode()
 		} else {
-			t.Fatalf("run wrapper directly: %v", err)
+			t.Fatalf("run wrapper directly (%v): %v", argv[:1], err)
 		}
 	}
 	if code != 126 {
