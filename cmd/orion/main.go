@@ -267,6 +267,16 @@ func maskSecret(s string) string {
 	return "****"
 }
 
+// maskProviderKeys is maskSecret for a provider entry: set when
+// the entry has any credential in its pool (api_key or api_keys),
+// revealing nothing about the values or their lengths.
+func maskProviderKeys(p config.ProviderConfig) string {
+	if !p.HasAPIKey() {
+		return "(not set)"
+	}
+	return "****"
+}
+
 // providerKey returns the canonical map key for a provider name,
 // matched case-insensitively, so "OpenAI" finds the "openai" entry.
 // A known provider with no entry yet (custom, P2-1: it has no
@@ -432,7 +442,16 @@ func cmdConfig(args []string) error {
 			fmt.Printf("fallback_providers: [%s]\n", strings.Join(cfg.FallbackProviders, ", "))
 		}
 		fmt.Printf("model:           %s\n", active.Model)
-		fmt.Printf("provider api_key: %s\n", maskSecret(active.APIKey))
+		// M-C3 (P2-4): report the credential pool size, count
+		// only — never a value. A pool-only entry (api_keys
+		// without api_key) is set, not "(not set)".
+		if n := len(active.Keys()); n > 1 {
+			fmt.Printf("provider api_key: **** (%d keys configured)\n", n)
+		} else if n == 1 {
+			fmt.Printf("provider api_key: ****\n")
+		} else {
+			fmt.Printf("provider api_key: (not set)\n")
+		}
 		fmt.Printf("provider base_url: %s\n", active.BaseURL)
 		fmt.Printf("telegram_token:  %s\n", maskSecret(cfg.TelegramToken))
 		fmt.Printf("max_steps:       %d\n", cfg.MaxSteps)
@@ -488,7 +507,7 @@ func cmdConfig(args []string) error {
 		sort.Strings(names)
 		for _, n := range names {
 			p := cfg.Providers[n]
-			fmt.Printf("  %s: model=%s base_url=%s api_key=%s\n", n, p.Model, p.BaseURL, maskSecret(p.APIKey))
+			fmt.Printf("  %s: model=%s base_url=%s api_key=%s api_keys=%d\n", n, p.Model, p.BaseURL, maskProviderKeys(p), len(p.Keys()))
 		}
 		return nil
 	}
@@ -579,7 +598,14 @@ func cmdConfig(args []string) error {
 		if err := cfg.Save(defaultPath); err != nil {
 			return err
 		}
-		fmt.Printf("api key set for %s\n", key)
+		if len(p.APIKeys) > 0 {
+			// The new key becomes the pool head; the api_keys
+			// spares stay configured behind it. Say so (count
+			// only) so the operator is not surprised later.
+			fmt.Printf("api key set for %s (%d additional key(s) in api_keys remain configured)\n", key, len(p.APIKeys))
+		} else {
+			fmt.Printf("api key set for %s\n", key)
+		}
 		return nil
 	default:
 		return fmt.Errorf("config: unknown subcommand %q (try: show, set-provider, set-model, set-api-key)", args[0])

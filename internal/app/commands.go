@@ -208,12 +208,13 @@ func (a *App) buildProviderEntry(entry config.ProviderConfig, key, modelName str
 	} else if strings.TrimSpace(entry.Model) == "" && a.Config != nil {
 		entry.Model = a.Config.Model
 	}
-	if providerNeedsAPIKey(key) && strings.TrimSpace(entry.APIKey) == "" {
-		return nil, config.ProviderConfig{}, "", fmt.Errorf("app: provider %q requires an API key (set providers.%s.api_key or ORION_API_KEY)", key, key)
+	if providerNeedsAPIKey(key) && !entry.HasAPIKey() {
+		return nil, config.ProviderConfig{}, "", fmt.Errorf("app: provider %q requires an API key (set providers.%s.api_key or api_keys, or ORION_API_KEY)", key, key)
 	}
 	provider, err := model.NewProvider(model.ProviderConfig{
 		Name:    entry.Name,
 		APIKey:  entry.APIKey,
+		APIKeys: entry.APIKeys,
 		BaseURL: entry.BaseURL,
 		Model:   entry.Model,
 	})

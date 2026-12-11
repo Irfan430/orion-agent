@@ -26,6 +26,21 @@ type openAIProvider struct {
 	name   string
 	cfg    ProviderConfig
 	client *http.Client
+	// pool is the credential pool (P2-4), built by NewProvider.
+	// Nil only for hand-built providers in tests; poolForCall
+	// then derives an ephemeral pool from cfg.
+	pool *credentialPool
+}
+
+// poolForCall returns the provider's credential pool, deriving
+// an ephemeral one from cfg for a hand-built provider that never
+// went through NewProvider (rotation then works within the call,
+// with no stickiness across calls).
+func (p *openAIProvider) poolForCall() *credentialPool {
+	if p.pool != nil {
+		return p.pool
+	}
+	return newCredentialPool(p.Name(), p.cfg)
 }
 
 // Name reports the provider name: "openai" by default, "deepseek"
@@ -487,14 +502,23 @@ func (p *openAIProvider) buildRequest(req ChatRequest, stream bool) openAIChatRe
 	return r
 }
 
+// headers returns the headers for the pool's sticky key. Used
+// by one-shot requests that do not rotate (the /models probe);
+// Chat/Stream build per-key headers through headersFor so
+// rotation can swap the credential.
 func (p *openAIProvider) headers() map[string]string {
+	return p.headersFor(p.poolForCall().currentKey())
+}
+
+// headersFor builds the headers for one pool key. An empty key
+// sends NO Authorization header: keyless providers (or-free,
+// custom against a local endpoint) must not present an empty
+// credential -- some local servers reject a malformed Bearer
+// header.
+func (p *openAIProvider) headersFor(key string) map[string]string {
 	h := map[string]string{"Content-Type": "application/json"}
-	// An empty key sends NO Authorization header, not
-	// "Bearer ": keyless providers (or-free, custom against a
-	// local endpoint) must not present an empty credential —
-	// some local servers reject a malformed Bearer outright.
-	if strings.TrimSpace(p.cfg.APIKey) != "" {
-		h["Authorization"] = "Bearer " + p.cfg.APIKey
+	if strings.TrimSpace(key) != "" {
+		h["Authorization"] = "Bearer " + key
 	}
 	return h
 }
@@ -509,7 +533,7 @@ func (p *openAIProvider) Chat(ctx context.Context, req ChatRequest) (*ChatRespon
 		return nil, fmt.Errorf("%s: encoding request: %w", p.Name(), err)
 	}
 	url := strings.TrimSuffix(p.cfg.BaseURL, "/") + "/chat/completions"
-	status, body, err := doWithRetry(ctx, p.client, http.MethodPost, url, p.headers(), payload)
+	status, body, err := doWithRetryPool(ctx, p.client, http.MethodPost, url, p.poolForCall(), p.headersFor, payload)
 	if err != nil {
 		return nil, err
 	}
@@ -578,15 +602,18 @@ func (p *openAIProvider) Stream(ctx context.Context, req ChatRequest, fn func(ch
 		return nil, fmt.Errorf("%s: encoding stream request: %w", p.Name(), err)
 	}
 	url := strings.TrimSuffix(p.cfg.BaseURL, "/") + "/chat/completions"
-	headers := p.headers()
-	headers["Accept"] = "text/event-stream"
+	headersFor := func(key string) map[string]string {
+		h := p.headersFor(key)
+		h["Accept"] = "text/event-stream"
+		return h
+	}
 	// totalTimeout bounds the whole Stream call — every setup
 	// attempt, the scan, and the Chat fallback — so a stalled
 	// provider can never eat the agent step's whole budget.
 	ctx, cancel := context.WithTimeout(ctx, totalTimeout)
 	defer cancel()
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		resp, err := doStreamRequest(ctx, p.client, http.MethodPost, url, headers, payload)
+		resp, err := doStreamRequestPool(ctx, p.client, http.MethodPost, url, p.poolForCall(), headersFor, payload)
 		if err != nil {
 			return nil, fmt.Errorf("%s: stream request failed: %w", p.Name(), err)
 		}

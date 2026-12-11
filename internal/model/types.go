@@ -5,6 +5,7 @@ package model
 
 import (
 	"context"
+	"strings"
 	"unicode"
 	"unicode/utf8"
 )
@@ -205,10 +206,42 @@ type Provider interface {
 // ProviderConfig selects and configures one provider. It is the only
 // provider configuration the core ever sees.
 type ProviderConfig struct {
-	Name    string `json:"name"`     // openai | deepseek | anthropic | ollama | openrouter
-	APIKey  string `json:"api_key"`  // empty for local providers
-	BaseURL string `json:"base_url"` // override endpoint; empty = provider default
-	Model   string `json:"model"`
+	Name string `json:"name"` // openai | deepseek | anthropic | ollama | openrouter | or-free | custom
+	// APIKey is the primary credential; empty for local
+	// providers. APIKeys holds additional credentials for the
+	// same provider (P2-4): the pool is APIKey first, then
+	// APIKeys in listed order, and an auth/rate-limit rejection
+	// rotates to the next key (see credential_pool.go). Either
+	// field alone is a complete configuration — a single-key
+	// config behaves exactly as before.
+	APIKey  string   `json:"api_key"`
+	APIKeys []string `json:"api_keys,omitempty"`
+	BaseURL string   `json:"base_url"` // override endpoint; empty = provider default
+	Model   string   `json:"model"`
+}
+
+// Keys returns the provider's credential pool in rotation order:
+// APIKey first, then APIKeys in listed order, each trimmed, with
+// empty entries dropped and duplicates removed (a duplicated key
+// would only waste an attempt on a credential already rejected).
+// A keyless provider returns an empty slice. config.ProviderConfig
+// mirrors this normalisation; keep the two in sync.
+func (c ProviderConfig) Keys() []string {
+	var keys []string
+	seen := map[string]bool{}
+	add := func(k string) {
+		k = strings.TrimSpace(k)
+		if k == "" || seen[k] {
+			return
+		}
+		seen[k] = true
+		keys = append(keys, k)
+	}
+	add(c.APIKey)
+	for _, k := range c.APIKeys {
+		add(k)
+	}
+	return keys
 }
 
 // CountTokens estimates how many tokens text costs a provider.

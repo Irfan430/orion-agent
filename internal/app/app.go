@@ -188,6 +188,7 @@ func Build(path string) (*App, error) {
 	provider, err := model.NewProvider(model.ProviderConfig{
 		Name:    active.Name,
 		APIKey:  active.APIKey,
+		APIKeys: active.APIKeys,
 		BaseURL: active.BaseURL,
 		Model:   active.Model,
 	})

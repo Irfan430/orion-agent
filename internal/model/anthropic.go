@@ -18,6 +18,20 @@ const anthropicVersion = "2023-06-01"
 type anthropicProvider struct {
 	cfg    ProviderConfig
 	client *http.Client
+	// pool is the credential pool (P2-4), built by NewProvider.
+	// Nil only for hand-built providers in tests; poolForCall
+	// then derives an ephemeral pool from cfg.
+	pool *credentialPool
+}
+
+// poolForCall returns the provider's credential pool, deriving
+// an ephemeral one from cfg for a hand-built provider that never
+// went through NewProvider.
+func (p *anthropicProvider) poolForCall() *credentialPool {
+	if p.pool != nil {
+		return p.pool
+	}
+	return newCredentialPool(p.Name(), p.cfg)
 }
 
 func (p *anthropicProvider) Name() string { return "anthropic" }
@@ -342,10 +356,18 @@ func mapAnthropicStopReason(reason string) string {
 	}
 }
 
+// headers returns the headers for the pool's sticky key;
+// Chat/Stream build per-key headers through headersFor so
+// rotation can swap the credential.
 func (p *anthropicProvider) headers() map[string]string {
+	return p.headersFor(p.poolForCall().currentKey())
+}
+
+// headersFor builds the headers for one pool key.
+func (p *anthropicProvider) headersFor(key string) map[string]string {
 	return map[string]string{
 		"Content-Type":      "application/json",
-		"x-api-key":         p.cfg.APIKey,
+		"x-api-key":         key,
 		"anthropic-version": anthropicVersion,
 	}
 }
@@ -393,7 +415,7 @@ func (p *anthropicProvider) Chat(ctx context.Context, req ChatRequest) (*ChatRes
 		return nil, fmt.Errorf("anthropic: encoding request: %w", err)
 	}
 	url := strings.TrimSuffix(p.cfg.BaseURL, "/") + "/messages"
-	status, body, err := doWithRetry(ctx, p.client, http.MethodPost, url, p.headers(), payload)
+	status, body, err := doWithRetryPool(ctx, p.client, http.MethodPost, url, p.poolForCall(), p.headersFor, payload)
 	if err != nil {
 		return nil, err
 	}
@@ -482,15 +504,18 @@ func (p *anthropicProvider) Stream(ctx context.Context, req ChatRequest, fn func
 		return nil, fmt.Errorf("anthropic: encoding stream request: %w", err)
 	}
 	url := strings.TrimSuffix(p.cfg.BaseURL, "/") + "/messages"
-	headers := p.headers()
-	headers["Accept"] = "text/event-stream"
+	headersFor := func(key string) map[string]string {
+		h := p.headersFor(key)
+		h["Accept"] = "text/event-stream"
+		return h
+	}
 	// totalTimeout bounds the whole Stream call — every setup
 	// attempt, the scan, and the Chat fallback — so a stalled
 	// provider can never eat the agent step's whole budget.
 	ctx, cancel := context.WithTimeout(ctx, totalTimeout)
 	defer cancel()
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		resp, err := doStreamRequest(ctx, p.client, http.MethodPost, url, headers, payload)
+		resp, err := doStreamRequestPool(ctx, p.client, http.MethodPost, url, p.poolForCall(), headersFor, payload)
 		if err != nil {
 			return nil, fmt.Errorf("anthropic: stream request failed: %w", err)
 		}

@@ -163,7 +163,7 @@ func (p *openAIProvider) cachedContextWindow() (int, bool) {
 		entry.refreshing = true
 		// Snapshot the provider fields the refresh needs; the
 		// goroutine must not race a caller mutating p.
-		snapshot := &openAIProvider{name: p.name, cfg: p.cfg, client: p.client}
+		snapshot := &openAIProvider{name: p.name, cfg: p.cfg, client: p.client, pool: p.pool}
 		go refreshContextWindows(key, snapshot)
 	}
 	contextWindowCacheMu.Unlock()
