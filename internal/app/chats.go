@@ -296,6 +296,12 @@ func (a *App) rebuildChatAgentLocked(cs *chatSession, provider model.Provider, p
 	// The rebuilt agent records into the same live session
 	// transcript as the agent it replaces.
 	a.wireChatTranscript(cs, agent)
+	// Reveals persist for the session (P2-6): a provider switch
+	// rebuilds the agent but is not a new session, so the chat's
+	// revealed tools carry over — no forced re-search.
+	if cs.agent != nil {
+		agent.RestoreRevealedTools(cs.agent.RevealedTools())
+	}
 	cs.agent = agent
 	cs.provider = provider
 	cs.providerName = providerName
@@ -1342,6 +1348,15 @@ func (a *App) NewSessionForChat(chatID int64) error {
 	if err := cs.store.ClearMessages(); err != nil {
 		return err
 	}
+	// A new session starts clean (P2-6): revealed tools from the
+	// old session do not carry — core + catalog only. Done before
+	// the no-data-dir return so it holds for ephemeral chats too.
+	a.chatsMu.Lock()
+	ag := cs.agent
+	a.chatsMu.Unlock()
+	if ag != nil {
+		ag.ResetRevealedTools()
+	}
 	if cs.dir == "" {
 		return nil
 	}
@@ -1668,6 +1683,11 @@ func (a *App) rebuildChatAgentsForDefault() error {
 		agent.SetToolJournal(a.toolJournal)
 		if g := a.permissionGate(); g != nil {
 			agent.SetPermissionGate(g)
+		}
+		// Reveals persist for the session (P2-6): carry the old
+		// agent's revealed tools onto its replacement.
+		if old := cs.agent; old != nil {
+			agent.RestoreRevealedTools(old.RevealedTools())
 		}
 		a.chatsMu.Lock()
 		// Only swap when the session still has no override and

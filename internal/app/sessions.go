@@ -364,6 +364,10 @@ func (a *App) ResumeSessionForChat(chatID int64, idOrPrefix string) (string, int
 		// session's history.
 		agent.SetTranscript(tr)
 		agent.ResetCompactionBreaker()
+		// Reveals are in-memory session state (P2-6): the
+		// previous session's revealed tools do not carry into
+		// the resumed one — it starts core + catalog only.
+		agent.ResetRevealedTools()
 	}
 	// The old transcript is no longer the live one: release its
 	// lock/fd (a later resume back to it reopens it).
@@ -488,6 +492,9 @@ func (a *App) ResumeSession(idOrPrefix string) (string, int, error) {
 	if a.Agent != nil {
 		a.Agent.SetTranscript(tr)
 		a.Agent.ResetCompactionBreaker()
+		// Reveals are in-memory session state (P2-6): they do
+		// not carry into the resumed session.
+		a.Agent.ResetRevealedTools()
 	}
 	if oldTr != nil && oldTr != tr {
 		_ = oldTr.Close()

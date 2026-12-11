@@ -88,7 +88,7 @@ func IsCoreTool(name string) bool {
 // CoreDefinitions returns model-facing definitions for the core
 // tools only, in registry (sorted-name) order. It is the per-call
 // path: the agent's toolDefinitions() starts here and adds the
-// tools tool_search revealed this turn.
+// tools tool_search revealed this session.
 func (r *Registry) CoreDefinitions() []model.ToolDefinition {
 	out := make([]model.ToolDefinition, 0)
 	for _, t := range r.List() {

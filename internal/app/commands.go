@@ -346,6 +346,11 @@ func (a *App) SwitchProvider(name string) error {
 	}
 	a.applyFallbackWiring(agent)
 	agent.SetHomeProvider(key)
+	// Reveals persist for the session (P2-6): a provider switch
+	// is not a new session, so revealed tools carry over.
+	if a.Agent != nil {
+		agent.RestoreRevealedTools(a.Agent.RevealedTools())
+	}
 	a.Agent = agent
 	a.Provider = provider
 	if a.Subagents != nil {
@@ -725,6 +730,11 @@ func (a *App) NewSession() error {
 	}
 	if err := a.Memory.ClearMessages(); err != nil {
 		return err
+	}
+	// A new session starts clean (P2-6): revealed tools from the
+	// old session do not carry — core + catalog only.
+	if ag := a.agent(); ag != nil {
+		ag.ResetRevealedTools()
 	}
 	if a.Config == nil || a.Config.DataDir == "" {
 		return nil

@@ -48,7 +48,7 @@ const (
 const systemPrompt = `You are Orion, a model-agnostic OS agent running locally on the user's machine. ` +
 	`You are local-first: you prefer local tools and data, and you never send private data anywhere the user did not ask you to. ` +
 	`You accomplish tasks by calling the tools available to you, one step at a time, and you report what you did in plain language. ` +
-	`Most tools are hidden to save context: only the common ones are listed. If you need a tool you do not see — screenshots, screen control, scheduling, planning, subagents, plan mode — call tool_search with a keyword (for example "screenshot"), then use the tool it reveals on your next step. ` +
+	`Most tools are hidden to save context: only the common ones are listed. If you need a tool you do not see — screenshots, screen control, scheduling, planning, subagents, plan mode — call tool_search with a keyword (for example "screenshot"), then use the tool it reveals on your next step. A revealed tool stays available for the rest of this session — do not search for it again. ` +
 	`Make at most ONE tool call per message. After each tool call, wait for its result before deciding the next step. ` +
 	`Never issue a tool call whose arguments depend on the result of another tool call you have not seen yet — for example, do not write a computed value to a file in the same message as the calculation; first call the calculator, read its result, and only then call file_write with that number. ` +
 	`When a request is ambiguous, act on the most reasonable reading of it; ask for clarification only when the action is irreversible or the ambiguity changes the outcome. A direct order (for example "download it") is never ambiguous — do it. ` +
@@ -249,14 +249,16 @@ type Agent struct {
 	// (nil: no skills). skillsMu guards it. active is the skill
 	// active for the current turn, if any (see skills.go);
 	// activeMu guards it. A new turn starts with no skill active.
-	// revealed is the set of deferred tool names tool_search
-	// revealed this turn (see deferral.go); activeMu guards it
-	// too, and a new turn starts with it empty — a reveal never
-	// carries into the next turn.
+	// revealed is the deferred tool names tool_search revealed
+	// this session, in reveal order (see deferral.go); activeMu
+	// guards it too. It persists across turns for the Agent's
+	// lifetime — one Agent is one chat session (or the CLI
+	// process) — and is cleared only at a session boundary
+	// (ResetRevealedTools: /new, resume to another session).
 	skillsReg *skills.Registry
 	skillsMu  sync.RWMutex
 	active    *activeSkill
-	revealed  map[string]bool
+	revealed  []string
 	activeMu  sync.Mutex
 }
 
@@ -1029,11 +1031,11 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 	// model re-invokes the skill when it needs it again.
 	a.clearActiveSkill()
 
-	// A new turn starts with no tool revealed: a tool_search
-	// reveal from last turn does not carry its definitions into
-	// this one — the model re-searches when it needs a deferred
-	// tool again (see deferral.go).
-	a.clearRevealed()
+	// Revealed tools persist across turns for the session
+	// (P2-6, see deferral.go): a tool tool_search revealed last
+	// turn is offered again this turn, so the model never
+	// re-searches for it. Only a session boundary (/new,
+	// resume) clears the set — deliberately NOT done here.
 
 	// A new turn starts with a clean journal-occurrence slate
 	// (F-A9-1): the occurrence index counts calls within this

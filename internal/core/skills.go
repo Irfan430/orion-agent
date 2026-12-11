@@ -185,7 +185,7 @@ func truncateSkillDesc(s string) string {
 
 // toolDefinitions returns the tool definitions for the next provider
 // call: the core tools, plus the deferred tools tool_search
-// revealed this turn — or, while a skill with a tool restriction
+// revealed this session — or, while a skill with a tool restriction
 // is active, only the tools the skill allows (plus "skill" itself,
 // so the model can switch skills or end the active one). Filtering
 // is per step, so a tool revealed mid-turn takes effect on the very
