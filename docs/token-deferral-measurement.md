@@ -99,7 +99,11 @@ round-trip instead.
 
 The claimed live saving (49,619 → 40,328) had no source in the
 worktree. Re-run on the M-A1 binary (commit `53fa66a`, deferral +
-per-turn usage logging), same question, same method.
+per-turn usage logging), same question, same method — with one
+deviation: the recording provider wrapper the BASE run used was
+not re-run, so this run has only the `turn usage` totals and no
+per-call breakdown; per-call figures below are therefore
+estimated, not measured.
 
 Question (doc wording, per the brief — the brief's wording
 "আজকে বাংলাদেশ এর আবহাওয়া কেমন" differs; the measurement doc's
@@ -146,7 +150,8 @@ extra round-trips on this turn.
 
 **The exact figure 40,328 is NOT confirmed** — the re-run
 measured **36,640 total tokens**, lower than claimed. **The
-saving the claim stands for IS confirmed**: prompt tokens fell
+saving the claim stands for is confirmed on this single run**
+(directionally confirmed): prompt tokens fell
 27% in total and 39% per call despite one extra step, and the
 per-call prompt (5,922) is in line with the projected static
 saving (10,010 → 4,916 CountTokens, ~4,400 provider-realised).
