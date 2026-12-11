@@ -118,6 +118,9 @@ func openAIContextWindow(model string) int {
 // model never over-claims.
 var openRouterContextWindows = map[string]int{
 	"deepseek/deepseek-chat": 128000,
+	// google/gemma-4-31b-it:free: 262,144 (openrouter.ai/api/v1/models,
+	// top_provider context_length, checked 2026-12-11).
+	"google/gemma-4-31b-it:free": 262144,
 }
 
 const openRouterUnknownModelWindow = 128000
@@ -186,6 +189,10 @@ func (p *openAIProvider) ContextWindow() int {
 		return deepSeekContextWindow(p.cfg.Model)
 	}
 	if p.Name() == "openrouter" {
+		return openRouterContextWindow(p.cfg.Model)
+	}
+	if p.Name() == "or-free" {
+		// or-free is an OpenRouter route: same window table.
 		return openRouterContextWindow(p.cfg.Model)
 	}
 	return openAIContextWindow(p.cfg.Model)

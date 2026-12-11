@@ -31,6 +31,9 @@ func TestNewProviderErrors(t *testing.T) {
 	if _, err := NewProvider(ProviderConfig{Name: "openrouter"}); err == nil {
 		t.Fatal("expected error for openrouter without API key, got nil")
 	}
+	if _, err := NewProvider(ProviderConfig{Name: "or-free"}); err == nil {
+		t.Fatal("expected error for or-free without API key, got nil")
+	}
 	if _, err := NewProvider(ProviderConfig{Name: ""}); err == nil {
 		t.Fatal("expected error for empty provider name, got nil")
 	}
@@ -98,6 +101,27 @@ func TestNewProviderDefaults(t *testing.T) {
 	// a bare model name would route nowhere on OpenRouter.
 	if defaultOpenRouterModel != "deepseek/deepseek-chat" {
 		t.Fatalf("defaultOpenRouterModel = %q, want deepseek/deepseek-chat", defaultOpenRouterModel)
+	}
+
+	// or-free is OpenRouter's free tier: same client and endpoint,
+	// its own name and the free default model.
+	p, err = NewProvider(ProviderConfig{Name: "or-free", APIKey: testKey})
+	if err != nil {
+		t.Fatalf("or-free NewProvider: %v", err)
+	}
+	if p.Name() != "or-free" {
+		t.Fatalf("Name() = %q, want or-free", p.Name())
+	}
+	if got := p.(*openAIProvider).cfg.BaseURL; got != defaultOpenRouterBaseURL {
+		t.Fatalf("or-free BaseURL = %q, want %q", got, defaultOpenRouterBaseURL)
+	}
+	if got := p.(*openAIProvider).cfg.Model; got != defaultORFreeModel {
+		t.Fatalf("or-free Model = %q, want %q", got, defaultORFreeModel)
+	}
+	// The or-free default must be a :free model id — a paid model
+	// here would bill the free provider's key.
+	if defaultORFreeModel != "google/gemma-4-31b-it:free" {
+		t.Fatalf("defaultORFreeModel = %q, want google/gemma-4-31b-it:free", defaultORFreeModel)
 	}
 
 	// Ollama needs no API key and gets a local default.

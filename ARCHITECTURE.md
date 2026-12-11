@@ -46,7 +46,8 @@ internal/messaging Telegram gateway (Bot API over HTTP, long polling)
                (sessions.json), sender check + owner tier.
 internal/model   Provider interface {Chat, Stream} + providers:
                openai (OpenAI-compatible: OpenAI, vLLM, OpenRouter,
-               Hermes-class open models), anthropic, ollama, deepseek.
+               Hermes-class open models), anthropic, ollama, deepseek,
+               or-free (OpenRouter :free tier: google/gemma-4-31b-it:free).
                NewProvider factory; retries with backoff; nested
                connect/progress/total timeouts (10s/60s/100s).
 internal/permissions Permission gate: destructive/network tool classes,

@@ -30,6 +30,7 @@ const (
 	defaultDeepSeekModel   = "deepseek-flash"
 	defaultAnthropicModel  = "claude-sonnet-4-5"
 	defaultOpenRouterModel = "deepseek/deepseek-chat"
+	defaultORFreeModel     = "google/gemma-4-31b-it:free"
 	defaultOllamaModel     = "llama3.1"
 
 	maxAttempts    = 3
@@ -185,6 +186,21 @@ func NewProvider(cfg ProviderConfig) (Provider, error) {
 			cfg.Model = defaultOpenRouterModel
 		}
 		return &openAIProvider{name: "openrouter", cfg: cfg, client: sharedHTTPClient}, nil
+	case "or-free":
+		// or-free is OpenRouter's free tier: same OpenAI-compatible
+		// wire format and base URL as openrouter, its own name so
+		// errors and Name() are labelled correctly, and the default
+		// model is a :free model id (never a paid one).
+		if strings.TrimSpace(cfg.APIKey) == "" {
+			return nil, fmt.Errorf("or-free: API key is required (set ProviderConfig.APIKey)")
+		}
+		if strings.TrimSpace(cfg.BaseURL) == "" {
+			cfg.BaseURL = defaultOpenRouterBaseURL
+		}
+		if strings.TrimSpace(cfg.Model) == "" {
+			cfg.Model = defaultORFreeModel
+		}
+		return &openAIProvider{name: "or-free", cfg: cfg, client: sharedHTTPClient}, nil
 	case "anthropic":
 		if strings.TrimSpace(cfg.APIKey) == "" {
 			return nil, fmt.Errorf("anthropic: API key is required (set ProviderConfig.APIKey)")
@@ -206,7 +222,7 @@ func NewProvider(cfg ProviderConfig) (Provider, error) {
 		}
 		return &ollamaProvider{cfg: cfg, client: sharedHTTPClient}, nil
 	default:
-		return nil, fmt.Errorf("unknown provider %q: supported providers are openai, deepseek, anthropic, ollama, openrouter", cfg.Name)
+		return nil, fmt.Errorf("unknown provider %q: supported providers are openai, deepseek, anthropic, ollama, openrouter, or-free", cfg.Name)
 	}
 }
 

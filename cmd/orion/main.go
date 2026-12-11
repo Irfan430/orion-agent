@@ -207,9 +207,9 @@ Usage:
   orion run [--config <path>] "prompt"   run one prompt through the agent
   orion chat                  interactive CLI chat (same agent, same memory)
   orion config show           show config (secrets masked)
-  orion config set-provider <openai|anthropic|ollama|deepseek>
+  orion config set-provider <openai|anthropic|ollama|deepseek|openrouter|or-free>
   orion config set-model <model>
-  orion config set-api-key <openai|anthropic|ollama|deepseek> <key>
+  orion config set-api-key <openai|anthropic|ollama|deepseek|openrouter|or-free> <key>
   orion config set-api-key <provider> -   read the key from stdin (avoids shell history / process list)
   orion status                provider, memory, tools, telegram status
   orion tools                 list tools
@@ -379,9 +379,9 @@ Type /quit to exit. Takes no arguments.
 func configUsage() {
 	fmt.Print(`Usage:
   orion config show                          show config (secrets masked)
-  orion config set-provider <openai|anthropic|ollama|deepseek>
+  orion config set-provider <openai|anthropic|ollama|deepseek|openrouter|or-free>
   orion config set-model <model>
-  orion config set-api-key <openai|anthropic|ollama|deepseek> <key>
+  orion config set-api-key <openai|anthropic|ollama|deepseek|openrouter|or-free> <key>
   orion config set-api-key <provider> -      read the key from stdin (avoids shell history / process list)
 `)
 }
@@ -464,7 +464,7 @@ func cmdConfig(args []string) error {
 	switch args[0] {
 	case "set-provider":
 		if len(args) < 2 {
-			return fmt.Errorf("config set-provider: provide a provider name (openai|anthropic|ollama|deepseek)")
+			return fmt.Errorf("config set-provider: provide a provider name (openai|anthropic|ollama|deepseek|openrouter|or-free)")
 		}
 		if len(args) > 2 {
 			return fmt.Errorf("config set-provider: takes exactly one provider name (got %q)", strings.Join(args[1:], " "))
@@ -504,7 +504,7 @@ func cmdConfig(args []string) error {
 		// default provider, so the CLI needs a way to store a key for
 		// a provider before switching to it.
 		if len(args) < 3 {
-			return fmt.Errorf("config set-api-key: usage: orion config set-api-key <openai|anthropic|ollama|deepseek> <key>")
+			return fmt.Errorf("config set-api-key: usage: orion config set-api-key <openai|anthropic|ollama|deepseek|openrouter|or-free> <key>")
 		}
 		if len(args) > 3 {
 			return fmt.Errorf("config set-api-key: takes exactly a provider name and a key")

@@ -67,6 +67,10 @@ func TestContextWindowTables(t *testing.T) {
 		{"anthropic", "claude-opus-4-5", 200000},
 		{"anthropic", "claude-haiku-4-5", 200000},
 		{"anthropic", "claude-unknown", 200000}, // unknown -> 200K fallback
+		// or-free: OpenRouter free tier (google/gemma-4-31b-it:free,
+		// 262,144 — openrouter.ai/api/v1/models, checked 2026-12-11).
+		{"or-free", "google/gemma-4-31b-it:free", 262144},
+		{"or-free", "something-unknown", 128000}, // unknown -> OpenRouter fallback
 		// Ollama.
 		{"ollama", "llama3.1", 131072},
 		{"ollama", "llama3.2", 131072},

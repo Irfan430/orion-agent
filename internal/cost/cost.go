@@ -110,6 +110,10 @@ func DefaultTable() *Table {
 	// prompt prices at the input rate — never a discount the table
 	// does not know.
 	add("openrouter", "deepseek/deepseek-chat", 0.26, 1.03, 0)
+	// or-free (OpenRouter :free tier, openrouter.ai/api/v1/models,
+	// checked 2026-12-11): prompt $0 and completion $0 — the model
+	// costs nothing, so the picker can cost-check a switch to it.
+	add("or-free", "google/gemma-4-31b-it:free", 0, 0, 0)
 	// OpenAI (openai.com/api/pricing list prices): cached input is
 	// half the input price on every model.
 	add("openai", "gpt-4o", 2.50, 10.00, 1.25)
