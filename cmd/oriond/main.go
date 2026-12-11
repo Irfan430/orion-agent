@@ -317,6 +317,11 @@ func run(args []string) int {
 			provider, modelName, _ := a.ModelInfoForChat(chatID)
 			return provider, modelName
 		}),
+		// Speech-to-text (owner order 2026-12-11): voice notes
+		// transcribe via Groq Whisper only when the explicit
+		// speech_to_text toggle is enabled; disabled means zero
+		// requests and the honest cannot-process reply.
+		messaging.WithSpeechToText(a.Config.SpeechToTextSettings()),
 	}
 	if a.Config.AllowAllTelegramChats {
 		// P2-O5 / F-A17-4: the opt-in is time-boxed — IsChatAllowed

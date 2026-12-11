@@ -338,6 +338,18 @@ type Config struct {
 	// TTS Bengali ONNX); see TextToSpeechConfig.
 	TextToSpeech *TextToSpeechConfig `json:"text_to_speech,omitempty"`
 
+	// SpeechToText configures voice-input transcription
+	// (owner order 2026-12-11): Telegram voice notes and audio
+	// files are transcribed by Groq Whisper (whisper-large-v3)
+	// and run as turns. OFF unless the section sets
+	// "enabled": true — an absent section and an absent enabled
+	// field both mean OFF, exactly like text_to_speech. (The
+	// owner's default-ON is a live-config choice at deploy,
+	// ledgered so he can flip it; code stays opt-in so no other
+	// install starts sending audio to a paid endpoint by
+	// surprise.) See SpeechToTextConfig.
+	SpeechToText *SpeechToTextConfig `json:"speech_to_text,omitempty"`
+
 	// Browser configures the browser tool (P2-8c). Nil (absent —
 	// the default) means the tool is OFF: it stays registered and
 	// catalogued, but every call returns a clear "not configured"
@@ -549,6 +561,99 @@ func (c *Config) TextToSpeechSettings() TTSSettings {
 	s.Python = expandHomePath(strings.TrimSpace(tts.Python))
 	if s.Python == "" {
 		s.Python = expandHomePath("~/.orion/tts-venv/bin/python")
+	}
+	return s
+}
+
+// SpeechToTextConfig is the voice-input transcription
+// configuration (owner order 2026-12-11): Groq Whisper over the
+// OpenAI-compatible /audio/transcriptions endpoint.
+//
+// A dedicated section, not a chat provider entry: Groq is not a
+// chat provider here, and naming a "custom" provider for it
+// would put the key in the model picker/fallback chain where a
+// chat turn could spend it. The key lives only in this section
+// (config file is 0600; config show masks it) and is used only
+// for transcription.
+//
+// Enabled is the on/off switch: absent block = OFF, absent
+// field = OFF, {"enabled": true} = on. Model defaults to
+// whisper-large-v3 (owner-chosen; whisper-large-v3-turbo is
+// weak on noisy Bengali). BaseURL defaults to Groq's
+// OpenAI-compatible endpoint; an override may point at a
+// keyless local transcription service. Language defaults to
+// "bn": the 2026-12-11 smoke proof showed Whisper's
+// auto-detection misreading Bengali as Hindi (a Devanagari
+// transcript), while "bn" produced Bengali script for the same
+// Bengali-English mix. "auto" omits the language parameter
+// (endpoint auto-detection) for non-Bengali speakers.
+type SpeechToTextConfig struct {
+	Enabled  bool   `json:"enabled,omitempty"`
+	APIKey   string `json:"api_key,omitempty"`
+	Model    string `json:"model,omitempty"`
+	BaseURL  string `json:"base_url,omitempty"`
+	Language string `json:"language,omitempty"`
+}
+
+// DefaultSpeechToTextModel is the owner-chosen Whisper model.
+const DefaultSpeechToTextModel = "whisper-large-v3"
+
+// DefaultSpeechToTextBaseURL is Groq's OpenAI-compatible base.
+const DefaultSpeechToTextBaseURL = "https://api.groq.com/openai/v1"
+
+// DefaultSpeechToTextLanguage is the transcription language
+// when none is configured (see SpeechToTextConfig).
+const DefaultSpeechToTextLanguage = "bn"
+
+// sttModelPattern / sttLanguagePattern bound what may reach the
+// multipart form: a model id and an ISO language code (or the
+// literal "auto"), never free text.
+var (
+	sttModelPattern    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$`)
+	sttLanguagePattern = regexp.MustCompile(`^([a-z]{2,3}(-[A-Za-z]{2,4})?|auto)$`)
+)
+
+// STTSettings is the resolved speech_to_text configuration:
+// defaults applied. Configured reports whether the section is
+// present at all; Enabled is the toggle. APIKey is carried for
+// the gateway's use only — it is never printed (config show
+// masks it, logs never see it).
+type STTSettings struct {
+	Configured bool
+	Enabled    bool
+	APIKey     string
+	Model      string
+	BaseURL    string
+	Language   string
+}
+
+// SpeechToTextSettings resolves the speech_to_text settings
+// from the config. Absent section: Configured and Enabled are
+// both false. Present section: Enabled is the explicit toggle
+// (absent field = false) and Model/BaseURL/Language default as
+// documented on SpeechToTextConfig. Validate has already
+// rejected a malformed section at load.
+func (c *Config) SpeechToTextSettings() STTSettings {
+	if c == nil || c.SpeechToText == nil {
+		return STTSettings{}
+	}
+	stt := c.SpeechToText
+	s := STTSettings{
+		Configured: true,
+		Enabled:    stt.Enabled,
+		APIKey:     strings.TrimSpace(stt.APIKey),
+		Model:      strings.TrimSpace(stt.Model),
+		BaseURL:    strings.TrimRight(strings.TrimSpace(stt.BaseURL), "/"),
+		Language:   strings.ToLower(strings.TrimSpace(stt.Language)),
+	}
+	if s.Model == "" {
+		s.Model = DefaultSpeechToTextModel
+	}
+	if s.BaseURL == "" {
+		s.BaseURL = DefaultSpeechToTextBaseURL
+	}
+	if s.Language == "" {
+		s.Language = DefaultSpeechToTextLanguage
 	}
 	return s
 }
@@ -1086,6 +1191,34 @@ func (c *Config) Validate() error {
 		}
 		if py := strings.TrimSpace(tts.Python); py != "" && strings.Contains(py, "/") && !filepath.IsAbs(py) && py != "~" && !strings.HasPrefix(py, "~/") {
 			return fmt.Errorf("config: text_to_speech.python %q must be a PATH name or an absolute or ~-prefixed path", tts.Python)
+		}
+	}
+	// Speech-to-text (owner order 2026-12-11): OFF unless
+	// "enabled": true. A present section is validated for what
+	// is positively wrong — a malformed model/language/base_url
+	// or a key with whitespace — at load, with the field named.
+	// Enabled against the default Groq endpoint without a key
+	// can only fail mid-voice-note, so it fails here instead;
+	// an explicit base_url override may be a keyless local
+	// service (the image_generation rule). The key value is
+	// never echoed in an error.
+	if stt := c.SpeechToText; stt != nil {
+		if model := strings.TrimSpace(stt.Model); model != "" && !sttModelPattern.MatchString(model) {
+			return fmt.Errorf("config: speech_to_text.model %q is not a valid model id", stt.Model)
+		}
+		if lang := strings.ToLower(strings.TrimSpace(stt.Language)); lang != "" && !sttLanguagePattern.MatchString(lang) {
+			return fmt.Errorf("config: speech_to_text.language %q is not a valid language code (ISO code like \"bn\"/\"en\", or \"auto\" for endpoint detection)", stt.Language)
+		}
+		if base := strings.TrimSpace(stt.BaseURL); base != "" {
+			if err := validateBaseURL(base); err != nil {
+				return fmt.Errorf("config: speech_to_text: %w", err)
+			}
+		}
+		if key := stt.APIKey; key != strings.TrimSpace(key) || strings.ContainsAny(key, " \t\r\n") {
+			return errors.New("config: speech_to_text.api_key must not contain whitespace")
+		}
+		if stt.Enabled && strings.TrimSpace(stt.BaseURL) == "" && strings.TrimSpace(stt.APIKey) == "" {
+			return errors.New("config: speech_to_text is enabled but speech_to_text.api_key is empty (the Groq endpoint needs a key; set api_key, point speech_to_text.base_url at a keyless endpoint, or set \"enabled\": false)")
 		}
 	}
 	// Browser (P2-8c): absent means OFF. A present section enables

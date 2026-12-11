@@ -512,6 +512,19 @@ func cmdConfig(args []string) error {
 				fmt.Printf("text_to_speech: %s backend=%s voice=%s synthesizer=ffmpeg-flite\n", state, s.Backend, s.Voice)
 			}
 		}
+		// Speech-to-text state (owner order 2026-12-11): the
+		// toggle plus model/language print even while disabled,
+		// so the owner can see what flipping "enabled": true
+		// would turn on. The API key is masked, never printed.
+		if s := cfg.SpeechToTextSettings(); !s.Configured {
+			fmt.Printf("speech_to_text: disabled (not configured)\n")
+		} else {
+			state := "disabled"
+			if s.Enabled {
+				state = "enabled"
+			}
+			fmt.Printf("speech_to_text: %s model=%s language=%s api_key=%s\n", state, s.Model, s.Language, maskSecret(s.APIKey))
+		}
 		// M-C9c (P2-8c): browser tool state, as configured.
 		// Absent means the browser tool is gated off. Only the
 		// binary choice and sandbox opt-in print.
@@ -1390,6 +1403,11 @@ func newTelegramGateway(a *app.App) (*messaging.TelegramGateway, error) {
 			provider, modelName, _ := a.ModelInfoForChat(chatID)
 			return provider, modelName
 		}),
+		// Speech-to-text (owner order 2026-12-11): voice notes
+		// transcribe via Groq Whisper only when the explicit
+		// speech_to_text toggle is enabled; disabled means zero
+		// requests and the honest cannot-process reply.
+		messaging.WithSpeechToText(a.Config.SpeechToTextSettings()),
 	}
 	if a.Config.AllowAllTelegramChats {
 		// P2-O5 / F-A17-4: the opt-in is time-boxed — IsChatAllowed

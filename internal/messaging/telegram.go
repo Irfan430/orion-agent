@@ -159,11 +159,15 @@ type TGSticker struct {
 	Height int    `json:"height"`
 }
 
-// TGVoice is a voice note attached to a message (F-A18-9). Orion
-// has no speech-to-text support; the bytes are never fetched.
+// TGVoice is a voice note attached to a message (F-A18-9). With
+// speech_to_text enabled the bytes are downloaded (capped, see
+// MaxVoiceBytes) and transcribed; otherwise they are never
+// fetched and the note gets the honest cannot-process reply.
 type TGVoice struct {
 	FileID   string `json:"file_id"`
 	Duration int    `json:"duration"`
+	MimeType string `json:"mime_type,omitempty"`
+	FileSize int64  `json:"file_size,omitempty"`
 }
 
 // TGVideo is a video attached to a message (F-A18-9). Orion has
@@ -202,14 +206,16 @@ type TGAnimation struct {
 	Duration int    `json:"duration"`
 }
 
-// TGAudio is an audio file attached to a message (F-A19-1). Orion
-// cannot hear it; the bytes are never fetched.
+// TGAudio is an audio file attached to a message (F-A19-1).
+// With speech_to_text enabled it is transcribed like a voice
+// note; otherwise the bytes are never fetched.
 type TGAudio struct {
 	FileID    string `json:"file_id"`
 	Duration  int    `json:"duration"`
 	Performer string `json:"performer,omitempty"`
 	Title     string `json:"title,omitempty"`
 	MimeType  string `json:"mime_type,omitempty"`
+	FileSize  int64  `json:"file_size,omitempty"`
 }
 
 // TGVideoNote is a round video message attached to a message
@@ -364,7 +370,7 @@ func cannotProcessMediaMessage(kind string) string {
 	case "sticker":
 		return "😀 I can't process stickers yet — Orion can't interpret sticker images, so please describe what you meant in words and I'll help from that."
 	case "voice":
-		return "🎙️ I can't process voice notes yet — Orion has no speech-to-text support, so please type your message in words and I'll help from that."
+		return "🎙️ I can't process voice notes right now — voice transcription (speech_to_text) is turned off, so please type your message in words and I'll help from that."
 	case "video":
 		return "🎬 I can't process videos yet — Orion has no video support, so I can't watch video clips sent here. Please describe what you need in words and I'll help from that."
 	case "document":
@@ -374,7 +380,7 @@ func cannotProcessMediaMessage(kind string) string {
 	case "animation":
 		return "🎞️ I can't process animations yet — Orion can't see GIFs or video clips sent here, so please describe what's in it in words and I'll help from that."
 	case "audio":
-		return "🎵 I can't process audio files yet — Orion has no speech-to-text support, so please type what's in the audio in words and I'll help from that."
+		return "🎵 I can't process audio files right now — voice transcription (speech_to_text) is turned off, so please type what's in the audio in words and I'll help from that."
 	case "video_note":
 		return "🎥 I can't process video messages yet — Orion can't see or hear round video messages, so please describe what's in it in words and I'll help from that."
 	case "contact":
@@ -664,6 +670,14 @@ type TelegramGateway struct {
 	// can never appear in a log line. Fatal poll errors are NOT
 	// logged here; PollStream returns them to the caller.
 	logger func(format string, args ...any)
+	// sttCfg holds the resolved speech_to_text config (see
+	// WithSpeechToText in speech_to_text.go). Disabled — the
+	// default, including when no option was ever passed — keeps
+	// voice notes on the cannot-process path with zero
+	// transcription requests. sttClient, when set, overrides
+	// the transcription HTTP client (tests).
+	sttCfg    config.STTSettings
+	sttClient *http.Client
 	// mediaCfg holds the resolved media-delivery config (see
 	// WithMediaDelivery in media.go). When Enabled is false —
 	// including when no option was ever passed — deliverMedia is a
@@ -2630,26 +2644,46 @@ var errPhotoTooLarge = errors.New("messaging: telegram photo exceeds MaxPhotoByt
 // the URL is built with PathEscape like call() does, and errors
 // name only the method.
 func (g *TelegramGateway) downloadPhoto(ctx context.Context, fileID string) ([]byte, error) {
+	data, _, err := g.downloadFile(ctx, fileID, MaxPhotoBytes, errPhotoTooLarge, "photo")
+	return data, err
+}
+
+// downloadVoice fetches one voice note / audio file by file_id,
+// capped at MaxVoiceBytes (errVoiceTooLarge past it). The
+// Telegram file_path rides along so the transcription upload
+// can carry the real audio extension.
+func (g *TelegramGateway) downloadVoice(ctx context.Context, fileID string) ([]byte, string, error) {
+	return g.downloadFile(ctx, fileID, MaxVoiceBytes, errVoiceTooLarge, "voice")
+}
+
+// downloadFile is the shared getFile + capped download behind
+// downloadPhoto and downloadVoice. kind names the attachment in
+// errors ("photo"/"voice"); tooLarge is the sentinel returned
+// past maxBytes, refused before the bytes are held in memory
+// beyond the cap. The token never appears in a returned error:
+// the URL is built with PathEscape like call() does, and errors
+// name only the method/kind.
+func (g *TelegramGateway) downloadFile(ctx context.Context, fileID string, maxBytes int64, tooLarge error, kind string) ([]byte, string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	result, err := g.call(ctx, "getFile", url.Values{"file_id": {fileID}}, nil)
 	if err != nil {
-		return nil, fmt.Errorf("messaging: telegram getFile: %w", err)
+		return nil, "", fmt.Errorf("messaging: telegram getFile: %w", err)
 	}
 	var file struct {
 		FilePath string `json:"file_path"`
 	}
 	if err := json.Unmarshal(result, &file); err != nil {
-		return nil, fmt.Errorf("messaging: telegram getFile: decode response: %w", err)
+		return nil, "", fmt.Errorf("messaging: telegram getFile: decode response: %w", err)
 	}
 	if strings.TrimSpace(file.FilePath) == "" {
-		return nil, errors.New("messaging: telegram getFile: empty file_path")
+		return nil, "", errors.New("messaging: telegram getFile: empty file_path")
 	}
 	endpoint := fmt.Sprintf("%s/file/bot%s/%s", g.baseURL, url.PathEscape(g.token), strings.TrimPrefix(file.FilePath, "/"))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, fmt.Errorf("messaging: telegram download photo: %w", err)
+		return nil, "", fmt.Errorf("messaging: telegram download %s: %w", kind, err)
 	}
 	client := g.client
 	if client == nil {
@@ -2657,20 +2691,20 @@ func (g *TelegramGateway) downloadPhoto(ctx context.Context, fileID string) ([]b
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("messaging: telegram download photo: %w", err)
+		return nil, "", fmt.Errorf("messaging: telegram download %s: %w", kind, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("messaging: telegram download photo: HTTP %d", resp.StatusCode)
+		return nil, "", fmt.Errorf("messaging: telegram download %s: HTTP %d", kind, resp.StatusCode)
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, MaxPhotoBytes+1))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("messaging: telegram download photo: read response: %w", err)
+		return nil, "", fmt.Errorf("messaging: telegram download %s: read response: %w", kind, err)
 	}
-	if len(data) > MaxPhotoBytes {
-		return nil, errPhotoTooLarge
+	if int64(len(data)) > maxBytes {
+		return nil, "", tooLarge
 	}
-	return data, nil
+	return data, file.FilePath, nil
 }
 
 func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) error {
@@ -3452,6 +3486,74 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 		handleTurn(upd, text, []model.ImageContent{{Data: data, MIMEType: mime}})
 	}
 
+	// handleVoice answers a voice note / audio file when
+	// speech_to_text is enabled (owner order 2026-12-11): the
+	// audio is downloaded (capped), transcribed by Groq Whisper,
+	// and the transcript runs as a real turn (handleTurn) marked
+	// as a voice transcript. Every failure — oversized,
+	// download, auth/endpoint, empty transcript — gets its own
+	// honest Bengali reply, never silence and never a turn on
+	// guessed words. It mirrors handlePhoto's confirmation
+	// discipline (markDecided on completion, never at spawn);
+	// the download + transcription run outside the per-chat lock
+	// (seconds), handleTurn takes it for the turn, and the
+	// fallback sends take it for the reply. The transcript text
+	// is never logged — length and language only.
+	handleVoice := func(upd Update, kind string) {
+		defer handlers.Done()
+		defer markDecided(upd.UpdateID)
+		defer func() { <-sem }()
+		chatID := upd.Message.Chat.ID
+		var fileID, mimeType string
+		var duration int
+		var fileSize int64
+		if kind == "voice" && upd.Message.Voice != nil {
+			fileID, mimeType = upd.Message.Voice.FileID, upd.Message.Voice.MimeType
+			duration, fileSize = upd.Message.Voice.Duration, upd.Message.Voice.FileSize
+		} else if upd.Message.Audio != nil {
+			fileID, mimeType = upd.Message.Audio.FileID, upd.Message.Audio.MimeType
+			duration, fileSize = upd.Message.Audio.Duration, upd.Message.Audio.FileSize
+		}
+		replyHonest := func(msg string) {
+			lock := chatLock(chatID)
+			lock.Lock()
+			defer lock.Unlock()
+			_ = g.SendMessage(ctx, chatID, msg)
+		}
+		// Refuse oversized audio on Telegram's own metadata,
+		// before any download or paid upload.
+		if duration > MaxVoiceDurationSeconds || fileSize > MaxVoiceBytes {
+			g.logf("telegram poll: %s from chat %d refused as too large (duration %ds, size %d bytes)", kind, chatID, duration, fileSize)
+			replyHonest(VoiceTooLargeMessage)
+			return
+		}
+		data, filePath, err := g.downloadVoice(ctx, fileID)
+		if err != nil {
+			if errors.Is(err, errVoiceTooLarge) {
+				g.logf("telegram poll: %s from chat %d exceeds MaxVoiceBytes, refused", kind, chatID)
+				replyHonest(VoiceTooLargeMessage)
+				return
+			}
+			g.logf("telegram poll: %s from chat %d could not be downloaded: %v", kind, chatID, err)
+			replyHonest(VoiceTranscriptionFailedMessage)
+			return
+		}
+		transcript, err := g.transcribe(ctx, data, voiceFilename(filePath, kind, mimeType))
+		if err != nil {
+			if errors.Is(err, errEmptyTranscript) {
+				g.logf("telegram poll: %s from chat %d transcribed empty (%d bytes, %ds)", kind, chatID, len(data), duration)
+				replyHonest(VoiceEmptyTranscriptMessage)
+				return
+			}
+			g.logf("telegram poll: %s from chat %d transcription failed: %v", kind, chatID, err)
+			replyHonest(VoiceTranscriptionFailedMessage)
+			return
+		}
+		g.logf("telegram poll: %s from chat %d (%d bytes, %ds) transcribed to %d chars (language %s), running as a turn",
+			kind, chatID, len(data), duration, len([]rune(transcript)), g.sttCfg.Language)
+		handleTurn(upd, voiceTurnText(transcript, upd.Message.Caption), nil)
+	}
+
 	// handleCallback answers one callback query (an inline-keyboard
 	// tap). It runs OUTSIDE the per-chat lock on purpose: a tap
 	// resolves a pending approval while the turn that requested it
@@ -3854,7 +3956,16 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 					return false
 				}
 				handlers.Add(1)
-				go handleMedia(upd, mediaKind)
+				// Voice/audio with speech_to_text enabled
+				// (owner order 2026-12-11) transcribes into a
+				// turn; every other kind — and voice/audio
+				// while the toggle is off — keeps the honest
+				// cannot-process reply with zero requests.
+				if (mediaKind == "voice" || mediaKind == "audio") && g.speechToTextEnabled() {
+					go handleVoice(upd, mediaKind)
+				} else {
+					go handleMedia(upd, mediaKind)
+				}
 				progress++
 				return true
 			}
