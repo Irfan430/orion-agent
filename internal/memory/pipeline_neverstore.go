@@ -51,30 +51,41 @@ type scanToken struct {
 	text   string
 	lower  string
 	symbol bool
+	// start/end are byte offsets in the scanned text
+	// (fix round 28): a spaced hyphen is a fragment
+	// separator ("zorblax - sunshine"), an unspaced
+	// one is a compound ("sess-4821", "morning-tea").
+	start, end int
 }
 
 func scanTokens(text string) []scanToken {
 	var out []scanToken
 	var cur []rune
-	flush := func() {
+	curStart := 0
+	flush := func(end int) {
 		if len(cur) > 0 {
 			t := string(cur)
-			out = append(out, scanToken{text: t, lower: strings.ToLower(t)})
+			out = append(out, scanToken{text: t, lower: strings.ToLower(t),
+				start: curStart, end: end})
 			cur = nil
 		}
 	}
-	for _, r := range text {
+	for i, r := range text {
 		switch {
 		case unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsMark(r):
+			if len(cur) == 0 {
+				curStart = i
+			}
 			cur = append(cur, r)
 		case strings.ContainsRune(":=—–-.,;!?/()[]{}>|\"'“”।~+\\#@*<", r):
-			flush()
-			out = append(out, scanToken{text: string(r), lower: string(r), symbol: true})
+			flush(i)
+			out = append(out, scanToken{text: string(r), lower: string(r),
+				symbol: true, start: i, end: i + len(string(r))})
 		default:
-			flush()
+			flush(i)
 		}
 	}
-	flush()
+	flush(len(text))
 	return out
 }
 
@@ -476,6 +487,15 @@ var descriptiveComplementWords = map[string]bool{
 	"frank": true, "bright": true, "heavy": true,
 	"sharp": true, "shy": true, "voluntary": true,
 	"peaceful": true, "noble": true,
+	// Fix round 28 (P2): basic physical-state
+	// adjectives ("the sky is clear", "the soup is
+	// hot", "my hands are cold", "the river is
+	// wide") describe the subject, not a value.
+	"clear": true, "hot": true, "cold": true,
+	"wide": true, "cool": true, "dry": true,
+	"wet": true, "deep": true, "narrow": true,
+	"thick": true, "thin": true, "rough": true,
+	"smooth": true, "fresh": true, "charging": true,
 }
 
 func isDescriptiveComplement(w string) bool {

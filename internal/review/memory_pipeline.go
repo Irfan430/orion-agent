@@ -379,21 +379,22 @@ func descriptiveLabelField(a string) bool {
 			return credentialLabelField(a)
 		}
 	}
-	if len(toks) < 3 || len(toks) > 8 {
-		// Long prose with a descriptive word is not
-		// a label fragment; credential labels inside
-		// it are caught above.
-		if !credentialLabelField(a) {
-			return false
-		}
-		return true
+	if len(toks) < 3 {
+		return credentialLabelField(a)
 	}
+	// No token-count or complement-length bound
+	// (fix round 28, P1-1AV): a long unknown-head
+	// NP with a descriptive complement of any
+	// length ("my very old wooden brass zorblax
+	// thing is shiny", "my zorblax is shiny bright
+	// warm soft smooth") is the same label awaiting
+	// its value in another field.
 	for c := 1; c < len(toks); c++ {
 		if !isCopulaWord(toks[c]) {
 			continue
 		}
 		complement := toks[c+1:]
-		if len(complement) == 0 || len(complement) > 4 {
+		if len(complement) == 0 {
 			continue
 		}
 		descriptive := true
@@ -407,6 +408,52 @@ func descriptiveLabelField(a string) bool {
 		}
 		if descriptive {
 			return true
+		}
+	}
+	// Descriptive fragment without a copula ("my
+	// zorblax shiny bright"): label-like phrase +
+	// descriptive tail, no grammar.
+	if !strings.ContainsAny(a, ":=") &&
+		(toks[0] == "my" || toks[0] == "the" ||
+			toks[0] == "our" || toks[0] == "your" ||
+			toks[0] == "his" || toks[0] == "her" ||
+			toks[0] == "their") {
+		for i := 1; i < len(toks); i++ {
+			descriptive := true
+			for _, w := range toks[i:] {
+				if memory.DescriptiveAdjectiveWord(w) ||
+					w == "and" || w == "but" {
+					continue
+				}
+				descriptive = false
+				break
+			}
+			if !descriptive {
+				continue
+			}
+			label := toks[:i]
+			if label[0] == "my" || label[0] == "the" ||
+				label[0] == "a" || label[0] == "an" ||
+				label[0] == "our" || label[0] == "your" {
+				label = label[1:]
+			}
+			if len(label) == 0 {
+				continue
+			}
+			grammar := false
+			for _, w := range label {
+				switch w {
+				case "is", "are", "was", "were", "be",
+					"in", "on", "at", "for", "with",
+					"of", "to", "and", "but", "i",
+					"you", "he", "she", "we", "they",
+					"it", "this", "that":
+					grammar = true
+				}
+			}
+			if !grammar {
+				return true
+			}
 		}
 	}
 	// Colon fragment with a descriptive complement
@@ -423,15 +470,18 @@ func labelField(a string) bool {
 }
 
 // valueFreeWords are tokens that cannot carry a split
-// secret value: grammar, meta/template words, label
-// nouns themselves, descriptive/status words and
-// innocent food/ambient/kin values. A field whose
-// every token is value-free ("a note", "Morning tea",
-// "Consolidation: exact-duplicate of tea preference",
-// a preview repeating the label statement) states no
-// value beside a label; any other token can carry it
-// ("sunshine", "sunshine42", "session-sunshine",
-// "consolidation: sunshine").
+// secret value: grammar and meta/template words only
+// (fix round 28, P1-1AV — beside a credential label
+// there are no value-test exemptions: descriptive
+// phrases, digit-in-prose and authored innocent
+// titles like "Morning tea" are all value-bearing,
+// because that is exactly where a split value hides).
+// A field whose every token is value-free ("a note")
+// states no value beside a label; any other token
+// can carry it ("sunshine", "note 4821", "shiny
+// bright", "session-sunshine"). Genuine derived and
+// template fields keep their relief in
+// crossFieldSplit.
 var valueFreeWords = map[string]bool{
 	"a": true, "an": true, "the": true, "my": true,
 	"your": true, "his": true, "her": true, "our": true,
@@ -446,8 +496,7 @@ var valueFreeWords = map[string]bool{
 	"note": true, "notes": true, "memory": true,
 	"memories": true, "reminder": true, "fact": true,
 	"facts": true, "preference": true,
-	"preferences": true, "morning": true, "tea": true,
-	"coffee": true, "home": true, "user": true,
+	"preferences": true, "user": true,
 	"stated": true, "session": true, "source": true,
 	"type": true, "description": true, "title": true,
 	"consolidation": true, "consolidate": true,
@@ -470,10 +519,8 @@ var valueFreeWords = map[string]bool{
 	"model": true, "manual": true, "imported": true,
 	"pipeline": true, "mistake": true, "ledger": true,
 	"background": true, "review": true, "sess": true,
-	"chat": true, "rev": true, "favourite": true,
-	"favorite": true, "word": true, "words": true,
-	"number": true, "serial": true, "green": true,
-	"black": true, "warm": true, "prefer": true,
+	"chat": true, "rev": true, "word": true, "words": true,
+	"number": true, "serial": true, "prefer": true,
 	"prefers": true, "like": true, "likes": true,
 	"lives": true, "live": true,
 	"repeated": true, "deploy": true,
@@ -501,21 +548,15 @@ func valueBearingField(b string) bool {
 		return true
 	}
 	for _, w := range toks {
-		if valueFreeWords[w] || isLabelNoun(w) ||
-			memory.DescriptiveComplementWord(w) {
+		if valueFreeWords[w] || isLabelNoun(w) {
 			continue
 		}
-		// Pure digit tokens are provenance/counts
-		// unless the field is only digits (a PIN
-		// value): handled by the caller shape —
-		// a lone digit field beside a label is a
-		// value, digits inside prose are not.
-		if isAllDigits(w) {
-			if len(fieldTokens(b)) == 1 {
-				return true
-			}
-			continue
-		}
+		// No exemptions beside a label (fix round
+		// 28, P1-1AV): a descriptive phrase
+		// ("shiny bright", "warm green") and a
+		// digit token inside prose ("note 4821",
+		// "a 918273") carry a split value exactly
+		// like a bare word does.
 		return true
 	}
 	return false
@@ -570,9 +611,43 @@ func innocentMetadataField(b string) bool {
 		"[redacted slug]":
 		return true
 	}
-	return validSessionIDField(t) ||
+	return strictMetadataIDField(t) ||
 		proposalIDPattern(t) ||
 		isLowerHex64(t)
+}
+
+// strictMetadataIDField is the session-id shape that
+// is innocent BESIDE A LABEL (fix round 28, P1-1AV):
+// the minted timestamp-hex id, or a sess-/session-/
+// chat: ref with a 1-2 digit group. A longer digit
+// group ("sess-4821", "chat:4821") can carry a PIN
+// beside the label and refuses there, exactly like
+// a digit-bearing slug ("note-4821"); beside an
+// ordinary statement it remains normal provenance
+// (validSessionIDField).
+func strictMetadataIDField(id string) bool {
+	if len(id) == 1 {
+		c := id[0]
+		return c >= 'a' && c <= 'z' || c >= '0' && c <= '9'
+	}
+	for _, prefix := range []string{"sess-", "session-", "chat:", "session:"} {
+		if rest, ok := strings.CutPrefix(id, prefix); ok {
+			return isAllDigits(rest) && len(rest) <= 2 ||
+				len(rest) == 1 && rest[0] >= 'a' && rest[0] <= 'z'
+		}
+	}
+	parts := strings.Split(id, "-")
+	if len(parts) == 3 && len(parts[0]) == 8 &&
+		len(parts[1]) == 6 && len(parts[2]) == 8 &&
+		isAllDigits(parts[0]) && isAllDigits(parts[1]) {
+		for _, c := range parts[2] {
+			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 // validSessionIDField is the strict session-id shape:
@@ -662,9 +737,59 @@ func derivedTailValueBearing(a, b string) bool {
 			inA[w]--
 			continue
 		}
+		if valueFreeWords[w] || isLabelNoun(w) {
+			continue
+		}
+		// No descriptive/digit exemption in the
+		// tail either (fix round 28, P1-1AV): a
+		// " shiny bright" or " 4821" tail on a
+		// derived field is the split value.
+		return true
+	}
+	return false
+}
+
+// templateField reports whether b has a pipeline
+// template shape (consolidation/delete/preview
+// constructors). Template fields are derived, not
+// authored: their tail is judged against the label
+// field's own tokens plus template/descriptive/
+// innocent vocabulary, and a digit or unknown
+// content tail still refuses.
+func templateField(b string) bool {
+	t := strings.ToLower(strings.TrimSpace(b))
+	for _, prefix := range []string{
+		"consolidation:", "consolidate (",
+		"survivor kept:", "dropped memory:",
+		"forget this memory", "removal statement:",
+		"current content", "type:", "[redacted",
+		"forget:",
+	} {
+		if strings.HasPrefix(t, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func templateTailValueBearing(a, b string) bool {
+	inA := map[string]int{}
+	for _, w := range fieldTokens(a) {
+		inA[w]++
+	}
+	for _, w := range fieldTokens(b) {
+		if inA[w] > 0 {
+			inA[w]--
+			continue
+		}
 		if valueFreeWords[w] || isLabelNoun(w) ||
-			memory.DescriptiveComplementWord(w) ||
-			isAllDigits(w) {
+			memory.DescriptiveComplementWord(w) {
+			continue
+		}
+		switch w {
+		case "morning", "evening", "afternoon",
+			"night", "today", "tomorrow", "yesterday",
+			"daily", "weekly", "monthly", "yearly":
 			continue
 		}
 		return true
@@ -751,6 +876,10 @@ func crossFieldSplit(fields []string, extra ...string) bool {
 			if !credentialLabelField(a) &&
 				!valuePhraseLikeField(b) {
 				continue
+			}
+			if templateField(b) &&
+				!templateTailValueBearing(a, b) {
+				continue // derived template field
 			}
 			if exactDerivedPair(i, j, a, b) &&
 				!derivedTailValueBearing(a, b) {
