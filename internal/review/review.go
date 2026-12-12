@@ -405,9 +405,12 @@ func validateProposal(p Proposal, validRefs, userRefs map[int]bool, knownTools m
 		// set (fix round 27, P1-1AT): slugs, tools,
 		// occurrences, id, applied target, hashes
 		// and status beside a label field refuse
-		// when value-bearing; exact-pattern metadata
-		// (rev-<hex>, sha256, sess-<n>) is innocent
-		// inside crossFieldSplit. Known tools are
+		// when value-bearing; exact-pattern relief
+		// is role-bound (fix round 29, P3): rev-<hex>/
+		// sha256 patterns only in metadata fields,
+		// sess-<n> only in the strict provenance
+		// session/occurrence fields, never in
+		// authored content. Known tools are
 		// allowlisted by the tool registry.
 		extra := []string{
 			p.SaveKind, p.Source, p.MemoryType,
@@ -421,8 +424,25 @@ func validateProposal(p Proposal, validRefs, userRefs map[int]bool, knownTools m
 				extra = append(extra, tool)
 			}
 		}
-		extra = append(extra, p.Occurrences...)
-		if crossFieldSplit(fields, extra...) {
+		typed := make([]crossField, 0, len(fields)+len(extra)+len(p.Occurrences))
+		for i, f := range fields {
+			role := fieldContent
+			if i == 7 {
+				role = fieldSession // SessionID
+			} else if i == 8 {
+				role = fieldMetadata // CandidateSource
+			}
+			typed = append(typed, crossField{f, role})
+		}
+		for _, f := range extra {
+			typed = append(typed, crossField{f, fieldMetadata})
+		}
+		for _, f := range p.Occurrences {
+			// Occurrence refs are provenance, like
+			// the session field.
+			typed = append(typed, crossField{f, fieldSession})
+		}
+		if crossFieldSplitTyped(typed) {
 			return fmt.Errorf("proposal matches the never-store list (credential); refused")
 		}
 		stripRedaction := func(s string) string {
@@ -468,14 +488,14 @@ func validateProposal(p Proposal, validRefs, userRefs map[int]bool, knownTools m
 			if len(f) == 0 {
 				return ""
 			}
-			return strings.Trim(f[len(f)-1], ".,;:!?\"'")
+			return strings.Trim(f[len(f)-1], ".,;:!?\"'()[]{}<>|/\\")
 		}
 		firstToken := func(s string) string {
 			f := strings.Fields(s)
 			if len(f) == 0 {
 				return ""
 			}
-			return strings.Trim(f[0], ".,;:!?\"'")
+			return strings.Trim(f[0], ".,;:!?\"'()[]{}<>|/\\")
 		}
 		for i, a := range fields {
 			for j, b := range fields {
@@ -540,7 +560,28 @@ func validateProposal(p Proposal, validRefs, userRefs map[int]bool, knownTools m
 					// Short field (provenance/title) + the other
 					// field's closing fragment: the split-secret
 					// shape via source/session + statement ending.
-					checks = append(checks, a+lastToken(b))
+					// Only a fragment/provenance-shaped short
+					// field can split a secret this way: a
+					// multiword title/description phrase ending
+					// in an ordinary noun ("Editor choice",
+					// "Reply style") spliced onto a closing
+					// word manufactures a compound token
+					// ("choicereplacement") never authored.
+					// The full a+b join above and the
+					// cross-field label check still judge
+					// the pair.
+					closing := lastToken(b)
+					fragmentShaped := labelField(a) ||
+						len(strings.Fields(a)) <= 1 ||
+						isCopulaWord(strings.ToLower(lastToken(a))) ||
+						isLabelNoun(strings.ToLower(lastToken(a))) ||
+						strings.HasSuffix(strings.TrimSpace(a), ":") ||
+						strings.HasSuffix(strings.TrimSpace(a), "-") ||
+						strings.ContainsAny(a, "0123456789") ||
+						strings.ContainsAny(closing, "0123456789")
+					if fragmentShaped {
+						checks = append(checks, a+closing)
+					}
 				}
 			}
 		}

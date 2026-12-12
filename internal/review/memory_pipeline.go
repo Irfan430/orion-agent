@@ -131,6 +131,17 @@ func bareValuePhrase(s string) bool {
 	if len(fields) < 1 || len(fields) > 4 {
 		return false
 	}
+	// A capitalised multiword phrase is a title
+	// ("Short Bengali replies", "Morning tea"), not
+	// a bare value phrase.
+	if len(fields) > 1 {
+		for _, f := range fields {
+			r := []rune(strings.Trim(f, ".,;:!?\"'()[]{}"))
+			if len(r) > 1 && r[0] >= 'A' && r[0] <= 'Z' {
+				return false
+			}
+		}
+	}
 	content := 0
 	for _, f := range fields {
 		tok := strings.ToLower(strings.Trim(f, ".,;:!?\"'()[]{}"))
@@ -578,7 +589,52 @@ func labelValueSplit(a, b string) bool {
 	if !labelField(a) {
 		return false
 	}
-	return valueBearingField(b) && !innocentMetadataField(b)
+	// Authored content beside a label gets no
+	// metadata-pattern relief (fix round 29, P3).
+	return valueBearingField(b) &&
+		!innocentMetadataFieldFor(b, fieldContent)
+}
+
+// fieldRole distinguishes authored content from
+// provenance/metadata for metadata-pattern relief
+// (fix round 29, P3): a short-digit or sess-<n>
+// pattern in an authored/hand-edited content field
+// beside a label is a value mimic and refuses; only
+// the strict provenance session field may carry
+// the sess-<n> pattern, and only metadata fields
+// (proposal id, hashes) carry their strict
+// patterns. The pattern alone never exempts —
+// the field role does.
+type fieldRole int
+
+const (
+	fieldContent fieldRole = iota
+	fieldSession
+	fieldMetadata
+)
+
+type crossField struct {
+	text string
+	role fieldRole
+}
+
+// sessionPatternField reports whether b is the
+// short provenance pattern: a single alphanumeric
+// or a sess-/session-/chat: ref with a 1-2 digit
+// group.
+func sessionPatternField(b string) bool {
+	t := strings.TrimSpace(b)
+	if len(t) == 1 {
+		c := t[0]
+		return c >= 'a' && c <= 'z' || c >= '0' && c <= '9'
+	}
+	for _, prefix := range []string{"sess-", "session-", "chat:", "session:"} {
+		if rest, ok := strings.CutPrefix(t, prefix); ok {
+			return isAllDigits(rest) && len(rest) <= 2 ||
+				len(rest) == 1 && rest[0] >= 'a' && rest[0] <= 'z'
+		}
+	}
+	return false
 }
 
 // innocentMetadataField reports whether a field is
@@ -593,6 +649,10 @@ func labelValueSplit(a, b string) bool {
 // tail. Template/meta prose is judged token-wise by
 // valueBearingField instead of by prefix.
 func innocentMetadataField(b string) bool {
+	return innocentMetadataFieldFor(b, fieldMetadata)
+}
+
+func innocentMetadataFieldFor(b string, role fieldRole) bool {
 	t := strings.TrimSpace(b)
 	if t == "" {
 		return true
@@ -610,6 +670,20 @@ func innocentMetadataField(b string) bool {
 		"[redacted description]",
 		"[redacted slug]":
 		return true
+	}
+	// Pattern relief is role-bound (fix round 29,
+	// P3): content fields get none — "4", "sess-12"
+	// and "sess-48" as a title/description/why/rule/
+	// how/preview beside a label refuse. The
+	// sess-<n> pattern is carried only by the
+	// strict provenance session field; timestamp/
+	// proposal/hash patterns only by metadata or
+	// session fields.
+	if role == fieldContent {
+		return false
+	}
+	if sessionPatternField(t) {
+		return role == fieldSession
 	}
 	return strictMetadataIDField(t) ||
 		proposalIDPattern(t) ||
@@ -843,22 +917,35 @@ func valuePhraseLikeField(b string) bool {
 // value across fields (fix round 25, P1-1AP;
 // structural fix round 27, P1-1AT). Beside a label
 // field, ANY other field that is not wholly derived
-// from it, not exactly innocent metadata and not
-// value-free refuses — whatever its shape (digits,
-// hyphens, sunshine42, template mimics, slugs, tools,
-// occurrences). Every retained field belongs in the
-// checked set; callers pass them all.
+// from it, not exactly innocent metadata for its
+// field role and not value-free refuses — whatever
+// its shape (digits, hyphens, sunshine42, template
+// mimics, slugs, tools, occurrences). Every retained
+// field belongs in the checked set; callers pass
+// them all with their roles (fix round 29, P3).
 func crossFieldSplit(fields []string, extra ...string) bool {
-	all := append(append([]string{}, fields...), extra...)
-	for i, a := range all {
+	all := make([]crossField, 0, len(fields)+len(extra))
+	for _, f := range fields {
+		all = append(all, crossField{f, fieldContent})
+	}
+	for _, f := range extra {
+		all = append(all, crossField{f, fieldMetadata})
+	}
+	return crossFieldSplitTyped(all)
+}
+
+func crossFieldSplitTyped(all []crossField) bool {
+	for i, fa := range all {
+		a := fa.text
 		if strings.TrimSpace(a) == "" || !labelField(a) {
 			continue
 		}
-		for j, b := range all {
+		for j, fb := range all {
+			b := fb.text
 			if i == j || strings.TrimSpace(b) == "" {
 				continue
 			}
-			if innocentMetadataField(b) ||
+			if innocentMetadataFieldFor(b, fb.role) ||
 				!valueBearingField(b) {
 				continue
 			}
