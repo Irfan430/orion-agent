@@ -584,6 +584,254 @@ func grammarTailWord(w string) bool {
 	return connectiveCompanyWord(w) || functionWords[w]
 }
 
+// colourWord reports whether w is a colour adjective:
+// nominalised after a determiner ("the blue", "my
+// red") it is a bare adjective value, not descriptive
+// company (fix round 32, P1-1BB).
+func colourWord(w string) bool {
+	switch w {
+	case "blue", "red", "green", "black", "white",
+		"yellow", "orange", "purple", "pink", "brown",
+		"grey", "gray":
+		return true
+	}
+	return false
+}
+
+// metaContentWord reports whether w is pipeline
+// template/meta vocabulary, not unknown content.
+func metaContentWord(w string) bool {
+	switch w {
+	case "fact", "facts", "note", "notes", "memory",
+		"preference", "preferences", "style", "details",
+		"detail", "title", "description", "status",
+		"type", "preview", "content", "rule", "finding",
+		"choice", "replacement", "name", "value", "info",
+		"user", "project", "reference", "feedback",
+		"skill", "update", "updated", "review",
+		"reviewed", "deploy", "deployment", "build",
+		"commit", "session", "source", "kind", "order",
+		"repeated":
+		return true
+	}
+	return false
+}
+
+// knownContentWord reports whether w is known
+// vocabulary by class — grammar, descriptive/status
+// (exact lists, never participle morphology: an
+// unknown -ed form is unknown content), innocent/
+// abstract/ambient/kin/entry nouns, known ordinary
+// nouns, access vocabulary, meta vocabulary, number
+// words, quantifiers, or a known ordinary/discourse/
+// consumption/access verb in any inflected form.
+// Anything else value-like is an unknown content
+// token: the label or value head whatever shape
+// carries it (fix round 32, P1-1BB/P1-1BC).
+func knownContentWord(w string) bool {
+	if functionWords[w] || introducerWords[w] ||
+		determiners[w] || pronouns[w] ||
+		modalAuxWords[w] || copulaWords[w] ||
+		connectorWords[w] || adverbWords[w] ||
+		predicateWords[w] ||
+		descriptiveComplementWords[w] ||
+		descriptiveIdAdjectives[w] ||
+		isInnocentValueWord(w) || abstractWords[w] ||
+		ambientSubjectWords[w] || kinSubjectWords[w] ||
+		entryInnocentWords[w] || roleWords[w] ||
+		innocentFactHeads[w] || publicDigitHeads[w] ||
+		genericLabelHeads[w] || numberWords[w] ||
+		lengthUnits[w] || quantityUnits[w] ||
+		labelExtensions[w] || titleWords[w] ||
+		agentIdiomWords[w] || displayWords[w] ||
+		metaContentWord(w) || colourWord(w) ||
+		knownNounWord(w) ||
+		isAccessObjectWord(w) || isAccessContextWord(w) ||
+		consumptionVerbs[w] || innocentPronounVerbs[w] ||
+		innocentTransitiveVerbs[w] ||
+		discourseVerbWord(w) ||
+		purposeVerbKnownOrdinary(w) ||
+		knownClauseVerbWord(w) ||
+		accessVerbLemma(w) != "" ||
+		isLabelNounWord(w) {
+		return true
+	}
+	switch w {
+	case "sweet", "blind", "happy", "good", "great",
+		"fine", "ok", "okay", "given", "written",
+		"taken", "shown", "known", "seen", "made",
+		"held", "kept", "sent", "brought", "found",
+		"told", "sold", "paid", "said", "read",
+		"wrote", "spoke", "drank", "ate", "saw",
+		"came", "went", "became", "forgot", "began",
+		"gave", "took", "left", "got", "live",
+		"all", "any", "some", "each", "every", "both",
+		"neither", "either", "none", "another",
+		"other", "others", "whatever", "whichever",
+		"whoever", "whomever", "having", "being", "multi",
+		"like", "up", "down", "out", "off", "away",
+		"back", "favourite", "favorite", "own",
+		"same", "thing", "things", "way", "case",
+		"word", "words", "end", "brief", "matter",
+		"moment", "instant", "second", "minute",
+		"hope", "aim", "purpose", "thanks", "using",
+		"meant", "designed", "intended",
+		"thirty", "forty", "fifty", "sixty", "seventy",
+		"eighty", "ninety", "hundred", "thousand",
+		"pm", "am", "send", "wait", "waiting",
+		"plan", "plans", "list", "routine", "hour",
+		"hours", "train", "flight", "deadline",
+		"use", "used", "one", "ones", "s", "t", "re",
+		"ve", "ll", "d", "m":
+		return true
+	}
+	return false
+}
+
+// unknownContentToken reports whether t is an unknown
+// content token: value-like, not known vocabulary,
+// not a digit group (judged by the digit shapes).
+func unknownContentToken(t scanToken) bool {
+	return isValueLike(t) && !hasDigit(t.text) &&
+		!knownContentWord(t.lower)
+}
+
+// tailCompanyWord reports whether w can sit inside a
+// discourse tail phrase: known vocabulary or
+// descriptive/abstract morphology ("in theory/
+// reality", "in practice/truth" — fix round 32,
+// P1-1BB). An unknown content noun ("sunshine",
+// "tiger") is never tail company.
+func tailCompanyWord(w string) bool {
+	// A concrete kin/access/entry/place noun is an
+	// ordinary phrase argument ("to my friend",
+	// "for mother", "for breakfast", "in the
+	// garden"), not discourse company; abstract/
+	// descriptive/grammar/time company is.
+	if kinSubjectWords[w] || roleWords[w] ||
+		entryInnocentWords[w] ||
+		isAccessObjectWord(w) || isAccessContextWord(w) {
+		return false
+	}
+	if knownNounWord(w) && !adverbWords[w] &&
+		!abstractWords[w] {
+		switch w {
+		case "day", "week", "month", "year", "time",
+			"morning", "evening", "night", "end",
+			"way", "case", "word", "words", "moment",
+			"instant", "second", "minute":
+		default:
+			return false
+		}
+	}
+	if knownContentWord(w) || connectiveCompanyWord(w) ||
+		grammarCompanyWord(w) {
+		return true
+	}
+	if isDescriptiveComplement(w) {
+		return true
+	}
+	return hasSuffix(w, "ity") || hasSuffix(w, "ness") ||
+		hasSuffix(w, "ism") || hasSuffix(w, "ship")
+}
+
+// stripTailPhrase drops a trailing discourse tail
+// phrase of any wording (fix round 32, P1-1BB): a
+// multiword suffix introduced by grammar/company
+// ("in short", "in the end", "come what may", "no
+// matter what", "be that as it may") whose every
+// token is tail company. The core before it is
+// judged as the fragment/complement it is; a tail
+// carrying an unknown content token is not company
+// and is kept.
+func stripTailPhrase(words []scanToken) []scanToken {
+	for i := 1; i+1 < len(words); i++ {
+		tail := words[i:]
+		intro := tail[0].lower
+		// Introducer shape: grammar/quantifier
+		// company ("in short", "no matter what",
+		// "one way or another", "all in all"), or a
+		// discourse verb phrase of pure grammar
+		// ("come what may", "be that as it may"). A
+		// copula + descriptive complement ("is
+		// steep"), a noun phrase ("the door code"
+		// tail) or an innocent noun phrase is not a
+		// discourse tail.
+		quantifier := false
+		switch intro {
+		case "all", "any", "some", "each", "every",
+			"both", "neither", "either", "none",
+			"one", "another", "other":
+			quantifier = true
+		}
+		verbIntro := copulaWords[intro] ||
+			purposeVerbKnownOrdinary(intro) ||
+			discourseVerbWord(intro)
+		if verbIntro && !functionWords[intro] &&
+			!connectiveCompanyWord(intro) {
+			grammarOnly := true
+			for i, t := range tail {
+				if i == 0 {
+					continue // the discourse verb itself
+				}
+				w := t.lower
+				if functionWords[w] || determiners[w] ||
+					pronouns[w] || modalAuxWords[w] ||
+					copulaWords[w] ||
+					introducerWords[w] {
+					continue
+				}
+				grammarOnly = false
+			}
+			if !grammarOnly {
+				continue
+			}
+		} else if !functionWords[intro] &&
+			!connectiveCompanyWord(intro) &&
+			!introducerWords[intro] && !quantifier {
+			continue
+		}
+		if determiners[intro] || pronouns[intro] {
+			continue // an NP/clause tail, not discourse
+		}
+		company := true
+		for _, t := range tail {
+			if !tailCompanyWord(t.lower) {
+				company = false
+				break
+			}
+		}
+		// Tail head class: abstract/descriptive/
+		// grammar/time/meta, not a concrete or
+		// access-verb noun object ("for a restart",
+		// "in the garden" are ordinary phrases).
+		head := tail[len(tail)-1].lower
+		headOK := functionWords[head] ||
+			determiners[head] || pronouns[head] ||
+			modalAuxWords[head] || copulaWords[head] ||
+			introducerWords[head] || adverbWords[head] ||
+			descriptiveComplementWords[head] ||
+			predicateWords[head] || abstractWords[head] ||
+			ambientSubjectWords[head] ||
+			metaContentWord(head) ||
+			isDescriptiveComplement(head)
+		switch head {
+		case "all", "any", "some", "each", "every",
+			"both", "neither", "either", "none",
+			"one", "another", "other", "end", "way",
+			"case", "word", "words", "matter", "brief",
+			"moment", "instant", "second", "minute",
+			"day", "week", "month", "year", "time",
+			"morning", "evening", "night":
+			headOK = true
+		}
+		if company && headOK {
+			return words[:i]
+		}
+	}
+	return words
+}
+
 // clauseStructureWord reports whether w gives a
 // phrase ordinary clause structure: a preposition/
 // subordinator or a known preference/consumption
@@ -650,7 +898,11 @@ func stripValueTail(words []scanToken) []scanToken {
 // innocent complement carries no value token and
 // allows ("shiny", "not shiny", "green tea").
 func bareValueComplement(words []scanToken) bool {
-	words = stripValueTail(words)
+	// A discourse tail phrase after the value is
+	// company, whatever its wording ("sunshine in
+	// short / come what may" — fix round 32,
+	// P1-1BB).
+	words = stripValueTail(stripTailPhrase(stripValueTail(words)))
 	if len(words) < 1 {
 		return false
 	}
@@ -1006,7 +1258,12 @@ func knownHeadSubject(subject []scanToken) bool {
 		ambientSubjectWords[head] || kinSubjectWords[head] ||
 		entryInnocentWords[head] ||
 		isAccessObjectWord(head) ||
-		isAccessContextWord(head)
+		isAccessContextWord(head) ||
+		// A known ordinary noun head with only known
+		// modifiers is a known head ("the shop is
+		// open 9"); a generic label head ("my thing
+		// is open 4821") is not.
+		(knownNounWord(head) && !genericLabelHeads[head])
 	for _, t := range subject {
 		if publicDigitHeads[t.lower] {
 			knownHead = true
@@ -1014,6 +1271,17 @@ func knownHeadSubject(subject []scanToken) bool {
 	}
 	if !knownHead {
 		return false
+	}
+	// A public-digit head compound ("the router
+	// firmware version", "my postal code") keeps its
+	// room whatever compound modifiers precede it,
+	// as in publicDigitComplement.
+	if publicDigitHeads[head] || head == "code" {
+		for _, t := range subject {
+			if publicDigitHeads[t.lower] {
+				return true
+			}
+		}
 	}
 	for _, t := range subject[:len(subject)-1] {
 		if (knownModifierWord(t.lower) ||
@@ -1398,7 +1666,9 @@ func purposeVerbKnownOrdinary(w string) bool {
 		if consumptionVerbs[x] || innocentPronounVerbs[x] ||
 			innocentTransitiveVerbs[x] ||
 			discourseVerbWord(x) || abstractWords[x] ||
-			isInnocentValueWord(x) {
+			entryInnocentWords[x] ||
+			ambientSubjectWords[x] || kinSubjectWords[x] ||
+			roleWords[x] || concreteNounWord(x) {
 			return true
 		}
 		switch x {
@@ -1454,8 +1724,9 @@ func purposeValuePhrase(words []scanToken) bool {
 	if len(words) == 0 {
 		return false
 	}
-	if accessVerbLemma(words[0].lower) != "" {
-		return false // entry-verb instruction prose
+	if accessVerbLemma(words[0].lower) != "" ||
+		discourseVerbWord(words[0].lower) {
+		return false // entry/discourse instruction prose
 	}
 	if subjectInnocent(words) || knownHeadSubject(words) {
 		return false // known-head fact subject
@@ -1532,6 +1803,15 @@ func knownNounWord(w string) bool {
 		adverbWords[w] {
 		return true
 	}
+	return concreteNounWord(w)
+}
+
+// concreteNounWord reports whether w is a concrete
+// ordinary noun (place/object/time), not an abstract
+// or label noun ("version/password/code" are not
+// verbs in purpose position; "shopping" stems to a
+// concrete noun).
+func concreteNounWord(w string) bool {
 	switch w {
 	case "flower", "flowers", "garden", "window",
 		"cup", "table", "chair", "children", "kids",
@@ -1542,7 +1822,17 @@ func knownNounWord(w string) bool {
 		"day", "week", "month", "year", "time",
 		"morning", "evening", "night", "room",
 		"door", "gate", "card", "phone", "book",
-		"bag", "box":
+		"bag", "box",
+		// Ordinary place/business nouns are known
+		// heads ("the shop/store/market is open 9"
+		// — fix round 32, P2).
+		"shop", "store", "market", "restaurant",
+		"cafe", "bank", "hospital", "station",
+		"airport", "hotel", "library", "park",
+		"bakery", "pharmacy", "checklist", "journal",
+		"moment", "instant",
+		"second", "minute", "end", "way", "case",
+		"word", "words":
 		return true
 	}
 	return false
@@ -1789,15 +2079,32 @@ func purposeVerbPhraseRefuses(verbPhrase []scanToken,
 // "in order to" / "so as to" / "for when". What
 // remains must be the bare value phrase itself.
 func purposeValueSide(words []scanToken) []scanToken {
+	// Any prepositional phrase fronting the value is
+	// carrier company (fix round 32, P1-1BB):
+	// "through/via/by/from/on/in/under/over/against/
+	// despite/without/beside sunshine I zorblax",
+	// "thanks to / because of / owing to sunshine I
+	// zorblax" — strip leading carrier grammar and
+	// a carrier-content + preposition pair ("owing
+	// to", "due to", "according to") alike; what
+	// remains must be the bare value phrase itself.
 	for len(words) > 1 {
-		switch words[0].lower {
-		case "using", "use", "with":
+		w := words[0].lower
+		if functionWords[w] || connectiveCompanyWord(w) ||
+			w == "using" || w == "use" ||
+			w == "thanks" || w == "because" {
 			words = words[1:]
-		default:
-			goto leadDone
+			continue
 		}
+		if len(words) > 2 &&
+			(words[1].lower == "to" ||
+				words[1].lower == "of") &&
+			!determiners[w] && !pronouns[w] {
+			words = words[2:]
+			continue
+		}
+		break
 	}
-leadDone:
 	for len(words) > 1 {
 		last := words[len(words)-1].lower
 		if copulaWords[last] {
@@ -1866,6 +2173,58 @@ func purposeClauseRefuses(clause []scanToken) bool {
 		// at the split after the copula.
 		return false
 	}
+	// Determiner subject NP with a known head + an
+	// unknown verb is the clause after a value
+	// ("through sunshine the gate zorblaxes" — fix
+	// round 32, P1-1BB); a known verb there is
+	// ordinary prose ("sunshine the meeting starts").
+	if len(clause) >= 3 && determiners[clause[0].lower] {
+		for v := 2; v < len(clause); v++ {
+			subjectOK := true
+			for _, t := range clause[1:v] {
+				if !knownContentWord(t.lower) ||
+					unknownContentToken(t) {
+					subjectOK = false
+				}
+			}
+			if !subjectOK {
+				continue
+			}
+			// Subject head must be a known noun
+			// head, and the verb a verb form: a
+			// determiner NP complement ("my
+			// favourite animal") is not a clause.
+			head := clause[v-1].lower
+			if !knownNounWord(head) &&
+				!isAccessObjectWord(head) &&
+				!isAccessContextWord(head) &&
+				!isInnocentValueWord(head) &&
+				!ambientSubjectWords[head] &&
+				!kinSubjectWords[head] {
+				continue
+			}
+			verb := clause[v].lower
+			if !unknownContentToken(clause[v]) ||
+				(!hasSuffix(verb, "s") &&
+					!hasSuffix(verb, "ed") &&
+					!hasSuffix(verb, "ing")) {
+				continue
+			}
+			restOK := true
+			for _, t := range clause[v+1:] {
+				if knownContentWord(t.lower) ||
+					determiners[t.lower] ||
+					pronouns[t.lower] ||
+					connectiveCompanyWord(t.lower) {
+					continue
+				}
+				restOK = false
+			}
+			if restOK {
+				return true
+			}
+		}
+	}
 	j := 0
 	carrier := false
 	verbPosition := false
@@ -1877,8 +2236,19 @@ func purposeClauseRefuses(clause []scanToken) bool {
 			// A determiner alone introduces an
 			// object NP, not a clause ("Forget
 			// this memory" is an instruction, not
-			// a value plus subordinate clause).
-			if !determiners[w] {
+			// a value plus subordinate clause), and
+			// negation/adverb company alone ("never
+			// raw tool dumps" spliced after a title)
+			// is not a subordinate carrier either:
+			// the carrier is function/pronoun/true-
+			// modal grammar.
+			if functionWords[w] || pronouns[w] {
+				carrier = true
+			}
+			switch w {
+			case "will", "can", "could", "would",
+				"shall", "should", "must", "may",
+				"might":
 				carrier = true
 			}
 			switch w {
@@ -1911,11 +2281,53 @@ func purposeClauseRefuses(clause []scanToken) bool {
 		objectPronoun := next == "me" || next == "you" ||
 			next == "us" || next == "him" ||
 			next == "her" || next == "them"
+		// Carrier content between carrier grammar
+		// tokens ("in the hope of/to …", "with the
+		// aim of …", "for the purpose of …" — fix
+		// round 32, P1-1BB): the carrier noun phrase
+		// is company whatever noun carries it.
 		betweenGrammar := j > 0 &&
 			(functionWords[clause[j-1].lower] ||
-				copulaWords[clause[j-1].lower]) &&
+				copulaWords[clause[j-1].lower] ||
+				(determiners[clause[j-1].lower] &&
+					j >= 2 &&
+					functionWords[clause[j-2].lower])) &&
 			functionWords[next]
+		// Temporal-noun carrier before a subject
+		// pronoun ("the moment/instant/second/
+		// minute/day/time I zorblax"): any noun in
+		// that slot carries the clause.
+		temporalCarrier := j > 0 &&
+			carrierGrammarWord(clause[j-1].lower) &&
+			(next == "i" || next == "you" ||
+				next == "he" || next == "she" ||
+				next == "we" || next == "they" ||
+				next == "it")
+		// Any verb before carrier grammar carries
+		// the purpose clause ("serves/works/acts/
+		// functions/tends/aims/exists to/for/as …"):
+		// the carrier verb identity does not matter,
+		// the final phrase is judged. A known noun
+		// object after it keeps its room there
+		// ("loves my phone", "starts at nine").
+		trueModalNext := false
+		switch next {
+		case "will", "can", "could", "would", "shall",
+			"should", "must", "may", "might":
+			trueModalNext = true
+		}
+		carrierVerb := carrierGrammarWord(next) &&
+			!copulaWords[next] && !trueModalNext &&
+			!knownNounWord(w) &&
+			(purposeCarrierVerb(w) ||
+				knownClauseVerbWord(w) ||
+				purposeVerbKnownOrdinary(w) ||
+				(unknownContentToken(clause[j]) &&
+					!isCapitalised(clause[j].text)) ||
+				hasSuffix(w, "s") || hasSuffix(w, "ed") ||
+				hasSuffix(w, "ing"))
 		consume := objectPronoun || betweenGrammar ||
+			temporalCarrier || carrierVerb ||
 			(purposeCarrierVerb(w) &&
 				(carrierGrammarWord(next) ||
 					!knownNounWord(next)))
@@ -1965,10 +2377,472 @@ func purposeRefuses(words []scanToken) bool {
 		return false
 	}
 	for i := 1; i < len(words); i++ {
-		if purposeValuePhrase(purposeValueSide(words[:i])) &&
-			purposeClauseRefuses(words[i:]) {
+		if purposeValuePhrase(purposeValueSide(words[:i])) {
+			// Occupation/role predicate under a
+			// proper or known subject ("Irfan
+			// works as a surveyor", "the gate
+			// works as a barrier") is ordinary
+			// prose, not a purpose carrier; a
+			// value subject ("sunshine works as
+			// a zorblax") keeps refusing.
+			clause := words[i:]
+			if len(clause) == 4 &&
+				(clause[0].lower == "works" ||
+					clause[0].lower == "acts" ||
+					clause[0].lower == "serves" ||
+					clause[0].lower == "functions") &&
+				clause[1].lower == "as" &&
+				(clause[2].lower == "a" ||
+					clause[2].lower == "an") &&
+				(isCapitalised(words[i-1].text) ||
+					knownHeadSubject(words[:i])) {
+				continue
+			}
+			if purposeClauseRefuses(words[i:]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// bareValueSide reports whether words are a bare
+// value side of a fragment shape: a bare value
+// phrase (unknown head, digit, or nominalised
+// colour) with no clause grammar of its own.
+func bareValueSide(words []scanToken) bool {
+	return bareValueSideMode(words, false)
+}
+
+func bareValueSideMode(words []scanToken, clauseTail bool) bool {
+	words = stripValueTail(stripTailPhrase(words))
+	if len(words) == 0 || len(words) > 4 {
+		return false
+	}
+	for i, t := range words {
+		w := t.lower
+		if i > 0 && determiners[w] {
+			return false
+		}
+		if functionWords[w] || copulaWords[w] ||
+			modalAuxWords[w] || pronouns[w] ||
+			knownClauseVerbWord(w) ||
+			discourseVerbWord(w) ||
+			consumptionVerbs[w] ||
+			innocentPronounVerbs[w] {
+			return false
+		}
+	}
+	// A determinerless verb-form head is a clause
+	// verb, not a bare value ("…unless the count
+	// doubles", "coffee is what a keeper bequeaths"
+	// allow).
+	headTok := words[len(words)-1]
+	if clauseTail && unknownContentToken(headTok) &&
+		!determiners[words[0].lower] &&
+		(hasSuffix(headTok.lower, "s") ||
+			hasSuffix(headTok.lower, "ed") ||
+			hasSuffix(headTok.lower, "ing")) {
+		return false
+	}
+	// A known innocent/access head with no unknown
+	// token is an ordinary object, not a bare value
+	// ("zorblaxed my phone" allows).
+	unknown := false
+	for _, t := range words {
+		if unknownContentToken(t) || hasDigit(t.text) {
+			unknown = true
+		}
+	}
+	if unknown && fragmentBareValueMode(words, true) {
+		return true
+	}
+	// Nominalised colour value ("the blue", "my
+	// red") is descriptive by morphology but a bare
+	// adjective value after a determiner.
+	head := words[len(words)-1].lower
+	if colourWord(head) && len(words) >= 2 &&
+		determiners[words[0].lower] {
+		for _, t := range words[1 : len(words)-1] {
+			if !descriptiveCompanyWord(t.lower) &&
+				!knownContentWord(t.lower) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// frontedCarrierRefuses: a fronted subordinate
+// carrier clause carrying an unknown content token,
+// followed by a bare value, refuses whatever carrier
+// introduces it (fix round 32, P1-1BB): "after/
+// before/until/while/upon/without/by zorblaxing,
+// sunshine", "to zorblax (it), sunshine/blue tiger",
+// "for zorblaxing, sunshine", "having zorblaxed,
+// sunshine", "after I zorblax, sunshine". A carrier
+// clause with only known vocabulary ("after
+// sleeping, sunshine", "to relax, sunshine") is
+// ordinary prose.
+func frontedCarrierRefuses(words []scanToken) bool {
+	words = stripDiscourseLead(words)
+	if len(words) < 3 {
+		return false
+	}
+	for i := 1; i < len(words); i++ {
+		left, right := words[:i], words[i:]
+		// A fronted carrier clause is a short
+		// subordinate phrase, not a long main-clause
+		// sentence ending in an ordinary noun (the
+		// mistake-ledger rule prose).
+		if len(left) > 8 {
+			continue
+		}
+		// Metadata compound tail ("… sess-1") is
+		// provenance, not a fronted value.
+		if len(right) == 1 && hasDigit(right[0].text) {
+			switch left[len(left)-1].lower {
+			case "sess", "session", "chat", "rev":
+				continue
+			}
+		}
+		if !bareValueSideMode(right, true) {
+			continue
+		}
+		unknown := false
+		unknownCount := 0
+		unknownVerb := false
+		carrier := false
+		leftOK := true
+		for k, t := range left {
+			w := t.lower
+			// An internal-capital token is a
+			// join-splice manufacture
+			// ("styleReply"), not unknown
+			// carrier content.
+			if unknownContentToken(t) &&
+				!hasInternalCapital(t) {
+				unknown = true
+				unknownCount++
+				// Unknown verb position: verb-form
+				// suffix, base after a carrier/
+				// pronoun, or clause head before a
+				// carrier ("zorblax before work").
+				if hasSuffix(w, "ing") ||
+					hasSuffix(w, "ed") {
+					unknownVerb = true
+					carrier = true
+				}
+				if k > 0 {
+					prev := left[k-1].lower
+					// Base verb position after a
+					// purpose/subordinate carrier or
+					// pronoun subject, not a locative
+					// prep object ("in Kaki Bukit").
+					switch prev {
+					case "to", "for", "when", "if",
+						"unless", "while", "after",
+						"before", "until", "since",
+						"as", "once", "because",
+						"although":
+						unknownVerb = true
+					default:
+						if pronouns[prev] ||
+							modalAuxWords[prev] {
+							unknownVerb = true
+						}
+					}
+				}
+				if k == 0 && len(left) > 1 &&
+					(functionWords[left[1].lower] ||
+						connectiveCompanyWord(left[1].lower)) {
+					unknownVerb = true
+				}
+				continue
+			}
+			if carrierGrammarWord(w) || pronouns[w] ||
+				determiners[w] ||
+				connectiveCompanyWord(w) ||
+				knownContentWord(w) ||
+				hasDigit(t.text) {
+				if functionWords[w] ||
+					connectiveCompanyWord(w) ||
+					pronouns[w] {
+					carrier = true
+				}
+				continue
+			}
+			leftOK = false
+		}
+		// A long main clause with known verbs and
+		// unknown place/object nouns is ordinary
+		// prose ("I live in Kaki Bukit and work as a
+		// surveyor in Singapore"), not a fronted
+		// carrier: the unknown token must be the
+		// carrier verb, or the carrier phrase short
+		// and carrier-led ("after buying zorblax,
+		// sunshine").
+		shortCarrierLed := len(left) <= 5 &&
+			(functionWords[left[0].lower] ||
+				connectiveCompanyWord(left[0].lower) ||
+				left[0].lower == "having" ||
+				left[0].lower == "being")
+		if leftOK && unknown && unknownCount == 1 &&
+			carrier && (unknownVerb || shortCarrierLed) {
 			return true
 		}
+	}
+	return false
+}
+
+// nonFiniteVerbValueRefuses: a non-finite verb
+// fragment — participle, gerund, having/being +
+// participle, or infinitive — with an unknown verb
+// presenting a value phrase refuses whatever
+// determiner the value keeps (fix round 32,
+// P1-1BB): "zorblaxed what/which/whose sunshine",
+// "zorblaxed the blue / a blue / my red", "to
+// zorblax (the/my) sunshine / a blue tiger / the
+// blue". A known verb ("cooked the rice",
+// "drinking the tea", "to drink coffee"), a
+// descriptive tail ("zorblaxed the shiny") or a
+// known innocent/access object ("zorblaxed my
+// phone") allows.
+func nonFiniteVerbValueRefuses(words []scanToken) bool {
+	words = stripDiscourseLead(words)
+	// Connective company anywhere is filtered, as in
+	// the juxtaposition fragment.
+	filtered := words[:0:0]
+	for _, t := range words {
+		if connectiveCompanyWord(t.lower) &&
+			!hasInternalCapital(t) {
+			continue
+		}
+		filtered = append(filtered, t)
+	}
+	words = stripTailPhrase(filtered)
+	if len(words) < 2 {
+		return false
+	}
+	j := 0
+	if words[0].lower == "having" ||
+		words[0].lower == "being" {
+		j = 1
+		if len(words) < 3 {
+			return false
+		}
+	}
+	verb := words[j]
+	rest := words[j+1:]
+	if verb.lower == "to" {
+		if len(rest) < 2 {
+			return false
+		}
+		verb = rest[0]
+		rest = rest[1:]
+	} else if !hasSuffix(verb.lower, "ed") &&
+		!hasSuffix(verb.lower, "ing") {
+		return false
+	}
+	if !unknownContentToken(verb) {
+		return false // known ordinary verb fragment
+	}
+	if len(rest) == 0 {
+		return false
+	}
+	// Value phrase: optional determiner/wh-determiner,
+	// then content with no clause grammar. A known
+	// innocent/access head with only known company
+	// is an ordinary object; an unknown head, an
+	// unknown modifier before a known head, or a
+	// nominalised colour head is the value.
+	head := rest[len(rest)-1]
+	if metaContentWord(head.lower) {
+		return false // title/meta object, not a value
+	}
+	if colourWord(head.lower) && len(rest) >= 2 &&
+		(determiners[rest[0].lower] ||
+			pronouns[rest[0].lower]) {
+		return true
+	}
+	unknown := false
+	for i, t := range rest {
+		w := t.lower
+		if i == 0 && (determiners[w] || pronouns[w]) {
+			continue // article / wh-determiner
+		}
+		if functionWords[w] || copulaWords[w] ||
+			modalAuxWords[w] || pronouns[w] ||
+			determiners[w] ||
+			knownClauseVerbWord(w) ||
+			consumptionVerbs[w] ||
+			innocentPronounVerbs[w] {
+			return false
+		}
+		if unknownContentToken(t) || hasDigit(t.text) {
+			unknown = true
+			continue
+		}
+		if knownContentWord(w) ||
+			descriptiveCompanyWord(w) {
+			continue
+		}
+		return false
+	}
+	if !unknown {
+		return false
+	}
+	if knownContentWord(head.lower) &&
+		!unknownContentToken(head) {
+		// Unknown modifier before a known head is a
+		// value phrase ("the sunshine tea" shape);
+		// known company before it is an object.
+		for _, t := range rest[:len(rest)-1] {
+			if unknownContentToken(t) {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
+// digitUnknownHeadRefuses: a digit beside an unknown
+// head refuses whatever verb form carries it (fix
+// round 32, P1-1BB): copula/linking/unknown verb +
+// status company + digit in any order — "my zorblax
+// is live (now) 4821", "my zorblax went/goes live
+// 4821", "my zorblax stays/remains/seems/looks/
+// becomes/feels/sounds/ends/proves open 4821", "my
+// zorblax opens/closed 4821", digit-first "4821 (,)
+// my zorblax is open". A known head with only known
+// modifiers keeps its status/date/hour room ("the
+// shop is/stays open 9", "the gate was installed
+// 12 12 2026", "my postal code is 140171" — the
+// last judged by the NP-copula rule).
+func digitUnknownHeadRefuses(words []scanToken) bool {
+	words = stripDiscourseLead(words)
+	// A trailing metadata compound ("… sess-1") is
+	// provenance, not a digit value beside a head.
+	for len(words) >= 2 && hasDigit(words[len(words)-1].text) {
+		switch words[len(words)-2].lower {
+		case "sess", "session", "chat", "rev":
+			words = words[:len(words)-2]
+		default:
+			goto metadataDone
+		}
+	}
+metadataDone:
+	if len(words) < 3 {
+		return false
+	}
+	digit := false
+	for _, t := range words {
+		if hasDigit(t.text) {
+			digit = true
+		}
+	}
+	if !digit {
+		return false
+	}
+	// Optional leading digit group ("4821, my zorblax
+	// is open").
+	leadingDigit := false
+	for len(words) > 2 && hasDigit(words[0].text) {
+		leadingDigit = true
+		words = words[1:]
+	}
+	if len(words) < 2 {
+		return false
+	}
+	// Subject NP: optional determiner, modifiers, head
+	// — the head is the last subject token before the
+	// verb phrase. Try every verb position: subject
+	// before it, verb/status/digit company after it.
+	for v := 1; v < len(words); v++ {
+		subject := words[:v]
+		rest := words[v:]
+		// Subject must be an NP: optional determiner
+		// then content tokens, no clause grammar.
+		subjectOK := true
+		for i, t := range subject {
+			w := t.lower
+			if i == 0 && determiners[w] {
+				continue
+			}
+			if functionWords[w] || copulaWords[w] ||
+				modalAuxWords[w] || pronouns[w] ||
+				determiners[w] || hasDigit(t.text) {
+				subjectOK = false
+			}
+		}
+		if !subjectOK {
+			continue
+		}
+		head := subject[len(subject)-1]
+		// Verb phrase + status/digit company: every
+		// remaining token is a verb form, status/
+		// descriptive company, adverb/grammar
+		// company, or a digit; at least one verb
+		// form and (a digit here or a leading digit).
+		verbForm := false
+		restDigit := leadingDigit
+		restOK := true
+		for _, t := range rest {
+			w := t.lower
+			if hasDigit(t.text) {
+				restDigit = true
+				continue
+			}
+			if copulaWords[w] || modalAuxWords[w] ||
+				knownClauseVerbWord(w) ||
+				purposeVerbKnownOrdinary(w) ||
+				discourseVerbWord(w) ||
+				consumptionVerbs[w] ||
+				innocentPronounVerbs[w] ||
+				accessVerbLemma(w) != "" ||
+				purposeCarrierVerb(w) ||
+				hasSuffix(w, "s") ||
+				hasSuffix(w, "ed") ||
+				hasSuffix(w, "ing") {
+				verbForm = true
+				continue
+			}
+			if descriptiveCompanyWord(w) ||
+				descriptiveComplementWords[w] ||
+				predicateWords[w] ||
+				grammarTailWord(w) ||
+				connectiveCompanyWord(w) ||
+				adverbWords[w] || colourWord(w) ||
+				w == "live" || w == "open" {
+				continue
+			}
+			restOK = false
+			break
+		}
+		if !restOK || !verbForm || !restDigit {
+			continue
+		}
+		// Known-head room: known head, only known
+		// modifiers.
+		if knownHeadSubject(subject) ||
+			subjectInnocent(subject) {
+			return false
+		}
+		// Unknown head, or an unknown modifier before
+		// a known head (unknown compound label).
+		if unknownContentToken(head) {
+			return true
+		}
+		for _, t := range subject {
+			if unknownContentToken(t) {
+				return true
+			}
+		}
+		// Known vocabulary throughout with no known-
+		// head room judged above is ordinary prose.
+		return false
 	}
 	return false
 }
@@ -2009,15 +2883,62 @@ func copulaTailPhrase(words []scanToken) bool {
 				j++
 			}
 		}
-		if j < len(words) &&
-			(words[j].lower == "s" ||
-				copulaWords[words[j].lower]) {
-			j++
-		} else {
+		// Any linking verb phrase carries the tail
+		// (fix round 32, P1-1BB): copula/contraction
+		// ("that's", "this one is") or any verb form
+		// with optional particle/preposition company
+		// ("this remains/stays/seems/becomes my
+		// zorblax", "this looks/feels/sounds/reads
+		// like my zorblax", "this works/acts as my
+		// zorblax", "this turned/grows into my
+		// zorblax", "this ends up my zorblax"). The
+		// verb identity does not matter; a content
+		// tail must remain after it.
+		if j >= len(words) {
 			return false
 		}
+		verbLike := func(t scanToken) bool {
+			w := t.lower
+			return w == "s" || copulaWords[w] ||
+				modalAuxWords[w] ||
+				knownClauseVerbWord(w) ||
+				purposeVerbKnownOrdinary(w) ||
+				discourseVerbWord(w) ||
+				consumptionVerbs[w] ||
+				innocentPronounVerbs[w] ||
+				accessVerbLemma(w) != "" ||
+				purposeCarrierVerb(w) ||
+				hasSuffix(w, "s") ||
+				hasSuffix(w, "ed") ||
+				hasSuffix(w, "ing") ||
+				unknownContentToken(t)
+		}
+		if determiners[words[j].lower] ||
+			pronouns[words[j].lower] ||
+			!verbLike(words[j]) {
+			return false
+		}
+		j++
+		for j+1 < len(words) {
+			w := words[j].lower
+			if determiners[w] || pronouns[w] {
+				break
+			}
+			if functionWords[w] || copulaWords[w] ||
+				modalAuxWords[w] ||
+				connectiveCompanyWord(w) ||
+				adverbWords[w] || w == "like" ||
+				w == "up" || w == "down" ||
+				w == "out" || w == "off" ||
+				verbLike(words[j]) &&
+					!unknownContentToken(words[j]) {
+				j++
+				continue
+			}
+			break
+		}
 	}
-	tail := words[j:]
+	tail := stripTailPhrase(words[j:])
 	if len(tail) == 0 {
 		return false
 	}
@@ -2044,6 +2965,11 @@ func copulaTailPhrase(words []scanToken) bool {
 			copulaWords[w] || modalAuxWords[w] ||
 			determiners[w] {
 			return false
+		}
+		if colourWord(w) && len(tail) >= 2 &&
+			determiners[tail[0].lower] {
+			content = true // nominalised colour tail
+			continue
 		}
 		if descriptiveCompanyWord(w) ||
 			grammarCompanyWord(w) {
@@ -2072,7 +2998,7 @@ func thatsTailRefuses(words []scanToken) bool {
 		if !copulaTailPhrase(words[i:]) {
 			continue
 		}
-		if fragmentBareValue(words[:i]) {
+		if bareValueSide(words[:i]) {
 			return true
 		}
 	}
@@ -2087,7 +3013,7 @@ func crossSegmentCopulaTailRefuses(prev, words []scanToken) bool {
 		return false
 	}
 	return copulaTailPhrase(stripDiscourseLead(words)) &&
-		fragmentBareValue(stripDiscourseLead(prev))
+		bareValueSide(stripDiscourseLead(prev))
 }
 
 // knownClauseVerbWord reports whether w is a known
@@ -2857,6 +3783,12 @@ func fragmentJuxtapositionRefuses(seg structuralSegment) bool {
 	}
 	words := segmentWords(seg)
 	words = stripDiscourseLead(words)
+	// A multiword discourse tail phrase is company
+	// whatever its wording (fix round 32, P1-1BB:
+	// "zorblax sunshine in short / in the end / come
+	// what may / no matter what" is the bare
+	// juxtaposition).
+	words = stripTailPhrase(words)
 	// Connective/adverb company anywhere in the
 	// fragment never makes it a clause (fix round
 	// 31, P1-1AZ: "zorblax meanwhile sunshine" is
@@ -3197,7 +4129,10 @@ func structuralGeneralRefuses(text string) bool {
 			rawWords = append(rawWords, t)
 		}
 	}
-	if thatsTailRefuses(rawWords) || purposeRefuses(rawWords) {
+	if thatsTailRefuses(rawWords) || purposeRefuses(rawWords) ||
+		frontedCarrierRefuses(rawWords) ||
+		nonFiniteVerbValueRefuses(rawWords) ||
+		digitUnknownHeadRefuses(rawWords) {
 		return true
 	}
 	// Fragment + connective/adverb tail company
@@ -3250,7 +4185,10 @@ func structuralGeneralRefuses(text string) bool {
 			npCopulaRefuses(words) ||
 			pronounVerbRefuses(words, answerContext) ||
 			transferTailRefuses(words) ||
-			purposeRefuses(words) {
+			purposeRefuses(words) ||
+			frontedCarrierRefuses(words) ||
+			nonFiniteVerbValueRefuses(words) ||
+			digitUnknownHeadRefuses(words) {
 			return true
 		}
 		numberedItem = len(words) > 0 &&
@@ -3280,6 +4218,112 @@ func imperativeCompoundField(words []scanToken) bool {
 		return discourseVerbWord(words[1].lower)
 	}
 	return false
+}
+
+// knownHeadDescriptiveCopulaField reports whether
+// the field is a descriptive/status copula fact
+// under a known head ("my badge is shiny", "my
+// password hint is shiny" — the latter is a known
+// label, judged by the known-label check). An
+// unknown head with the same complement ("my
+// zorblax is shiny") is the descriptive unknown
+// label and keeps no room.
+func knownHeadDescriptiveCopulaField(words []scanToken) bool {
+	for c := 1; c+1 < len(words); c++ {
+		if !copulaWords[words[c].lower] {
+			continue
+		}
+		subject, complement := words[:c], words[c+1:]
+		descriptive := true
+		for _, t := range complement {
+			if descriptiveCompanyWord(t.lower) ||
+				descriptiveComplementWords[t.lower] ||
+				predicateWords[t.lower] ||
+				grammarTailWord(t.lower) {
+				continue
+			}
+			descriptive = false
+		}
+		if !descriptive {
+			continue
+		}
+		if knownHeadSubject(subject) {
+			return true
+		}
+		for _, t := range subject {
+			if isLabelNounWord(t.lower) ||
+				isAccessObjectWord(t.lower) ||
+				isAccessContextWord(t.lower) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ordinaryAuthoredClause reports whether the field
+// is ordinary authored prose whose only unknown
+// content tokens are proper nouns, carried by a
+// known verb/discourse structure ("Irfan prefers
+// green tea in the morning", "Reply short and in
+// Bengali", "Short Bengali replies"). An unknown
+// verb form or lowercase unknown head ("I zorblax
+// daily", "zorblaxing at home") is never ordinary
+// authored prose by this shape.
+func ordinaryAuthoredClause(words []scanToken) bool {
+	unknown := 0
+	knownVerb := false
+	for _, t := range words {
+		if unknownContentToken(t) {
+			unknown++
+			if !isCapitalised(t.text) ||
+				hasInternalCapital(t) {
+				return false
+			}
+			continue
+		}
+		if knownClauseVerbWord(t.lower) ||
+			discourseVerbWord(t.lower) ||
+			consumptionVerbs[t.lower] ||
+			innocentTransitiveVerbs[t.lower] ||
+			innocentPronounVerbs[t.lower] {
+			knownVerb = true
+		}
+	}
+	return unknown > 0 && knownVerb
+}
+
+// LabelLikeField reports whether a whole field is
+// a label-like phrase by shape (not merely a field
+// containing an unknown token in ordinary prose):
+// "Morning zorblax notes", "my zorblax is shiny".
+// Join-splice checks use this shape; the cross-field
+// split check uses the broader UnknownLabelField
+// mechanism (fix round 32, P1-1BC).
+func LabelLikeField(field string) bool {
+	var words []scanToken
+	for _, t := range scanTokens(field) {
+		if !t.symbol {
+			words = append(words, t)
+		}
+	}
+	if len(words) == 0 || subjectInnocent(words) ||
+		imperativeCompoundField(words) ||
+		knownHeadDescriptiveCopulaField(words) {
+		return false
+	}
+	lead := words
+	if len(lead) > 1 && determiners[lead[0].lower] {
+		lead = lead[1:]
+	}
+	switch lead[0].lower {
+	case "repeated", "forget", "consolidation",
+		"consolidate", "survivor", "dropped",
+		"current", "preview", "type", "description",
+		"title", "status", "removal", "redacted":
+		return false
+	}
+	return labelLikePhrase(words)
 }
 
 // UnknownLabelField reports whether a whole field is
@@ -3331,77 +4375,40 @@ func UnknownLabelField(field string) bool {
 		"title", "status", "removal", "redacted":
 		return false
 	}
-	// A descriptive/status copula fact under a
-	// known head is an ordinary fact, not an unknown
-	// label awaiting a value ("my badge is shiny",
-	// "my password hint is shiny" — the latter is a
-	// known label, judged by the known-label check).
-	// An unknown head with the same complement ("my
-	// zorblax is shiny") is the descriptive unknown
-	// label and keeps no room.
-	for c := 1; c+1 < len(words); c++ {
-		if !copulaWords[words[c].lower] {
-			continue
-		}
-		subject, complement := words[:c], words[c+1:]
-		descriptive := true
-		for _, t := range complement {
-			if descriptiveCompanyWord(t.lower) ||
-				descriptiveComplementWords[t.lower] ||
-				predicateWords[t.lower] ||
-				grammarTailWord(t.lower) {
-				continue
-			}
-			descriptive = false
-		}
-		if !descriptive {
-			continue
-		}
-		if knownHeadSubject(subject) {
-			return false
-		}
-		for _, t := range subject {
-			if isLabelNounWord(t.lower) ||
-				isAccessObjectWord(t.lower) ||
-				isAccessContextWord(t.lower) {
-				return false
-			}
-		}
-	}
-	// A field of meta/known vocabulary only carries
-	// no unknown label token, however long it is.
-	metaOnly := true
-	for _, t := range words {
-		switch t.lower {
-		case "fact", "facts", "note", "notes",
-			"memory", "preference", "preferences",
-			"style", "details", "detail", "title",
-			"description", "status", "type", "user",
-			"project", "reference", "feedback",
-			"skill", "name", "value", "info":
-			continue
-		}
-		if determiners[t.lower] || pronouns[t.lower] ||
-			copulaWords[t.lower] ||
-			connectiveCompanyWord(t.lower) ||
-			(descriptiveCompanyWord(t.lower) &&
-				!unknownParticipleWord(t.lower)) ||
-			isInnocentValueWord(t.lower) ||
-			adverbWords[t.lower] {
-			continue
-		}
-		metaOnly = false
-	}
-	if metaOnly {
+	if knownHeadDescriptiveCopulaField(words) ||
+		ordinaryAuthoredClause(words) {
 		return false
 	}
-	// Label-like phrase shape, not the juxtaposition
-	// fragment shape: a meta/discourse head with an
-	// unknown modifier ("Morning zorblax notes") is
-	// the unknown label compound, while known
-	// vocabulary throughout ("Editor choice",
-	// "Weather notes") carries no unknown token.
-	return labelLikePhrase(words)
+	// Mechanism (fix round 32, P1-1BC): any
+	// non-derived field containing unknown content
+	// token(s) is an unknown label beside a value-
+	// like other field, whatever shape carries the
+	// unknown head — participle phrase ("having
+	// zorblaxed (daily)", "zorblaxed in the
+	// morning", "zorblaxing at home", "being
+	// zorblaxed"), clause ("I zorblax daily in the
+	// morning", "zorblax when I wake", "the thing I
+	// zorblax", "this is my zorblax"), prep phrase
+	// ("zorblax before work / after sleeping / for
+	// me / in the morning / at home"), pronoun,
+	// bare participle, or over-long phrase. The
+	// cross-field check supplies the derived/
+	// authored relief: an exact derived pair and
+	// ordinary titles beside ordinary (non-value-
+	// like) facts still validate, and a field of
+	// known vocabulary throughout ("Editor choice",
+	// "Weather notes", "Morning tea", "Deploy
+	// notes", gerund titles "Sleeping early" /
+	// "Walking daily") carries no unknown token.
+	if labelLikePhrase(words) {
+		return true
+	}
+	for _, t := range words {
+		if unknownContentToken(t) {
+			return true
+		}
+	}
+	return false
 }
 
 // ValueLikeField reports whether a whole field
@@ -3423,44 +4430,51 @@ func ValueLikeField(field string) bool {
 	if len(words) == 0 {
 		return false
 	}
-	// A short clause with a known verb is a fact,
-	// not a carried bare value ("Model said so",
-	// "sunshine drinks").
-	if len(words) > 1 {
-		for _, t := range words {
-			if knownClauseVerbWord(t.lower) {
-				return false
-			}
-		}
-	}
 	// A bare value phrase is short; long prose with
 	// unknown words (a preview, an over-long body)
 	// is not a carried value, and a discourse-verb
-	// head ("Re-verify") is an instruction.
-	if len(words) <= 4 && !discourseVerbWord(words[0].lower) &&
+	// head ("Re-verify") is an instruction. The
+	// value side shape covers determiner/possessive
+	// values, nominalised colours and tail company
+	// ("the sunshine", "my sunshine", "the blue
+	// tiger", "sunshine daily/now", "shiny
+	// sunshine" — fix round 32, P1-1BC).
+	if !discourseVerbWord(words[0].lower) &&
 		!imperativeCompoundField(words) &&
-		fragmentBareValueMode(words, true) {
+		bareValueSide(words) {
 		return true
 	}
-	// Ambient subject + copula + bare value
-	// complement: the complement is the value.
+	// Known subject + verb + bare value complement:
+	// the complement is the carried value beside an
+	// unknown label in another field ("weather is
+	// sunshine", "the sky is sunshine", "it is
+	// sunshine", "today is sunshine", "weather
+	// stays sunshine"). A subject carrying an
+	// unknown token, a descriptive/innocent
+	// complement ("the sky is clear", "I prefer
+	// green tea"), or ordinary clause prose ("Model
+	// said so", "sunshine drinks") carries no bare
+	// value here.
 	for c := 1; c+1 < len(words); c++ {
-		if !copulaWords[words[c].lower] {
+		verb := words[c].lower
+		if !copulaWords[verb] &&
+			!knownClauseVerbWord(verb) &&
+			!purposeVerbKnownOrdinary(verb) {
 			continue
 		}
 		subject := words[:c]
-		head := subject[len(subject)-1].lower
-		if !ambientSubjectWords[head] && head != "sky" &&
-			head != "weather" && head != "season" {
-			return false
-		}
+		subjectKnown := true
 		for _, t := range subject {
-			if !knownModifierWord(t.lower) &&
-				!ambientSubjectWords[t.lower] {
-				return false
+			if unknownContentToken(t) || hasDigit(t.text) {
+				subjectKnown = false
 			}
 		}
-		return bareValueComplement(words[c+1:])
+		if !subjectKnown {
+			continue
+		}
+		if bareValueComplement(words[c+1:]) {
+			return true
+		}
 	}
 	return false
 }

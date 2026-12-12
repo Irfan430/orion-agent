@@ -317,7 +317,7 @@ var pronouns = map[string]bool{
 // A predicate directly followed by a noun is a multiword value
 // instead ("set to hard sunshine", "correct horse…").
 var predicateWords = map[string]bool{
-	"hard": true, "easy": true, "simple": true, "difficult": true,
+	"hard": true, "easy": true, "huge": true, "simple": true, "difficult": true,
 	"difficulty": true, "ease": true,
 	"memorable": true, "weak": true, "strong": true, "short": true,
 	"long": true, "personal": true, "unique": true,
@@ -712,7 +712,7 @@ var changePredicates = map[string]bool{
 // value, and a value after them is still caught.
 var adverbWords = map[string]bool{
 	"yesterday": true, "today": true, "tomorrow": true,
-	"recently": true, "regularly": true, "often": true,
+	"recently": true, "regularly": true, "briefly": true, "often": true,
 	"always": true, "every": true, "month": true, "week": true,
 	"year": true, "day": true, "time": true, "offline": true,
 	"online": true, "enough": true, "again": true, "soon": true,

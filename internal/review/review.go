@@ -540,9 +540,10 @@ func validateProposal(p Proposal, validRefs, userRefs map[int]bool, knownTools m
 					}
 					continue
 				}
-				if memory.DescriptiveComplementWord(lastToken(a)) &&
+				if (memory.DescriptiveComplementWord(lastToken(a)) ||
+					strings.HasSuffix(strings.ToLower(lastToken(a)), "ly")) &&
 					!bareValuePhrase(b) &&
-					!memory.UnknownLabelField(a) {
+					!memory.LabelLikeField(a) {
 					// A field ending in a
 					// descriptive/status complement
 					// states no value; splicing the
@@ -584,7 +585,7 @@ func validateProposal(p Proposal, validRefs, userRefs map[int]bool, knownTools m
 					// unknown-label-shaped and
 					// keeps its relief.
 					fragmentShaped := labelField(a) ||
-						memory.UnknownLabelField(a) ||
+						memory.LabelLikeField(a) ||
 						len(strings.Fields(a)) <= 1 ||
 						isCopulaWord(strings.ToLower(lastToken(a))) ||
 						isLabelNoun(strings.ToLower(lastToken(a))) ||

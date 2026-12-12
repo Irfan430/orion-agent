@@ -947,8 +947,15 @@ func crossFieldSplitTyped(all []crossField) bool {
 		// provenance/metadata beside it keeps its
 		// strict-pattern relief.
 		knownLabel := labelField(a)
-		unknownLabel := !knownLabel &&
-			fa.role == fieldContent &&
+		// Unknown-content mechanism (fix round 32,
+		// P1-1BC): a field containing unknown
+		// content beside a value-like other field
+		// refuses even when it also classifies as a
+		// descriptive known label ("my zorblax is
+		// shiny" + "weather is sunshine"); the known
+		// strict rule still judges non-value-like
+		// fields beside a credential label below.
+		unknownLabel := fa.role == fieldContent &&
 			memory.UnknownLabelField(a)
 		if strings.TrimSpace(a) == "" ||
 			(!knownLabel && !unknownLabel) {
@@ -970,13 +977,11 @@ func crossFieldSplitTyped(all []crossField) bool {
 				len(strings.TrimSpace(b)) == 1 {
 				return true
 			}
-			if unknownLabel {
-				if fb.role != fieldContent ||
-					!memory.ValueLikeField(b) ||
-					innocentMetadataFieldFor(b, fb.role) ||
-					normField(a) == normField(b) {
-					continue
-				}
+			if unknownLabel &&
+				fb.role == fieldContent &&
+				memory.ValueLikeField(b) &&
+				!innocentMetadataFieldFor(b, fb.role) &&
+				normField(a) != normField(b) {
 				if templateField(b) &&
 					!templateTailValueBearing(a, b) {
 					continue
@@ -986,6 +991,9 @@ func crossFieldSplitTyped(all []crossField) bool {
 					continue
 				}
 				return true
+			}
+			if unknownLabel && !knownLabel {
+				continue
 			}
 			if innocentMetadataFieldFor(b, fb.role) ||
 				!valueBearingField(b) {
