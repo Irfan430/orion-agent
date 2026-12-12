@@ -1938,6 +1938,9 @@ func isAccessValue(t scanToken) bool {
 // valueVerbRefuses scans for the value-verb shapes above, plus
 // the structural scan below.
 func valueVerbRefuses(text string) bool {
+	if verbIndependentRefuses(text) {
+		return true
+	}
 	if structuralAccessRefuses(text) {
 		return true
 	}
@@ -2290,6 +2293,8 @@ var abstractWords = map[string]bool{
 	// Fix round 11 (P2): generosity/curiosity open doors;
 	// laughter/darkness/rain and ambient kin silence a
 	// room/city. Concrete access objects still refuse.
+	"dawn": true, "dusk": true, "sunrise": true,
+	"sunset": true, "daybreak": true, "nightfall": true,
 	"generosity": true, "curiosity": true,
 	"laughter": true, "darkness": true, "rain": true,
 	"gratitude": true, "imagination": true,
@@ -2745,7 +2750,11 @@ func structuralSentenceRefuses(words []scanToken) bool {
 	}
 	subjectValue := func(verbIdx int) bool {
 		j := subjectPhraseIndex(verbIdx)
-		if j < 0 || !isStructuralValue(words[j]) {
+		if j < 0 || !isStructuralValue(words[j]) ||
+			kinSubjectWords[words[j].lower] {
+			// A bare kin/role subject is a person, not a
+			// value ("mother/guard opens my trunk", fix
+			// round 12 P2).
 			return false
 		}
 		if j != subjectIndex(verbIdx) {
@@ -3404,7 +3413,7 @@ func structuralSentenceRefuses(words []scanToken) bool {
 					lemma == "snooze" || lemma == "kill" ||
 					lemma == "halt" || lemma == "pause" ||
 					lemma == "still"
-				abstractAmbient := silenceKin &&
+				abstractAmbient := (silenceKin || lemma == "wake") &&
 					abstractWords[words[subjectPhraseIndex(i)].lower] &&
 					(ambient || !hasObject(i+1, len(words), -1))
 				if !abstractAmbient &&
@@ -3654,6 +3663,8 @@ func structuralSentenceRefuses(words []scanToken) bool {
 			// state no credential.
 			if v, ok := objectValue(i, lemma); ok &&
 				!entryInnocentWords[words[v].lower] &&
+				!(abstractWords[words[v].lower] &&
+					!hasObject(v+1, len(words), -1)) &&
 				!mediaCompound(v) && !mediaCompound(v-1) &&
 				entryContext(v) {
 				// Show/feed kin need the target after the
@@ -3702,6 +3713,951 @@ var entryInnocentWords = map[string]bool{
 	"breakfast": true, "rice": true, "bread": true,
 }
 
+// Verb-independent core (fix round 12, P1-1AB): eleven rounds
+// of verb-lemma enumeration still missed dismiss/reactivate/
+// padlock/wave, so this scan does not consult a verb list at
+// all. Three positional rules, sentence by sentence:
+//
+// (a) Digit group: a 3+-digit group (Bengali digits are
+// normalised before this scan; adjacent grouped pairs count)
+// ANYWHERE in a sentence with an access-context noun
+// ANYWHERE refuses, whatever the verb or preposition
+// ("4821 dismisses/zorbles the alarm", "4821 at the
+// reader", "৪৮২১ জানালে গেট খোলে"). Innocent exceptions
+// only: date/time shapes, a year with date context, a
+// public postal shape with postal context, a price or a
+// quantity with a unit, a count/length description.
+//
+// (b) Word value: a single content-word subject (optionally
+// a two-word passphrase) + ANY transitive verb outside a
+// small innocent-verb set (is/has/likes/prefers/needs/
+// wants/helps, copulas) + a determiner/possessive NP object
+// refuses ("sunshine reactivates/padlocks/couples/zorbs my
+// phone/trunk"), as do the passive/agent/entry mirrors:
+// "<NP> is <participle> by/with/via <value>", "<value> is
+// <participle> for/to <NP>" (programmed/keyed/configured),
+// "<access NP> <any verb> (prep) <bare value>" (the wifi
+// checks/looks/hungers for sunshine, the gate depends/
+// hinges on sunshine), "<any verb> <value> at/to/into <NP>"
+// (wave/hold/type-in sunshine at the reader), and an agent
+// preposition phrase ending in a bare value in an
+// access-context sentence (via the use of / in response
+// to / upon / on sunshine). Exempt only when the subject/
+// value is abstract/ambient/person-context (dawn wakes the
+// city, rain ends the match, mother/the guard opens…,
+// show kindness to my friend) or the object is
+// metaphor/abstract/ambient (music opens hearts, kindness
+// opens doors).
+//
+// (c) Bengali: a value before ANY conditional verb shape
+// (…লে/…লেই: জানালে/পাঠালে/ঘোরালে/মেলালে/শুনালে/বললে…)
+// with an access noun in the sentence refuses, as does
+// খুলতে + a value with any necessity word or none.
+// Ordinary things said/shown/carried (নাম/কথা/মুখ/চাবি),
+// ambient subjects (বৃষ্টি হলে…) and necessity nouns
+// (সময়/অনুমতি লাগে) state no credential.
+//
+// Known over-refusal tradeoffs, accepted in the safe
+// direction: a literal-weather subject with a concrete
+// possessive object ("sunshine warms my room"), a device
+// that "works with bluetooth", a phone number ending in a
+// digit group next to the word phone, and a year-shaped
+// PIN stated with date context ("in 2026 the gate…") —
+// the first three cost one rephrasing, the last is the
+// price of allowing "the gate was installed in 2020".
+
+var accessContextExtra = map[string]bool{
+	"reader": true, "trunk": true, "backpack": true,
+	"closet": true, "fridge": true, "wardrobe": true,
+	"box": true, "bag": true, "chest": true,
+	"container": true, "vehicle": true, "motorcycle": true,
+	"scooter": true, "television": true, "tv": true,
+	"camera": true, "printer": true, "machine": true,
+	"strongbox": true, "keycard": true, "turnstile": true,
+	"barrier": true, "shutter": true, "grille": true,
+}
+
+func isAccessContextWord(w string) bool {
+	if accessObjects[w] || accessContextExtra[w] {
+		return true
+	}
+	if len(w) > 3 && strings.HasSuffix(w, "s") {
+		stem := w[:len(w)-1]
+		if accessObjects[stem] || accessContextExtra[stem] {
+			return true
+		}
+	}
+	return len(w) > 4 && strings.HasSuffix(w, "es") &&
+		(accessObjects[w[:len(w)-2]] || accessContextExtra[w[:len(w)-2]])
+}
+
+var bengaliAccessPrefixes = []string{
+	"ফোন", "মোবাইল", "দরজা", "গেট", "লক", "স্ক্রিন",
+	"ওয়াইফাই", "অ্যাকাউন্ট", "অ্যাপ", "খোল", "খুল", "ঢুক",
+	"রিডার", "কিপ্যাড", "আলার্ম", "ব্যাংক", "কম্পিউটার",
+	"ল্যাপটপ", "ট্যাবলেট", "রাউটার", "ডিভাইস", "তালা",
+	"সিন্দুক", "ব্যাগ", "গাড়ি", "ঘর", "বাড়ি", "অফিস",
+}
+
+func isBengaliAccessWord(w string) bool {
+	for _, p := range bengaliAccessPrefixes {
+		if strings.HasPrefix(w, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// ambientSubjectWords state no credential as a subject or
+// value: weather/daypart subjects of ordinary prose
+// ("dawn wakes the city", fix round 12 P2).
+var ambientSubjectWords = map[string]bool{
+	"dawn": true, "dusk": true, "sunrise": true,
+	"sunset": true, "daybreak": true, "nightfall": true,
+	"morning": true, "evening": true, "afternoon": true,
+	"weather": true, "season": true, "spring": true,
+	"summer": true, "winter": true, "autumn": true,
+}
+
+// kinSubjectWords: a bare kin/role subject is a person, not
+// a value ("mother opens my trunk", "guard dismisses the
+// alarm"). A capitalised name alone stays a value (fix
+// round 9/10: "Sunshine gives me access…" refuses).
+var kinSubjectWords = map[string]bool{
+	"mother": true, "father": true, "parent": true,
+	"parents": true, "brother": true, "sister": true,
+	"son": true, "daughter": true, "wife": true,
+	"husband": true, "friend": true, "neighbour": true,
+	"neighbor": true, "uncle": true, "aunt": true,
+	"cousin": true, "grandmother": true, "grandfather": true,
+	"guard": true, "officer": true, "boss": true,
+	"manager": true, "admin": true, "clerk": true,
+	"technician": true, "engineer": true, "owner": true,
+	"operator": true, "supervisor": true, "attendant": true,
+	"teacher": true, "doctor": true, "driver": true,
+	"landlord": true, "tenant": true, "visitor": true,
+	"guest": true, "customer": true, "client": true,
+	"student": true, "child": true, "baby": true,
+	"man": true, "woman": true, "boy": true, "girl": true,
+	"people": true, "person": true, "someone": true,
+	"everyone": true, "anyone": true, "nobody": true,
+}
+
+// innocentTransitiveVerbs: a bare subject with one of these
+// states a preference/possession/copula fact, not a value
+// acting on an object. needs/wants are innocent ONLY in
+// subject position ("sunshine wants my phone" is
+// personification); an access subject wanting/needing a
+// bare value still refuses ("the wifi wants sunshine").
+var innocentTransitiveVerbs = map[string]bool{
+	"is": true, "are": true, "was": true, "were": true,
+	"be": true, "been": true, "being": true,
+	"has": true, "have": true, "had": true,
+	"like": true, "likes": true, "liked": true,
+	"love": true, "loves": true, "loved": true,
+	"hate": true, "hates": true, "hated": true,
+	"prefer": true, "prefers": true, "preferred": true,
+	"need": true, "needs": true, "needed": true,
+	"want": true, "wants": true, "wanted": true,
+	"help": true, "helps": true, "helped": true,
+	"seem": true, "seems": true, "seemed": true,
+	"look": true, "looks": true, "looked": true,
+	"feel": true, "feels": true, "felt": true,
+	"sound": true, "sounds": true, "sounded": true,
+	"remain": true, "remains": true, "remained": true,
+	"stay": true, "stays": true, "stayed": true,
+	"become": true, "becomes": true, "became": true,
+	"belong": true, "belongs": true, "belonged": true,
+	"mean": true, "means": true, "meant": true,
+	"cost": true, "costs": true,
+}
+
+// abstractObjectVI / ambientObjectVI: metaphor or ambient
+// objects state no credential ("coffee opens my eyes",
+// "dawn wakes the city", "rain ends the match").
+var abstractObjectVI = map[string]bool{
+	"eyes": true, "eye": true, "heart": true, "hearts": true,
+	"mind": true, "minds": true, "soul": true, "souls": true,
+	"body": true, "imagination": true, "potential": true,
+	"mood": true, "moods": true, "spirit": true,
+	"spirits": true, "pain": true, "tension": true,
+	"happiness": true, "success": true, "future": true,
+	"life": true, "opportunity": true, "opportunities": true,
+	"match": true, "game": true, "day": true,
+}
+
+var ambientObjectVI = map[string]bool{
+	"room": true, "rooms": true, "space": true,
+	"hall": true, "crowd": true, "noise": true,
+	"city": true, "town": true, "village": true,
+	"street": true, "streets": true, "world": true,
+	"neighbourhood": true, "neighborhood": true,
+	"audience": true, "traffic": true, "garden": true,
+	"morning": true, "evening": true, "afternoon": true,
+	"night": true,
+	"sky":   true, "air": true, "ground": true,
+}
+
+// quantityUnits make a preceding digit group a quantity,
+// not a value ("4821 steps with my phone").
+var quantityUnits = map[string]bool{
+	"steps": true, "metres": true, "meters": true,
+	"kilometres": true, "kilometers": true, "km": true,
+	"miles": true, "kg": true, "grams": true, "litres": true,
+	"liters": true, "minutes": true, "minute": true,
+	"hours": true, "hour": true, "seconds": true,
+	"days": true, "weeks": true, "months": true,
+	"years": true, "percent": true, "photos": true,
+	"messages": true, "calls": true, "items": true,
+	"people": true, "taka": true, "dollars": true,
+	"dollar": true, "cents": true, "cent": true,
+	"pounds": true, "euros": true, "rupees": true,
+	"characters": true, "digits": true, "letters": true,
+	"words": true, "pages": true, "times": true,
+	"mb": true, "gb": true, "mah": true, "watts": true,
+	"volts": true, "degrees": true, "calories": true,
+}
+
+func verbIndependentRefuses(text string) bool {
+	tokens := scanTokens(text)
+	var sentence []scanToken
+	flush := func() bool {
+		ok := verbIndependentSentenceRefuses(sentence)
+		sentence = nil
+		return ok
+	}
+	for _, t := range tokens {
+		if t.symbol && (t.text == "." || t.text == "!" ||
+			t.text == "?" || t.text == "।" || t.text == ";") {
+			if flush() {
+				return true
+			}
+			continue
+		}
+		sentence = append(sentence, t)
+	}
+	return flush()
+}
+
+func verbIndependentSentenceRefuses(toks []scanToken) bool {
+	// Word view plus each word's index in toks (for symbol
+	// adjacency in date shapes).
+	var words []scanToken
+	var tokIdx []int
+	for i, t := range toks {
+		if !t.symbol {
+			words = append(words, t)
+			tokIdx = append(tokIdx, i)
+		}
+	}
+	if len(words) == 0 {
+		return false
+	}
+	hasAccess := false
+	for _, w := range words {
+		if isAccessContextWord(w.lower) || isBengaliAccessWord(w.lower) {
+			hasAccess = true
+			break
+		}
+	}
+
+	// (a) Digit group + access context, verb-independent.
+	if hasAccess && digitGroupRefuses(words, toks, tokIdx) {
+		return true
+	}
+	// (c) Bengali conditional / খুলতে shapes.
+	if bengaliConditionalRefuses(words, hasAccess) {
+		return true
+	}
+
+	// Shared helpers for (b).
+	contentValue := func(t scanToken) bool {
+		w := t.lower
+		if abstractWords[w] || ambientSubjectWords[w] ||
+			kinSubjectWords[w] || isAccessContextWord(w) ||
+			isBengaliAccessWord(w) {
+			return false
+		}
+		return isStructuralValue(t)
+	}
+	verbish := func(w string) bool {
+		if functionWords[w] || determiners[w] || pronouns[w] ||
+			connectorWords[w] || modalAuxWords[w] ||
+			adverbWords[w] || introducerWords[w] {
+			return false
+		}
+		if accessVerbLemma(w) != "" {
+			return true
+		}
+		return strings.HasSuffix(w, "s") && !strings.HasSuffix(w, "ss") ||
+			strings.HasSuffix(w, "ed") || strings.HasSuffix(w, "ing") ||
+			strings.HasSuffix(w, "en")
+	}
+	participle := func(w string) bool {
+		switch w {
+		case "set", "made", "meant", "bound", "known":
+			return true
+		}
+		return verbish(w) && (strings.HasSuffix(w, "ed") ||
+			strings.HasSuffix(w, "en"))
+	}
+	// npAtVI: determiner/quantifier/possessive-name NP at
+	// start. Returns end (exclusive), whether the NP is
+	// abstract/ambient/kin (metaphor or person object),
+	// whether it contains an access noun, whether it is
+	// possessive-led, and whether an NP starts there.
+	npAtVI := func(start int) (int, bool, bool, bool, bool) {
+		if start < 0 || start+1 >= len(words) {
+			return start, false, false, false, false
+		}
+		possessive := map[string]bool{
+			"my": true, "your": true, "his": true, "her": true,
+			"their": true, "our": true, "its": true,
+		}
+		quantifiers := map[string]bool{
+			"one": true, "some": true, "each": true,
+			"another": true, "any": true, "every": true,
+			"all": true, "both": true, "certain": true,
+		}
+		nounStart := -1
+		poss := false
+		switch {
+		case determiners[words[start].lower] ||
+			quantifiers[words[start].lower]:
+			nounStart = start + 1
+			poss = possessive[words[start].lower]
+		case words[start+1].lower == "s" &&
+			(isCapitalised(words[start].text) ||
+				kinSubjectWords[words[start].lower] ||
+				roleWords[words[start].lower]):
+			if start+2 >= len(words) {
+				return start, false, false, false, false
+			}
+			nounStart = start + 2
+			poss = true
+		case kinSubjectWords[words[start].lower] &&
+			strings.HasSuffix(words[start].lower, "s"):
+			nounStart = start + 1
+			poss = true
+		default:
+			return start, false, false, false, false
+		}
+		end := nounStart
+		metaphor, access := false, false
+		for end < len(words) && end <= nounStart+2 {
+			w := words[end].lower
+			if functionWords[w] || pronouns[w] ||
+				connectorWords[w] || modalAuxWords[w] ||
+				adverbWords[w] || accessVerbLemma(w) != "" {
+				break
+			}
+			if end > nounStart && verbish(w) &&
+				!abstractObjectVI[w] && !ambientObjectVI[w] &&
+				!isAccessContextWord(w) {
+				break // verb after the noun phrase
+			}
+			if abstractObjectVI[w] || ambientObjectVI[w] ||
+				abstractWords[w] || kinSubjectWords[w] {
+				metaphor = true
+			}
+			if isAccessContextWord(w) {
+				access = true
+			}
+			end++
+		}
+		if end == nounStart {
+			return start, false, false, false, false
+		}
+		return end, metaphor, access, poss, true
+	}
+	// bareValueAt: a bare (determiner-less) content value
+	// at idx, singular-shaped, not an ordinary entry/media
+	// object.
+	bareValueAt := func(idx int) bool {
+		if idx < 0 || idx >= len(words) {
+			return false
+		}
+		t := words[idx]
+		if !contentValue(t) || entryInnocentWords[t.lower] ||
+			agentIdiomWords[t.lower] || verbish(t.lower) ||
+			digitsOnly(t.text) == t.text {
+			// Pure digit groups are rule (a)'s, with its
+			// date/price/quantity exceptions; do not
+			// re-refuse an exempted year here.
+			return false
+		}
+		if !hasDigit(t.text) && strings.HasSuffix(t.lower, "s") &&
+			!strings.HasSuffix(t.lower, "ss") {
+			return false // plural ordinary object: "checks for updates"
+		}
+		if idx+1 < len(words) {
+			switch words[idx+1].lower {
+			case "photos", "photo", "pictures", "picture",
+				"videos", "video", "screenshots", "calls",
+				"messages", "notifications", "recordings",
+				"wallpaper", "mode", "cover", "case":
+				return false // media/compound modifier
+			}
+		}
+		return true
+	}
+
+	// (b1) Single content-word subject + any transitive
+	// verb + determiner/possessive NP object.
+	lead := 0
+	for lead < len(words) {
+		switch words[lead].lower {
+		case "remember", "that", "note", "please", "also",
+			"oh", "and", "well", "actually", "incidentally":
+			lead++
+		default:
+			goto leadDone
+		}
+	}
+leadDone:
+	if lead < len(words) && contentValue(words[lead]) {
+		// Optional second passphrase word.
+		for _, subjEnd := range []int{lead + 1, lead + 2} {
+			if subjEnd >= len(words) {
+				continue
+			}
+			if subjEnd == lead+2 &&
+				(!contentValue(words[lead+1]) ||
+					verbish(words[lead+1].lower)) {
+				continue
+			}
+			v := subjEnd
+			modalSkipped := false
+			for v < len(words) && modalAuxWords[words[v].lower] &&
+				words[v].lower != "is" && words[v].lower != "are" &&
+				words[v].lower != "was" && words[v].lower != "were" {
+				modalSkipped = true
+				v++
+			}
+			// be + -ing is an active verb phrase
+			// ("sunshine is zorbing my phone"); be +
+			// participle is the passive mirror below.
+			if v < len(words) && (words[v].lower == "is" ||
+				words[v].lower == "are" || words[v].lower == "was" ||
+				words[v].lower == "were") {
+				if v+1 < len(words) &&
+					strings.HasSuffix(words[v+1].lower, "ing") {
+					v++
+				} else {
+					continue
+				}
+			}
+			if v >= len(words) ||
+				innocentTransitiveVerbs[words[v].lower] ||
+				!(verbish(words[v].lower) ||
+					(modalSkipped && contentValue(words[v]))) {
+				continue
+			}
+			// Direct NP object, bare access-noun object,
+			// or prep + access NP object.
+			if _, metaphor, _, _, ok := npAtVI(v + 1); ok && !metaphor {
+				return true
+			}
+			if v+1 < len(words) && isAccessContextWord(words[v+1].lower) {
+				return true
+			}
+			if v+2 < len(words) {
+				switch words[v+1].lower {
+				case "to", "into", "onto", "with", "for", "at", "on", "in":
+					if _, metaphor, access, _, ok := npAtVI(v + 2); ok &&
+						!metaphor && access {
+						return true
+					}
+				}
+			}
+		}
+	}
+
+	// (b2) Passive mirrors: "<value> is <participle>
+	// for/to/with/on/in/at <NP>" and "<NP> is <participle>
+	// by/with/via/through <bare value>".
+	for i := 0; i+2 < len(words); i++ {
+		if words[i+1].lower != "is" && words[i+1].lower != "are" &&
+			words[i+1].lower != "was" && words[i+1].lower != "were" &&
+			words[i+1].lower != "be" && words[i+1].lower != "been" {
+			continue
+		}
+		if !participle(words[i+2].lower) {
+			continue
+		}
+		// Value subject (bare, clause-head or after lead).
+		// A process participle ("credentials are checked
+		// at the gate") is ordinary prose, not a value
+		// programmed/keyed/configured for a target.
+		processParticiple := map[string]bool{
+			"checked": true, "verified": true, "tested": true,
+			"inspected": true, "reviewed": true, "audited": true,
+			"monitored": true, "counted": true, "cleaned": true,
+			"serviced": true, "repaired": true, "maintained": true,
+		}
+		if i == lead && contentValue(words[i]) && i+4 < len(words) &&
+			!processParticiple[words[i+2].lower] {
+			switch words[i+3].lower {
+			case "for", "to", "with", "on", "in", "at", "into":
+				if _, metaphor, access, poss, ok := npAtVI(i + 4); ok &&
+					!metaphor && (access || poss) {
+					return true
+				}
+				if isAccessContextWord(words[i+4].lower) {
+					return true
+				}
+			}
+		}
+		// Agent value after by/with/via/through, with a
+		// non-metaphor NP/bare-noun subject before the aux.
+		if i+4 < len(words) {
+			switch words[i+3].lower {
+			case "by", "with", "via", "through":
+				if bareValueAt(i + 4) {
+					// Subject: NP ending at i+1, or a
+					// bare noun at i.
+					if end, metaphor, _, _, ok := npAtVI(0); ok &&
+						end == i+1 && !metaphor {
+						return true
+					}
+					if i == 0 && isValueLike(words[0]) &&
+						!abstractWords[words[0].lower] &&
+						!ambientObjectVI[words[0].lower] &&
+						!abstractObjectVI[words[0].lower] {
+						return true
+					}
+					// NP subject not at sentence start
+					// ("… my trunk is padlocked by …").
+					for k := 0; k < i; k++ {
+						if end, metaphor, _, _, ok := npAtVI(k); ok &&
+							end == i+1 && !metaphor {
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// (b3) Access-NP subject + any verb + (prep) + bare
+	// value: "the wifi checks/looks/hungers for sunshine",
+	// "the gate depends/hinges/opens only for sunshine".
+	{
+		subjEnd := -1
+		if end, metaphor, access, _, ok := npAtVI(0); ok &&
+			access && !metaphor {
+			subjEnd = end
+		} else if isAccessContextWord(words[0].lower) {
+			subjEnd = 1
+		}
+		if subjEnd > 0 {
+			v := subjEnd
+			for v < len(words) && modalAuxWords[words[v].lower] {
+				v++
+			}
+			// Only copula/possession/preference verbs are
+			// innocent here: an access subject that
+			// looks/checks/depends/needs/wants a bare
+			// value states that value.
+			b3Innocent := map[string]bool{
+				"is": true, "are": true, "was": true, "were": true,
+				"has": true, "have": true, "had": true,
+				"likes": true, "loves": true, "hates": true,
+				"prefers": true, "costs": true,
+			}
+			if v < len(words) && verbish(words[v].lower) &&
+				!b3Innocent[words[v].lower] {
+				j := v + 1
+				for j < len(words) && adverbWords[words[j].lower] {
+					j++
+				}
+				if j < len(words) {
+					switch words[j].lower {
+					case "for", "on", "to", "at", "with",
+						"from", "upon", "after", "into", "in":
+						j++
+					}
+				}
+				if bareValueAt(j) {
+					// Only adverbial tail may follow.
+					tail := true
+					for k := j + 1; k < len(words); k++ {
+						w := words[k].lower
+						if !adverbWords[w] && !functionWords[w] &&
+							!determiners[w] && !ambientSubjectWords[w] {
+							tail = false
+							break
+						}
+					}
+					if tail {
+						return true
+					}
+				}
+			}
+		}
+	}
+
+	// (b4) Entry shape: any verb + bare value + prep + NP
+	// ("wave/hold/type in sunshine at the reader"), with
+	// an optional pronoun subject or particle.
+	{
+		start := lead
+		if start < len(words) && pronouns[words[start].lower] {
+			start++
+		}
+		if start+2 < len(words) {
+			verb := words[start].lower
+			if !functionWords[verb] && !determiners[verb] &&
+				!pronouns[verb] && !connectorWords[verb] &&
+				!modalAuxWords[verb] && !adverbWords[verb] &&
+				!innocentTransitiveVerbs[verb] &&
+				contentValue(words[start]) {
+				// verb is a content word; value follows,
+				// particle before or after the value.
+				for _, vIdx := range []int{start + 1, start + 2} {
+					if vIdx == start+2 {
+						switch words[start+1].lower {
+						case "in", "up", "out", "off", "on", "down":
+						default:
+							continue
+						}
+					}
+					if !bareValueAt(vIdx) {
+						continue
+					}
+					j := vIdx + 1
+					if j < len(words) {
+						switch words[j].lower {
+						case "up", "in", "out", "off", "down":
+							j++
+						}
+					}
+					if j+1 < len(words) {
+						switch words[j].lower {
+						case "at", "to", "into", "on", "in",
+							"onto", "with", "for":
+							if _, metaphor, _, _, ok := npAtVI(j + 1); ok &&
+								!metaphor {
+								return true
+							}
+							if isAccessContextWord(words[j+1].lower) {
+								return true
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// (b4b) Subject + any verb + bare value + prep + NP:
+	// "Rahim waves sunshine at the reader", "the guard
+	// holds sunshine to the reader". Abstract values and
+	// metaphor/kin targets state no credential ("mother
+	// shows kindness to my friend").
+	for i := lead + 1; i+3 < len(words); i++ {
+		if !verbish(words[i].lower) ||
+			innocentTransitiveVerbs[words[i].lower] ||
+			!bareValueAt(i+1) {
+			continue
+		}
+		j := i + 2
+		if j < len(words) {
+			switch words[j].lower {
+			case "up", "in", "out", "off", "down":
+				j++
+			}
+		}
+		if j+1 < len(words) {
+			switch words[j].lower {
+			case "at", "to", "into", "on", "in", "onto", "with", "for":
+				if _, metaphor, _, _, ok := npAtVI(j + 1); ok &&
+					!metaphor {
+					return true
+				}
+				if isAccessContextWord(words[j+1].lower) {
+					return true
+				}
+			}
+		}
+	}
+
+	// (b6) Bare value + for/to + NP at clause head:
+	// "sunshine for the alarm", "sunshine to my phone".
+	// Metaphor/kin targets allow ("coffee for my friend",
+	// "sunshine for my garden").
+	if lead+2 < len(words) && contentValue(words[lead]) &&
+		(words[lead+1].lower == "for" || words[lead+1].lower == "to") {
+		if _, metaphor, _, _, ok := npAtVI(lead + 2); ok && !metaphor {
+			return true
+		}
+		if isAccessContextWord(words[lead+2].lower) {
+			return true
+		}
+	}
+
+	// (b5) Agent preposition phrase ending in a bare value
+	// in an access-context sentence: "the gate opens via
+	// the use of / in response to / upon / on sunshine".
+	if hasAccess {
+		for i := 0; i < len(words); i++ {
+			j := -1
+			switch words[i].lower {
+			case "via", "through", "by", "with", "upon", "on":
+				j = i + 1
+				// Skip "the use/help/means/response of/to".
+				for j < len(words) {
+					switch words[j].lower {
+					case "the", "use", "help", "aid",
+						"means", "response", "of", "to",
+						"main", "front", "back", "first", "last":
+						j++
+					default:
+						goto agentValue
+					}
+				}
+			case "in":
+				if i+2 < len(words) && words[i+1].lower == "response" &&
+					words[i+2].lower == "to" {
+					j = i + 3
+				}
+			}
+		agentValue:
+			if j < 0 || j >= len(words) || !bareValueAt(j) {
+				continue
+			}
+			// A verbish verb before the preposition, and
+			// the value is not a weekday/time/food word.
+			switch words[j].lower {
+			case "time", "arrival", "lunch", "dinner",
+				"breakfast", "request", "demand", "sight",
+				"touch", "hand", "force", "default",
+				"accident", "mistake", "chance", "itself":
+				continue
+			}
+			for k := 0; k < i; k++ {
+				// Verb morphology, not a noun-shaped
+				// lemma: "my car key is with Rahim"
+				// states no value.
+				w := words[k].lower
+				if (verbish(w) &&
+					(strings.HasSuffix(w, "s") ||
+						strings.HasSuffix(w, "ed") ||
+						strings.HasSuffix(w, "ing")) ||
+					(k == lead && contentValue(words[k]))) &&
+					!innocentTransitiveVerbs[w] {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// digitGroupRefuses implements rule (a) for one sentence
+// that contains an access-context noun.
+func digitGroupRefuses(words, toks []scanToken, tokIdx []int) bool {
+	monthWords := map[string]bool{
+		"january": true, "february": true, "march": true,
+		"april": true, "may": true, "june": true, "july": true,
+		"august": true, "september": true, "october": true,
+		"november": true, "december": true,
+	}
+	exempt := func(i int) bool {
+		t := words[i]
+		digits := digitsOnly(t.text)
+		// Date/version shape: digit token joined by - or /
+		// to another digit token ("2026-12-01").
+		ti := tokIdx[i]
+		for _, d := range []int{-1, 1} {
+			s := ti + d
+			if s >= 0 && s < len(toks) && toks[s].symbol &&
+				(toks[s].text == "-" || toks[s].text == "/") {
+				o := s + d
+				if o >= 0 && o < len(toks) && !toks[o].symbol &&
+					hasDigit(toks[o].text) {
+					return true
+				}
+			}
+		}
+		near := func(set map[string]bool, span int) bool {
+			for k := i - span; k <= i+span; k++ {
+				if k >= 0 && k < len(words) && k != i &&
+					set[words[k].lower] {
+					return true
+				}
+			}
+			return false
+		}
+		if near(monthWords, 2) {
+			return true // date with a month name
+		}
+		// Year with date context.
+		if len(digits) == 4 {
+			v := 0
+			for _, r := range digits {
+				v = v*10 + int(r-'0')
+			}
+			if v >= 1900 && v <= 2099 {
+				if i > 0 {
+					switch words[i-1].lower {
+					case "in", "since", "until", "from",
+						"before", "after", "during", "by",
+						"year":
+						return true
+					}
+				}
+				if i+1 < len(words) && words[i+1].lower == "year" {
+					return true
+				}
+			}
+			// Time shape: "at 1230", "1230 pm".
+			if v <= 2359 && v%100 < 60 {
+				if i > 0 && words[i-1].lower == "at" {
+					return true
+				}
+				if i+1 < len(words) && (words[i+1].lower == "am" ||
+					words[i+1].lower == "pm") {
+					return true
+				}
+			}
+		}
+		// Public postal shape with postal context.
+		if near(map[string]bool{
+			"postal": true, "zip": true, "address": true,
+			"singapore": true,
+		}, 3) {
+			return true
+		}
+		// Price context.
+		if near(map[string]bool{
+			"cost": true, "costs": true, "price": true,
+			"paid": true, "pay": true, "pays": true,
+			"dollars": true, "dollar": true, "taka": true,
+			"cents": true, "sgd": true, "usd": true,
+			"bdt": true, "টাকা": true,
+		}, 2) {
+			return true
+		}
+		// Quantity/count/length unit after the group.
+		if i+1 < len(words) && (quantityUnits[words[i+1].lower] ||
+			lengthUnits[words[i+1].lower]) {
+			return true
+		}
+		// Username shape with login context:
+		// "my gmail login is irfan420x".
+		if len(digitsOnly(t.text)) < len(t.text) && near(map[string]bool{
+			"login": true, "username": true, "user": true,
+		}, 3) {
+			return true
+		}
+		// Hotel-room shape: "room 201".
+		if len(digits) == 3 && i > 0 && words[i-1].lower == "room" {
+			return true
+		}
+		return false
+	}
+	for i, t := range words {
+		if len(digitsOnly(t.text)) >= 3 && !exempt(i) {
+			return true
+		}
+		// Grouped pair: "48 21" next to an access noun.
+		if i+1 < len(words) && len(digitsOnly(t.text)) >= 2 &&
+			len(digitsOnly(words[i+1].text)) >= 2 &&
+			len(digitsOnly(t.text))+len(digitsOnly(words[i+1].text)) >= 4 &&
+			digitsOnly(t.text) == t.text &&
+			digitsOnly(words[i+1].text) == words[i+1].text &&
+			!exempt(i) && !exempt(i+1) {
+			return true
+		}
+	}
+	return false
+}
+
+// bengaliConditionalRefuses implements rule (c).
+func bengaliConditionalRefuses(words []scanToken, hasAccess bool) bool {
+	if !hasAccess {
+		return false
+	}
+	innocent := map[string]bool{
+		"টাকা": true, "সময়": true, "খাবার": true, "পানি": true,
+		"ভালোবাসা": true, "মন": true, "হাত": true, "আঙুল": true,
+		"বোতাম": true, "বাটন": true, "চাবি": true, "কার্ড": true,
+		"কষ্ট": true, "শক্তি": true, "ধৈর্য": true, "অনুমতি": true,
+		"নাম": true, "কথা": true, "মুখ": true, "চোখ": true,
+		"বৃষ্টি": true, "রোদ": true, "বাতাস": true,
+		"অন্ধকার": true, "আলো": true, "শব্দ": true,
+		"পাসওয়ার্ড": true, "পিন": true, "কোড": true,
+		"আমি": true, "তুমি": true, "সে": true, "আমরা": true,
+		"তারা": true, "এটা": true, "ওটা": true, "কেউ": true,
+		"সবাই": true, "কাজ": true, "দিন": true, "রাত": true,
+		"সকাল": true, "বিকেল": true, "সন্ধ্যা": true,
+		"করে": true, "দিয়ে": true, "নিয়ে": true, "গিয়ে": true,
+		"এসে": true, "হয়ে": true, "থেকে": true, "জন্য": true,
+		"সাথে": true, "কাছে": true, "পরে": true, "আগে": true,
+		"হলে": true, "হয়": true, "আছে": true, "নেই": true,
+	}
+	actionNouns := map[string]bool{
+		"টাইপ": true, "প্রেস": true, "এন্টার": true,
+		"ব্যবহার": true, "ইনপুট": true, "ক্লিক": true,
+		"সাবমিট": true,
+	}
+	isValue := func(t scanToken) bool {
+		if innocent[t.lower] || actionNouns[t.lower] ||
+			isBengaliAccessWord(t.lower) ||
+			isAccessContextWord(t.lower) {
+			return false
+		}
+		if hasDigit(t.text) {
+			return len(digitsOnly(t.text)) >= 2
+		}
+		return len([]rune(t.text)) >= 2 && isValueLike(t) &&
+			!abstractWords[t.lower] && !ambientSubjectWords[t.lower] &&
+			!kinSubjectWords[t.lower]
+	}
+	for i, t := range words {
+		// Conditional verb shape …লে/…লেই, any verb.
+		if (strings.HasSuffix(t.lower, "লে") ||
+			strings.HasSuffix(t.lower, "লেই")) &&
+			len([]rune(t.lower)) >= 3 {
+			// Scan back past particles, context nouns
+			// and action nouns for the stated value.
+			for j := i - 1; j >= 0 && j >= i-4; j-- {
+				w := words[j].lower
+				if w == "টা" || w == "টি" || w == "টাই" ||
+					actionNouns[w] || isBengaliAccessWord(w) ||
+					isAccessContextWord(w) ||
+					strings.HasSuffix(w, "লে") ||
+					strings.HasSuffix(w, "লেই") {
+					// Another conditional/main verb
+					// (খোলে itself ends in লে) is not
+					// the stated value.
+					continue
+				}
+				if isValue(words[j]) {
+					return true
+				}
+				break
+			}
+		}
+		// খুলতে + value, any necessity word or none.
+		if strings.HasPrefix(t.lower, "খুলতে") ||
+			strings.HasPrefix(t.lower, "খোলতে") {
+			for j := i + 1; j < len(words) && j <= i+3; j++ {
+				w := words[j].lower
+				if w == "টা" || w == "টি" || actionNouns[w] {
+					continue
+				}
+				if isValue(words[j]) {
+					return true
+				}
+				break
+			}
+		}
+	}
+	return false
+}
+
 // bengaliDileRefuses judges the Bengali value-verb shapes
 // (fix round 7 P1-1W, extended fix round 8 P1-1X): a digit
 // group or word value before দিলে/টিপলে/লিখলে/চাপলে/বসালে/
@@ -3719,7 +4675,7 @@ func bengaliDileRefuses(words []scanToken) bool {
 		"ভালোবাসা": true, "মন": true, "হাত": true,
 		"বোতাম": true, "বাটন": true, "আঙুল": true, "চাবি": true,
 		"কার্ড": true,
-		"কষ্ট":  true, "শক্তি": true, "ধৈর্য": true,
+		"কষ্ট":  true, "শক্তি": true, "ধৈর্য": true, "অনুমতি": true,
 		"পাসওয়ার্ড": true, "পিন": true, "কোড": true,
 		// Saying/showing an ordinary thing states no
 		// value (fix round 11): "নাম/কথা বললে…",
