@@ -60,7 +60,48 @@ func (a *Agent) executeTool(ctx context.Context, tc model.ToolCall) (string, boo
 // the file it names still exists on disk); a re-delivered
 // screenshot is re-captured instead, because a stale image is worse
 // than a fresh one (see journalExcludedTools).
+//
+// It is prepare + execute + post-hooks for a single call; the
+// batch path (parallel_tools.go, M-H3) runs the same phases with
+// prepare sequential in call order and execute concurrent.
 func (a *Agent) executeToolResult(ctx context.Context, tc model.ToolCall) (tools.ToolResult, bool) {
+	prepared := a.prepareToolCall(ctx, tc)
+	if !prepared.done {
+		a.executePreparedToolCall(ctx, prepared)
+	}
+	if prepared.executed {
+		a.postToolHooks(ctx, prepared.tc.Name, prepared.args, prepared.result.Text)
+	}
+	return prepared.result, prepared.gateDenied
+}
+
+// preparedToolCall is one tool call after the decision phase
+// (prepareToolCall): either done with a final result (invalid
+// arguments, gate denial, hook block, journal replay, skill/plan
+// refusal, fetch-budget refusal) or ready to execute. tc.Name is
+// the folded name; eventName keeps the model's spelling for
+// progress events, matching the started event.
+type preparedToolCall struct {
+	tc         model.ToolCall
+	eventName  string
+	args       json.RawMessage
+	result     tools.ToolResult
+	gateDenied bool
+	done       bool
+	executed   bool
+	journal    *ToolJournal
+	journalUID int64
+	journalArg string
+	journalOcc int
+}
+
+// prepareToolCall is the decision phase of a tool call: argument
+// parse, permission gate, PreToolUse hooks, journal lookup, and
+// the skill/plan restrictions — everything that must be decided
+// in call order before any sibling executes (M-H3). It never
+// executes the tool itself.
+func (a *Agent) prepareToolCall(ctx context.Context, tc model.ToolCall) *preparedToolCall {
+	p := &preparedToolCall{tc: tc, eventName: tc.Name}
 	// Fold the model-supplied name ONCE, at entry (fix round 1,
 	// P1): the registry folds via permissions.NormalizeToolName,
 	// so "SKILL" executes the real skill tool — but the exact-name
@@ -71,6 +112,7 @@ func (a *Agent) executeToolResult(ctx context.Context, tc model.ToolCall) (tools
 	// "INPUT" for replay. The folded name is the identity for the
 	// gate, hooks, journal, dispatch, and every echo from here.
 	tc.Name = permissions.NormalizeToolName(tc.Name)
+	p.tc = tc
 	// sanitiseReason routes a registry-bypassing error exit's
 	// untrusted text (hook output, gate denial reason, skill/plan
 	// stored-state text, the argument echo) through the same
@@ -101,8 +143,11 @@ func (a *Agent) executeToolResult(ctx context.Context, tc model.ToolCall) (tools
 		a.logf("tool %q: invalid JSON arguments, feeding error back to model", boundedName)
 		prefix := fmt.Sprintf("Error: invalid arguments for tool %q: ", boundedName)
 		suffix := " is not a JSON object"
-		return tools.ToolResult{Text: prefix + sanitiseReason(tc.Name, tc.Arguments, len(prefix)+len(suffix)) + suffix}, false
+		p.result = tools.ToolResult{Text: prefix + sanitiseReason(tc.Name, tc.Arguments, len(prefix)+len(suffix)) + suffix}
+		p.done = true
+		return p
 	}
+	p.args = args
 	// Permission/confirmation gate (P1-O2): consulted before the
 	// registry runs anything. A denial is returned as error text
 	// for the model — the loop continues, the model is told not to
@@ -123,7 +168,10 @@ func (a *Agent) executeToolResult(ctx context.Context, tc model.ToolCall) (tools
 			// counting it here counts every real denial and
 			// nothing else.
 			prefix := fmt.Sprintf("Error: permission denied for tool %q: ", boundedName)
-			return tools.ToolResult{Text: prefix + sanitiseReason("permission gate", reason, len(prefix))}, true
+			p.result = tools.ToolResult{Text: prefix + sanitiseReason("permission gate", reason, len(prefix))}
+			p.gateDenied = true
+			p.done = true
+			return p
 		}
 	}
 	// Hook bus, PreToolUse (rc9, audit P0 #6): consulted after the
@@ -139,7 +187,9 @@ func (a *Agent) executeToolResult(ctx context.Context, tc model.ToolCall) (tools
 		if out := bus.PreToolUse(ctx, tc.Name, args); out.Blocked {
 			a.logf("tool %q blocked by hook: %s", tc.Name, out.Reason)
 			prefix := fmt.Sprintf("Error: tool %q blocked by hook: ", boundedName)
-			return tools.ToolResult{Text: prefix + sanitiseReason("hook", out.Reason, len(prefix))}, false
+			p.result = tools.ToolResult{Text: prefix + sanitiseReason("hook", out.Reason, len(prefix))}
+			p.done = true
+			return p
 		} else if out.Warning != "" {
 			a.logf("tool %q pre-tool hooks: %s", tc.Name, out.Warning)
 		}
@@ -153,21 +203,19 @@ func (a *Agent) executeToolResult(ctx context.Context, tc model.ToolCall) (tools
 	// refused below by the skill restriction (which never
 	// executes) still advances the count identically in both
 	// runs of the same call sequence (see ToolJournal).
-	var journal *ToolJournal
-	var journalUpdateID int64
-	var journalCanon string
-	var journalOcc int
 	if !journalExcludedTool(tc.Name) {
 		if j := a.toolJournal(); j != nil {
 			if uid := UpdateIDFromContext(ctx); uid != 0 {
-				journalCanon = CanonicalToolArguments(string(args))
-				journalOcc = a.nextJournalOccurrence(tc.Name, journalCanon)
-				if result, ok := j.Lookup(uid, tc.Name, journalCanon, journalOcc); ok {
-					a.logf("tool %q: replaying recorded result for update %d (occurrence %d); not re-executed", tc.Name, uid, journalOcc)
-					return tools.ToolResult{Text: result}, false
+				p.journalArg = CanonicalToolArguments(string(args))
+				p.journalOcc = a.nextJournalOccurrence(tc.Name, p.journalArg)
+				if result, ok := j.Lookup(uid, tc.Name, p.journalArg, p.journalOcc); ok {
+					a.logf("tool %q: replaying recorded result for update %d (occurrence %d); not re-executed", tc.Name, uid, p.journalOcc)
+					p.result = tools.ToolResult{Text: result}
+					p.done = true
+					return p
 				}
-				journal = j
-				journalUpdateID = uid
+				p.journal = j
+				p.journalUID = uid
 			}
 		}
 	}
@@ -181,16 +229,14 @@ func (a *Agent) executeToolResult(ctx context.Context, tc model.ToolCall) (tools
 	// searches), while the reveal — which deferred tools are
 	// offered for the rest of the turn — is agent-loop state
 	// (see executeToolSearchTool in deferral.go).
-	var result string
-	var images []model.ImageContent
-	var executed bool
-	if tc.Name == "skill" {
-		result = a.executeSkillTool(ctx, tc, args)
-		executed = true
-	} else if tc.Name == "tool_search" {
-		result = a.executeToolSearchTool(ctx, tc, args)
-		executed = true
-	} else if allowed, reason := a.skillAllows(tc.Name); !allowed {
+	// Skill/tool_search dispatch happens in the execution phase;
+	// every other tool is checked against the active skill and
+	// plan mode here, in the decision phase, so a restriction a
+	// serial-barrier sibling just activated applies to this call.
+	if tc.Name == "skill" || tc.Name == "tool_search" {
+		return p
+	}
+	if allowed, reason := a.skillAllows(tc.Name); !allowed {
 		// Skill allowed-tool enforcement: while a skill with a tool
 		// restriction is active, any other tool is refused here — after
 		// the gate has decided, before the registry (and its schema
@@ -203,7 +249,9 @@ func (a *Agent) executeToolResult(ctx context.Context, tc model.ToolCall) (tools
 		a.logf("tool %q blocked by active skill: %s", tc.Name, reason)
 		prefix := fmt.Sprintf("Error: tool %q is not allowed while a skill is active: ", boundedName)
 		suffix := ". End the skill with the skill tool (action \"end\") or use an allowed tool."
-		return tools.ToolResult{Text: prefix + sanitiseReason("skill", reason, len(prefix)+len(suffix)) + suffix}, false
+		p.result = tools.ToolResult{Text: prefix + sanitiseReason("skill", reason, len(prefix)+len(suffix)) + suffix}
+		p.done = true
+		return p
 	} else if blocked, reason := a.tools.PlanModeBlocks(ctx, tc.Name); blocked {
 		// Plan-mode enforcement: while a plan is pending approval
 		// for this chat, no mutating tool runs — the agent
@@ -214,7 +262,29 @@ func (a *Agent) executeToolResult(ctx context.Context, tc model.ToolCall) (tools
 		a.logf("tool %q blocked by plan mode: %s", tc.Name, reason)
 		prefix := fmt.Sprintf("Error: tool %q is blocked while a plan is pending approval: ", boundedName)
 		suffix := ". Wait for the plan decision, or call exit_plan_mode to abandon the plan."
-		return tools.ToolResult{Text: prefix + sanitiseReason("plan mode", reason, len(prefix)+len(suffix)) + suffix}, false
+		p.result = tools.ToolResult{Text: prefix + sanitiseReason("plan mode", reason, len(prefix)+len(suffix)) + suffix}
+		p.done = true
+		return p
+	}
+	return p
+}
+
+// executePreparedToolCall is the execution phase: it runs a
+// prepared (approved, unrestricted, non-replayed) call and records
+// it in the journal before returning. It is safe to run
+// concurrently for parallel-safe tools (parallel_tools.go);
+// skill/tool_search are serial barriers and only ever run alone.
+// PostToolUse hooks are the caller's finalisation step.
+func (a *Agent) executePreparedToolCall(ctx context.Context, p *preparedToolCall) {
+	tc := p.tc
+	args := p.args
+	boundedName := tools.BoundEchoedName(tc.Name)
+	var result string
+	var images []model.ImageContent
+	if tc.Name == "skill" {
+		result = a.executeSkillTool(ctx, tc, args)
+	} else if tc.Name == "tool_search" {
+		result = a.executeToolSearchTool(ctx, tc, args)
 	} else if res, err := a.tools.ExecuteResult(ctx, tc.Name, args); err != nil {
 		// The registry enforces the security denylist for shell tools; log
 		// denials here so they are visible in the agent log.
@@ -228,25 +298,24 @@ func (a *Agent) executeToolResult(ctx context.Context, tc model.ToolCall) (tools
 		// The tool RAN (and failed): its error result is recorded
 		// like any other, so a re-delivered turn does not re-run
 		// a call whose side effects may already have happened.
-		executed = true
 	} else {
 		result = res.Text
 		images = res.Images
-		executed = true
 	}
+	p.executed = true
+	p.done = true
+	p.result = tools.ToolResult{Text: result, Images: images}
 	// Record the executed call durably (F-A9-1) before the result
 	// is returned to the loop: the record is on disk before the
 	// model sees the result, so a kill after this point replays
 	// instead of re-executing. A record failure is fail-open and
 	// loud: the turn proceeds, and a re-delivered turn may re-run
 	// this one call (the pre-journal behaviour).
-	if executed && journal != nil {
-		if err := journal.Record(journalUpdateID, tc.Name, journalCanon, result, journalOcc); err != nil {
-			a.logf("tool %q: journal record failed for update %d: %v (a re-delivered turn may re-run this call)", tc.Name, journalUpdateID, err)
+	if p.journal != nil {
+		if err := p.journal.Record(p.journalUID, tc.Name, p.journalArg, result, p.journalOcc); err != nil {
+			a.logf("tool %q: journal record failed for update %d: %v (a re-delivered turn may re-run this call)", tc.Name, p.journalUID, err)
 		}
 	}
-	a.postToolHooks(ctx, tc.Name, args, result)
-	return tools.ToolResult{Text: result, Images: images}, false
 }
 
 // journalExcludedTools are the tools the journal never records

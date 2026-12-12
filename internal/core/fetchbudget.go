@@ -26,6 +26,11 @@ import (
 //     explicit multi-page reading keeps working, bounded only
 //     against a runaway loop.
 //
+// Batching does not bypass the cap (M-H3): fetches in the same
+// parallel wave as a web_search are decided under the follow-up
+// allowance, exactly as if the search had run in an earlier step
+// (see executeToolWave in parallel_tools.go).
+//
 // The budget is per turn and resets next turn, so a larger
 // research task is chunked — the model answers with what it has
 // and the user can say "continue" for a fresh allowance — never

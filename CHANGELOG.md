@@ -6,6 +6,34 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### M-H3 parallel tool calls (2026-12-12)
+
+- **Independent tool calls from one model step now execute in
+  that step** instead of one-per-step with re-planning
+  round-trips (the largest measured step-count loss). The
+  scheduler is conservative: only an explicit allowlist of
+  read/compute/network-read tools (calculator, datetime,
+  file_read/file_list, grep, glob, process_list, cron_list,
+  task_get/task_list, subagent_list/subagent_result,
+  web_search, web_fetch) may overlap, bounded at 4 concurrent
+  executions; every mutating, stateful (skill, tool_search,
+  plan mode), interactive, desktop-sequence, spending, MCP or
+  unknown call is a serial barrier in call order, so a batch
+  like [file_write A, file_read A] keeps its order.
+- **Approvals stay per call and sequential**: the decision phase
+  (argument parse, permission gate, hooks, journal lookup,
+  skill/plan restrictions, web_fetch budget) runs in call order
+  before any execution overlaps — approval cards arrive one at a
+  time, an "always allow" covers later siblings, journal
+  occurrence indices are deterministic, and no gated call runs
+  without its own approval. Results land in history in call
+  order regardless of completion order; one call's failure keeps
+  its siblings' results. Batches are capped at 8 calls per step;
+  excess calls defer through the existing reminder path. The
+  system prompt now tells the model to batch independent calls
+  and never batch a call whose arguments depend on a sibling's
+  result.
+
 ### M-H1 aggregate cost baseline: `orion stats cost` (2026-12-12)
 
 - **`orion stats cost [--log PATH] [--json]`**: aggregates the

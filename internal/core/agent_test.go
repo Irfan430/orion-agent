@@ -346,11 +346,13 @@ func TestSystemPrompt(t *testing.T) {
 			t.Errorf("SystemPrompt missing %q: %q", want, p)
 		}
 	}
-	// The one-tool-call-per-turn rule exists because small models
-	// otherwise issue dependent calls in one turn (e.g. file_write
-	// with a value the calculator has not returned yet). It must stay.
-	if !strings.Contains(strings.ToLower(p), "at most one tool call per message") {
-		t.Errorf("SystemPrompt must state the one-tool-call-per-message rule: %q", p)
+	// M-H3: independent calls batch in one message, but a call
+	// whose arguments depend on another's result must wait (e.g.
+	// file_write with a value the calculator has not returned).
+	for _, want := range []string{"independent", "issue them together in one message", "never batch a tool call whose arguments depend"} {
+		if !strings.Contains(strings.ToLower(p), want) {
+			t.Errorf("SystemPrompt missing parallel-call guidance %q: %q", want, p)
+		}
 	}
 }
 
@@ -519,13 +521,11 @@ func TestRunExecutesToolCall(t *testing.T) {
 	}
 }
 
-// TestRunExecutesOnlyFirstToolCallPerTurn: a model that issues several
-// tool calls in one turn must not have them all executed at once —
-// later calls may depend on results that do not exist yet (a small
-// model once wrote a hallucinated number to a file instead of the
-// calculator's answer). Only the first call runs; the model re-plans
-// the rest on the next turn, with the result in context.
-func TestRunExecutesOnlyFirstToolCallPerTurn(t *testing.T) {
+// TestRunExecutesBatchToolCallsInOneStep (M-H3): several
+// independent calls in one turn all execute in that step — no
+// re-planning round-trip per call — and the assistant message
+// records every call with a matching result.
+func TestRunExecutesBatchToolCallsInOneStep(t *testing.T) {
 	echo := &echoTool{}
 	reg := tools.NewRegistry()
 	if err := reg.Register(echo); err != nil {
@@ -533,26 +533,13 @@ func TestRunExecutesOnlyFirstToolCallPerTurn(t *testing.T) {
 	}
 	prov := &fakeProvider{
 		chatFn: func(call int, _ model.ChatRequest) (*model.ChatResponse, error) {
-			switch call {
-			case 1:
-				return &model.ChatResponse{
-					Message: model.Message{
-						Role:    "assistant",
-						Content: "",
-						ToolCalls: []model.ToolCall{
-							{ID: "call-1", Name: "calculator", Arguments: `{"text":"first"}`},
-							{ID: "call-2", Name: "calculator", Arguments: `{"text":"second"}`},
-						},
-					},
-					FinishReason: "tool_calls",
-				}, nil
-			case 2:
-				// Re-plan the deferred second call now that the
-				// first result is in context.
-				return toolCallResponse("call-3", "calculator", `{"text":"second"}`), nil
-			default:
-				return textResponse("done"), nil
+			if call == 1 {
+				return batchResponse(
+					model.ToolCall{ID: "call-1", Name: "calculator", Arguments: `{"text":"first"}`},
+					model.ToolCall{ID: "call-2", Name: "calculator", Arguments: `{"text":"second"}`},
+				), nil
 			}
+			return textResponse("done"), nil
 		},
 	}
 	mem := newFakeStore()
@@ -565,50 +552,51 @@ func TestRunExecutesOnlyFirstToolCallPerTurn(t *testing.T) {
 	if out != "done" {
 		t.Errorf("Run = %q, want %q", out, "done")
 	}
-	if got := prov.calls(); got != 3 {
-		t.Errorf("provider Chat calls = %d, want 3 (first call, re-planned call, final answer)", got)
+	if got := prov.calls(); got != 2 {
+		t.Errorf("provider Chat calls = %d, want 2 (one batch step, final answer)", got)
 	}
 	if got := echo.callCount(); got != 2 {
 		t.Errorf("calculator calls = %d, want 2", got)
 	}
-	// The deferred call-2 must never have executed: no tool result
-	// may carry its ID, and the turn-1 assistant message must record
-	// only the executed call.
+	results := toolResults(mem)
+	if len(results) != 2 || results[0].ToolCallID != "call-1" || results[1].ToolCallID != "call-2" {
+		t.Errorf("tool results = %+v, want call-1 then call-2", results)
+	}
+	recorded := false
 	for _, m := range mem.allMessages() {
-		if m.Role == "tool" && m.ToolCallID == "call-2" {
-			t.Errorf("deferred tool call call-2 was executed: %+v", m)
+		if m.Role == "assistant" && len(m.ToolCalls) == 2 {
+			recorded = true
 		}
-		if m.Role == "assistant" && len(m.ToolCalls) > 1 {
-			t.Errorf("assistant message records %d tool calls, want at most 1: %+v", len(m.ToolCalls), m.ToolCalls)
-		}
+	}
+	if !recorded {
+		t.Errorf("assistant message does not record both calls: %+v", mem.allMessages())
 	}
 }
 
-// TestRunRemindsModelOfDeferredToolCalls: if the model issues several
-// calls in one turn and then answers directly instead of re-planning
-// the deferred ones, the loop reminds it once to complete them before
-// finishing. The premature answer is discarded, not recorded.
+// TestRunRemindsModelOfDeferredToolCalls: calls beyond the
+// per-step cap (M-H3) are deferred; if the model then answers
+// directly instead of re-planning them, the loop reminds it once
+// to complete them before finishing. The premature answer is
+// discarded, not recorded.
 func TestRunRemindsModelOfDeferredToolCalls(t *testing.T) {
 	echo := &echoTool{}
 	reg := tools.NewRegistry()
 	if err := reg.Register(echo); err != nil {
 		t.Fatalf("Register calculator: %v", err)
 	}
+	var calls []model.ToolCall
+	for i := 0; i < maxToolCallsPerStep+1; i++ {
+		calls = append(calls, model.ToolCall{
+			ID: fmt.Sprintf("call-%d", i+1), Name: "calculator",
+			Arguments: fmt.Sprintf(`{"text":"n%d"}`, i),
+		})
+	}
 	var thirdReq model.ChatRequest
 	prov := &fakeProvider{
 		chatFn: func(call int, req model.ChatRequest) (*model.ChatResponse, error) {
 			switch call {
 			case 1:
-				return &model.ChatResponse{
-					Message: model.Message{
-						Role: "assistant",
-						ToolCalls: []model.ToolCall{
-							{ID: "call-1", Name: "calculator", Arguments: `{"text":"first"}`},
-							{ID: "call-2", Name: "calculator", Arguments: `{"text":"second"}`},
-						},
-					},
-					FinishReason: "tool_calls",
-				}, nil
+				return batchResponse(calls...), nil
 			case 2:
 				// Model answers directly instead of re-planning
 				// the deferred call.
@@ -616,7 +604,7 @@ func TestRunRemindsModelOfDeferredToolCalls(t *testing.T) {
 			case 3:
 				thirdReq = req
 				// After the reminder, it completes the deferred call.
-				return toolCallResponse("call-3", "calculator", `{"text":"second"}`), nil
+				return toolCallResponse("call-last", "calculator", fmt.Sprintf(`{"text":"n%d"}`, maxToolCallsPerStep)), nil
 			default:
 				return textResponse("done"), nil
 			}
@@ -625,7 +613,7 @@ func TestRunRemindsModelOfDeferredToolCalls(t *testing.T) {
 	mem := newFakeStore()
 	a := newTestAgent(t, testConfig(6), prov, reg, mem)
 
-	out, err := a.Run(context.Background(), "echo twice")
+	out, err := a.Run(context.Background(), "echo many")
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -633,12 +621,11 @@ func TestRunRemindsModelOfDeferredToolCalls(t *testing.T) {
 		t.Errorf("Run = %q, want %q", out, "done")
 	}
 	if got := prov.calls(); got != 4 {
-		t.Errorf("provider Chat calls = %d, want 4 (first call, early answer, reminded call, final answer)", got)
+		t.Errorf("provider Chat calls = %d, want 4 (batch, early answer, reminded call, final answer)", got)
 	}
-	if got := echo.callCount(); got != 2 {
-		t.Errorf("calculator calls = %d, want 2", got)
+	if got := echo.callCount(); got != maxToolCallsPerStep+1 {
+		t.Errorf("calculator calls = %d, want %d", got, maxToolCallsPerStep+1)
 	}
-	// The third request must carry the reminder about the pending call.
 	reminded := false
 	for _, m := range thirdReq.Messages {
 		if m.Role == "user" && strings.Contains(m.Content, "pending") && strings.Contains(m.Content, "calculator") {
@@ -648,14 +635,13 @@ func TestRunRemindsModelOfDeferredToolCalls(t *testing.T) {
 	if !reminded {
 		t.Errorf("no deferred-call reminder in third request: %+v", thirdReq.Messages)
 	}
-	// The premature answer must not be recorded in memory, and the
-	// deferred call-2 must never have executed.
 	for _, m := range mem.allMessages() {
 		if m.Role == "assistant" && m.Content == "early answer" {
 			t.Errorf("premature answer was recorded in memory: %+v", m)
 		}
-		if m.Role == "tool" && m.ToolCallID == "call-2" {
-			t.Errorf("deferred tool call call-2 was executed: %+v", m)
+		// The deferred call's original ID never executed.
+		if m.Role == "tool" && m.ToolCallID == fmt.Sprintf("call-%d", maxToolCallsPerStep+1) {
+			t.Errorf("deferred tool call was executed under its original ID: %+v", m)
 		}
 	}
 }

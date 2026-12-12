@@ -10,10 +10,28 @@ import (
 )
 
 // --- Audit 2: deferred tool calls ----------------------------------------
+//
+// M-H3 note: deferral now happens only beyond the per-step cap
+// (maxToolCallsPerStep); the batches below pad with filler
+// calculator calls so the named call falls past the cap.
+
+// overCapBatch builds a batch of maxToolCallsPerStep filler
+// calculator calls followed by tail, which is deferred.
+func overCapBatch(prefix string, tail model.ToolCall) *model.ChatResponse {
+	calls := make([]model.ToolCall, 0, maxToolCallsPerStep+1)
+	for i := 0; i < maxToolCallsPerStep; i++ {
+		calls = append(calls, model.ToolCall{
+			ID:        prefix + "-" + string(rune('a'+i)),
+			Name:      "calculator",
+			Arguments: `{"text":"filler-` + prefix + `"}`,
+		})
+	}
+	return batchResponse(append(calls, tail)...)
+}
 
 // TestDeferredToolCallsSurviveLaterMultiCallTurn: calls deferred on an
-// earlier turn must not be silently dropped when a later turn also
-// requests several calls (the old code overwrote the pending list).
+// earlier step must not be silently dropped when a later step also
+// defers calls (the old code overwrote the pending list).
 func TestDeferredToolCallsSurviveLaterMultiCallTurn(t *testing.T) {
 	echo := &echoTool{}
 	reg := tools.NewRegistry()
@@ -28,30 +46,13 @@ func TestDeferredToolCallsSurviveLaterMultiCallTurn(t *testing.T) {
 		chatFn: func(call int, req model.ChatRequest) (*model.ChatResponse, error) {
 			switch call {
 			case 1:
-				// Execute calculator "first"; defer datetime.
-				return &model.ChatResponse{
-					Message: model.Message{
-						Role: "assistant",
-						ToolCalls: []model.ToolCall{
-							{ID: "call-1", Name: "calculator", Arguments: `{"text":"first"}`},
-							{ID: "call-2", Name: "datetime", Arguments: `{}`},
-						},
-					},
-					FinishReason: "tool_calls",
-				}, nil
+				// Fillers execute; datetime is deferred.
+				return overCapBatch("one", model.ToolCall{ID: "call-2", Name: "datetime", Arguments: `{}`}), nil
 			case 2:
-				// Execute calculator "third"; defer calculator "fourth".
-				// The earlier deferred datetime must survive.
-				return &model.ChatResponse{
-					Message: model.Message{
-						Role: "assistant",
-						ToolCalls: []model.ToolCall{
-							{ID: "call-3", Name: "calculator", Arguments: `{"text":"third"}`},
-							{ID: "call-4", Name: "calculator", Arguments: `{"text":"fourth"}`},
-						},
-					},
-					FinishReason: "tool_calls",
-				}, nil
+				// Fillers execute; calculator "fourth" is
+				// deferred. The earlier deferred datetime
+				// must survive.
+				return overCapBatch("two", model.ToolCall{ID: "call-4", Name: "calculator", Arguments: `{"text":"fourth"}`}), nil
 			case 3:
 				// Answer directly instead of re-planning: the
 				// reminder must list BOTH pending calls.
@@ -78,14 +79,12 @@ func TestDeferredToolCallsSurviveLaterMultiCallTurn(t *testing.T) {
 	if got := prov.calls(); got != 5 {
 		t.Errorf("provider Chat calls = %d, want 5", got)
 	}
-	if got := echo.callCount(); got != 2 {
-		t.Errorf("calculator calls = %d, want 2 (first and third; fourth was deferred, never executed)", got)
+	if got, want := echo.callCount(), 2*maxToolCallsPerStep; got != want {
+		t.Errorf("calculator calls = %d, want %d (fillers only; fourth was deferred, never executed)", got, want)
 	}
-	if echo.last != "third" {
-		t.Errorf("calculator last arg = %q, want %q (fourth must never have run)", echo.last, "third")
+	if echo.last != "filler-two" {
+		t.Errorf("calculator last arg = %q, want %q (fourth must never have run)", echo.last, "filler-two")
 	}
-	// The reminder (in the call-4 request) must name both pending
-	// calls: datetime (deferred on turn 1) and calculator (deferred on turn 2).
 	reminded := false
 	for _, m := range reminderReq.Messages {
 		if m.Role == "user" && strings.Contains(m.Content, "pending") &&
@@ -98,7 +97,7 @@ func TestDeferredToolCallsSurviveLaterMultiCallTurn(t *testing.T) {
 	}
 }
 
-// TestDeferredToolCallsSurviveSingleCallTurn: a turn that executes a
+// TestDeferredToolCallsSurviveSingleCallTurn: a step that executes a
 // single tool call must not clear the pending list — the model may
 // simply not have re-planned the deferred call yet.
 func TestDeferredToolCallsSurviveSingleCallTurn(t *testing.T) {
@@ -115,17 +114,8 @@ func TestDeferredToolCallsSurviveSingleCallTurn(t *testing.T) {
 		chatFn: func(call int, req model.ChatRequest) (*model.ChatResponse, error) {
 			switch call {
 			case 1:
-				// Execute calculator "first"; defer datetime.
-				return &model.ChatResponse{
-					Message: model.Message{
-						Role: "assistant",
-						ToolCalls: []model.ToolCall{
-							{ID: "call-1", Name: "calculator", Arguments: `{"text":"first"}`},
-							{ID: "call-2", Name: "datetime", Arguments: `{}`},
-						},
-					},
-					FinishReason: "tool_calls",
-				}, nil
+				// Fillers execute; datetime is deferred.
+				return overCapBatch("one", model.ToolCall{ID: "call-2", Name: "datetime", Arguments: `{}`}), nil
 			case 2:
 				// A single, unrelated call: datetime must stay pending.
 				return toolCallResponse("call-3", "calculator", `{"text":"other"}`), nil
@@ -151,8 +141,8 @@ func TestDeferredToolCallsSurviveSingleCallTurn(t *testing.T) {
 	if out != "done" {
 		t.Errorf("Run = %q, want %q", out, "done")
 	}
-	if got := echo.callCount(); got != 2 {
-		t.Errorf("calculator calls = %d, want 2", got)
+	if got, want := echo.callCount(), maxToolCallsPerStep+1; got != want {
+		t.Errorf("calculator calls = %d, want %d", got, want)
 	}
 	reminded := false
 	for _, m := range reminderReq.Messages {

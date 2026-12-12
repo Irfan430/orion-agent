@@ -61,9 +61,9 @@ import (
 //	CALC <expr>                 calculator, then final answer
 //	CALCWRITE <expr> <file>     calculator -> file_write -> file_read
 //	SHELL <cmd>                 shell_exec, then final answer
-//	MULTI                       two tool calls at once (tests deferral)
-//	MULTIANSWER                 two calls, then a premature answer
-//	                            (tests the deferred-call reminder)
+//	MULTI                       two tool calls at once (M-H3 batch)
+//	MULTIANSWER                 over-cap batch, then a premature
+//	                            answer (tests the deferred reminder)
 //	DENIED                      shell_exec "rm -rf /" (must be refused)
 //	BADARGS <expr>              malformed JSON args once, then correct
 //	BADNAME                     call to an unknown tool
@@ -317,9 +317,8 @@ func (m *scriptedModel) decide(req model.ChatRequest) (*model.ChatResponse, erro
 				FinishReason: "tool_calls",
 			}, nil
 		}
-		if phase == 1 {
-			return toolCallResponse("call-2", "datetime", "{}"), nil
-		}
+		// M-H3: both calls executed in the first step, so the
+		// next request already carries both results.
 		return textResponse("Both tools ran."), nil
 	case "MULTIANSWER":
 		if phase == 0 {
@@ -328,19 +327,20 @@ func (m *scriptedModel) decide(req model.ChatRequest) (*model.ChatResponse, erro
 				"datetime":   "{}",
 			}
 			m.multiCallTurns++
+			// Over the per-step cap (M-H3): maxToolCallsPerStep
+			// calculators execute, the trailing datetime is
+			// deferred and must be reminded, not dropped.
+			calls := make([]model.ToolCall, 0, maxToolCallsPerStep+1)
+			for i := 0; i < maxToolCallsPerStep; i++ {
+				calls = append(calls, model.ToolCall{ID: fmt.Sprintf("call-%d", i+1), Name: "calculator", Arguments: m.pendingArgs["calculator"]})
+			}
+			calls = append(calls, model.ToolCall{ID: "call-deferred", Name: "datetime", Arguments: "{}"})
 			return &model.ChatResponse{
-				Message: model.Message{
-					Role:    "assistant",
-					Content: "",
-					ToolCalls: []model.ToolCall{
-						{ID: "call-1", Name: "calculator", Arguments: m.pendingArgs["calculator"]},
-						{ID: "call-2", Name: "datetime", Arguments: "{}"},
-					},
-				},
+				Message:      model.Message{Role: "assistant", ToolCalls: calls},
 				FinishReason: "tool_calls",
 			}, nil
 		}
-		if phase == 1 {
+		if phase == maxToolCallsPerStep {
 			// Answer prematurely while datetime is still
 			// deferred: the loop must remind, not finish.
 			return textResponse("The calculator says 42."), nil
@@ -744,8 +744,8 @@ func audit3Conversations() []audit3Conv {
 		})
 	}
 
-	// 10x multi-call turns (loop executes the first, model re-plans
-	// the second) and 10x premature-answer turns (reminder path).
+	// 10x multi-call turns (M-H3: both calls execute in one step)
+	// and 10x over-cap premature-answer turns (reminder path).
 	for i := 0; i < 10; i++ {
 		convs = append(convs, audit3Conv{
 			name: fmt.Sprintf("multi-%02d", i),

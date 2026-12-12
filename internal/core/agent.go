@@ -46,8 +46,8 @@ const systemPrompt = `You are Orion, a model-agnostic OS agent running locally o
 	`You are local-first: you prefer local tools and data, and you never send private data anywhere the user did not ask you to. ` +
 	`You accomplish tasks by calling the tools available to you, one step at a time, and you report what you did in plain language. ` +
 	`Most tools are hidden to save context: only the common ones are listed. If you need a tool you do not see — screenshots, screen control, scheduling, planning, subagents, plan mode — call tool_search with a keyword (for example "screenshot"), then use the tool it reveals on your next step. A revealed tool stays available for the rest of this session — do not search for it again. ` +
-	`Make at most ONE tool call per message. After each tool call, wait for its result before deciding the next step. ` +
-	`Never issue a tool call whose arguments depend on the result of another tool call you have not seen yet — for example, do not write a computed value to a file in the same message as the calculation; first call the calculator, read its result, and only then call file_write with that number. ` +
+	`When several tool calls are independent — none of them needs another's result — issue them together in one message (at most 8): they run together and you receive all their results at once, so batch independent searches, fetches and file reads instead of waiting between them. ` +
+	`Never batch a tool call whose arguments depend on the result of another call in the same message — for example, do not write a computed value to a file in the same message as the calculation; first call the calculator, read its result in the next step, and only then call file_write with that number. ` +
 	`When a request is ambiguous, act on the most reasonable reading of it; ask for clarification only when the action is irreversible or the ambiguity changes the outcome. A direct order (for example "download it") is never ambiguous — do it. ` +
 	`When a request is destructive (deleting, overwriting, shutting down, or otherwise irreversible), confirm exactly what will happen and wait for the user to confirm before doing it. ` +
 	`Destructive and network tools need the user's explicit approval through the permission gate. A denied tool call is the user's no: stop, report exactly what was blocked and why, and never work around the denial with a different tool, a different command, or a different query — a denial is not a failure to route around. When a tool call fails for a technical reason (not a denial), try a different way first — a different tool, a different command, or a different query — and only explain what was blocked and offer an alternative after you have genuinely tried and failed. Never install a tool to work around a failure. Never predict a tool will fail without trying it. ` +
@@ -754,8 +754,8 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 	// deferred call runs, i.e. after the turn's messages are final.
 	defer func() { a.noteTurnCompleted(ctx, messages) }()
 
-	// deferred holds tool calls the model requested in a turn where
-	// only the first was executed (see below). If the model then
+	// deferred holds tool calls beyond the per-step cap
+	// (maxToolCallsPerStep, see below). If the model then
 	// answers directly instead of re-planning them, the loop reminds
 	// it once to complete them before finishing.
 	var deferred []model.ToolCall
@@ -1005,32 +1005,59 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 				toolCalls[i].ID = fmt.Sprintf("call-%d-%d", step+1, i+1)
 			}
 		}
-		// One tool call per turn. A model that issues several calls
-		// at once has planned them before seeing any result, so a
-		// later call's arguments can depend on a result that does
-		// not exist yet — a small model once wrote a hallucinated
-		// number to a file instead of the calculator's answer.
-		// Execute only the first call; the model re-plans the rest
-		// on the next turn, with the result in context. The
-		// assistant message records only the executed call, so
-		// tool-result linkage stays complete for every provider.
-		if len(toolCalls) > 1 {
-			a.logf("step %d: model requested %d tool calls; executing only %q this turn, the rest will be re-planned", step+1, len(toolCalls), toolCalls[0].Name)
-			// Append, never overwrite: calls deferred on an earlier
-			// turn are still pending, and a later multi-call turn
-			// must not silently drop them. A call the model
-			// re-issues on a later turn is collapsed by name and
-			// arguments instead of being listed twice.
-			deferred = appendDeferred(deferred, toolCalls[1:]...)
-			toolCalls = toolCalls[:1]
+		// Duplicate IDs within one step would make result linkage
+		// ambiguous; suffix repeats deterministically. The suffix
+		// must avoid the FULL ID set of the step (including
+		// synthesised fills above and calls the cap below will
+		// defer): [a, a, a-2] renamed naively gives the second a
+		// the ID a-2, colliding with the real third call and
+		// poisoning history with duplicate tool_call/tool_result
+		// IDs. Generate suffixes until one is unused.
+		reservedIDs := make(map[string]bool, len(toolCalls))
+		for i := range toolCalls {
+			reservedIDs[toolCalls[i].ID] = true
 		}
-		// The executed call may be one the model re-planned from an
-		// earlier turn: it is no longer pending. Anything else stays
-		// deferred until the model answers directly, when the loop
-		// reminds it once (see above) — a single-call turn must not
-		// clear the list, or a pending call the model never
-		// re-planned is silently lost.
-		deferred = removeDeferred(deferred, toolCalls[0])
+		usedIDs := make(map[string]bool, len(toolCalls))
+		for i := range toolCalls {
+			if !usedIDs[toolCalls[i].ID] {
+				usedIDs[toolCalls[i].ID] = true
+				continue
+			}
+			for n := 2; ; n++ {
+				candidate := fmt.Sprintf("%s-%d", toolCalls[i].ID, n)
+				if !reservedIDs[candidate] && !usedIDs[candidate] {
+					toolCalls[i].ID = candidate
+					reservedIDs[candidate] = true
+					usedIDs[candidate] = true
+					break
+				}
+			}
+		}
+		// Parallel tool calls (M-H3): independent calls from one
+		// step execute in that step (see parallel_tools.go for the
+		// wave/barrier scheduler, sequential approvals, bounded
+		// concurrency and call-order results). The batch is capped:
+		// calls beyond maxToolCallsPerStep are deferred and the
+		// model re-plans them with results in context — the
+		// assistant message records only the executed calls, so
+		// tool-result linkage stays complete for every provider.
+		if len(toolCalls) > maxToolCallsPerStep {
+			a.logf("step %d: model requested %d tool calls; executing %d this step, deferring %d", step+1, len(toolCalls), maxToolCallsPerStep, len(toolCalls)-maxToolCallsPerStep)
+			// Append, never overwrite: calls deferred on an earlier
+			// step are still pending, and a later over-cap step
+			// must not silently drop them. A call the model
+			// re-issues on a later step is collapsed by name and
+			// arguments instead of being listed twice.
+			deferred = appendDeferred(deferred, toolCalls[maxToolCallsPerStep:]...)
+			toolCalls = toolCalls[:maxToolCallsPerStep]
+		}
+		// Executed calls the model re-planned from an earlier step
+		// are no longer pending. Anything else stays deferred until
+		// the model answers directly, when the loop reminds it once
+		// (see above).
+		for _, tc := range toolCalls {
+			deferred = removeDeferred(deferred, tc)
+		}
 		assistantMsg := model.Message{
 			Role:      "assistant",
 			Content:   resp.Message.Content,
@@ -1039,73 +1066,17 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 		messages = append(messages, assistantMsg)
 		a.recordMessage(assistantMsg)
 
-		for _, tc := range toolCalls {
-			if err := ctx.Err(); err != nil {
-				rerr := fmt.Errorf("core: run cancelled during tool calls at step %d: %w", step+1, err)
-				finishTurn(rerr)
-				return "", rerr
-			}
-			// Each tool run gets its own timeout from the parent
-			// ctx, not the step ctx that also covered the provider
-			// call, so a slow provider reply cannot starve the tools.
-			toolCtx, toolCancel := context.WithTimeout(ctx, a.timeout())
-			toolStart := time.Now()
-			a.emit(ProgressEvent{Kind: EventToolCallStarted, Step: step + 1, ToolName: tc.Name, Arguments: tc.Arguments, Usage: usage})
-			// Fetch budget (P2-9): a URL fetch over this turn's
-			// allowance never executes; the model gets the
-			// graceful budget result and answers from what it
-			// has. The attempt still counts as a tool call for
-			// turn stats, exactly like an executed one.
-			var toolResult tools.ToolResult
-			var gateDenied bool
-			// Fold the name for every exact-name check (fix round
-			// 1, P1): the registry folds, so "WEB_FETCH" executes
-			// the real tool and must count against the budget,
-			// and "WEB_SEARCH" must mark the search usable.
-			foldedName := permissions.NormalizeToolName(tc.Name)
-			if foldedName == "web_fetch" && !isPagingFetch(tc.Arguments) {
-				limit := maxDirectFetchesPerTurn
-				if searchedUsable {
-					limit = maxFollowUpFetchesPerTurn
-				}
-				if fetchCount >= limit {
-					a.logf("step %d: web_fetch budget reached (%d fetches this turn, searchedUsable=%v); returning budget result without fetching", step+1, fetchCount, searchedUsable)
-					toolResult = tools.TextOnly(fetchBudgetResult(fetchCount, searchedUsable))
-				} else {
-					fetchCount++
-					toolResult, gateDenied = a.executeToolResult(toolCtx, tc)
-				}
-			} else {
-				toolResult, gateDenied = a.executeToolResult(toolCtx, tc)
-			}
-			if foldedName == "web_search" && searchResultUsable(toolResult.Text) {
-				searchedUsable = true
-			}
-			result := toolResult.Text
-			turnToolCalls++
-			if gateDenied {
-				turnGateDeniedCalls++
-			}
-			toolCancel()
-			// Record the execution for recall v2 (recently-used
-			// tools) and the session-extraction tool-call counter.
-			a.noteToolCallExecuted(foldedName)
-			// Tool "errors" returned as result text (executeTool
-			// returns "Error: ..." strings) count as Err here too.
-			var toolErr error
-			if strings.HasPrefix(result, "Error") {
-				toolErr = errors.New(result)
-				// M-G1: a gate denial also returns "Error: ..."
-				// text but is counted in GateDeniedCalls; only
-				// calls that ran and failed are tool errors.
-				if !gateDenied {
-					turnToolErrors++
-				}
-			}
-			a.emit(ProgressEvent{Kind: EventToolCallFinished, Step: step + 1, ToolName: tc.Name, Arguments: tc.Arguments, Duration: time.Since(toolStart), Err: toolErr, Usage: usage})
-			toolMsg := model.Message{Role: "tool", Content: result, ToolCallID: tc.ID, Images: toolResult.Images}
+		batchStats := toolBatchStats{}
+		batchErr := a.executeToolBatch(ctx, step+1, toolCalls, usage, &fetchCount, &searchedUsable, &batchStats, func(toolMsg model.Message) {
 			messages = append(messages, toolMsg)
 			a.recordMessage(toolMsg)
+		})
+		turnToolCalls += batchStats.calls
+		turnGateDeniedCalls += batchStats.gateDenied
+		turnToolErrors += batchStats.toolErrors
+		if batchErr != nil {
+			finishTurn(batchErr)
+			return "", batchErr
 		}
 	}
 
