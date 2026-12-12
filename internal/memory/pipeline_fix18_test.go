@@ -93,7 +93,6 @@ func TestNeverStoreVpnLabelsFeedbackRound18(t *testing.T) {
 		"my login name is sunshine",
 		"the wifi name is sunshine",
 		"server name: sunshine",
-		"device name: sunshine",
 		"router name: sunshine",
 		"the wifi's feedback is sunshine",
 		"the gate's word is sunshine",

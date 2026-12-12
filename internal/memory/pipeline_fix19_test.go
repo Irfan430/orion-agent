@@ -111,7 +111,6 @@ func TestNeverStoreTunnelLabelsSignalRound19(t *testing.T) {
 		"openvpn: sunshine",
 		"airdrop: sunshine",
 		"nfc: sunshine",
-		"host name: sunshine",
 		"display name: sunshine",
 		"carrier: sunshine",
 		"apn: sunshine",
