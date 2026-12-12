@@ -129,8 +129,14 @@ var heuristicRules = []heuristicRule{
 // adjective is any single word, not an enumeration). Fix
 // round 13 (P2): "quick one:", "one quick thing:",
 // "brief thing:" (any adjective + thing with separator),
-// "quick point/question:", "quick question aside,".
-var rememberPrefixRe = regexp.MustCompile(`(?i)^(please\s+)?(?:oh(?:\s+and)?\s*[:,—–-]?\s*|also\s+note\s*[:,—–-]|(?:and\s+)?also(?:\s*[:,—–-]|\s+)|(?:[a-z]+\s+)?question\s+aside\s*[:,—–-]\s*|(?:quick|small|tiny|little|brief|short)\s+(?:one|point|question)\s*[:,—–-]\s*|one\s+(?:[a-z]+\s+)?thing\s*[:,—–-]?\s*|(?:[a-z]+\s+)?thing\s*[:,—–-]\s*|speaking\s+of\s+which\s*[:,—–-]?\s*|(?:incidentally|actually|well|right|okay|ok|so|now)\s*[:,—–-]|(?:one\s+last\s+thing|last\s+thing)\s*[:,—–-]|p\.?s\.?\s*[:,—–-]|just so you know|for the record|by the way|for future reference\s*[:,—–-]|for your information\s*[:,—–-]|bear in mind|(?:worth noting|take note|also note)\s*[:,—–-]|(?:just\s+)?noting\s*[:,—–-]|(?:save|keep)\s+(?:this|that|it)\s*[:,—–-]|(?:one(?:\s+more)?\s+thing|another thing)\s*[:,—–-]|note to self\s*[:,—–-]?|memo(?:\s+to self)?\s*[:,—–-]|(?:just\s+)?(?:a\s+)?(?:[a-z]+\s+)?reminder\s*[:,—–-]|(?:just\s+)?(?:a\s+)?(?:[a-z]+\s+)?note\s*[:,—–-]|important(?:\s+note)?\s*[:,—–-]|forgetfulness aside\s*[:,—–-]?|(?:a\s+)?quick[ -]note|fyi|(?:(?:just|quick)\s+)?(?:a\s+)?heads[ -]up|keep\s+(?:this|that|it)\s+in mind|help\s+me\s+(?:to\s+)?remember(?:ing)?|note(?:\s+that|\s*:)|(?:(?:i|we)\s+)?(?:(?:want|need|must|should|will|would\s+like|have|ought|try|hope|wish)\s+(?:to\s+)?)?(?:do\s+)?(?:remember(?:ing)?|keep in mind|remind me))(\s+that)?\s*[:,—–-]?\s*`)
+// "quick point/question:", "quick question aside,". Fix
+// round 14 (P2): the framing head is structural —
+// optional just/a/one + optional adjective + a framing
+// noun (one/thing/point/aside/question/note/reminder) +
+// optional "for you" + separator ("quick one for you:",
+// "one quick one:", "just a quick one:", "side point:",
+// "brief aside:").
+var rememberPrefixRe = regexp.MustCompile(`(?i)^(please\s+)?(?:oh(?:\s+and)?\s*[:,—–-]?\s*|also\s+note\s*[:,—–-]|(?:and\s+)?also(?:\s*[:,—–-]|\s+)|(?:[a-z]+\s+)?question\s+aside\s*[:,—–-]\s*|(?:just\s+)?(?:a\s+|one\s+)?(?:[a-z]+\s+)?(?:one|thing|point|aside|question|note|reminder)(?:\s+for\s+you)?\s*[:,—–-]\s*|one\s+(?:[a-z]+\s+)?thing\s*[:,—–-]?\s*|speaking\s+of\s+which\s*[:,—–-]?\s*|(?:incidentally|actually|well|right|okay|ok|so|now)\s*[:,—–-]|(?:one\s+last\s+thing|last\s+thing)\s*[:,—–-]|p\.?s\.?\s*[:,—–-]|just so you know|for the record|by the way|for future reference\s*[:,—–-]|for your information\s*[:,—–-]|bear in mind|(?:worth noting|take note|also note)\s*[:,—–-]|(?:just\s+)?noting\s*[:,—–-]|(?:save|keep)\s+(?:this|that|it)\s*[:,—–-]|(?:one(?:\s+more)?\s+thing|another thing)\s*[:,—–-]|note to self\s*[:,—–-]?|memo(?:\s+to self)?\s*[:,—–-]|(?:just\s+)?(?:a\s+)?(?:[a-z]+\s+)?reminder\s*[:,—–-]|(?:just\s+)?(?:a\s+)?(?:[a-z]+\s+)?note\s*[:,—–-]|important(?:\s+note)?\s*[:,—–-]|forgetfulness aside\s*[:,—–-]?|(?:a\s+)?quick[ -]note|fyi|(?:(?:just|quick)\s+)?(?:a\s+)?heads[ -]up|keep\s+(?:this|that|it)\s+in mind|help\s+me\s+(?:to\s+)?remember(?:ing)?|note(?:\s+that|\s*:)|(?:(?:i|we)\s+)?(?:(?:want|need|must|should|will|would\s+like|have|ought|try|hope|wish)\s+(?:to\s+)?)?(?:do\s+)?(?:remember(?:ing)?|keep in mind|remind me))(\s+that)?\s*[:,—–-]?\s*`)
 
 // forgettingBadRe / terribleForgetRe: "Forgetting that <fact>
 // would be terrible" and "It would be terrible to forget that
@@ -787,6 +793,13 @@ func factAfterWord(stmt string, re *regexp.Regexp, occurrence int) string {
 	return strings.TrimSpace(rest)
 }
 
+// bengaliFramingRe is the Bengali framing head (fix round
+// 14, P2): একটা/আরেকটা + optional ছোট/ছোট্ট/বড় adjective +
+// কথা/জিনিস/ব্যাপার, or ছোট্ট/ছোট একটা কথা — "একটা ছোট
+// কথা, …" and "ছোট্ট একটা কথা, …" strip to the fact like
+// the round-8 একটা কথা head.
+var bengaliFramingRe = regexp.MustCompile(`^(?:(?:একটা|আরেকটা)\s+(?:(?:ছোট্ট|ছোট|বড়|গুরুত্বপূর্ণ)\s+)?|(?:ছোট্ট|ছোট)\s+একটা\s+)(?:কথা|জিনিস|ব্যাপার)(?:\s+বলি)?\s*[:,—–-]?\s*`)
+
 // bengaliFact extracts the fact from a Bengali keep/removal
 // statement: after যে when present, else after the first comma
 // ("আমি ভুলে যেতে চাই না, <fact>"), else the statement with a
@@ -794,6 +807,11 @@ func factAfterWord(stmt string, re *regexp.Regexp, occurrence int) string {
 func bengaliFact(stmt string) string {
 	if idx := strings.Index(stmt, "যে "); idx >= 0 {
 		return strings.TrimSpace(stmt[idx+len("যে "):])
+	}
+	if loc := bengaliFramingRe.FindStringIndex(stmt); loc != nil {
+		if fact := strings.TrimSpace(stmt[loc[1]:]); fact != "" {
+			return fact
+		}
 	}
 	if idx := strings.Index(stmt, ","); idx >= 0 {
 		if fact := strings.TrimSpace(stmt[idx+1:]); fact != "" {
@@ -863,12 +881,10 @@ func analyzeFraming(stmt string) framing {
 		return framing{keep: true, fact: strings.TrimSpace(m[1])}
 	}
 	// Bengali একটা কথা/একটা জিনিস framing (fix rounds 8-9,
-	// P2) and আরেকটা জিনিস/একটা ব্যাপার/শোনো (fix round
-	// 10, P2): "<head>, <fact>" is keep-this.
-	if strings.HasPrefix(stmt, "একটা কথা") ||
-		strings.HasPrefix(stmt, "একটা জিনিস") ||
-		strings.HasPrefix(stmt, "আরেকটা জিনিস") ||
-		strings.HasPrefix(stmt, "একটা ব্যাপার") ||
+	// P2), আরেকটা জিনিস/একটা ব্যাপার/শোনো (fix round 10,
+	// P2), and একটা ছোট কথা/ছোট্ট একটা কথা (fix round 14,
+	// P2): "<head>, <fact>" is keep-this.
+	if bengaliFramingRe.MatchString(stmt) ||
 		strings.HasPrefix(stmt, "শোনো") ||
 		strings.HasPrefix(stmt, "শুনো") {
 		return framing{keep: true, fact: bengaliFact(stmt)}

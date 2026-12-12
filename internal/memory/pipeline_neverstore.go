@@ -2011,7 +2011,8 @@ func valueVerbRefuses(text string) bool {
 			}
 			continue
 		}
-		if !isAccessValue(t) || innocentValueWords[t.lower] {
+		if !isAccessValue(t) || innocentValueWords[t.lower] ||
+			kinSubjectWords[t.lower] {
 			// Abstract subjects are values here too (fix
 			// round 9, P1-1Y): the doors metaphor is
 			// recognised by doorMetaphor (abstract subject
@@ -2485,10 +2486,18 @@ func structuralAccessRefuses(text string) bool {
 		sentence = nil
 		return ok
 	}
-	for _, t := range tokens {
+	for i, t := range tokens {
 		if t.symbol {
 			if t.text == "." || t.text == "!" || t.text == "?" ||
 				t.text == "।" || t.text == ";" {
+				// Dot-joined digit group, not a sentence
+				// end ("4.8.2.1 unlocks…", fix round 14).
+				if t.text == "." && i > 0 && i+1 < len(tokens) &&
+					!tokens[i-1].symbol && !tokens[i+1].symbol &&
+					hasDigit(tokens[i-1].text) &&
+					hasDigit(tokens[i+1].text) {
+					continue
+				}
 				if flush() {
 					return true
 				}
@@ -2746,9 +2755,39 @@ func structuralSentenceRefuses(words []scanToken) bool {
 	// subjectIndex: the token heading the verb phrase,
 	// modals/auxiliaries ignored.
 	subjectIndex := func(verbIdx int) int {
+		// Chain-aware (fix round 14): "mother helps
+		// unlock…", "mother helps me unlock…",
+		// "sunshine tries to dismiss…" — the subject
+		// heads the whole chain, not the final verb, so
+		// a person subject allows and a value subject
+		// refuses through the chain.
+		chainHead := func(w string) bool {
+			switch w {
+			case "help", "helps", "helped", "try", "tries",
+				"tried", "let", "lets", "allow", "allows",
+				"enable", "enables", "permit", "permits":
+				return true
+			}
+			return false
+		}
 		j := verbIdx - 1
-		for j >= 0 && modalAuxWords[words[j].lower] {
-			j--
+		for j >= 0 {
+			for j >= 0 && modalAuxWords[words[j].lower] {
+				j--
+			}
+			if j >= 1 && chainHead(words[j-1].lower) {
+				switch words[j].lower {
+				case "me", "us", "you", "him", "her",
+					"them", "to":
+					j -= 2
+					continue
+				}
+			}
+			if j >= 1 && chainHead(words[j].lower) {
+				j--
+				continue
+			}
+			break
 		}
 		return j
 	}
@@ -3960,9 +3999,19 @@ func verbIndependentRefuses(text string) bool {
 		sentence = nil
 		return ok
 	}
-	for _, t := range tokens {
+	for i, t := range tokens {
 		if t.symbol && (t.text == "." || t.text == "!" ||
 			t.text == "?" || t.text == "।" || t.text == ";") {
+			// A dot between digit tokens joins a digit
+			// group ("4.8.2.1 unlocks…", fix round 14),
+			// it does not end the sentence.
+			if t.text == "." && i > 0 && i+1 < len(tokens) &&
+				!tokens[i-1].symbol && !tokens[i+1].symbol &&
+				hasDigit(tokens[i-1].text) &&
+				hasDigit(tokens[i+1].text) {
+				sentence = append(sentence, t)
+				continue
+			}
 			if flush() {
 				return true
 			}
@@ -4198,6 +4247,32 @@ func verbIndependentSentenceRefuses(toks []scanToken) bool {
 			!strings.HasSuffix(w, "ss") && !hasDigit(words[idx].text))
 	}
 
+	// dependsAmbientValue: a depends/hinges/relies verb
+	// with an ambient/abstract/infrastructure value states
+	// a condition, not a credential ("the gate depends on
+	// traffic/weather", fix round 14 P2). A concrete value
+	// still refuses ("depends on sunshine").
+	dependsAmbientValue := func(verb, value string) bool {
+		switch verb {
+		case "depends", "depend", "depended", "hinges",
+			"hinge", "hinged", "relies", "rely", "relied":
+		default:
+			return false
+		}
+		if abstractWords[value] || ambientSubjectWords[value] ||
+			ambientObjectVI[value] || abstractObjectVI[value] {
+			return true
+		}
+		switch value {
+		case "traffic", "electricity", "power", "water",
+			"availability", "demand", "supply", "timing",
+			"staffing", "manpower", "weather", "signal",
+			"coverage", "network", "internet":
+			return true
+		}
+		return false
+	}
+
 	// (b1) Subject phrase + any verb-slot word + object
 	// (fix round 13, P1-1AC). The subject may be a
 	// passphrase of any length ("blue tiger moon /
@@ -4246,6 +4321,16 @@ leadDone:
 			"তিন": true, "চার": true, "পাঁচ": true,
 			"ছয়": true, "সাত": true, "আট": true,
 			"নয়": true,
+			// Compound spelled pairs (fix round 14):
+			// "forty-eight twenty-one zorbs diary".
+			"ten": true, "eleven": true, "twelve": true,
+			"thirteen": true, "fourteen": true,
+			"fifteen": true, "sixteen": true,
+			"seventeen": true, "eighteen": true,
+			"nineteen": true, "twenty": true,
+			"thirty": true, "forty": true, "fifty": true,
+			"sixty": true, "seventy": true, "eighty": true,
+			"ninety": true,
 		}
 		grammarWord := func(w string) bool {
 			return functionWords[w] || determiners[w] ||
@@ -4338,6 +4423,187 @@ leadDone:
 			}
 			return true
 		}
+		// skipParenthetical: material between subject and
+		// verb or verb and object set off by commas,
+		// dashes, or parentheses ("sunshine, at home,
+		// dismisses…", "sunshine (when I get home)
+		// dismisses…", "sunshine — at home — dismisses…",
+		// fix round 14) does not break the clause. If a
+		// parenthetical opens before words[from], returns
+		// the word index just after its closing symbol.
+		skipParenthetical := func(from int) (int, bool) {
+			if from <= 0 || from >= len(words) {
+				return from, false
+			}
+			if tokIdx[from]-tokIdx[from-1] != 2 {
+				return from, false
+			}
+			open := toks[tokIdx[from]-1]
+			if !open.symbol {
+				return from, false
+			}
+			var closers map[string]bool
+			switch open.text {
+			case ",":
+				closers = map[string]bool{",": true}
+			case "—", "–", "-":
+				closers = map[string]bool{
+					"—": true, "–": true, "-": true,
+				}
+			case "(":
+				closers = map[string]bool{")": true}
+			default:
+				return from, false
+			}
+			for k := from; k < len(words) && k <= from+10; k++ {
+				// Symbol after words[k]: either between
+				// words[k] and words[k+1], or trailing.
+				ti := tokIdx[k] + 1
+				if ti < len(toks) && toks[ti].symbol &&
+					closers[toks[ti].text] {
+					// A colon right after the closing
+					// symbol is a label fragment, not a
+					// clause parenthetical
+					// ("Consolidate (exact-duplicate):
+					// [redacted description]").
+					if ti+1 < len(toks) && toks[ti+1].symbol &&
+						toks[ti+1].text == ":" {
+						return from, false
+					}
+					return k + 1, true
+				}
+			}
+			return from, false
+		}
+		// resolveVerbChain: a two-word verb chain does not
+		// break subject-verb-object adjacency (fix round
+		// 14): "sunshine helps me unlock my phone",
+		// "sunshine tries to dismiss the alarm", "lets/
+		// allows/enables me (to) …", "helps my brother
+		// unlock…". Returns the final verb index and
+		// whether a chain was resolved. The chain head's
+		// innocent-verb exemption (helps/wants) does not
+		// carry to the final verb; the object decides.
+		resolveVerbChain := func(v int) (int, bool) {
+			verbWord := func(idx int) bool {
+				if idx < 0 || idx >= len(words) {
+					return false
+				}
+				w := words[idx].lower
+				return !grammarWord(w) && !digitWord[w] &&
+					digitsOnly(words[idx].text) != words[idx].text &&
+					len([]rune(w)) >= 2
+			}
+			catenativeHead := map[string]bool{
+				"try": true, "tries": true, "tried": true,
+				"trying": true, "attempt": true,
+				"attempts": true, "attempted": true,
+				"help": true, "helps": true, "helped": true,
+				"helping": true, "want": true, "wants": true,
+				"wanted": true, "need": true, "needs": true,
+				"needed": true, "hope": true, "hopes": true,
+				"hoped": true, "wish": true, "wishes": true,
+				"plan": true, "plans": true, "planned": true,
+				"intend": true, "intends": true,
+				"decide": true, "decides": true,
+				"learn": true, "learns": true,
+				"manage": true, "manages": true,
+				"refuse": true, "refuses": true,
+				"agree": true, "agrees": true,
+				"offer": true, "offers": true,
+				"promise": true, "promises": true,
+				"start": true, "starts": true,
+				"begin": true, "begins": true,
+				"continue": true, "continues": true,
+				"forget": true, "forgets": true,
+				"remember": true, "remembers": true,
+				"like": true, "likes": true, "love": true,
+				"loves": true, "hate": true, "hates": true,
+				"prefer": true, "prefers": true,
+				"choose": true, "chooses": true,
+				"expect": true, "expects": true,
+				"seem": true, "seems": true,
+				"appear": true, "appears": true,
+				"tend": true, "tends": true,
+				"fail": true, "fails": true,
+				"afford": true, "affords": true,
+				"dare": true, "dares": true,
+				"aim": true, "aims": true,
+				"seek": true, "seeks": true,
+				"hesitate": true, "hesitates": true,
+				"decline": true, "declines": true,
+				"prepare": true, "prepares": true,
+				"arrange": true, "arranges": true,
+				"claim": true, "claims": true,
+				"ask": true, "asks": true,
+				"allow": true, "allows": true,
+				"enable": true, "enables": true,
+				"permit": true, "permits": true,
+				"let": true, "lets": true,
+				"make": true, "makes": true,
+				"get": true, "gets": true,
+				"have": true, "has": true,
+				"keep": true, "keeps": true,
+			}
+			chain := false
+			for link := 0; link < 3; link++ {
+				head := words[v].lower
+				// Head + pronoun + (to) + verb.
+				if v+2 < len(words) {
+					switch words[v+1].lower {
+					case "me", "us", "you", "him", "her", "them":
+						if verbWord(v + 2) {
+							v += 2
+							chain = true
+							continue
+						}
+						if words[v+2].lower == "to" &&
+							verbWord(v+3) {
+							v += 3
+							chain = true
+							continue
+						}
+					}
+				}
+				// Catenative head + to + verb.
+				if catenativeHead[head] && v+2 < len(words) &&
+					words[v+1].lower == "to" && verbWord(v+2) {
+					v += 2
+					chain = true
+					continue
+				}
+				// Help/let/make head + NP + (to) + verb
+				// ("helps my brother unlock…").
+				switch head {
+				case "help", "helps", "helped", "let", "lets",
+					"allow", "allows", "enable",
+					"enables", "permit", "permits":
+					if end, _, _, _, ok := npAtVI(v + 1); ok {
+						if verbWord(end) {
+							v = end
+							chain = true
+							continue
+						}
+						if end+1 < len(words) &&
+							words[end].lower == "to" &&
+							verbWord(end+1) {
+							v = end + 1
+							chain = true
+							continue
+						}
+					}
+					// Help + bare verb ("helps dismiss…").
+					if (head == "help" || head == "helps" ||
+						head == "helped") && verbWord(v+1) {
+						v++
+						chain = true
+						continue
+					}
+				}
+				break
+			}
+			return v, chain
+		}
 		objectRefuses := func(cat string, verb string, modalSkipped, digitSubject bool, idx int) bool {
 			// Door metaphor: an abstract subject opening
 			// doors / the door to <abstract> states no
@@ -4361,6 +4627,146 @@ leadDone:
 			}
 			if idx >= len(words) {
 				return false
+			}
+			// Parenthetical between verb and object
+			// ("dismisses, at home, the alarm", fix
+			// round 14): skip it and judge the object
+			// after the closing symbol.
+			if pv, ok := skipParenthetical(idx); ok && pv > idx {
+				idx = pv
+				if idx >= len(words) {
+					return false
+				}
+			}
+			// Pronoun/indefinite object with a value
+			// subject ("sunshine dismisses/unlocks it",
+			// "dismisses something", "zorbs this/that/
+			// one", fix round 14): the pronoun is the
+			// most natural object when context is
+			// shared, so it states the value exactly
+			// like a bare noun object. An abstract
+			// subject (metaphor) and an ordinary
+			// transitive verb of daily life ("irfan
+			// drinks/reads it") state no credential;
+			// an access-verb lemma overrides the
+			// ordinary-verb exemption.
+			switch words[idx].lower {
+			case "it", "this", "that", "one", "something",
+				"anything", "everything":
+				if cat != "value" || digitSubject {
+					return false
+				}
+				if accessVerbLemma(verb) != "" {
+					return true
+				}
+				ordinaryPronounVerb := map[string]bool{
+					"drink": true, "drinks": true, "drank": true,
+					"eat": true, "eats": true, "ate": true,
+					"read": true, "reads": true,
+					"watch": true, "watches": true,
+					"cook": true, "cooks": true,
+					"wash": true, "washes": true,
+					"carry": true, "carries": true,
+					"buy": true, "buys": true, "bought": true,
+					"sell": true, "sells": true, "sold": true,
+					"make": true, "makes": true, "made": true,
+					"send": true, "sends": true, "sent": true,
+					"bring": true, "brings": true,
+					"brought": true, "write": true,
+					"writes": true, "wrote": true,
+					"see": true, "sees": true, "saw": true,
+					"hear": true, "hears": true, "heard": true,
+					"know": true, "knows": true,
+					"think": true, "thinks": true,
+					// Discourse/process verbs of ordinary
+					// prose ("the ledger counted it",
+					// "no model judged this").
+					"count": true, "counts": true,
+					"counted": true, "judge": true,
+					"judges": true, "judged": true,
+					"record": true, "records": true,
+					"recorded": true, "observe": true,
+					"observes": true, "observed": true,
+					"measure": true, "measures": true,
+					"measured": true, "verify": true,
+					"verifies": true, "verified": true,
+					"review": true, "reviews": true,
+					"reviewed": true, "test": true,
+					"tests": true, "tested": true,
+					"inspect": true, "inspects": true,
+					"inspected": true, "audit": true,
+					"audits": true, "audited": true,
+					"monitor": true, "monitors": true,
+					"monitored": true, "clean": true,
+					"cleans": true, "cleaned": true,
+					"service": true, "services": true,
+					"serviced": true, "repair": true,
+					"repairs": true, "repaired": true,
+					"maintain": true, "maintains": true,
+					"maintained": true, "process": true,
+					"processes": true, "processed": true,
+					"handle": true, "handles": true,
+					"handled": true, "manage": true,
+					"manages": true, "managed": true,
+					"finish": true, "finishes": true,
+					"finished": true, "complete": true,
+					"completes": true, "completed": true,
+					"check": true, "checks": true,
+					"checked": true, "note": true,
+					"notes": true, "noted": true,
+					"mention": true, "mentions": true,
+					"mentioned": true, "describe": true,
+					"describes": true, "described": true,
+					"explain": true, "explains": true,
+					"explained": true, "discuss": true,
+					"discusses": true, "discussed": true,
+					"show": true, "shows": true,
+					"shown": true, "contain": true,
+					"contains": true, "include": true,
+					"includes": true, "match": true,
+					"matches": true, "matched": true,
+				}
+				return !ordinaryPronounVerb[verb]
+			}
+			// Resultative particle as the whole object
+			// ("sunshine zorbs up/open", fix round 14).
+			// A common intransitive particle verb states
+			// no credential ("sunshine comes up", "irfan
+			// wakes up"); any other verb with a value
+			// subject does.
+			switch words[idx].lower {
+			case "up", "open", "closed", "shut":
+				if idx+1 < len(words) &&
+					!adverbWords[words[idx+1].lower] &&
+					!functionWords[words[idx+1].lower] {
+					break // particle + NP handled below
+				}
+				if cat != "value" || digitSubject {
+					return false
+				}
+				commonParticleVerb := map[string]bool{
+					"come": true, "comes": true, "came": true,
+					"go": true, "goes": true, "went": true,
+					"wake": true, "wakes": true, "woke": true,
+					"get": true, "gets": true, "got": true,
+					"stand": true, "stands": true,
+					"stood": true, "sit": true, "sits": true,
+					"sat": true, "grow": true, "grows": true,
+					"grew": true, "show": true, "shows": true,
+					"turn": true, "turns": true,
+					"end": true, "ends": true,
+					"start": true, "starts": true,
+					"fall": true, "falls": true, "fell": true,
+					"rise": true, "rises": true, "rose": true,
+					"look": true, "looks": true,
+					"feel": true, "feels": true,
+					"stay": true, "stays": true,
+					"keep": true, "keeps": true,
+					"bring": true, "brings": true,
+					"hold": true, "holds": true,
+					"leave": true, "leaves": true,
+				}
+				return !commonParticleVerb[verb]
 			}
 			// Particle before the object ("shuts down my
 			// laptop", "plugs in my phone").
@@ -4620,6 +5026,15 @@ leadDone:
 					continue
 				}
 				v := subjEnd
+				// Parenthetical between subject and verb
+				// ("sunshine, at home, dismisses…", fix
+				// round 14) is skipped, before and after
+				// any modal ("will, at home, dismiss").
+				parenthetical := false
+				if pv, ok := skipParenthetical(v); ok {
+					v = pv
+					parenthetical = true
+				}
 				modalSkipped := false
 				for v < len(words) &&
 					(modalAuxWords[words[v].lower] ||
@@ -4630,6 +5045,10 @@ leadDone:
 						modalSkipped = true
 					}
 					v++ // will/quickly between subject and verb
+				}
+				if pv, ok := skipParenthetical(v); ok {
+					v = pv
+					parenthetical = true
 				}
 				// be + -ing is an active verb phrase
 				// ("sunshine is zorbing my phone"); be +
@@ -4648,6 +5067,14 @@ leadDone:
 				}
 				if v >= len(words) {
 					continue
+				}
+				// Verb chain (fix round 14): helps-me /
+				// tries-to / lets-me resolve to the final
+				// verb, whose object is judged.
+				chain := false
+				if cv, ok := resolveVerbChain(v); ok {
+					v = cv
+					chain = true
 				}
 				verb := words[v].lower
 				// CamelCase merged token in the verb slot
@@ -4699,6 +5126,21 @@ leadDone:
 				// ("blue-tiger-moon", "4, 8, 2, 1") is fine.
 				adjacent := true
 				for k := s; k <= v && k+1 < len(words); k++ {
+					// A parenthetical between verb and
+					// object ("dismisses, at home, the
+					// alarm") is skipped in
+					// objectRefuses; other clause
+					// punctuation there ("description:
+					// an old note" field fragment) is
+					// still a fragment boundary.
+					if k == v {
+						if _, ok := skipParenthetical(v + 1); ok {
+							continue
+						}
+					}
+					if parenthetical && k >= subjEnd-1 {
+						continue // parenthetical span waived
+					}
 					d := tokIdx[k+1] - tokIdx[k]
 					if d == 1 {
 						continue
@@ -4706,7 +5148,8 @@ leadDone:
 					if d == 2 && k+1 < subjEnd {
 						sym := toks[tokIdx[k]+1]
 						if sym.symbol && (sym.text == "-" ||
-							sym.text == "," || sym.text == "'") {
+							sym.text == "," || sym.text == "'" ||
+							sym.text == "." || sym.text == ":") {
 							continue
 						}
 					}
@@ -4717,8 +5160,177 @@ leadDone:
 				digitSubject := hasDigit(headTok.text) &&
 					digitsOnly(headTok.text) != headTok.text
 				if adjacent && objectRefuses(cat, verb,
-					modalSkipped || beIng, digitSubject, v+1) {
+					modalSkipped || beIng || chain, digitSubject, v+1) {
 					return true
+				}
+			}
+		}
+
+		// (b1c) Cleft and what-clause value positions (fix
+		// round 14, P1-1AD): "it is sunshine that dismisses
+		// the alarm", "sunshine is what dismisses the
+		// alarm", "what unlocks my phone is sunshine",
+		// "what the wifi checks for is sunshine". The
+		// value phrase is judged as the subject of the
+		// clause verb/object exactly as in (b1); a person
+		// or abstract value with a non-access object
+		// ("it is mother that opens my trunk", "what fills
+		// my cup is coffee") states no credential.
+		{
+			isBe := func(w string) bool {
+				return w == "is" || w == "are" || w == "was" ||
+					w == "were"
+			}
+			phraseCat := func(start, end int) string {
+				for start < end && determiners[words[start].lower] {
+					start++
+				}
+				if start >= end {
+					return ""
+				}
+				return subjectCategory(words[start:end])
+			}
+			// judgeClause: value phrase [vs,ve) as subject
+			// of verb at v (chain-resolved), object after.
+			judgeClause := func(vs, ve, v int) bool {
+				if v < 0 || v >= len(words) {
+					return false
+				}
+				cv, chain := resolveVerbChain(v)
+				verb := words[cv].lower
+				if grammarWord(verb) || digitWord[verb] ||
+					innocentTransitiveVerbs[verb] {
+					return false
+				}
+				cat := phraseCat(vs, ve)
+				if cat == "" {
+					// Access-noun subject: verb + prep +
+					// bare value ("it is the wifi that
+					// checks for sunshine").
+					head := words[ve-1].lower
+					if isAccessContextWord(head) &&
+						cv+2 < len(words) {
+						switch words[cv+1].lower {
+						case "for", "on", "to", "at", "with",
+							"from", "upon", "into", "in":
+							return bareValueAt(cv + 2)
+						}
+					}
+					return false
+				}
+				return objectRefuses(cat, verb, chain, false, cv+1)
+			}
+			// It-cleft: it be VALUE that/who/which VERB…
+			if len(words) >= 5 && words[0].lower == "it" &&
+				isBe(words[1].lower) {
+				for k := 3; k < len(words) && k <= 7; k++ {
+					switch words[k].lower {
+					case "that", "who", "which":
+						if judgeClause(2, k, k+1) {
+							return true
+						}
+					}
+				}
+			}
+			// Value-is-what: VALUE be what VERB… and
+			// VALUE be the/a NOUN that VERB…
+			for i := 1; i+2 < len(words) && i <= 8; i++ {
+				if !isBe(words[i].lower) {
+					continue
+				}
+				if words[i+1].lower == "what" &&
+					judgeClause(lead, i, i+2) {
+					return true
+				}
+				if determiners[words[i+1].lower] &&
+					i+4 < len(words) &&
+					words[i+3].lower == "that" &&
+					judgeClause(lead, i, i+4) {
+					return true
+				}
+			}
+			// What-clauses.
+			if len(words) >= 4 && words[0].lower == "what" {
+				// what ACCESS-SUBJ VERB PREP be VALUE
+				// ("what the wifi checks for is sunshine").
+				subjEnd := -1
+				if end, metaphor, access, _, ok := npAtVI(1); ok &&
+					access && !metaphor {
+					subjEnd = end
+				} else if isAccessContextWord(words[1].lower) {
+					subjEnd = 2
+				}
+				if subjEnd > 0 && subjEnd+3 < len(words) &&
+					isBe(words[subjEnd+2].lower) {
+					switch words[subjEnd+1].lower {
+					case "for", "on", "to", "at", "with",
+						"from", "upon", "into", "in":
+						if bareValueAt(subjEnd+3) &&
+							!dependsAmbientValue(
+								words[subjEnd].lower,
+								words[subjEnd+3].lower) {
+							return true
+						}
+					}
+				}
+				// what PRONOUN VERB … be VALUE with an
+				// entry/access verb ("what I type is
+				// sunshine", "what I enter into the wifi
+				// is sunshine"). An ordinary verb states
+				// no credential ("what I drink is
+				// coffee").
+				if pronouns[words[1].lower] &&
+					accessVerbLemma(words[2].lower) != "" {
+					for i := 3; i+1 < len(words); i++ {
+						if isBe(words[i].lower) &&
+							bareValueAt(i+1) {
+							return true
+						}
+					}
+				}
+				// what VERB OBJECT be VALUE and
+				// what SUBJECT VERB be OBJECT: find the
+				// be, judge both directions.
+				for i := 3; i+1 < len(words); i++ {
+					if !isBe(words[i].lower) {
+						continue
+					}
+					// Value phrase after be: content
+					// words up to a grammar/adverb word.
+					ve := i + 1
+					for ve < len(words) && ve <= i+4 &&
+						!grammarWord(words[ve].lower) &&
+						!adverbWords[words[ve].lower] {
+						ve++
+					}
+					if ve > i+1 {
+						cat := phraseCat(i+1, ve)
+						verb := words[1].lower
+						if cat != "" &&
+							!grammarWord(verb) &&
+							!innocentTransitiveVerbs[verb] &&
+							objectRefuses(cat, verb, false,
+								false, 2) {
+							return true
+						}
+					}
+					// Subject inside the what-clause:
+					// what VALUE VERB be OBJECT
+					// ("what sunshine dismisses is the
+					// alarm"; "what mother opens is my
+					// trunk" allows).
+					if i >= 3 {
+						cat := phraseCat(1, i-1)
+						verb := words[i-1].lower
+						if cat != "" &&
+							!grammarWord(verb) &&
+							!innocentTransitiveVerbs[verb] &&
+							objectRefuses(cat, verb, false,
+								false, i+1) {
+							return true
+						}
+					}
+					break
 				}
 			}
 		}
@@ -4818,9 +5430,10 @@ leadDone:
 	// ("at home the wifi checks for sunshine"), the verb
 	// slot is generic (base form included), the value may
 	// be a multiword passphrase or verbish/plural form
-	// (running/blessed/sunshines), and an adverbial tail
-	// may follow it ("checks for sunshine at home / in
-	// the office") — fix round 13, P1-1AC.
+	// (running/blessed/sunshines), and any tail may
+	// follow it ("checks for sunshine at home / whenever
+	// I am home / because it works") — fix rounds 13-14,
+	// P1-1AC/P1-1AD.
 	{
 		b3Innocent := map[string]bool{
 			"is": true, "are": true, "was": true, "were": true,
@@ -4828,10 +5441,34 @@ leadDone:
 			"likes": true, "loves": true, "hates": true,
 			"prefers": true, "costs": true,
 		}
-		// tailOK: only adverbial material after the value:
-		// adverbs, ambient words, and preposition phrases
-		// ("at home", "in the office", "on mondays").
+		// tailOK: adverbial material after the value
+		// (adverbs, ambient words, preposition phrases:
+		// "at home", "in the office", "on mondays"), or a
+		// clause tail (fix round 14, P1-1AD: "checks for
+		// sunshine whenever I am home / because it works /
+		// and then connects / , which I use daily / now").
+		// A content-word tail is a fragment boundary, not
+		// a tail ("at home mother opened my trunk": the
+		// access noun is fronted, mother is the subject).
 		tailOK := func(k int) bool {
+			if k >= len(words) {
+				return true
+			}
+			switch words[k].lower {
+			case "whenever", "when", "because", "and",
+				"which", "who", "while", "if", "then",
+				"now", "today", "tonight", "so", "but",
+				"although", "unless", "after", "before",
+				"since", "as", "once", "until", "first",
+				"second", "again", "twice":
+				return true
+			}
+			if tokIdx[k]-tokIdx[k-1] == 2 {
+				sym := toks[tokIdx[k]-1]
+				if sym.symbol && sym.text == "," {
+					return true
+				}
+			}
 			for k < len(words) {
 				w := words[k].lower
 				switch {
@@ -4859,6 +5496,64 @@ leadDone:
 				}
 			}
 			return true
+		}
+		// spelledClockAt: a number-word phrase at j that
+		// joins to a valid clock time ("six thirty" =
+		// 630, "twelve thirty" = 1230). After "at" it is
+		// a time, not a value ("the gate opens at six
+		// thirty", fix round 14 P2); an invalid join
+		// ("forty-eight twenty-one" = 4821) is a value.
+		spelledClockAt := func(j int) bool {
+			single := map[string]byte{
+				"zero": '0', "oh": '0', "one": '1',
+				"two": '2', "three": '3', "four": '4',
+				"five": '5', "six": '6', "seven": '7',
+				"eight": '8', "nine": '9',
+			}
+			tens := map[string]byte{
+				"twenty": '2', "thirty": '3', "forty": '4',
+				"fifty": '5', "sixty": '6', "seventy": '7',
+				"eighty": '8', "ninety": '9',
+			}
+			teen := map[string]string{
+				"ten": "10", "eleven": "11", "twelve": "12",
+				"thirteen": "13", "fourteen": "14",
+				"fifteen": "15", "sixteen": "16",
+				"seventeen": "17", "eighteen": "18",
+				"nineteen": "19",
+			}
+			joined := ""
+			for k := j; k < len(words) && k <= j+3; {
+				w := words[k].lower
+				if d, ok := single[w]; ok {
+					joined += string(d)
+					k++
+				} else if d, ok := teen[w]; ok {
+					joined += d
+					k++
+				} else if d, ok := tens[w]; ok {
+					if k+1 < len(words) {
+						if u, ok := single[words[k+1].lower]; ok &&
+							u != '0' {
+							joined += string([]byte{d, u})
+							k += 2
+							continue
+						}
+					}
+					joined += string([]byte{d, '0'})
+					k++
+				} else {
+					break
+				}
+			}
+			if joined == "" || len(joined) > 4 {
+				return false
+			}
+			v := 0
+			for _, r := range joined {
+				v = v*10 + int(r-'0')
+			}
+			return v <= 2359 && v%100 < 60
 		}
 		for s := 0; s < len(words); s++ {
 			subjEnd := -1
@@ -4898,25 +5593,41 @@ leadDone:
 				determiners[words[v].lower] ||
 				pronouns[words[v].lower] ||
 				connectorWords[words[v].lower] ||
-				adverbWords[words[v].lower] {
+				adverbWords[words[v].lower] ||
+				kinSubjectWords[words[v].lower] ||
+				roleWords[words[v].lower] ||
+				innocentValueWords[words[v].lower] {
 				continue
 			}
 			j := v + 1
 			for j < len(words) && adverbWords[words[j].lower] {
 				j++
 			}
+			prep := ""
 			if j < len(words) {
 				switch words[j].lower {
 				case "for", "on", "to", "at", "with",
 					"from", "upon", "after", "into", "in":
+					prep = words[j].lower
 					j++
 				}
 			}
 			if !bareValueAt(j) {
 				continue
 			}
-			// Value phrase of 1-4 words, then adverbial
-			// tail only.
+			// Depends-on-ambient and spelled-clock
+			// innocents (fix round 14 P2).
+			if dependsAmbientValue(words[v].lower,
+				words[j].lower) {
+				continue
+			}
+			if prep == "at" && spelledClockAt(j) {
+				continue
+			}
+			// Value phrase of 1-4 words, then an
+			// adverbial or clause tail (fix round 14,
+			// P1-1AD): a subordinate clause or bare
+			// "now" after the value does not unstate it.
 			for valueEnd := j + 1; valueEnd <= len(words) &&
 				valueEnd <= j+4; valueEnd++ {
 				if valueEnd > j+1 &&
@@ -5089,6 +5800,9 @@ leadDone:
 				// lemma: "my car key is with Rahim"
 				// states no value.
 				w := words[k].lower
+				if dependsAmbientValue(w, words[j].lower) {
+					continue // "gate depends on traffic"
+				}
 				if (verbish(w) &&
 					(strings.HasSuffix(w, "s") ||
 						strings.HasSuffix(w, "ed") ||
@@ -5097,6 +5811,81 @@ leadDone:
 					!innocentTransitiveVerbs[w] {
 					return true
 				}
+			}
+		}
+	}
+	// (b7) Bare access-noun label (fix round 14,
+	// P1-1AD): "wifi: sunshine", "gate: sunshine",
+	// "lock: sunshine", "alarm - sunshine" — the access
+	// noun alone as a colon/dash label states its value
+	// exactly like a labelled password. A status or
+	// predicate word after the connector states no
+	// credential ("wifi: connected/slow", "gate: open",
+	// "lock: broken", "alarm: off", "phone: charging"),
+	// and a hyphen compound second element is a compound
+	// noun, not a label ("phone-case").
+	{
+		statusWords := map[string]bool{
+			"connected": true, "disconnected": true,
+			"off": true, "on": true, "slow": true,
+			"fast": true, "working": true, "broken": true,
+			"down": true, "up": true, "available": true,
+			"unavailable": true, "free": true, "paid": true,
+			"public": true, "private": true, "open": true,
+			"closed": true, "locked": true,
+			"unlocked": true, "enabled": true,
+			"disabled": true, "active": true,
+			"inactive": true, "good": true, "bad": true,
+			"weak": true, "strong": true, "stable": true,
+			"unstable": true, "charging": true,
+			"charged": true, "dead": true, "lost": true,
+			"new": true, "old": true, "set": true,
+			"ringing": true, "silent": true, "loud": true,
+			"ready": true, "busy": true, "idle": true,
+			"online": true, "offline": true,
+		}
+		compoundSeconds := map[string]bool{
+			"case": true, "cover": true, "charger": true,
+			"cable": true, "screen": true, "number": true,
+			"call": true, "calls": true, "app": true,
+			"apps": true, "settings": true, "signal": true,
+			"network": true, "connection": true,
+			"lock": true, "code": true, "key": true,
+			"password": true, "battery": true,
+			"camera": true, "button": true, "light": true,
+			"lights": true, "sensor": true, "alarm": true,
+		}
+		for i := 0; i+1 < len(words); i++ {
+			if !isAccessContextWord(words[i].lower) &&
+				!isBengaliAccessWord(words[i].lower) {
+				continue
+			}
+			if tokIdx[i+1]-tokIdx[i] != 2 {
+				continue
+			}
+			sym := toks[tokIdx[i]+1]
+			if !sym.symbol {
+				continue
+			}
+			switch sym.text {
+			case ":", "=", "—", "–", "-":
+			default:
+				continue
+			}
+			j := i + 1
+			if determiners[words[j].lower] && j+1 < len(words) {
+				j++
+			}
+			w := words[j].lower
+			if statusWords[w] || predicateWords[w] ||
+				adverbWords[w] {
+				continue
+			}
+			if sym.text == "-" && compoundSeconds[w] {
+				continue
+			}
+			if bareValueAt(j) {
+				return true
 			}
 		}
 	}
@@ -5252,19 +6041,29 @@ func digitGroupRefuses(words, toks []scanToken, tokIdx []int) bool {
 		"চার": '4', "পাঁচ": '5', "ছয়": '6', "সাত": '7',
 		"আট": '8', "নয়": '9',
 	}
-	seqDigit := func(i int) (string, bool) {
-		t := words[i]
-		if digitsOnly(t.text) == t.text && t.text != "" {
-			return t.text, true
-		}
-		if d, ok := digitWordValue[t.lower]; ok {
-			return string(d), true
-		}
-		return "", false
+	// Compound spelled pairs are digit groups too (fix
+	// round 14, P1-1AD): "forty-eight twenty-one" is how
+	// a PIN is dictated in pairs. A tens word optionally
+	// takes a unit word (forty-eight / forty eight = 48),
+	// a teen/ten word is two digits (eleven = 11), and a
+	// bare tens word is its pair (thirty = 30, so the
+	// clock "six thirty" joins to 630 and the clock
+	// exemption below can allow it).
+	tensWordValue := map[string]byte{
+		"twenty": '2', "thirty": '3', "forty": '4',
+		"fifty": '5', "sixty": '6', "seventy": '7',
+		"eighty": '8', "ninety": '9',
+	}
+	teenWordValue := map[string]string{
+		"ten": "10", "eleven": "11", "twelve": "12",
+		"thirteen": "13", "fourteen": "14", "fifteen": "15",
+		"sixteen": "16", "seventeen": "17", "eighteen": "18",
+		"nineteen": "19",
 	}
 	seqAdjacent := func(i int) bool {
 		// words[i] and words[i+1] joined by space, or by
-		// a single comma/hyphen/slash symbol.
+		// a single comma/hyphen/slash/dot/colon symbol
+		// ("4.8.2.1", "4:8:2:1", fix round 14).
 		d := tokIdx[i+1] - tokIdx[i]
 		if d == 1 {
 			return true
@@ -5272,25 +6071,52 @@ func digitGroupRefuses(words, toks []scanToken, tokIdx []int) bool {
 		if d == 2 {
 			sym := toks[tokIdx[i]+1]
 			return sym.symbol && (sym.text == "," ||
-				sym.text == "-" || sym.text == "/")
+				sym.text == "-" || sym.text == "/" ||
+				sym.text == "." || sym.text == ":")
 		}
 		return false
 	}
+	// seqElem parses one digit element at i: a digit
+	// token, a spelled single digit, a teen, or a tens
+	// word with an optional unit. Returns the joined
+	// digits and the element width in words.
+	seqElem := func(i int) (string, int, bool) {
+		t := words[i]
+		if digitsOnly(t.text) == t.text && t.text != "" {
+			return t.text, 1, true
+		}
+		if d, ok := digitWordValue[t.lower]; ok {
+			return string(d), 1, true
+		}
+		if d, ok := teenWordValue[t.lower]; ok {
+			return d, 1, true
+		}
+		if d, ok := tensWordValue[t.lower]; ok {
+			if i+1 < len(words) && seqAdjacent(i) {
+				if u, ok := digitWordValue[words[i+1].lower]; ok &&
+					u != '0' {
+					return string([]byte{d, u}), 2, true
+				}
+			}
+			return string([]byte{d, '0'}), 1, true
+		}
+		return "", 0, false
+	}
 	covered := make([]bool, len(words))
 	for i := 0; i < len(words); {
-		if _, ok := seqDigit(i); !ok {
+		if _, _, ok := seqElem(i); !ok {
 			i++
 			continue
 		}
 		j := i
 		joined := ""
 		for j < len(words) {
-			d, ok := seqDigit(j)
+			d, width, ok := seqElem(j)
 			if !ok || (j > i && !seqAdjacent(j-1)) {
 				break
 			}
 			joined += d
-			j++
+			j += width
 		}
 		// Run is words[i:j], joined digits in joined.
 		if j-i >= 2 && len(joined) >= 3 {
@@ -5305,6 +6131,13 @@ func digitGroupRefuses(words, toks []scanToken, tokIdx []int) bool {
 					return false
 				}
 				if nearSeq(monthWords, 2) {
+					return true
+				}
+				// Version shape: "version 1.2.3 on my
+				// phone" states no credential.
+				if nearSeq(map[string]bool{
+					"version": true, "ver": true,
+				}, 2) {
 					return true
 				}
 				if nearSeq(map[string]bool{
@@ -5334,6 +6167,10 @@ func digitGroupRefuses(words, toks []scanToken, tokIdx []int) bool {
 				// Clock time: joined value is a valid
 				// time with at/am/pm context. 4821 is
 				// not a valid time and still refuses.
+				// A dot/colon-joined valid time after a
+				// time preposition or an access label
+				// ("gate opens for 6:30", "alarm: 6:30",
+				// fix round 14) is a clock too.
 				if len(joined) <= 4 {
 					v := 0
 					for _, r := range joined {
@@ -5347,6 +6184,33 @@ func digitGroupRefuses(words, toks []scanToken, tokIdx []int) bool {
 							(words[j].lower == "am" ||
 								words[j].lower == "pm") {
 							return true
+						}
+						joinedByClockSymbol := false
+						for k := i; k+1 < j; k++ {
+							if tokIdx[k+1]-tokIdx[k] == 2 {
+								sym := toks[tokIdx[k]+1]
+								if sym.symbol && (sym.text == ":" ||
+									sym.text == ".") {
+									joinedByClockSymbol = true
+								}
+							}
+						}
+						if joinedByClockSymbol && i > 0 {
+							switch words[i-1].lower {
+							case "for", "by", "around", "before",
+								"after", "until", "from":
+								return true
+							}
+							// Access label + colon + time:
+							// the symbol before the group
+							// is the label colon.
+							if tokIdx[i] >= 2 {
+								sym := toks[tokIdx[i]-1]
+								if sym.symbol && sym.text == ":" &&
+									isAccessContextWord(words[i-1].lower) {
+									return true
+								}
+							}
 						}
 					}
 				}
