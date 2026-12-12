@@ -119,12 +119,15 @@ var heuristicRules = []heuristicRule{
 // residue "tiny/brief reminder, …", "just a note / a small
 // note: …", "bear in mind, …", "for your information, …",
 // "worth noting / take note / also note, …", "one more
-// thing / another thing: …" and "do remember, …" (the
+// thing / another thing: …", "do remember, …", and the
+// fix round 11 P2 discourse markers "oh and …", "also,
+// …", "incidentally/actually/well, …", "one last thing:
+// …" and "PS: …" (the
 // note/reminder/important/memo/noting/save/keep/thing heads
 // require their separator, so an ordinary sentence starting
 // with those words is not stripped; the reminder/note
 // adjective is any single word, not an enumeration).
-var rememberPrefixRe = regexp.MustCompile(`(?i)^(please\s+)?(?:just so you know|for the record|by the way|for future reference\s*[:,—–-]|for your information\s*[:,—–-]|bear in mind|(?:worth noting|take note|also note)\s*[:,—–-]|(?:just\s+)?noting\s*[:,—–-]|(?:save|keep)\s+(?:this|that|it)\s*[:,—–-]|(?:one(?:\s+more)?\s+thing|another thing)\s*[:,—–-]|note to self\s*[:,—–-]?|memo(?:\s+to self)?\s*[:,—–-]|(?:just\s+)?(?:a\s+)?(?:[a-z]+\s+)?reminder\s*[:,—–-]|(?:just\s+)?(?:a\s+)?(?:[a-z]+\s+)?note\s*[:,—–-]|important(?:\s+note)?\s*[:,—–-]|forgetfulness aside\s*[:,—–-]?|(?:a\s+)?quick[ -]note|fyi|(?:(?:just|quick)\s+)?(?:a\s+)?heads[ -]up|keep\s+(?:this|that|it)\s+in mind|help\s+me\s+(?:to\s+)?remember(?:ing)?|note(?:\s+that|\s*:)|(?:(?:i|we)\s+)?(?:(?:want|need|must|should|will|would\s+like|have|ought|try|hope|wish)\s+(?:to\s+)?)?(?:do\s+)?(?:remember(?:ing)?|keep in mind|remind me))(\s+that)?\s*[:,—–-]?\s*`)
+var rememberPrefixRe = regexp.MustCompile(`(?i)^(please\s+)?(?:oh(?:\s+and)?\s*[:,—–-]?\s*|(?:and\s+)?also\s*[:,—–-]|(?:incidentally|actually|well|right|okay|ok|so|now)\s*[:,—–-]|(?:one\s+last\s+thing|last\s+thing)\s*[:,—–-]|p\.?s\.?\s*[:,—–-]|just so you know|for the record|by the way|for future reference\s*[:,—–-]|for your information\s*[:,—–-]|bear in mind|(?:worth noting|take note|also note)\s*[:,—–-]|(?:just\s+)?noting\s*[:,—–-]|(?:save|keep)\s+(?:this|that|it)\s*[:,—–-]|(?:one(?:\s+more)?\s+thing|another thing)\s*[:,—–-]|note to self\s*[:,—–-]?|memo(?:\s+to self)?\s*[:,—–-]|(?:just\s+)?(?:a\s+)?(?:[a-z]+\s+)?reminder\s*[:,—–-]|(?:just\s+)?(?:a\s+)?(?:[a-z]+\s+)?note\s*[:,—–-]|important(?:\s+note)?\s*[:,—–-]|forgetfulness aside\s*[:,—–-]?|(?:a\s+)?quick[ -]note|fyi|(?:(?:just|quick)\s+)?(?:a\s+)?heads[ -]up|keep\s+(?:this|that|it)\s+in mind|help\s+me\s+(?:to\s+)?remember(?:ing)?|note(?:\s+that|\s*:)|(?:(?:i|we)\s+)?(?:(?:want|need|must|should|will|would\s+like|have|ought|try|hope|wish)\s+(?:to\s+)?)?(?:do\s+)?(?:remember(?:ing)?|keep in mind|remind me))(\s+that)?\s*[:,—–-]?\s*`)
 
 // forgettingBadRe / terribleForgetRe: "Forgetting that <fact>
 // would be terrible" and "It would be terrible to forget that

@@ -355,6 +355,7 @@ var adverbWords = map[string]bool{
 	"october": true, "november": true, "december": true,
 	"morning": true, "evening": true, "night": true,
 	"noon": true, "midnight": true, "thanks": true,
+	"early": true, "late": true, "daily": true, "weekly": true,
 	"honestly": true, "unfortunately": true, "sadly": true,
 	"luckily": true, "anyway": true, "though": true,
 	"however": true, "truly": true, "hello": true, "hi": true,
@@ -2144,6 +2145,36 @@ var accessVerbLemmas = map[string]bool{
 	"latch": true, "seal": true, "fasten": true,
 	"hook": true, "admit": true, "sync": true,
 	"power": true, "plug": true,
+	// Fix round 11 (P1-1AA): the next synonym families —
+	// stop/cancel/snooze/kill (silence kin), restart/
+	// reboot/launch/revive (start kin), block/bar/chain
+	// (lock kin, and the base of generic un- forms),
+	// attach/enroll/register/bridge/tether (connect kin),
+	// demand/call-for/respond-to/match/assigned-to kin
+	// (require/accept kin), feed/submit (entry kin).
+	"stop": true, "cancel": true, "snooze": true,
+	"kill": true, "halt": true, "pause": true,
+	"still":   true,
+	"restart": true, "reboot": true, "launch": true,
+	"revive": true, "awaken": true, "reset": true,
+	"restore": true,
+	"block":   true, "bar": true, "chain": true,
+	"attach": true, "enroll": true, "register": true,
+	"bridge": true, "tether": true, "onboard": true,
+	"provision": true, "disconnect": true, "detach": true,
+	"demand": true, "expect": true, "want": true,
+	"request": true, "ask": true, "insist": true,
+	"call": true, "respond": true, "answer": true,
+	"react": true, "reply": true, "recognise": true,
+	"recognize": true, "validate": true, "run": true,
+	"operate": true, "match": true, "fit": true,
+	"suit": true, "correspond": true, "assign": true,
+	"reserve": true, "tie": true, "designate": true,
+	"allocate": true, "dedicate": true, "earmark": true,
+	"associate": true, "bind": true,
+	"feed": true, "submit": true, "supply": true,
+	"present": true, "show": true, "flash": true,
+	"swipe": true, "scan": true, "deliver": true,
 }
 
 // accessVerbLemma stems a word to an access-verb lemma, or "":
@@ -2158,6 +2189,16 @@ func accessVerbLemma(w string) string {
 		return "take"
 	case "gave", "given":
 		return "give"
+	case "ran":
+		return "run"
+	case "fed":
+		return "feed"
+	case "shown", "showed":
+		return "show"
+	case "bound":
+		return "bind"
+	case "tied", "tying":
+		return "tie"
 	}
 	candidates := []string{w}
 	undouble := func(s string) string {
@@ -2185,6 +2226,18 @@ func accessVerbLemma(w string) string {
 	for _, c := range candidates {
 		if accessVerbLemmas[c] {
 			return c
+		}
+	}
+	// Generic un- forms (fix round 11, P1-1AA): un+verb
+	// is the same access shape as the verb — unseal/
+	// unfasten/unchain/unblock/unbar/unplug/unhook/
+	// unmute/unlock kin need no enumeration. The lemma
+	// keeps the un- prefix so position rules can treat
+	// the family generically.
+	for _, c := range candidates {
+		if strings.HasPrefix(c, "un") && len(c) > 4 &&
+			accessVerbLemmas[c[2:]] {
+			return "un" + c[2:]
 		}
 	}
 	return ""
@@ -2234,6 +2287,18 @@ var abstractWords = map[string]bool{
 	// Fix round 10 (P2): hope/truth open doors too.
 	"hope": true, "truth": true, "trust": true,
 	"joy": true, "peace": true, "freedom": true,
+	// Fix round 11 (P2): generosity/curiosity open doors;
+	// laughter/darkness/rain and ambient kin silence a
+	// room/city. Concrete access objects still refuse.
+	"generosity": true, "curiosity": true,
+	"laughter": true, "darkness": true, "rain": true,
+	"gratitude": true, "imagination": true,
+	"compassion": true, "empathy": true,
+	"humility": true, "perseverance": true,
+	"optimism": true, "enthusiasm": true,
+	"bravery": true, "wind": true, "thunder": true,
+	"snow": true, "night": true, "fog": true,
+	"storm": true, "silence": true,
 }
 
 // abstractQualityWords are the abstract words that state no
@@ -2405,6 +2470,26 @@ func structuralAccessRefuses(text string) bool {
 	return flush()
 }
 
+// barePassiveSubject reports a bare noun subject of a
+// be+participle at verb index k ("trunk is unsealed by
+// sunshine", fix round 11): the word two positions before
+// the participle is a bare noun and the word before it a
+// be-auxiliary.
+func barePassiveSubject(words []scanToken, k int,
+	bareNounAt func(int) (bool, bool)) bool {
+	if k < 2 {
+		return false
+	}
+	switch words[k-1].lower {
+	case "is", "are", "was", "were", "be", "been", "being",
+		"gets", "got":
+	default:
+		return false
+	}
+	bare, _ := bareNounAt(k - 2)
+	return bare
+}
+
 func structuralSentenceRefuses(words []scanToken) bool {
 	if bengaliDileRefuses(words) {
 		return true
@@ -2442,10 +2527,17 @@ func structuralSentenceRefuses(words []scanToken) bool {
 		"hope": true, "truth": true, "trust": true,
 		"joy": true, "peace": true, "freedom": true,
 		"life": true, "opportunity": true, "opportunities": true,
+		"minds": true, "spirits": true, "souls": true,
+		"moods": true,
 	}
 	ambientObjectWords := map[string]bool{
 		"room": true, "rooms": true, "space": true,
 		"hall": true, "crowd": true, "noise": true,
+		// Fix round 11 (P2): rain hushes the city.
+		"city": true, "town": true, "village": true,
+		"street": true, "streets": true, "world": true,
+		"neighbourhood": true, "neighborhood": true,
+		"audience": true,
 	}
 	possessiveWords := map[string]bool{
 		"my": true, "your": true, "his": true, "her": true,
@@ -2454,15 +2546,58 @@ func structuralSentenceRefuses(words []scanToken) bool {
 	// npAt reports a determiner-led noun phrase at start:
 	// determiner + 1-3 noun-like words. Returns the end
 	// index (exclusive) and whether any noun word is a
-	// metaphor/abstract or ambient object.
+	// metaphor/abstract or ambient object. Fix round 11
+	// (P1-1AA): the determiner set includes the quantified
+	// forms one/some/each/another/any/every, and a
+	// possessive-name NP ("Rahim's trunk", "mother's
+	// trunk", "parents' trunk") is the same shape.
+	quantifierWords := map[string]bool{
+		"one": true, "some": true, "each": true,
+		"another": true, "any": true, "every": true,
+		"all": true, "both": true, "certain": true,
+	}
+	kinWords := map[string]bool{
+		"mother": true, "father": true, "parent": true,
+		"brother": true, "sister": true, "son": true,
+		"daughter": true, "wife": true, "husband": true,
+		"friend": true, "neighbour": true, "neighbor": true,
+		"uncle": true, "aunt": true, "cousin": true,
+		"grandmother": true, "grandfather": true,
+		"parents": true, "mothers": true, "fathers": true,
+		"brothers": true, "sisters": true, "friends": true,
+		"neighbours": true, "neighbors": true,
+	}
 	npAt := func(start int) (int, bool, bool, bool) {
-		if start < 0 || start+1 >= len(words) ||
-			!determiners[words[start].lower] {
+		if start < 0 || start+1 >= len(words) {
 			return start, false, false, false
 		}
-		end := start + 1
+		nounStart := -1
+		switch {
+		case determiners[words[start].lower] ||
+			quantifierWords[words[start].lower]:
+			nounStart = start + 1
+		case words[start+1].lower == "s" &&
+			(isCapitalised(words[start].text) ||
+				kinWords[words[start].lower] ||
+				roleWords[words[start].lower]):
+			// Possessive-name NP: the apostrophe is a
+			// symbol token, dropped from words, leaving
+			// "<name> s <noun>".
+			if start+2 >= len(words) {
+				return start, false, false, false
+			}
+			nounStart = start + 2
+		case kinWords[words[start].lower] &&
+			strings.HasSuffix(words[start].lower, "s"):
+			// Plural possessive without the s token:
+			// "parents' trunk" -> "parents trunk".
+			nounStart = start + 1
+		default:
+			return start, false, false, false
+		}
+		end := nounStart
 		abstract, ambient := false, false
-		for end < len(words) && end <= start+3 {
+		for end < len(words) && end <= nounStart+2 {
 			w := words[end].lower
 			if functionWords[w] || pronouns[w] ||
 				connectorWords[w] || modalAuxWords[w] ||
@@ -2477,10 +2612,30 @@ func structuralSentenceRefuses(words []scanToken) bool {
 			}
 			end++
 		}
-		if end == start+1 {
+		if end == nounStart {
 			return start, false, false, false
 		}
 		return end, abstract, ambient, true
+	}
+	// bareNounAt: a bare noun object/subject word ("opens
+	// trunk", "trunk requires…", fix round 11) — a
+	// value-like word that is not grammar, an adverb, a
+	// verb, or a metaphor/abstract object.
+	bareNounAt := func(idx int) (bool, bool) {
+		if idx < 0 || idx >= len(words) {
+			return false, false
+		}
+		w := words[idx].lower
+		if functionWords[w] || pronouns[w] ||
+			connectorWords[w] || modalAuxWords[w] ||
+			adverbWords[w] || determiners[w] ||
+			quantifierWords[w] || abstractObjectWords[w] ||
+			accessVerbLemma(w) != "" || hasDigit(words[idx].text) {
+			return false, false
+		}
+		return isValueLike(words[idx]) &&
+				len([]rune(words[idx].text)) >= 3,
+			ambientObjectWords[w]
 	}
 	// objectNP: a determiner NP as the verb's object, a
 	// leading particle ignored ("shuts off the alarm",
@@ -2500,7 +2655,33 @@ func structuralSentenceRefuses(words []scanToken) bool {
 			}
 		}
 		_, abstract, ambient, ok := npAt(j)
-		return ok && !abstract, ambient
+		if ok {
+			return !abstract, ambient
+		}
+		// Bare noun object of an open-type verb ("opens
+		// trunk", "stops alarm", "restarts laptop", fix
+		// round 11, P1-1AA). Connect-kin verbs keep the
+		// determiner-NP requirement ("sunshine connects
+		// people" is prose).
+		switch lemma {
+		case "unlock", "open", "bypass", "access",
+			"lock", "close", "unbolt", "unlatch", "release",
+			"bolt", "latch", "seal", "fasten",
+			"block", "bar", "chain",
+			"disable", "deactivate", "activate", "silence",
+			"enable", "disarm", "arm", "start",
+			"mute", "shut", "quiet", "hush", "boot", "ignite",
+			"crank", "fire", "wake", "power",
+			"stop", "cancel", "snooze", "kill", "halt",
+			"pause", "still", "restart", "reboot",
+			"launch", "revive", "awaken", "reset", "restore",
+			"run", "operate":
+			return bareNounAt(j)
+		}
+		if strings.HasPrefix(lemma, "un") {
+			return bareNounAt(j)
+		}
+		return false, false
 	}
 	// hasNPContext: a non-abstract determiner NP in range
 	// (the access context need not be a listed object:
@@ -2584,6 +2765,31 @@ func structuralSentenceRefuses(words []scanToken) bool {
 	// ("my boss gives…", "the officer verifies…") allows,
 	// and that never reaches value position.
 	personSubjectValue := subjectValue
+	// bareSubjectContext: a bare noun subject is access
+	// context ("trunk requires/demands sunshine", fix
+	// round 11), like a determiner NP subject.
+	bareSubjectContext := func(verbIdx int) bool {
+		j := subjectIndex(verbIdx)
+		if j < 0 || (j > 0 && determiners[words[j-1].lower]) {
+			return false
+		}
+		// Topic/policy subjects state a rule, not a
+		// device demanding a value ("password policy
+		// requires twelve characters").
+		switch words[j].lower {
+		case "policy", "rule", "rules", "guideline",
+			"guidelines", "law", "contract", "agreement",
+			"ledger", "record", "note", "message",
+			"email", "document", "manual", "guide",
+			"statement", "resolution", "removal",
+			"description", "title", "name", "text",
+			"content", "version", "proposal", "memory",
+			"preference", "result", "output", "input":
+			return false
+		}
+		bare, _ := bareNounAt(j)
+		return bare
+	}
 	// objectValue: the value is the verb's object, an entry
 	// particle ("key in / put in / punch in") ignored.
 	objectValue := func(verbIdx int, lemma string) (int, bool) {
@@ -2638,8 +2844,13 @@ func structuralSentenceRefuses(words []scanToken) bool {
 		// ("enter sunshine into my trunk", fix round 10).
 		for k := v + 1; k < min(v+5, len(words)); k++ {
 			switch words[k].lower {
-			case "into", "in", "on", "to", "onto", "with":
+			case "into", "in", "on", "to", "onto", "with", "at":
 				if _, abstract, _, ok := npAt(k + 1); ok && !abstract {
+					return true
+				}
+				// Bare entry target ("enter sunshine into
+				// trunk", fix round 11).
+				if bare, _ := bareNounAt(k + 1); bare {
 					return true
 				}
 			}
@@ -2650,7 +2861,9 @@ func structuralSentenceRefuses(words []scanToken) bool {
 			// with no named object (fix round 9, P1-1Y).
 			switch accessVerbLemma(words[k].lower) {
 			case "connect", "join", "pair", "link", "hook",
-				"admit", "sync", "plug":
+				"admit", "sync", "plug", "attach", "enroll",
+				"register", "bridge", "tether", "onboard",
+				"provision":
 				return true
 			}
 			if k+1 < len(words) {
@@ -2720,24 +2933,66 @@ func structuralSentenceRefuses(words []scanToken) bool {
 				return true
 			}
 		}
-		// "with/by/using the help/aid of <value>" agent
-		// (fix round 10, P1-1Z): "the gate opens with the
-		// help of sunshine", "my trunk opens with the help
-		// of sunshine". A determiner-led agent ("with the
-		// help of the guard") states no value.
-		if t.lower == "with" || t.lower == "by" || t.lower == "using" {
-			j := i + 1
-			if j < len(words) && words[j].lower == "the" {
-				j++
+		// Agent phrases (fix rounds 10-11, P1-1Z/P1-1AA):
+		// "with/by/using the help/aid of <value>", "thanks
+		// to / owing to / due to / courtesy of <value>",
+		// "through/by the use of <value>", "by means of
+		// <value>" — "the gate opens thanks to sunshine".
+		// A determiner-led agent ("thanks to the guard")
+		// states no value; an abstract agent of a silence
+		// verb with an ambient subject is prose ("thanks
+		// to music, the room silences").
+		{
+			valueIdx := -1
+			wordIs := func(idx int, set ...string) bool {
+				if idx >= len(words) {
+					return false
+				}
+				for _, s := range set {
+					if words[idx].lower == s {
+						return true
+					}
+				}
+				return false
 			}
-			if j+1 < len(words) &&
-				(words[j].lower == "help" || words[j].lower == "aid" ||
-					words[j].lower == "assistance") &&
-				words[j+1].lower == "of" {
-				if _, ok := valuePhraseAt(j + 2); ok {
-					for k := 0; k < i; k++ {
-						if accessVerbLemma(words[k].lower) != "" &&
-							(hasObject(0, i, -1) || hasNPContext(0, i, -1)) {
+			switch {
+			case wordIs(i, "thanks", "owing", "due") &&
+				wordIs(i+1, "to"):
+				valueIdx = i + 2
+			case wordIs(i, "courtesy") && wordIs(i+1, "of"):
+				valueIdx = i + 2
+			case wordIs(i, "through", "by") &&
+				wordIs(i+1, "the") && wordIs(i+2, "use") &&
+				wordIs(i+3, "of"):
+				valueIdx = i + 4
+			case wordIs(i, "by") && wordIs(i+1, "means") &&
+				wordIs(i+2, "of"):
+				valueIdx = i + 3
+			case wordIs(i, "with", "by", "using"):
+				j := i + 1
+				if wordIs(j, "the") {
+					j++
+				}
+				if wordIs(j, "help", "aid", "assistance") &&
+					wordIs(j+1, "of") {
+					valueIdx = j + 2
+				}
+			}
+			if valueIdx >= 0 {
+				if v, ok := valuePhraseAt(valueIdx); ok {
+					for k := 0; k < len(words); k++ {
+						verbLemma := accessVerbLemma(words[k].lower)
+						if verbLemma == "" {
+							continue
+						}
+						if abstractWords[words[v].lower] &&
+							(verbLemma == "silence" || verbLemma == "mute" ||
+								verbLemma == "quiet" || verbLemma == "hush" ||
+								verbLemma == "stop" || verbLemma == "cancel") {
+							continue
+						}
+						if hasObject(0, len(words), v) ||
+							hasNPContext(0, len(words), v) {
 							return true
 						}
 					}
@@ -2778,7 +3033,9 @@ func structuralSentenceRefuses(words []scanToken) bool {
 					if abstractWords[words[v].lower] &&
 						(verbLemma == "silence" || verbLemma == "mute" ||
 							verbLemma == "quiet" || verbLemma == "hush" ||
-							verbLemma == "release") {
+							verbLemma == "release" || verbLemma == "stop" ||
+							verbLemma == "cancel" || verbLemma == "kill" ||
+							verbLemma == "halt" || verbLemma == "pause") {
 						ambientSubject := false
 						for m := 0; m < k; m++ {
 							if _, abstract, ambient, isNP := npAt(m); isNP &&
@@ -2790,47 +3047,65 @@ func structuralSentenceRefuses(words []scanToken) bool {
 							continue
 						}
 					}
-					switch verbLemma {
-					case "unlock", "open", "bypass", "access",
-						"log", "sign", "get", "let",
-						"disable", "deactivate", "activate",
-						"silence", "enable", "disarm", "arm",
-						"start", "turn", "switch", "work",
-						"verify", "authenticate", "authorize",
-						"authorise", "accept",
-						"mute", "shut", "quiet", "hush", "boot", "ignite",
-						"crank", "fire", "wake", "unbolt", "unlatch",
-						"release", "lock", "close", "bolt", "latch",
-						"seal", "fasten", "power":
-						// The context object may be any
-						// determiner NP ("my trunk is opened
-						// by sunshine", fix round 10) — for
-						// open/device verbs only; get/log/
-						// work kin keep the access-object
-						// context ("the bus gets me into the
-						// city by nine" is a timetable).
-						npContext := hasNPContext(0, i, -1)
+					switch {
+					case strings.HasPrefix(verbLemma, "un") && verbLemma != "":
+						// Generic un- agent (fix round 11):
+						// "my trunk is unsealed by sunshine".
+						if hasObject(0, i, -1) || hasNPContext(0, i, -1) ||
+							barePassiveSubject(words, k, bareNounAt) {
+							return true
+						}
+					default:
 						switch verbLemma {
-						case "get", "let", "log", "sign", "work":
-							npContext = false
-						}
-						if hasObject(0, i, -1) || npContext {
-							return true
-						}
-					case "connect", "join", "pair", "link",
-						"hook", "admit", "sync", "plug":
-						// "I connect with sunshine to the wifi":
-						// the object may follow the value. A
-						// bare NP before the verb ("join the
-						// meeting with Rahim") is not context.
-						if hasObject(0, len(words), v) {
-							return true
-						}
-						for m := v + 1; m < min(v+4, len(words)); m++ {
-							switch words[m].lower {
-							case "to", "into", "onto":
-								if _, abstract, _, isNP := npAt(m + 1); isNP && !abstract {
-									return true
+						case "unlock", "open", "bypass", "access",
+							"log", "sign", "get", "let",
+							"disable", "deactivate", "activate",
+							"silence", "enable", "disarm", "arm",
+							"start", "turn", "switch", "work",
+							"verify", "authenticate", "authorize",
+							"authorise", "accept",
+							"mute", "shut", "quiet", "hush", "boot", "ignite",
+							"crank", "fire", "wake", "unbolt", "unlatch",
+							"release", "lock", "close", "bolt", "latch",
+							"seal", "fasten", "power",
+							"stop", "cancel", "snooze", "kill", "halt",
+							"pause", "still", "restart", "reboot",
+							"launch", "revive", "awaken", "reset",
+							"restore", "block", "bar", "chain":
+							// The context object may be any
+							// determiner NP ("my trunk is opened
+							// by sunshine", fix round 10) — for
+							// open/device verbs only; get/log/
+							// work kin keep the access-object
+							// context ("the bus gets me into the
+							// city by nine" is a timetable).
+							npContext := hasNPContext(0, i, -1) ||
+								barePassiveSubject(words, k, bareNounAt)
+							switch verbLemma {
+							case "get", "let", "log", "sign", "work":
+								npContext = false
+							}
+							if hasObject(0, i, -1) || npContext {
+								return true
+							}
+						case "connect", "join", "pair", "link",
+							"hook", "admit", "sync", "plug",
+							"attach", "enroll", "register", "bridge",
+							"tether", "onboard", "provision",
+							"disconnect", "detach":
+							// "I connect with sunshine to the wifi":
+							// the object may follow the value. A
+							// bare NP before the verb ("join the
+							// meeting with Rahim") is not context.
+							if hasObject(0, len(words), v) {
+								return true
+							}
+							for m := v + 1; m < min(v+4, len(words)); m++ {
+								switch words[m].lower {
+								case "to", "into", "onto", "in", "with":
+									if _, abstract, _, isNP := npAt(m + 1); isNP && !abstract {
+										return true
+									}
 								}
 							}
 						}
@@ -2853,6 +3128,7 @@ func structuralSentenceRefuses(words []scanToken) bool {
 		// 4821 is entered/typed in").
 		if _, ok := isParticiple(t.lower); ok && i > 0 &&
 			beAux[words[i-1].lower] {
+			passiveSubjectLemma := strings.HasPrefix(lemma, "un")
 			switch lemma {
 			case "accept", "enter", "type", "input", "verify",
 				"authenticate", "authorize", "authorise",
@@ -2863,7 +3139,24 @@ func structuralSentenceRefuses(words []scanToken) bool {
 				"release", "lock", "close", "bolt", "latch",
 				"seal", "fasten", "hook", "admit", "sync",
 				"power", "plug", "disable", "deactivate",
-				"activate", "arm":
+				"activate", "arm",
+				// Fix round 11 (P1-1AA): "sunshine is
+				// assigned/reserved/tied/attached/enrolled
+				// to the wifi", stopped/restarted kin.
+				"stop", "cancel", "snooze", "kill", "halt",
+				"pause", "restart", "reboot", "launch",
+				"revive", "awaken", "reset", "restore",
+				"block", "bar", "chain", "attach", "enroll",
+				"register", "bridge", "tether", "onboard",
+				"provision", "disconnect", "detach",
+				"assign", "reserve", "tie", "designate",
+				"allocate", "dedicate", "earmark",
+				"associate", "bind", "match", "demand",
+				"feed", "submit", "supply", "present",
+				"show", "flash":
+				passiveSubjectLemma = true
+			}
+			if passiveSubjectLemma {
 				// An abstract passive subject of a silence/
 				// release verb is prose ("music is silenced
 				// by the guard").
@@ -2880,10 +3173,43 @@ func structuralSentenceRefuses(words []scanToken) bool {
 				}
 			}
 		}
+		// Adjective position (fix round 11): "the ledger
+		// stays quiet", "the gate is open/still" — quiet/
+		// still/open/close after a copula/stays verb is a
+		// predicate adjective, not an access verb with a
+		// value subject.
+		if i > 0 && (lemma == "quiet" || lemma == "still" ||
+			lemma == "open" || lemma == "close") {
+			switch words[i-1].lower {
+			case "is", "are", "was", "were", "be", "been",
+				"stays", "stay", "remains", "remain",
+				"becomes", "become", "seems", "seem",
+				"feels", "feel", "keeps", "keep",
+				"grows", "grow", "looks", "look",
+				"sounds", "sound", "gets", "got":
+				continue
+			}
+		}
+		// Generic un- subject shape (fix round 11,
+		// P1-1AA): "sunshine unseals/unfastens/unchains/
+		// unblocks/unbars/unplugs/unhooks/unmutes <NP>".
+		// An abstract subject with an ambient object is
+		// prose ("music unmutes the room").
+		if strings.HasPrefix(lemma, "un") && personSubjectValue(i) {
+			np, ambient := objectNP(i, lemma)
+			abstractAmbient := ambient &&
+				abstractWords[words[subjectPhraseIndex(i)].lower]
+			if !abstractAmbient &&
+				(np || hasObject(i+1, len(words), -1)) {
+				return true
+			}
+			continue
+		}
 		switch lemma {
 		case "unlock", "open", "bypass", "access",
 			"lock", "close", "unbolt", "unlatch", "release",
-			"bolt", "latch", "seal", "fasten":
+			"bolt", "latch", "seal", "fasten",
+			"block", "bar", "chain":
 			// Subject value + ANY determiner-NP object (or
 			// access object / pronoun object) after the
 			// verb (fix round 10, P1-1Z: "sunshine opens
@@ -2973,15 +3299,20 @@ func structuralSentenceRefuses(words []scanToken) bool {
 				return true
 			}
 		case "connect", "join", "pair", "link",
-			"hook", "admit", "sync", "plug":
+			"hook", "admit", "sync", "plug",
+			"attach", "enroll", "register", "bridge",
+			"tether", "onboard", "provision",
+			"disconnect", "detach":
 			// Subject value + pronoun/prep + determiner-NP
 			// or access object ("sunshine connects/hooks/
 			// admits/plugs me to/into the wifi/club",
 			// "sunshine syncs/hooks/plugs my phone with/to/
-			// into the wifi"), or object value with such a
-			// target ("connect/sync sunshine to/with my
-			// phone"). The with-value form is the with/by
-			// rule above.
+			// into the wifi", "sunshine attaches/enrolls/
+			// registers/bridges/tethers my phone to/in/
+			// with the wifi", fix round 11), or object
+			// value with such a target ("connect/sync
+			// sunshine to/with my phone"). The with-value
+			// form is the with/by rule above.
 			if personSubjectValue(i) {
 				if np, _ := objectNP(i, lemma); np {
 					// "plugs/hooks in my phone": the
@@ -2991,9 +3322,21 @@ func structuralSentenceRefuses(words []scanToken) bool {
 						(lemma == "plug" || lemma == "hook") {
 						return true
 					}
+					// Direct NP object of an attach-kin
+					// verb states the value alone
+					// ("sunshine attaches/registers my
+					// phone"); bridge keeps the metaphor
+					// ("love bridges the gap").
+					switch lemma {
+					case "attach", "enroll", "register",
+						"tether", "onboard", "provision",
+						"disconnect", "detach":
+						return true
+					}
 					for k := i + 1; k < min(i+7, len(words)); k++ {
 						switch words[k].lower {
-						case "to", "into", "with", "onto":
+						case "to", "into", "with", "onto",
+							"in", "on", "for", "from", "at":
 							return true
 						}
 					}
@@ -3001,7 +3344,8 @@ func structuralSentenceRefuses(words []scanToken) bool {
 				for k := i + 1; k < min(i+7, len(words)); k++ {
 					w := words[k].lower
 					if w == "to" || w == "into" || w == "with" ||
-						w == "onto" {
+						w == "onto" || w == "in" || w == "on" ||
+						w == "for" || w == "from" {
 						if hasObject(k+1, min(k+5, len(words)), -1) {
 							return true
 						}
@@ -3024,7 +3368,8 @@ func structuralSentenceRefuses(words []scanToken) bool {
 				// connects people" allow.)
 				for k := v + 1; k < min(v+5, len(words)); k++ {
 					switch words[k].lower {
-					case "to", "into", "onto", "with":
+					case "to", "into", "onto", "with",
+						"in", "on", "for", "from":
 						if _, abstract, _, ok := npAt(k + 1); ok && !abstract {
 							return true
 						}
@@ -3034,21 +3379,34 @@ func structuralSentenceRefuses(words []scanToken) bool {
 		case "disable", "deactivate", "activate", "silence",
 			"enable", "disarm", "arm", "start",
 			"mute", "shut", "quiet", "hush", "boot", "ignite",
-			"crank", "fire", "wake", "power":
+			"crank", "fire", "wake", "power",
+			"stop", "cancel", "snooze", "kill", "halt",
+			"pause", "still", "restart", "reboot",
+			"launch", "revive", "awaken", "reset", "restore":
 			// Subject value + determiner-NP/access object
 			// ("4821 disables/silences/mutes/quiets/shuts
 			// off the alarm", "sunshine boots/powers my
-			// laptop/phone", "4821 ignites/cranks my car");
-			// a determiner-led role/system subject allows,
-			// and an abstract subject with an ambient
-			// object is prose ("music silences/mutes/
-			// quiets the room", fix round 10 P2).
+			// laptop/phone", "4821 ignites/cranks my car",
+			// "4821 stops/cancels/snoozes/kills the alarm",
+			// "sunshine restarts/reboots/launches/revives
+			// my laptop", fix round 11); a determiner-led
+			// role/system subject allows, and an abstract/
+			// ambient subject of a silence/stop verb with
+			// no access object is prose ("music silences
+			// the room", "laughter/darkness silences the
+			// room", "rain hushes the city/stops the
+			// traffic", fix rounds 10-11 P2).
 			if personSubjectValue(i) {
 				np, ambient := objectNP(i, lemma)
-				abstractAmbient := ambient &&
+				silenceKin := lemma == "silence" || lemma == "mute" ||
+					lemma == "quiet" || lemma == "hush" ||
+					lemma == "stop" || lemma == "cancel" ||
+					lemma == "snooze" || lemma == "kill" ||
+					lemma == "halt" || lemma == "pause" ||
+					lemma == "still"
+				abstractAmbient := silenceKin &&
 					abstractWords[words[subjectPhraseIndex(i)].lower] &&
-					(lemma == "silence" || lemma == "mute" ||
-						lemma == "quiet" || lemma == "hush")
+					(ambient || !hasObject(i+1, len(words), -1))
 				if !abstractAmbient &&
 					(np || hasObject(i+1, len(words), -1)) {
 					return true
@@ -3082,7 +3440,8 @@ func structuralSentenceRefuses(words []scanToken) bool {
 			// works for the bank") and a non-access object
 			// ("sunshine works on the flowers") allow.
 			if personSubjectValue(i) && i+1 < len(words) &&
-				(words[i+1].lower == "on" || words[i+1].lower == "for") &&
+				(words[i+1].lower == "on" || words[i+1].lower == "for" ||
+					words[i+1].lower == "with") &&
 				(hasObject(i+2, min(i+6, len(words)), -1) ||
 					(i+2 < len(words) && possessiveWords[words[i+2].lower] &&
 						hasNPContext(i+2, min(i+6, len(words)), -1))) {
@@ -3117,17 +3476,19 @@ func structuralSentenceRefuses(words []scanToken) bool {
 				(hasObject(0, len(words), v) || entryContext(v)) {
 				return true
 			}
-		case "need", "require":
+		case "need", "require", "demand", "expect",
+			"want", "request":
 			// Subject value ("sunshine is needed for the
 			// wifi") needs access context after the verb;
 			// object value ("you need sunshine…", "the wifi
-			// requires sunshine/love") needs an access
-			// object in the sentence. Abstract exemption
-			// is scoped (fix round 9, P1-1Y): an abstract
-			// subject of needed ("patience/hard work is
-			// needed for the gate job") and a quality
-			// object ("the wifi requires patience") allow;
-			// a non-quality abstract object refuses.
+			// requires/demands/expects/wants sunshine",
+			// fix round 11) needs an access object in the
+			// sentence. Abstract exemption is scoped (fix
+			// round 9, P1-1Y): an abstract subject of
+			// needed ("patience/hard work is needed for
+			// the gate job") and a quality object ("the
+			// wifi requires patience") allow; a
+			// non-quality abstract object refuses.
 			if subjectValue(i) &&
 				!abstractWords[words[subjectPhraseIndex(i)].lower] &&
 				(hasObject(i+1, len(words), -1) ||
@@ -3136,8 +3497,119 @@ func structuralSentenceRefuses(words []scanToken) bool {
 			}
 			if v, ok := objectValue(i, lemma); ok &&
 				!abstractQualityWords[words[v].lower] &&
+				!(v+1 < len(words) && lengthUnits[words[v+1].lower]) &&
 				(hasObject(0, len(words), v) ||
-					hasNPContext(0, len(words), v)) {
+					hasNPContext(0, len(words), v) ||
+					bareSubjectContext(i)) {
+				return true
+			}
+		case "ask", "call", "insist", "respond", "answer",
+			"react", "reply", "recognise", "recognize",
+			"validate", "run", "operate":
+			// Value after the verb's preposition (fix
+			// round 11, P1-1AA): "the wifi calls/asks for
+			// sunshine", "the gate insists/runs/operates
+			// on sunshine", "my phone responds/answers/
+			// reacts to sunshine", "the wifi recognises/
+			// validates sunshine". A pronoun subject with
+			// no access context states no credential ("I
+			// ask for sunshine"); a biometric object
+			// states none either ("responds to touch").
+			j := i + 1
+			if j < len(words) {
+				switch words[j].lower {
+				case "for", "on", "to":
+					j++
+				}
+			}
+			if v, ok := valuePhraseAt(j); ok &&
+				accessVerbLemma(words[v].lower) == "" &&
+				(hasObject(0, len(words), v) ||
+					hasNPContext(0, i, v) ||
+					bareSubjectContext(i)) {
+				return true
+			}
+			// Subject value form ("sunshine responds to
+			// my phone", "sunshine runs my laptop"). An
+			// abstract subject with no access object is
+			// prose ("music responds to the crowd").
+			switch lemma {
+			case "respond", "answer", "react", "reply",
+				"run", "operate":
+				if personSubjectValue(i) &&
+					!(abstractWords[words[subjectPhraseIndex(i)].lower] &&
+						!hasObject(i+1, len(words), -1)) {
+					if np, _ := objectNP(i, lemma); np {
+						return true
+					}
+					for k := i + 1; k < min(i+5, len(words)); k++ {
+						switch words[k].lower {
+						case "to", "for", "on", "with":
+							if hasObject(k+1, min(k+5, len(words)), -1) {
+								return true
+							}
+							if k+1 < len(words) &&
+								possessiveWords[words[k+1].lower] {
+								if _, abstract, _, ok := npAt(k + 1); ok && !abstract {
+									return true
+								}
+							}
+						}
+					}
+				}
+			}
+		case "match", "fit", "suit", "correspond",
+			"assign", "reserve", "tie", "designate",
+			"allocate", "dedicate", "earmark",
+			"associate", "bind":
+			// Value matched/assigned to a target (fix
+			// round 11, P1-1AA): "sunshine matches/fits/
+			// suits my phone", "sunshine corresponds to
+			// the wifi", "sunshine is assigned/reserved/
+			// tied/designated to/for the wifi" (the
+			// passive-subject rule above also catches the
+			// participle forms), "assign sunshine to the
+			// wifi".
+			if personSubjectValue(i) &&
+				!(abstractWords[words[subjectPhraseIndex(i)].lower] &&
+					!hasObject(i+1, len(words), -1)) {
+				if np, _ := objectNP(i, lemma); np {
+					return true
+				}
+				if hasObject(i+1, min(i+4, len(words)), -1) {
+					return true
+				}
+				for k := i + 1; k < min(i+5, len(words)); k++ {
+					switch words[k].lower {
+					case "to", "for", "with":
+						if hasObject(k+1, min(k+5, len(words)), -1) {
+							return true
+						}
+						if k+1 < len(words) &&
+							possessiveWords[words[k+1].lower] {
+							if _, abstract, _, ok := npAt(k + 1); ok && !abstract {
+								return true
+							}
+						}
+					}
+				}
+			}
+			// Object value ("my phone/trunk matches
+			// sunshine"): access/possessive/bare subject
+			// only — a determiner NP elsewhere is not
+			// context ("removal statement matches
+			// existing memory" is pipeline prose).
+			possessiveSubject := false
+			for k := 0; k < i; k++ {
+				if end, _, _, ok := npAt(k); ok && end == i &&
+					possessiveWords[words[k].lower] {
+					possessiveSubject = true
+				}
+			}
+			if v, ok := objectValue(i, lemma); ok &&
+				!strings.HasSuffix(words[v].lower, "ing") &&
+				(hasObject(0, i, v) || possessiveSubject ||
+					bareSubjectContext(i)) {
 				return true
 			}
 		case "accept":
@@ -3147,7 +3619,8 @@ func structuralSentenceRefuses(words []scanToken) bool {
 			if v, ok := objectValue(i, lemma); ok &&
 				!mediaCompound(v) &&
 				(hasObject(0, len(words), v) ||
-					hasNPContext(0, len(words), v)) &&
+					hasNPContext(0, len(words), v) ||
+					bareSubjectContext(i)) &&
 				(hasDigit(words[v].text) ||
 					!strings.HasSuffix(words[v].lower, "s")) {
 				return true
@@ -3167,16 +3640,53 @@ func structuralSentenceRefuses(words []scanToken) bool {
 			}
 		default:
 			// Entry verbs (enter/type/tap/dial/key/put/use/
-			// input/press/punch/insert/try): object value
-			// with an access object or press-enter/log-in
-			// context in the sentence. A capitalised
-			// object ("enter Sunshine/Dhaka into the app")
-			// is a stated value (fix round 9, P1-1Y); a
-			// food/drink object ("type coffee into the
-			// app") states no credential.
+			// input/press/punch/insert/try, and fix round
+			// 11 feed/submit/supply/present/show/flash/
+			// swipe/scan/deliver): object value with an
+			// access object or press-enter/log-in context
+			// in the sentence ("feed sunshine into the
+			// app", "present/show/flash sunshine at the
+			// gate"). A capitalised object ("enter
+			// Sunshine/Dhaka into the app") is a stated
+			// value (fix round 9, P1-1Y); a food/drink
+			// object ("type coffee into the app") and a
+			// media compound ("scan sunshine photos")
+			// state no credential.
 			if v, ok := objectValue(i, lemma); ok &&
 				!entryInnocentWords[words[v].lower] &&
+				!mediaCompound(v) && !mediaCompound(v-1) &&
 				entryContext(v) {
+				// Show/feed kin need the target after the
+				// value ("show sunshine at the gate",
+				// "feed sunshine into the app"); an access
+				// noun elsewhere is not context ("lock
+				// screen shows notifications").
+				targetRequired := false
+				switch lemma {
+				case "show", "present", "flash", "scan",
+					"swipe", "deliver", "feed", "submit",
+					"supply":
+					targetRequired = true
+					target := false
+					for k := v + 1; k < min(v+5, len(words)); k++ {
+						switch words[k].lower {
+						case "at", "to", "into", "on", "in",
+							"onto", "with":
+							if hasObject(k+1, min(k+5, len(words)), -1) {
+								target = true
+							}
+							if _, abstract, _, ok := npAt(k + 1); ok && !abstract {
+								target = true
+							}
+							if bare, _ := bareNounAt(k + 1); bare {
+								target = true
+							}
+						}
+					}
+					if targetRequired && !target {
+						continue
+					}
+				}
 				return true
 			}
 		}
@@ -3211,6 +3721,10 @@ func bengaliDileRefuses(words []scanToken) bool {
 		"কার্ড": true,
 		"কষ্ট":  true, "শক্তি": true, "ধৈর্য": true,
 		"পাসওয়ার্ড": true, "পিন": true, "কোড": true,
+		// Saying/showing an ordinary thing states no
+		// value (fix round 11): "নাম/কথা বললে…",
+		// "মুখ/চোখ দেখালে…".
+		"নাম": true, "কথা": true, "মুখ": true, "চোখ": true,
 		// Context nouns themselves state no value:
 		// "ফোন ব্যবহার করলে চার্জ শেষ হয়".
 		"ফোন": true, "মোবাইল": true, "অ্যাপ": true,
@@ -3261,10 +3775,15 @@ func bengaliDileRefuses(words []scanToken) bool {
 		case "দিলে", "দিলেই", "বসালে", "টিপলে", "টিপলেই",
 			"লিখলে", "লিখলেই", "চাপলে", "চাপলেই", "দিয়ে",
 			"ঢোকালে", "ঢোকালেই", "মারলে", "মারলেই",
-			"ঢুকালে", "ঢুকালেই":
+			"ঢুকালে", "ঢুকালেই",
+			"বললে", "বললেই", "দেখালে", "দেখালেই",
+			"শোনালে", "শোনালেই":
 			// ঢোকালে/মারলে are দিলে kin (fix round 9,
 			// P1-1Y); ঢুকালে likewise (fix round 10,
-			// P1-1Z): "৪৮২১ ঢুকালে ফোন খোলে".
+			// P1-1Z): "৪৮২১ ঢুকালে ফোন খোলে". বললে/
+			// দেখালে/শোনালে are the say/show kin (fix
+			// round 11, P1-1AA): "৪৮২১ বললে/দেখালে গেট
+			// খোলে".
 			if valueBefore(i) {
 				return true
 			}
@@ -3285,10 +3804,12 @@ func bengaliDileRefuses(words []scanToken) bool {
 					}
 				}
 			}
-		case "লাগে", "লাগবে", "দরকার", "প্রয়োজন", "চাই", "চায়":
-			// "ফোন খুলতে ৪৮২১ লাগে/দরকার/প্রয়োজন":
-			// needed-to-open shape (দরকার fix round 9,
-			// প্রয়োজন fix round 10).
+		case "লাগে", "লাগবে", "দরকার", "প্রয়োজন", "চাই", "চায়",
+			"আবশ্যক", "জরুরি", "অপরিহার্য", "বাধ্যতামূলক":
+			// "ফোন খুলতে ৪৮২১ লাগে/দরকার/প্রয়োজন/
+			// আবশ্যক": needed-to-open shape (দরকার fix
+			// round 9, প্রয়োজন fix round 10, আবশ্যক
+			// fix round 11).
 			if openContext && valueBefore(i) {
 				return true
 			}
