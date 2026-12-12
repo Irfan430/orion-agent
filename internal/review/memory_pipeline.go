@@ -48,26 +48,308 @@ type PipelineResult struct {
 	Deduped     int // proposals already stored (same substance, any status)
 }
 
-// derivedRepetition reports whether one field repeats the
-// other — equal, or one containing the other — as pipeline
-// derivation produces (title = first words of the statement,
-// description = body = statement, delete description/body
-// embedding the statement). Splicing such a pair together
-// manufactures adjacency that was never authored, so join
-// checks treat it clause-separated; individual-field checks
-// are unaffected (fix round 24, P2).
-func derivedRepetition(a, b string) bool {
-	norm := func(s string) string {
-		return strings.ToLower(strings.Join(strings.Fields(s), " "))
-	}
-	na, nb := norm(a), norm(b)
+// normField normalises a field for derivation comparison:
+// case-folded, whitespace-collapsed.
+func normField(s string) string {
+	return strings.ToLower(strings.Join(strings.Fields(s), " "))
+}
+
+// exactDerivedPair reports whether fields a (index i) and
+// b (index j) stand in an ACTUAL pipeline derivation
+// relation (fix round 25, P1-1AP): equal copies
+// (description = body = statement), title =
+// DeriveTitle(statement), description = the 300-rune
+// truncation of body, or the delete template embedding
+// the description's statement. Mere containment is NOT
+// derivation: an authored title contained in the
+// statement ("sunshine" in "sunshine is my favourite
+// word and my password is") keeps the splice check, so
+// a secret split across fields cannot mimic derivation.
+// Splicing a genuinely derived pair manufactures
+// adjacency that was never authored ("my badge is
+// shiny" + itself -> badge value "shinymy"), so join
+// checks skip it; individual-field checks are
+// unaffected.
+func exactDerivedPair(i, j int, a, b string) bool {
+	na, nb := normField(a), normField(b)
 	if na == "" || nb == "" {
 		return false
 	}
-	if len(na) > len(nb) {
-		na, nb = nb, na
+	if na == nb {
+		return true
 	}
-	return len(na) >= 4 && strings.Contains(nb, na)
+	// Title (field 0) derived from the other field.
+	if i == 0 && na == normField(memory.DeriveTitle(b)) {
+		return true
+	}
+	if j == 0 && nb == normField(memory.DeriveTitle(a)) {
+		return true
+	}
+	// Description (1) / body (2): 300-rune truncation
+	// or the delete template.
+	if (i == 1 && j == 2) || (i == 2 && j == 1) {
+		desc, body := a, b
+		if i == 2 {
+			desc, body = b, a
+		}
+		if len([]rune(desc)) >= 300 &&
+			strings.HasPrefix(body, desc) {
+			return true
+		}
+		if stmt, ok := strings.CutPrefix(desc, "Forget: "); ok &&
+			strings.Contains(body, "Removal statement: "+stmt) {
+			return true
+		}
+	}
+	return false
+}
+
+// derivedTitle reports whether a candidate title is the
+// pipeline derivation of the statement (empty, the
+// statement itself, or DeriveTitle(statement)) — not
+// merely contained in it (fix round 25, P1-1AP).
+func derivedTitle(title, stmt string) bool {
+	if strings.TrimSpace(title) == "" {
+		return true
+	}
+	return normField(title) == normField(stmt) ||
+		normField(title) == normField(memory.DeriveTitle(stmt))
+}
+
+// bareValuePhrase reports whether a field is a bare value
+// phrase: 1-4 value-like tokens with no grammar, meta,
+// descriptive/status or label word among them
+// ("sunshine", "blue tiger"). Provenance identifiers
+// ("sess-1", "user-stated"), authored meta titles
+// ("Badge note") and descriptive complements ("shiny")
+// are not bare values.
+func bareValuePhrase(s string) bool {
+	if strings.ContainsAny(s, ":=") {
+		return false // label:value shape, not a bare value
+	}
+	fields := strings.Fields(s)
+	if len(fields) < 1 || len(fields) > 4 {
+		return false
+	}
+	content := 0
+	for _, f := range fields {
+		tok := strings.ToLower(strings.Trim(f, ".,;:!?\"'()[]{}"))
+		if tok == "" {
+			return false
+		}
+		for _, part := range strings.FieldsFunc(tok, func(r rune) bool {
+			return r == '-' || r == '_'
+		}) {
+			if part == "" || strings.ContainsAny(part, "0123456789") {
+				return false
+			}
+			// A single descriptive/status word is
+			// no bare value ("shiny", "pending");
+			// inside a multi-token phrase a
+			// descriptive word is part of the
+			// value ("blue tiger").
+			if memory.DescriptiveComplementWord(part) {
+				if len(fields) == 1 {
+					return false
+				}
+			} else {
+				content++
+			}
+			if strings.HasSuffix(part, "id") && len(part) <= 10 {
+				return false // identifier label token
+			}
+			switch part {
+			case "the", "a", "an", "is", "are", "was", "were",
+				"be", "been", "my", "your", "his", "her",
+				"their", "our", "i", "you", "we", "he",
+				"she", "they", "it", "this", "that",
+				"and", "or", "of", "to", "in", "on", "for",
+				"with", "at", "by", "from", "as", "not",
+				"note", "notes", "memory", "reminder",
+				"fact", "preference", "preferences",
+				"user", "stated", "session", "source",
+				"heuristic", "model", "background",
+				"review", "pipeline", "extractor",
+				"manual", "imported", "system",
+				"password", "passcode", "passphrase",
+				"pin", "code", "secret", "token", "key",
+				"otp", "cvv", "credential", "hint",
+				"badge", "fob", "dongle", "login",
+				"username", "account", "wifi", "gate",
+				"door", "lock", "phone", "alarm", "bell",
+				"farewell", "parting", "goodbye",
+				"word", "words", "line", "name", "id",
+				"number", "serial", "yes", "no":
+				return false
+			}
+			for _, r := range part {
+				if r < 'a' || r > 'z' {
+					return false
+				}
+			}
+		}
+	}
+	return content > 0
+}
+
+// labelValueSplit reports whether label field a and bare
+// value field b state a credential split across fields
+// (fix round 25, P1-1AP): splicing them, or substituting
+// the bare value for a descriptive/status complement in
+// the label field ("my password hint is shiny" +
+// "sunshine" -> "my password hint is sunshine"),
+// refuses on the core scan. A descriptive/hint field
+// therefore never exempts a bare value in another
+// field, whatever the containment; an ordinary field
+// beside a bare title ("sunshine is my favourite word"
+// + "sunshine") substitutes to no credential and
+// allows.
+// credentialLabelField reports whether a field names a
+// credential in label position awaiting its value (fix
+// round 25, P1-1AP): trailing label fragment ("…and my
+// password is", "…my password"), label + hint, label +
+// colon, or determiner/possessive + label + connector
+// ("my password hint is shiny", "the pin is shiny").
+// A predicate mention ("credentials are checked at the
+// gate") is ordinary prose, not a label fragment. The
+// core scan allows the hint value itself ("my password
+// hint is sunshine" states the hint), so beside a bare
+// value in another field this is the split secret.
+func credentialLabelField(a string) bool {
+	fields := strings.Fields(strings.ToLower(a))
+	trim := func(f string) string {
+		return strings.Trim(f, ".,;:!?\"'()[]{}")
+	}
+	isLabel := func(w string) bool {
+		switch w {
+		case "password", "passcode", "passphrase", "pin",
+			"code", "secret", "token", "key", "otp",
+			"cvv", "credential", "hint":
+			return true
+		}
+		return false
+	}
+	for k, f := range fields {
+		if !isLabel(trim(f)) {
+			continue
+		}
+		// Label + colon ("pin: shiny").
+		if strings.HasSuffix(f, ":") ||
+			strings.HasSuffix(f, "=") {
+			return true
+		}
+		// Label + hint ("password hint …").
+		if k+1 < len(fields) && trim(fields[k+1]) == "hint" {
+			return true
+		}
+		// Trailing label, optionally + connector
+		// ("…my password", "…my password is").
+		if k == len(fields)-1 {
+			return true
+		}
+		if k == len(fields)-2 {
+			switch trim(fields[k+1]) {
+			case "is", "are", "was", "were", "be", "equals":
+				return true
+			}
+		}
+		// Determiner/possessive + label + connector
+		// ("my password is shiny").
+		if k > 0 && k+1 < len(fields) {
+			switch trim(fields[k-1]) {
+			case "my", "the", "your", "his", "her",
+				"our", "their", "a", "an":
+				switch trim(fields[k+1]) {
+				case "is", "are", "was", "were",
+					"be", "equals", "hint":
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func labelValueSplit(a, b string) bool {
+	if !bareValuePhrase(b) {
+		return false
+	}
+	if credentialLabelField(a) {
+		return true
+	}
+	// Descriptive-complement substitution, only in
+	// complement position (after is/are/:/equals):
+	// "my badge is shiny" + "sunshine" substitutes to
+	// the credential shape; replacing an ordinary
+	// descriptive word elsewhere ("Irfan lives in
+	// Kaki Bukit" + title "Home") manufactures one.
+	fields := strings.Fields(a)
+	// Only a determiner/possessive-led label phrase
+	// ("my badge is shiny", "the farewell is tearful")
+	// or a short label fragment ("serial number:
+	// checked") has a complement slot a bare value can
+	// split into; a bare predicate mention
+	// ("credentials are checked at the gate") or long
+	// preview prose does not.
+	if len(fields) > 6 {
+		switch strings.ToLower(strings.Trim(fields[0], ".,;:!?\"'()[]{}")) {
+		case "my", "the", "your", "his", "her", "our",
+			"their", "a", "an":
+		default:
+			return false
+		}
+	}
+	for k, f := range fields {
+		if k == 0 {
+			continue
+		}
+		tok := strings.Trim(f, ".,;:!?\"'()[]{}")
+		if !memory.DescriptiveComplementWord(tok) {
+			continue
+		}
+		prev := strings.ToLower(fields[k-1])
+		switch strings.Trim(prev, ".,;!?\"'()[]{}") {
+		case "is", "are", "was", "were", "be", "equals":
+		default:
+			// Colon complement only in a short
+			// label fragment ("serial number:
+			// checked", "did: pending"); a colon
+			// inside long preview prose ("type:
+			// user") is not a complement slot.
+			if len(fields) > 6 ||
+				(!strings.HasSuffix(prev, ":") &&
+					!strings.HasSuffix(prev, "=")) {
+				continue
+			}
+		}
+		sub := append([]string{}, fields...)
+		sub[k] = b
+		if _, refused := memory.NeverStoreCategory(
+			strings.Join(sub, " ")); refused {
+			return true
+		}
+	}
+	return false
+}
+
+// crossFieldSplit reports whether any ordered pair of
+// fields splits a credential label and a bare value
+// across fields (fix round 25, P1-1AP).
+func crossFieldSplit(fields []string) bool {
+	for i, a := range fields {
+		if strings.TrimSpace(a) == "" {
+			continue
+		}
+		for j, b := range fields {
+			if i == j || strings.TrimSpace(b) == "" {
+				continue
+			}
+			if labelValueSplit(a, b) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // sanitizeSessionID keeps a plain identifier session id and drops
@@ -182,8 +464,17 @@ func (e *Engine) ProposeCandidates(cands []memory.Candidate, sessionID string) (
 		// statement -> badge value "shinymy", fix round 24 P2);
 		// the statement and title are still each checked
 		// individually, and an authored (non-derived)
-		// title keeps the splice check.
-		if derivedRepetition(c.Title, stmt) {
+		// title keeps the splice check. Derivation is
+		// exact (fix round 25, P1-1AP), not containment.
+		if crossFieldSplit([]string{c.Title, stmt}) {
+			// Bare value title beside a label
+			// fragment statement (fix round 25,
+			// P1-1AP): containment/descriptive
+			// ending never exempts the split.
+			res.Refused = append(res.Refused, Refusal{Index: i, Category: "credential"})
+			continue
+		}
+		if derivedTitle(c.Title, stmt) {
 			// Derived title: validate as authored —
 			// statement and title individually.
 			if category, refused := memory.NeverStoreCategory(stmt); refused {

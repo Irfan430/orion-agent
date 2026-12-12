@@ -421,6 +421,16 @@ func validateProposal(p Proposal, validRefs, userRefs map[int]bool, knownTools m
 				return fmt.Errorf("proposal matches the never-store list (%s); refused", category)
 			}
 		}
+		// Split-secret check (fix round 25, P1-1AP):
+		// a bare value in one field beside a label
+		// fragment (trailing "my password is",
+		// descriptive-ending "my password hint is
+		// shiny") in another refuses regardless of
+		// containment or descriptive ending — the
+		// join reliefs below never exempt it.
+		if crossFieldSplit(fields) {
+			return fmt.Errorf("proposal matches the never-store list (credential); refused")
+		}
 		stripRedaction := func(s string) string {
 			return redactionProseRe.ReplaceAllString(s, " ")
 		}
@@ -478,7 +488,7 @@ func validateProposal(p Proposal, validRefs, userRefs map[int]bool, knownTools m
 				if i == j || a == "" || b == "" {
 					continue
 				}
-				if derivedRepetition(a, b) {
+				if exactDerivedPair(i, j, a, b) {
 					continue
 				}
 				provenance := i >= 7 || j >= 7
@@ -508,7 +518,8 @@ func validateProposal(p Proposal, validRefs, userRefs map[int]bool, knownTools m
 					}
 					continue
 				}
-				if memory.DescriptiveComplementWord(lastToken(a)) {
+				if memory.DescriptiveComplementWord(lastToken(a)) &&
+					!bareValuePhrase(b) {
 					// A field ending in a
 					// descriptive/status complement
 					// states no value; splicing the
