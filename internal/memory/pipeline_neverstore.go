@@ -5,7 +5,7 @@ import (
 	"unicode"
 )
 
-// Prose label scan (fix rounds 3-4, P1-1S/P1-1T): structural, not
+// Prose label scan (fix rounds 3-5, P1-1S/P1-1T/P1-1U): structural, not
 // a phrasing enumeration. If a credential/ID label appears —
 // including generic "<modifier> code/key" labels (gate/security/
 // door/unlock/confirmation/wifi code/key) and Bengali ওটিপি/গোপন
@@ -119,6 +119,13 @@ var secretLabels = []secretLabel{
 	{[]string{"private", "key"}, labelCred, "credential", 0, 0},
 	{[]string{"recovery", "key"}, labelCred, "credential", 0, 0},
 	{[]string{"client", "secret"}, labelCred, "credential", 0, 0},
+	{[]string{"pass", "phrase"}, labelCred, "credential", 0, 0},
+	{[]string{"screen", "lock"}, labelCred, "credential", 0, 0},
+	{[]string{"lock", "screen"}, labelCred, "credential", 0, 0},
+	{[]string{"pattern", "lock"}, labelCred, "credential", 0, 0},
+	{[]string{"phone", "lock"}, labelCred, "credential", 0, 0},
+	{[]string{"unlock", "pattern"}, labelCred, "credential", 0, 0},
+	{[]string{"lock", "pattern"}, labelCred, "credential", 0, 0},
 	{[]string{"seed", "phrase"}, labelSeed, "credential", 0, 0},
 	{[]string{"mnemonic", "phrase"}, labelSeed, "credential", 0, 0},
 	{[]string{"recovery", "phrase"}, labelSeed, "credential", 0, 0},
@@ -137,6 +144,7 @@ var secretLabels = []secretLabel{
 	{[]string{"password"}, labelCred, "credential", 0, 0},
 	{[]string{"passwd"}, labelCred, "credential", 0, 0},
 	{[]string{"passphrase"}, labelCred, "credential", 0, 0},
+	{[]string{"screenlock"}, labelCred, "credential", 0, 0},
 	{[]string{"passcode"}, labelCred, "credential", 0, 0},
 	{[]string{"pwd"}, labelCred, "credential", 0, 0},
 	{[]string{"credentials"}, labelCred, "credential", 0, 0},
@@ -179,8 +187,10 @@ var labelModifiers = map[string]bool{
 	"panel": true, "problem": true, "issue": true, "concern": true,
 	"colour": true, "color": true, "type": true, "status": true,
 	"lock": true, "reader": true, "scanner": true, "prompt": true,
-	"app": true, "system": true, "কথা": true, "তথ্য": true,
-	"বিষয়": true,
+	"app": true, "system": true, "validity": true,
+	"duration": true, "lifetime": true, "attempts": true,
+	"attempt": true, "history": true, "session": true,
+	"কথা": true, "তথ্য": true, "বিষয়": true, "প্যানেল": true,
 }
 
 // topicNouns name the channel/artefact a label mention is about
@@ -456,8 +466,51 @@ func connectorValueAheadRefuses(label secretLabel, tokens []scanToken, start int
 		if connectorWords[t.lower] {
 			return judgeAfterConnector(label, tokens, i+1)
 		}
+		if t.lower == "and" || t.lower == "but" || t.lower == "or" {
+			// "password is hard and sunshine": a conjunction
+			// joining a bare value fragment to a predicate
+			// mention states the value (fix round 5, P1-1U).
+			// A predicate/adverb after the conjunction
+			// ("hard and memorable", "checked and every
+			// morning") is ordinary prose.
+			if bareFragmentAhead(label, tokens, i+1) {
+				return true
+			}
+		}
 	}
 	return false
+}
+
+// bareFragmentAhead reports whether the words from start to the
+// clause end form a bare value fragment: 1-3 value-like/digit
+// tokens after optional determiners/adverbs, nothing else.
+func bareFragmentAhead(label secretLabel, tokens []scanToken, start int) bool {
+	var words []scanToken
+	for i := start; i < len(tokens); i++ {
+		t := tokens[i]
+		if t.symbol {
+			if isClauseEnd(t) || isConnectorSymbol(t) {
+				break
+			}
+			continue
+		}
+		words = append(words, t)
+		if len(words) > 5 {
+			return false
+		}
+	}
+	for len(words) > 1 && (determiners[words[0].lower] || adverbWords[words[0].lower]) {
+		words = words[1:]
+	}
+	if len(words) == 0 || len(words) > 3 || label.kind == labelID {
+		return false
+	}
+	for _, w := range words {
+		if !isValueLike(w) && !hasDigit(w.text) {
+			return false
+		}
+	}
+	return true
 }
 
 // topicMentionRefuses judges a topic-noun mention ("password
@@ -554,12 +607,13 @@ func trailingValueRefuses(label secretLabel, tokens []scanToken, start int) bool
 		if !t.symbol {
 			continue
 		}
-		if t.text == "." || t.text == "!" || t.text == "?" || t.text == "।" {
+		if t.text == "." || t.text == "।" {
 			return false // a new sentence is a new statement
 		}
-		if t.text != "," && t.text != ";" {
+		if t.text != "," && t.text != ";" && t.text != "?" && t.text != "!" {
 			continue
 		}
+		question := t.text == "?" || t.text == "!"
 		// Collect this segment, up to the next separator or
 		// sentence end.
 		j := i + 1
@@ -571,7 +625,14 @@ func trailingValueRefuses(label secretLabel, tokens []scanToken, start int) bool
 			}
 			j++
 		}
-		if trailingSegmentRefuses(label, tokens[i+1:j]) {
+		if question {
+			// "my password? sunshine": a bare value answering
+			// the label question refuses; a full clause after
+			// the question mark is a new statement and allows.
+			if trailingQuestionSegmentRefuses(label, tokens[i+1:j]) {
+				return true
+			}
+		} else if trailingSegmentRefuses(label, tokens[i+1:j]) {
 			return true
 		}
 		i = j - 1
@@ -583,27 +644,47 @@ func trailingValueRefuses(label secretLabel, tokens []scanToken, start int) bool
 // bare value fragment (1-4 value-like tokens), a leading digit
 // value, "value is…", "it/that/this is <value>", a leading
 // connector/to/as + value, or a quoted leading value refuses.
+// stripSegmentLead drops leading conjunctions/adverbs from a
+// trailing segment's words ("and sunshine", "and also it is
+// sunshine", "but 918273"): the conjunction does not shield the
+// value behind it (fix round 5, P1-1U).
+func stripSegmentLead(words []scanToken) []scanToken {
+	for len(words) > 1 {
+		w := words[0].lower
+		if w == "and" || w == "but" || w == "or" || w == "আর" || adverbWords[w] {
+			words = words[1:]
+			continue
+		}
+		break
+	}
+	return words
+}
+
 func trailingSegmentRefuses(label secretLabel, seg []scanToken) bool {
 	var words []scanToken
-	quotedFirst := false
+	quoted := false
 	for _, t := range seg {
 		if t.symbol {
-			if isQuoteSymbol(t) && len(words) == 0 {
-				quotedFirst = true
+			if isQuoteSymbol(t) {
+				quoted = true
 			}
 			continue
 		}
 		words = append(words, t)
 	}
+	stripped := len(words)
+	words = stripSegmentLead(words)
+	stripped -= len(words)
 	if len(words) == 0 {
 		return false
 	}
+	quotedFirst := quoted
 	first := words[0]
 	if label.kind == labelID {
 		// ID mentions: only a leading digit group meeting the
 		// label thresholds is a trailing value ("passport
 		// expires in 2028, Dhaka" allows).
-		return hasDigit(first.text) && idGroupRefuses(label, seg, indexOfWord(seg, 0))
+		return hasDigit(first.text) && idGroupRefuses(label, seg, indexOfWord(seg, stripped))
 	}
 	if quotedFirst && isValueLike(first) {
 		return true
@@ -647,6 +728,53 @@ func trailingSegmentRefuses(label secretLabel, seg []scanToken) bool {
 	return false
 }
 
+// trailingQuestionSegmentRefuses judges the segment after a
+// label question/exclamation strictly: only a bare value
+// fragment, a leading digit value, a quoted value, or
+// "it/that/this is <value>" refuses. A full clause ("I forget
+// it often", "sunshine is nice today") is a new statement.
+func trailingQuestionSegmentRefuses(label secretLabel, seg []scanToken) bool {
+	var words []scanToken
+	quoted := false
+	for _, t := range seg {
+		if t.symbol {
+			if isQuoteSymbol(t) {
+				quoted = true
+			}
+			continue
+		}
+		words = append(words, t)
+	}
+	stripped := len(words)
+	words = stripSegmentLead(words)
+	stripped -= len(words)
+	if len(words) == 0 {
+		return false
+	}
+	first := words[0]
+	if label.kind == labelID {
+		return hasDigit(first.text) && idGroupRefuses(label, seg, indexOfWord(seg, stripped))
+	}
+	if quoted && isValueLike(first) && len(words) <= 3 {
+		return true
+	}
+	if hasDigit(first.text) && len(digitsOnly(first.text)) >= 2 {
+		return true
+	}
+	if first.lower == "it" || first.lower == "that" || first.lower == "this" {
+		return len(words) > 2 && connectorWords[words[1].lower] && isValueLike(words[2])
+	}
+	if len(words) <= 3 {
+		for _, w := range words {
+			if !isValueLike(w) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
 // isCapitalised reports whether a word starts with an uppercase
 // letter and is not all-caps (a proper noun shape).
 func isCapitalised(text string) bool {
@@ -667,6 +795,39 @@ func indexOfWord(tokens []scanToken, n int) int {
 		seen++
 	}
 	return len(tokens)
+}
+
+// physicalKeyModifiers / keyMaterials: a physical key described
+// by its material ("my house key is brass", "spare key is
+// steel") is a public topic fact, not a credential value (fix
+// round 5, P2). The allow is topic-shaped only: a non-material
+// word after a physical key label ("house key is sunshine")
+// still refuses, as does a material word after a credential key
+// label ("wifi key is brass").
+var physicalKeyModifiers = map[string]bool{
+	"house": true, "car": true, "spare": true, "door": true,
+	"bike": true, "office": true, "room": true, "front": true,
+	"back": true, "master": true, "gate": true, "locker": true,
+}
+
+var keyMaterials = map[string]bool{
+	"brass": true, "steel": true, "iron": true, "metal": true,
+	"metallic": true, "silver": true, "gold": true,
+	"golden": true, "plastic": true, "wooden": true,
+	"wood": true, "aluminium": true, "aluminum": true,
+	"copper": true, "bronze": true, "titanium": true,
+	"nickel": true, "chrome": true,
+}
+
+func isPhysicalKeyMaterial(label secretLabel, t scanToken) bool {
+	if !keyMaterials[t.lower] {
+		return false
+	}
+	if len(label.seq) == 1 {
+		return label.seq[0] == "key"
+	}
+	return len(label.seq) == 2 && label.seq[1] == "key" &&
+		physicalKeyModifiers[label.seq[0]]
 }
 
 // judgeLabelWindowForward is the bounded window after the label:
@@ -779,6 +940,21 @@ func judgeLabelWindowForward(label secretLabel, tokens []scanToken, start int) b
 				return false
 			}
 			nw := next.lower
+			if (w == "expires" || w == "expiring" || w == "expire" ||
+				w == "valid" || w == "expired") &&
+				(nw == "next" || nw == "this" || nw == "last") {
+				// "password expires next month": expiry time
+				// is a public topic fact, not a value (fix
+				// round 5, P2) — only when a time unit
+				// follows, and never when a connector+value
+				// follows that.
+				if v, _, ok := nextWordInClause(tokens, nextIdx+1); ok &&
+					(adverbWords[v.lower] || v.lower == "month" ||
+						v.lower == "week" || v.lower == "year" ||
+						v.lower == "day") {
+					return connectorValueAheadRefuses(label, tokens, i+1)
+				}
+			}
 			if topicNouns[nw] {
 				// "password reset email arrived": the predicate
 				// names a channel artefact, not a value.
@@ -833,16 +1009,26 @@ func judgeLabelWindowForward(label secretLabel, tokens []scanToken, start int) b
 		if label.kind == labelID {
 			continue // pure-letter words are not ID values; keep scanning for digits
 		}
+		if isPhysicalKeyMaterial(label, t) {
+			// Material description, not a value — unless a
+			// digit code follows it in the clause.
+			return digitAheadRefuses(label, tokens, i+1)
+		}
 		return true
 	}
 	return false
 }
 
 // labelWordMatches matches one label word against a token,
-// tolerating Bengali definite/possessive suffixes on the label
-// itself ("পাসওয়ার্ডটি", "পিনটা", "পাসওয়ার্ডের").
+// tolerating English plural stemming (fix round 5, P1-1U:
+// "passwords/pins/otps/codes/keys/passphrases are …" are the
+// same labels) and Bengali definite/possessive suffixes on the
+// label itself ("পাসওয়ার্ডটি", "পিনটা", "পাসওয়ার্ডের").
 func labelWordMatches(token, word string) bool {
 	if token == word {
+		return true
+	}
+	if len(word) >= 2 && (token == word+"s" || token == word+"es") {
 		return true
 	}
 	if !strings.HasPrefix(token, word) {
@@ -864,6 +1050,13 @@ var possessiveDeterminers = map[string]bool{
 	"তার": true,
 }
 
+// worksAsVerbs join a value to its label in the value-first
+// "<value> works/serves/functions/acts as/for <label>" shape.
+var worksAsVerbs = map[string]bool{
+	"works": true, "work": true, "serves": true, "serve": true,
+	"functions": true, "function": true, "acts": true, "act": true,
+}
+
 // useVerbs introduce a value in the "use <value> for <label>"
 // shape.
 var useVerbs = map[string]bool{
@@ -881,7 +1074,7 @@ var useVerbs = map[string]bool{
 func judgeBackwardValue(label secretLabel, tokens []scanToken, v int) bool {
 	quoted := false
 	skipped := 0
-	for v >= 0 && skipped < 4 {
+	for v >= 0 && skipped < 6 {
 		t := tokens[v]
 		if t.symbol {
 			if isQuoteSymbol(t) {
@@ -889,10 +1082,20 @@ func judgeBackwardValue(label secretLabel, tokens []scanToken, v int) bool {
 				v--
 				continue
 			}
+			if (t.text == "," || t.text == ";") && backwardFragmentBefore(tokens, v) {
+				// "sunshine, that is my password": the value
+				// fragment before the comma is the stated
+				// value (fix round 5, P1-1U).
+				v--
+				skipped++
+				continue
+			}
 			return false
 		}
-		if introducerWords[t.lower] || adverbWords[t.lower] {
-			v-- // "sunshine really is my password"
+		if introducerWords[t.lower] || adverbWords[t.lower] ||
+			determiners[t.lower] || pronouns[t.lower] ||
+			connectorWords[t.lower] {
+			v-- // "sunshine really is my password", "that is…"
 			skipped++
 			continue
 		}
@@ -914,6 +1117,9 @@ func judgeBackwardValue(label secretLabel, tokens []scanToken, v int) bool {
 	}
 	if label.kind == labelID {
 		return false
+	}
+	if isPhysicalKeyMaterial(label, t) {
+		return false // "brass is my house key": material, not a value
 	}
 	return isValueLike(t)
 }
@@ -971,8 +1177,18 @@ func judgeLabelBackward(label secretLabel, tokens []scanToken, labelStart int) b
 		return false
 	}
 	switch {
-	case connectorWords[t.lower] || t.lower == "as":
-		return judgeBackwardValue(label, tokens, j-1)
+	case connectorWords[t.lower] || t.lower == "as" ||
+		t.lower == "দিয়ে" || t.lower == "হিসেবে":
+		// "<value> works/serves/functions/acts as <label>" and
+		// Bengali "<value> দিয়ে/হিসেবে <label>" state the value
+		// before the verb/particle (fix round 5, P1-1U):
+		// judge the token before it, not the verb itself
+		// ("works" is a predicate word in the forward scan).
+		v := j - 1
+		if v >= 0 && !tokens[v].symbol && worksAsVerbs[tokens[v].lower] {
+			v--
+		}
+		return judgeBackwardValue(label, tokens, v)
 	case t.lower == "for":
 		// Only the use-verb shape states a value here
 		// ("use sunshine for my password"); "thanks for my
@@ -980,6 +1196,11 @@ func judgeLabelBackward(label secretLabel, tokens []scanToken, labelStart int) b
 		v := j - 1
 		if v < 0 || tokens[v].symbol {
 			return false
+		}
+		if worksAsVerbs[tokens[v].lower] || tokens[v].lower == "used" ||
+			tokens[v].lower == "using" {
+			// "sunshine is used for / serves for my password".
+			return judgeBackwardValue(label, tokens, v-1)
 		}
 		k := v - 1
 		for k >= 0 && !tokens[k].symbol && determiners[tokens[k].lower] {
@@ -1052,48 +1273,91 @@ func backwardFragmentBefore(tokens []scanToken, j int) bool {
 	return !allCaps
 }
 
+// publicCodeModifiers name public reference codes, not
+// credentials: "postal/zip/area/country code is 140171" is
+// exactly the durable reference fact memory exists for (fix
+// round 5, P2). The allow is topic-shaped by modifier only —
+// every other "<modifier> code" value shape still refuses.
+var publicCodeModifiers = map[string]bool{
+	"postal": true, "zip": true, "area": true, "country": true,
+	"calling": true, "dialing": true, "dialling": true,
+	"plus": true, "পোস্টাল": true,
+}
+
 // genericCodeKeyLabel builds the generic "<modifier> code/key"
 // label (gate/security/door/unlock/confirmation/wifi …) when
-// tokens[i] is a modifier noun/adjective and tokens[i+1] is the
-// head. The forward/backward windows then judge it exactly like
-// an explicit credential label: a value-like token refuses, a
+// tokens[i] is a modifier noun/adjective and the head follows
+// (hyphen and plural tolerated: "gate-code", "gate codes").
+// The forward/backward windows then judge it exactly like an
+// explicit credential label: a value-like token refuses, a
 // predicate/topic mention ("door code is required", "gate code
-// panel is broken") allows.
-func genericCodeKeyLabel(tokens []scanToken, i int) (secretLabel, bool) {
-	if i+1 >= len(tokens) || tokens[i].symbol || tokens[i+1].symbol {
-		return secretLabel{}, false
+// panel is broken") allows. Public-code modifiers are not
+// credential labels. Returns the label and the index just past
+// the head.
+func genericCodeKeyLabel(tokens []scanToken, i int) (secretLabel, int, bool) {
+	if tokens[i].symbol {
+		return secretLabel{}, 0, false
 	}
-	head := tokens[i+1].lower
+	headIdx := i + 1
+	if headIdx < len(tokens) && tokens[headIdx].symbol && tokens[headIdx].text == "-" {
+		headIdx++
+	}
+	if headIdx >= len(tokens) || tokens[headIdx].symbol {
+		return secretLabel{}, 0, false
+	}
+	head := tokens[headIdx].lower
 	kind := labelOTP
+	headWord := "code"
 	switch {
-	case head == "code" || labelWordMatches(head, "কোড"):
+	case labelWordMatches(head, "code") || labelWordMatches(head, "কোড"):
 		kind = labelOTP
-	case head == "key":
+	case labelWordMatches(head, "key"):
 		kind = labelCred
+		headWord = "key"
 	default:
-		return secretLabel{}, false
+		return secretLabel{}, 0, false
 	}
 	mod := tokens[i]
 	if len([]rune(mod.lower)) < 2 || !isValueLike(mod) || labelModifiers[mod.lower] {
-		return secretLabel{}, false
+		return secretLabel{}, 0, false
+	}
+	if kind == labelOTP && publicCodeModifiers[mod.lower] {
+		return secretLabel{}, 0, false
 	}
 	return secretLabel{
-		seq: []string{mod.lower, head}, kind: kind, category: "credential",
-	}, true
+		seq: []string{mod.lower, headWord}, kind: kind, category: "credential",
+	}, headIdx + 1, true
 }
 
 // bareCodeKeyRefuses judges a bare "code/key" head with no
-// modifier: only a digit value after an optional connector
-// refuses ("the code is 4821", "my code: 4821"). Word values are
-// ordinary prose here ("the code uses…", "the key is patience").
+// modifier in the value shape only: "my code is sunshine",
+// "the key is sunshine", "code: 4821", "code 4821" refuse
+// (label+value, fix round 5 P1-1U), while ordinary prose
+// ("the code uses python", "the key is in the drawer", "the
+// code is available") allows through the same forward window
+// as an explicit label. A public-code modifier before the head
+// ("postal code is 140171") is a public reference fact.
 func bareCodeKeyRefuses(tokens []scanToken, i int) bool {
 	if tokens[i].symbol {
 		return false
 	}
 	head := tokens[i].lower
-	if head != "code" && head != "key" && !labelWordMatches(head, "কোড") {
+	kind := labelOTP
+	headWord := "code"
+	switch {
+	case labelWordMatches(head, "code") || labelWordMatches(head, "কোড"):
+	case labelWordMatches(head, "key"):
+		kind = labelCred
+		headWord = "key"
+	default:
 		return false
 	}
+	if prev, ok := prevWordToken(tokens, i); ok && publicCodeModifiers[prev.lower] {
+		return false
+	}
+	label := secretLabel{seq: []string{headWord}, kind: kind, category: "credential"}
+	// Shape check: connector symbol/word (optionally after a
+	// label extension) or a directly adjacent digit value.
 	words := 0
 	for j := i + 1; j < len(tokens) && words < 3; j++ {
 		t := tokens[j]
@@ -1101,10 +1365,18 @@ func bareCodeKeyRefuses(tokens []scanToken, i int) bool {
 			if isClauseEnd(t) {
 				return false
 			}
+			if isConnectorSymbol(t) {
+				return judgeLabelWindow(label, tokens, i+1) ||
+					judgeLabelBackward(label, tokens, i)
+			}
 			continue
 		}
 		words++
-		if t.lower == "for" || t.lower == "of" {
+		switch {
+		case connectorWords[t.lower]:
+			return judgeLabelWindow(label, tokens, i+1) ||
+				judgeLabelBackward(label, tokens, i)
+		case t.lower == "for" || t.lower == "of":
 			// Topic phrase: "code for the gate is 4821" —
 			// skip determiner + modifier nouns, then require
 			// a connector and judge what follows it.
@@ -1123,24 +1395,67 @@ func bareCodeKeyRefuses(tokens []scanToken, i int) bool {
 				break
 			}
 			if k < len(tokens) && !tokens[k].symbol && connectorWords[tokens[k].lower] {
-				label := secretLabel{kind: labelCred, category: "credential"}
 				return judgeAfterConnector(label, tokens, k+1)
 			}
 			return false
-		}
-		if connectorWords[t.lower] || labelExtensions[t.lower] ||
-			introducerWords[t.lower] || determiners[t.lower] {
+		case labelExtensions[t.lower] || introducerWords[t.lower]:
 			continue
-		}
-		if hasDigit(t.text) && len(digitsOnly(t.text)) >= 3 {
+		case hasDigit(t.text) && len(digitsOnly(t.text)) >= 3:
 			if next, _, ok := nextWordInClause(tokens, j+1); ok && lengthUnits[next.lower] {
 				return false
 			}
 			return true
+		default:
+			return false
 		}
-		return false
 	}
 	return false
+}
+
+// prevWordToken returns the nearest word token before i.
+func prevWordToken(tokens []scanToken, i int) (scanToken, bool) {
+	for j := i - 1; j >= 0; j-- {
+		if !tokens[j].symbol {
+			return tokens[j], true
+		}
+		if isClauseEnd(tokens[j]) {
+			return scanToken{}, false
+		}
+	}
+	return scanToken{}, false
+}
+
+// loginLabelAt judges the bare "login" value shape: a possessive
+// login with a stated value ("my login is sunshine", "my gmail
+// login is sunshine", "sunshine is my login") or a colon shape
+// ("login: sunshine") is a credential label (fix round 5,
+// P1-1U). Topic mentions ("login page is broken", "my login is
+// required") allow through the modifier/predicate shapes.
+func loginLabelAt(tokens []scanToken, i int) (secretLabel, bool) {
+	if tokens[i].symbol || !labelWordMatches(tokens[i].lower, "login") {
+		return secretLabel{}, false
+	}
+	if next, _, ok := nextWordInClause(tokens, i+1); ok && labelModifiers[next.lower] {
+		return secretLabel{}, false
+	}
+	possessive := false
+	words := 0
+	for j := i - 1; j >= 0 && words < 3; j-- {
+		if tokens[j].symbol {
+			break
+		}
+		words++
+		if possessiveDeterminers[tokens[j].lower] {
+			possessive = true
+			break
+		}
+	}
+	colon := i+1 < len(tokens) && tokens[i+1].symbol &&
+		(tokens[i+1].text == ":" || tokens[i+1].text == "=")
+	if !possessive && !colon {
+		return secretLabel{}, false
+	}
+	return secretLabel{seq: []string{"login"}, kind: labelCred, category: "credential"}, true
 }
 
 // neverStoreLabelScan runs the structural label scan over text
@@ -1152,34 +1467,45 @@ func neverStoreLabelScan(text string) (string, bool) {
 			continue
 		}
 		// Longest label matching at i wins ("secret code" over
-		// "secret", "bank account" over "account").
+		// "secret", "bank account" over "account"). A hyphen
+		// between label words is tolerated ("pass-phrase",
+		// "screen-lock", "seed-phrase").
 		var matched *secretLabel
+		matchedAfter := 0
 		for li := range secretLabels {
 			seq := secretLabels[li].seq
-			if i+len(seq) > len(tokens) {
-				continue
-			}
+			j := i
 			ok := true
-			for j, word := range seq {
-				if tokens[i+j].symbol || !labelWordMatches(tokens[i+j].lower, word) {
+			for wi, word := range seq {
+				if wi > 0 && j < len(tokens) && tokens[j].symbol && tokens[j].text == "-" {
+					j++
+				}
+				if j >= len(tokens) || tokens[j].symbol ||
+					!labelWordMatches(tokens[j].lower, word) {
 					ok = false
 					break
 				}
+				j++
 			}
 			if ok && (matched == nil || len(seq) > len(matched.seq)) {
 				matched = &secretLabels[li]
+				matchedAfter = j
 			}
 		}
 		if matched == nil {
-			if generic, ok := genericCodeKeyLabel(tokens, i); ok {
+			if generic, after, ok := genericCodeKeyLabel(tokens, i); ok {
 				matched = &generic
+				matchedAfter = after
+			} else if login, ok := loginLabelAt(tokens, i); ok {
+				matched = &login
+				matchedAfter = i + 1
 			} else if bareCodeKeyRefuses(tokens, i) {
 				return "credential", true
 			} else {
 				continue
 			}
 		}
-		after := i + len(matched.seq)
+		after := matchedAfter
 		if after < len(tokens) && !tokens[after].symbol {
 			next := tokens[after].lower
 			if labelModifiers[next] {

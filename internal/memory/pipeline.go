@@ -103,8 +103,10 @@ var heuristicRules = []heuristicRule{
 // rememberPrefixRe strips remember-framing so the statement is
 // the fact, not the request to store it: bare "remember that…",
 // modal wrappers ("I want/must/need/should remember that…", fix
-// round 4 P2), "keep in mind", and "remind me that…".
-var rememberPrefixRe = regexp.MustCompile(`(?i)^(please\s+)?(?:(?:i|we)\s+)?(?:(?:want|need|must|should|will|would\s+like|have|ought|try|hope|wish)\s+(?:to\s+)?)?(?:remember(?:ing)?|keep in mind|remind me)(\s+that)?\s*[:,-]?\s*`)
+// round 4 P2), "keep in mind", "remind me that…", and the fix
+// round 5 P2 variants "help me remember that…" and
+// "note that…/note: …".
+var rememberPrefixRe = regexp.MustCompile(`(?i)^(please\s+)?(?:help\s+me\s+(?:to\s+)?remember(?:ing)?|note(?:\s+that|\s*:)|(?:(?:i|we)\s+)?(?:(?:want|need|must|should|will|would\s+like|have|ought|try|hope|wish)\s+(?:to\s+)?)?(?:remember(?:ing)?|keep in mind|remind me))(\s+that)?\s*[:,-]?\s*`)
 
 // forgettingBadRe / terribleForgetRe: "Forgetting that <fact>
 // would be terrible" and "It would be terrible to forget that
@@ -769,7 +771,8 @@ func bengaliFact(stmt string) string {
 	for _, prefix := range []string{
 		"আমি ভুলে যেতে চাই না", "আমি ভুলতে চাই না", "ভুলে যেতে চাই না",
 		"ভুলতে চাই না", "আমি মনে রাখতে চাই", "মনে রাখতে চাই",
-		"মনে রাখো", "মনে রেখো", "ভুলে যাও", "ভুলে যান", "ভুলে যা",
+		"মনে রাখো", "মনে রেখো", "খেয়াল রেখো", "খেয়াল রাখো",
+		"ভুলে যাও", "ভুলে যান", "ভুলে যা",
 		"আমি ভুলতে চাই", "ভুলতে চাই", "মুছে ফেলো", "মুছে দাও",
 		"সরিয়ে ফেলো", "বাদ দাও",
 	} {
@@ -795,7 +798,8 @@ func analyzeFraming(stmt string) framing {
 	// Bengali keep/removal shapes (fix round 4, P2): মনে রাখা /
 	// ভুলতে চাই না is keep, ভুলে যাও / ভুলতে চাই / মুছে ফেলো is
 	// removal, with the fact extracted either way.
-	if strings.Contains(stmt, "মনে রা") || strings.Contains(stmt, "মনে রে") {
+	if strings.Contains(stmt, "মনে রা") || strings.Contains(stmt, "মনে রে") ||
+		strings.Contains(stmt, "খেয়াল রে") || strings.Contains(stmt, "খেয়াল রা") {
 		return framing{keep: true, fact: bengaliFact(stmt)}
 	}
 	if strings.Contains(stmt, "ভুল") {
@@ -1029,71 +1033,200 @@ func seqContiguousStarts(sub, super []string) []int {
 	return starts
 }
 
-// qualifierTokens change what a fact asserts when they sit outside
-// a contained span: past/cessation (used to, formerly, stopped,
-// quit, no longer), uncertainty (might, maybe, perhaps),
-// frequency weakening (sometimes, rarely, usually), and
-// future/intent (plan to, wants, hoping). A memory line carrying
-// one of these around the contained statement does NOT already
-// say what the candidate re-asserts — containment must not NOOP
-// past it (fix round 4, P1-3T). Forms are content-token stemmed
-// (plans→plan, wants→want, hopes→hope).
-var qualifierTokens = map[string]bool{
-	"used": true, "formerly": true, "previously": true,
-	"stopped": true, "quit": true, "ceased": true, "ended": true,
-	"once": true, "ago": true, "longer": true, "anymore": true,
-	"might": true, "maybe": true, "perhaps": true,
-	"possibly": true, "probably": true, "may": true,
-	"unsure": true, "uncertain": true, "seems": true, "seem": true,
-	"apparently": true, "reportedly": true,
-	"sometimes": true, "sometime": true, "rarely": true, "occasionally": true,
-	"usually": true, "often": true, "frequently": true,
-	"seldom": true, "hardly": true,
-	"plan": true, "planned": true, "planning": true,
-	"intend": true, "intended": true, "want": true,
-	"hoping": true, "hope": true, "going": true,
-	"tomorrow": true, "will": true, "would": true,
-	"shall": true, "could": true, "can": true,
+// Containment NOOP is an ALLOWLIST, not a qualifier denylist
+// (fix round 5, P1-3U): the round-4 qualifier/modal lists were
+// enumerations the next ordinary sentence walked around
+// (must/should, generally/normally/typically, only-on-Sundays,
+// when-sick, trying/needs/supposed/wishes, gave-up/avoids/hates).
+// Now a contained statement NOOPs only when EVERY token outside
+// the contained span is allowlisted subject/framing grammar —
+// subject pronoun or name, article, copula, framing word — and
+// the auxiliary/modal grammar inside the span matches the
+// candidate's. Any other outside token (qualifier, modal, scope,
+// anything) is a changed fact and proposes UPDATE for the owner,
+// never a silent NOOP. There is no qualifier list to walk around.
+
+// outsideSpanAllowlist is the complete set of tokens that may sit
+// outside a contained span without changing what the memory
+// asserts: subject pronouns/role nouns, possessive subject
+// framing, articles, copula, and framing words. Bengali subject
+// pronouns included. Anything else outside the span refuses the
+// NOOP.
+var outsideSpanAllowlist = map[string]bool{
+	// Subject pronouns and role nouns.
+	"i": true, "you": true, "he": true, "she": true, "it": true,
+	"we": true, "they": true, "me": true, "him": true,
+	"her": true, "us": true, "them": true,
+	"user": true, "owner": true,
+	"আমি": true, "তুমি": true, "আপনি": true, "সে": true,
+	"তিনি": true, "আমরা": true, "তারা": true,
+	// Possessive/demonstrative subject framing.
+	"my": true, "your": true, "his": true, "their": true,
+	"our": true, "mine": true, "yours": true, "hers": true,
+	"ours": true, "theirs": true, "this": true, "that": true,
+	"these": true, "those": true,
+	"আমার": true, "তোমার": true, "তার": true,
+	// Articles.
+	"the": true, "a": true, "an": true,
+	// Copula.
+	"am": true, "is": true, "are": true, "was": true,
+	"were": true, "be": true, "been": true, "being": true,
+	// Framing words.
+	"note": true, "reminder": true, "fact": true,
 }
 
-// rawModalTokens are qualifiers contentTokenSeq drops as
-// stopwords (will/would/can/could/shall): their presence is
-// compared on the raw statement/field text, so a future/modal
-// memory line never NOOPs a plain re-assertion, or vice versa.
-var rawModalTokens = map[string]bool{
-	"will": true, "would": true, "shall": true,
-	"can": true, "could": true,
+// auxModalTokens is the closed class of auxiliary/modal grammar.
+// These are never allowlisted outside a span, and inside a span
+// their multiset must match between candidate and memory: a
+// modal/aspect difference (will/must/has…) is a changed fact even
+// when the content tokens match, while the same modal on both
+// sides is the same fact. This is grammar, not a qualifier
+// enumeration: open-class qualifiers are refused by the
+// allowlist itself, whatever word they are.
+var auxModalTokens = map[string]bool{
+	"will": true, "would": true, "shall": true, "can": true,
+	"could": true, "must": true, "should": true, "may": true,
+	"might": true, "ought": true, "has": true, "have": true,
+	"had": true, "do": true, "does": true, "did": true,
 }
 
-func hasRawModal(text string) bool {
-	for _, w := range clauseWords(text) {
-		if rawModalTokens[w] {
-			return true
+// dupToken is one raw token for duplicate judgement: original
+// case (name detection), lowercase, light stem, and whether it
+// is a content token (not a stopword).
+type dupToken struct {
+	orig    string
+	lower   string
+	stem    string
+	content bool
+}
+
+func dupTokens(text string) []dupToken {
+	var out []dupToken
+	// Marks stay inside tokens so Bengali words (vowel signs are
+	// combining marks) survive whole, as in clauseWords.
+	for _, w := range strings.FieldsFunc(text, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && !unicode.IsMark(r)
+	}) {
+		lower := strings.ToLower(w)
+		stem := lower
+		if len(stem) > 3 && strings.HasSuffix(stem, "s") && !strings.HasSuffix(stem, "ss") {
+			stem = stem[:len(stem)-1]
+		}
+		out = append(out, dupToken{orig: w, lower: lower, stem: stem, content: !stopwords[lower]})
+	}
+	return out
+}
+
+// nameClassToken reports whether a token outside the span can be
+// the subject name: capitalised (not all-caps), letter-only, not
+// auxiliary/modal grammar, and not an -ly adverb shape. At most
+// one such token may sit before the span, in subject position;
+// a qualifier beside the name ("Irfan generally…", "Sometimes
+// Irfan…") is a second outside token and refuses the NOOP.
+func nameClassToken(t dupToken) bool {
+	if !t.content || auxModalTokens[t.lower] || strings.HasSuffix(t.lower, "ly") {
+		return false
+	}
+	r := []rune(t.orig)
+	if len(r) < 2 || !unicode.IsUpper(r[0]) || t.orig == strings.ToUpper(t.orig) {
+		return false
+	}
+	for _, c := range r {
+		if !unicode.IsLetter(c) {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
-// containmentClean reports whether sub is contained in super at
-// some position with no qualifier token outside the span.
-func containmentClean(sub, super []string) bool {
-	for _, start := range seqContiguousStarts(sub, super) {
+// containmentAllowlisted reports whether the candidate's content
+// sequence is contained in the field's at some position with
+// only allowlisted tokens outside the span (see the section
+// comment) and matching auxiliary/modal grammar inside it.
+func containmentAllowlisted(stmt, field string) bool {
+	stmtToks, fieldToks := dupTokens(stmt), dupTokens(field)
+	var stmtSeq, fieldSeq []string
+	var fieldRaw []int // raw index of each field content token
+	for _, t := range stmtToks {
+		if t.content {
+			stmtSeq = append(stmtSeq, t.stem)
+		}
+	}
+	for i, t := range fieldToks {
+		if t.content {
+			fieldSeq = append(fieldSeq, t.stem)
+			fieldRaw = append(fieldRaw, i)
+		}
+	}
+	if len(stmtSeq) == 0 {
+		return false
+	}
+	stmtAux := map[string]int{}
+	for _, t := range stmtToks {
+		if auxModalTokens[t.lower] {
+			stmtAux[t.lower]++
+		}
+	}
+	for _, start := range seqContiguousStarts(stmtSeq, fieldSeq) {
+		spanStart := fieldRaw[start]
+		// Auxiliary/modal grammar immediately before the first
+		// span token belongs to the span ("Irfan will prefer…"
+		// vs candidate "I will prefer…"): expand over it so
+		// the aux-multiset match below judges it, instead of
+		// the outside-span allowlist refusing a matched modal.
+		for spanStart > 0 && auxModalTokens[fieldToks[spanStart-1].lower] {
+			spanStart--
+		}
+		spanEnd := fieldRaw[start+len(stmtSeq)-1]
 		clean := true
-		for _, tok := range super[:start] {
-			if qualifierTokens[tok] {
+		names := 0
+		for _, t := range fieldToks[:spanStart] {
+			switch {
+			case outsideSpanAllowlist[t.lower] || outsideSpanAllowlist[t.stem]:
+			case nameClassToken(t) && names == 0:
+				names++
+			default:
 				clean = false
+			}
+			if !clean {
 				break
 			}
 		}
 		if clean {
-			for _, tok := range super[start+len(sub):] {
-				if qualifierTokens[tok] {
+			// After the span only allowlisted grammar may
+			// follow: scope/detail tokens ("only on
+			// Sundays", "when sick", "with ginger") are
+			// changed facts.
+			for _, t := range fieldToks[spanEnd+1:] {
+				if !outsideSpanAllowlist[t.lower] && !outsideSpanAllowlist[t.stem] {
 					clean = false
 					break
 				}
 			}
 		}
-		if clean {
+		if !clean {
+			continue
+		}
+		// Auxiliary/modal grammar inside the span must match
+		// the candidate's exactly (multiset): will/must/has
+		// on one side only is a changed fact.
+		fieldAux := map[string]int{}
+		for _, t := range fieldToks[spanStart : spanEnd+1] {
+			if auxModalTokens[t.lower] {
+				fieldAux[t.lower]++
+			}
+		}
+		if len(fieldAux) != len(stmtAux) {
+			continue
+		}
+		match := true
+		for tok, n := range stmtAux {
+			if fieldAux[tok] != n {
+				match = false
+				break
+			}
+		}
+		if match {
 			return true
 		}
 	}
@@ -1148,14 +1281,16 @@ func memorySimilarity(stmt string, m TypedMemory) float64 {
 // containment — the statement's token sequence appears as a
 // contiguous ordered run inside the field (a body line must also
 // be mostly covered, so a short statement inside a long line is
-// not identity), with NO qualifier token outside the contained
-// span (used to/might/stopped/quit/sometimes/will…: a qualified
-// memory line does not already say the re-asserted fact, fix
-// round 4 P1-3T) — with negation parity per matched field/line
-// and numeric agreement. There is no similarity-based NOOP and
-// no relation-marker list: reordered, role-reversed, or merely
-// similar statements are changed facts and propose UPDATE for
-// the owner, never a silent NOOP.
+// not identity), with ONLY allowlisted subject/framing grammar
+// outside the contained span and matching auxiliary/modal
+// grammar inside it (fix round 5, P1-3U: the allowlist replaces
+// the round-4 qualifier denylist — any other outside token,
+// qualifier/modal/scope/anything, is a changed fact) — with
+// negation parity per matched field/line and numeric agreement.
+// There is no similarity-based NOOP and no relation-marker
+// list: reordered, role-reversed, or merely similar statements
+// are changed facts and propose UPDATE for the owner, never a
+// silent NOOP.
 func isDuplicate(stmt string, m TypedMemory) bool {
 	stmtSeq := contentTokenSeq(stmt)
 	if len(stmtSeq) < 3 {
@@ -1189,18 +1324,13 @@ func isDuplicate(stmt string, m TypedMemory) bool {
 		if negationRe.MatchString(stmt) != negationRe.MatchString(f.text) {
 			continue
 		}
-		// Raw modal qualifiers (will/would/can/could) are
-		// stopword-dropped from the token sequences: a modal
-		// difference is a changed fact even when the sequences
-		// match. Identical statements carry the same modals
-		// and still NOOP.
-		if hasRawModal(stmt) != hasRawModal(f.text) {
-			continue
-		}
-		if seqEqual(stmtSeq, f.seq) {
-			return true
-		}
-		if containmentClean(stmtSeq, f.seq) {
+		// Exact equality and containment both go through the
+		// outside-span allowlist: a qualifier/modal/scope
+		// token outside the span, or auxiliary grammar that
+		// differs inside it, is a changed fact (fix round 5,
+		// P1-3U). Identical statements carry the same tokens
+		// on both sides and still NOOP.
+		if containmentAllowlisted(stmt, f.text) {
 			if !f.line || float64(len(stmtSeq)) >= 0.6*float64(len(f.seq)) {
 				return true
 			}
