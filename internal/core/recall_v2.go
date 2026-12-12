@@ -524,11 +524,32 @@ func (a *Agent) recallTypedFor(ctx context.Context, input string, recent []model
 // about them. Parse failures and provider errors are returned so
 // the caller can fall back to keyword scoring.
 func (a *Agent) defaultMemorySelector(ctx context.Context, manifest []TypedMemory, input string, recentTools []string, surfaced []string) ([]string, error) {
-	names, usage, err := selectMemoriesWithProviderUsage(ctx, a.getProvider(), manifest, input, recentTools, surfaced)
-	// Meter even on error: a provider call that returned
-	// unparseable text still spent the tokens it reported.
-	a.AddSideChannelUsage(usage)
-	return names, err
+	if len(manifest) == 0 {
+		return nil, nil
+	}
+	// M-H5: routed through the cheap tier when configured,
+	// escalating once to the main model on an unparseable or
+	// hallucinated selection. runSideCall meters every
+	// attempt (F-A5-5), including a rejected cheap reply.
+	resp, err := a.runSideCall(ctx, SideTaskSelector, selectorRequest(manifest, input, recentTools, surfaced), selectorValidator(manifest))
+	if err != nil {
+		return nil, fmt.Errorf("memory selector provider call: %w", err)
+	}
+	return parseSelectorResponse(resp.Message.Content, manifest)
+}
+
+// selectorRequest builds the selector side-query: manifest
+// headers plus the input, tiny max_tokens, temperature 0.
+func selectorRequest(manifest []TypedMemory, input string, recentTools []string, surfaced []string) model.ChatRequest {
+	temp := 0.0
+	return model.ChatRequest{
+		Messages: []model.Message{
+			{Role: "system", Content: "You select which saved memories are relevant to the user's current message. Reply with ONLY a JSON array of memory names, e.g. [\"name-one\", \"name-two\"]. No other text."},
+			{Role: "user", Content: selectorPrompt(manifest, input, recentTools, surfaced)},
+		},
+		MaxTokens:   maxSelectorTokens,
+		Temperature: &temp,
+	}
 }
 
 // selectMemoriesWithProvider runs one tiny provider call to pick
@@ -553,16 +574,7 @@ func selectMemoriesWithProviderUsage(ctx context.Context, provider model.Provide
 	if len(manifest) == 0 {
 		return nil, model.Usage{}, nil
 	}
-	prompt := selectorPrompt(manifest, input, recentTools, surfaced)
-	temp := 0.0
-	resp, err := provider.Chat(ctx, model.ChatRequest{
-		Messages: []model.Message{
-			{Role: "system", Content: "You select which saved memories are relevant to the user's current message. Reply with ONLY a JSON array of memory names, e.g. [\"name-one\", \"name-two\"]. No other text."},
-			{Role: "user", Content: prompt},
-		},
-		MaxTokens:   maxSelectorTokens,
-		Temperature: &temp,
-	})
+	resp, err := provider.Chat(ctx, selectorRequest(manifest, input, recentTools, surfaced))
 	if err != nil {
 		return nil, model.Usage{}, fmt.Errorf("memory selector provider call: %w", err)
 	}
@@ -610,14 +622,23 @@ func selectorPrompt(manifest []TypedMemory, input string, recentTools []string, 
 // error, so the caller falls back to keyword scoring instead of
 // silently injecting nothing relevant.
 func parseSelectorResponse(content string, manifest []TypedMemory) ([]string, error) {
+	names, _, err := parseSelectorResponseCounted(content, manifest)
+	return names, err
+}
+
+// parseSelectorResponseCounted is parseSelectorResponse plus
+// the raw entry count, so the M-H5 cheap-tier validator can
+// tell "selected nothing" (raw 0, valid) from "named only
+// unknown memories" (raw > 0, none known — hallucination).
+func parseSelectorResponseCounted(content string, manifest []TypedMemory) ([]string, int, error) {
 	start := strings.Index(content, "[")
 	end := strings.LastIndex(content, "]")
 	if start < 0 || end < 0 || end <= start {
-		return nil, fmt.Errorf("memory selector response contains no JSON array: %q", truncateRecallItem(content))
+		return nil, 0, fmt.Errorf("memory selector response contains no JSON array: %q", truncateRecallItem(content))
 	}
 	var raw []string
 	if err := json.Unmarshal([]byte(content[start:end+1]), &raw); err != nil {
-		return nil, fmt.Errorf("memory selector response is not a JSON array of names: %w", err)
+		return nil, 0, fmt.Errorf("memory selector response is not a JSON array of names: %w", err)
 	}
 	known := make(map[string]struct{}, len(manifest))
 	for _, m := range manifest {
@@ -638,7 +659,7 @@ func parseSelectorResponse(content string, manifest []TypedMemory) ([]string, er
 		}
 		out = append(out, name)
 	}
-	return out, nil
+	return out, len(raw), nil
 }
 
 // fallbackSelectMemories is the keyword fallback: it reuses the v1

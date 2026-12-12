@@ -243,26 +243,22 @@ func (a *Agent) sessionExtractorFor() sessionExtractorFunc {
 // folded into the NEXT turn's usage rather than dropped — the
 // budget still sees them, one turn late.
 func (a *Agent) defaultSessionExtractor(ctx context.Context, turns []model.Message) (string, error) {
-	provider := a.getProvider()
-	if provider == nil {
-		return "", fmt.Errorf("no provider available for session extraction")
-	}
 	temp := 0.0
-	resp, err := provider.Chat(ctx, model.ChatRequest{
+	// M-H5: cheap tier when configured for extraction,
+	// escalating once to the main model on a non-bullet
+	// (low-confidence) reply. runSideCall meters every
+	// attempt into the side-channel total (F-A5-5).
+	resp, err := a.runSideCall(ctx, SideTaskExtraction, model.ChatRequest{
 		Messages: []model.Message{
 			{Role: "system", Content: "You extract session memory: durable decisions, facts and preferences from a conversation transcript. Reply with a compact markdown bullet list, one fact or decision per line. If nothing durable was decided or stated, reply with nothing."},
 			{Role: "user", Content: extractionPrompt(turns)},
 		},
 		MaxTokens:   400,
 		Temperature: &temp,
-	})
+	}, extractionValidator)
 	if err != nil {
 		return "", fmt.Errorf("session extraction provider call: %w", err)
 	}
-	if resp == nil {
-		return "", fmt.Errorf("session extraction provider returned nil response")
-	}
-	a.AddSideChannelUsage(resp.Usage)
 	return strings.TrimSpace(resp.Message.Content), nil
 }
 

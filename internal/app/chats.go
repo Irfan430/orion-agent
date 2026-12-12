@@ -1796,7 +1796,10 @@ func (a *App) compressForChatWith(ctx context.Context, chatID int64, keepRecent 
 	// (the compress pushed the chat over its limit) is logged,
 	// never fatal: the summary already happened, and the NEXT
 	// turn is the one that gets refused.
-	before, after, summaryLen, summary, err := compressWithOn(ctx, cs.store, provider, keepRecent, sessionMemory, a.compressUsageSink(ctx, chatID))
+	a.chatsMu.Lock()
+	chatAgent := cs.agent
+	a.chatsMu.Unlock()
+	before, after, summaryLen, summary, err := compressWithOn(ctx, cs.store, a.compressSideRoute(chatAgent, provider), keepRecent, sessionMemory, a.compressUsageSink(ctx, chatID))
 	if err == nil && summaryLen > 0 {
 		// A successful manual /compress clears this chat's
 		// auto-compaction circuit breaker, and the summary is

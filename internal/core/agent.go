@@ -184,6 +184,17 @@ type Agent struct {
 	// dropped by the reset that clears subagentTokens.
 	sideMu    sync.Mutex
 	sideUsage model.Usage
+	// sideRoute is the M-H5 cheap tier for mechanical side
+	// calls (selector/extraction/compaction/compress), built
+	// from config side_calls in NewAgent or injected with
+	// SetSideCallProvider. Nil provider = no routing: side
+	// calls run on the main provider with no validator.
+	// sideRouteMu guards it; the lock is never held across a
+	// provider call (callers snapshot via sideCallRoute).
+	sideRouteMu  sync.RWMutex
+	sideProvider model.Provider
+	sideTasks    map[string]bool
+	sideEscalate bool
 	// turnUsageLimit, when set via SetTurnUsageLimitCheck, is
 	// consulted after every provider response in the loop
 	// (F-A5-6): it reports whether the turn's cumulative usage
@@ -329,16 +340,32 @@ func NewAgent(cfg *config.Config, provider model.Provider, registry *tools.Regis
 	// where config meets the registry. A registry shared by several
 	// agents takes the cap of the most recently created one.
 	registry.SetMaxResultBytes(cfg.MaxToolResultBytes)
+	// M-H5 side-call tier: built here, from the same config
+	// every agent is constructed with, so global, per-chat and
+	// subagent-child agents all route identically and none can
+	// silently miss the wiring. Unconfigured = nil provider =
+	// side calls on the main model with no validator. A
+	// configured-but-unbuildable tier fails agent construction
+	// loudly instead of silently spending at main-model prices
+	// (config Validate already rejects it at load; this catches
+	// hand-built configs that bypassed Validate).
+	sideProvider, sideTasks, sideEscalate, err := buildSideCallProvider(cfg)
+	if err != nil {
+		return nil, err
+	}
 	return &Agent{
-		provider:    provider,
-		tools:       registry,
-		memory:      mem,
-		cfg:         cfg,
-		personality: loadPersonality(cfg.DataDir),
-		logger:      log.New(os.Stderr, "orion/core: ", log.LstdFlags),
-		surfaced:    map[string]struct{}{},
-		stale:       map[string]struct{}{},
-		compactor:   newCompactor(),
+		sideProvider: sideProvider,
+		sideTasks:    sideTasks,
+		sideEscalate: sideEscalate,
+		provider:     provider,
+		tools:        registry,
+		memory:       mem,
+		cfg:          cfg,
+		personality:  loadPersonality(cfg.DataDir),
+		logger:       log.New(os.Stderr, "orion/core: ", log.LstdFlags),
+		surfaced:     map[string]struct{}{},
+		stale:        map[string]struct{}{},
+		compactor:    newCompactor(),
 	}, nil
 }
 

@@ -194,6 +194,22 @@ func cmdReviewRun(ctx context.Context, idOrPrefix string) error {
 		return fmt.Errorf("review run: provider %q: %w", active.Name, err)
 	}
 	engine.Provider = provider
+	// M-H5: when side_calls routes the review task, the review
+	// call runs on the cheap tier first, escalating once to
+	// the main provider above on a rejected reply. A tier
+	// that cannot build fails the run loudly — silently
+	// reviewing at main-model prices is the surprise the
+	// opt-in exists to prevent.
+	if side, settings, err := app.BuildSideCallProvider(cfg); err != nil {
+		return fmt.Errorf("review run: side_calls: %w", err)
+	} else if side != nil {
+		for _, task := range settings.Tasks {
+			if task == "review" {
+				engine.SideProvider = side
+				engine.SideEscalate = settings.Escalate
+			}
+		}
+	}
 	runCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
 	defer cancel()
 	res, err := engine.Run(runCtx, sess)

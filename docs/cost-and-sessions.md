@@ -28,7 +28,21 @@ flag is persisted in `budget.json` alongside the usage, so a
 restart never re-alerts for the same day. Side-channel provider
 calls (selector, extraction, auto-compact) and finished-but-unfetched
 subagent tasks are charged to the owning
-chat at turn end, so they count against the same budget. Metering of
+chat at turn end, so they count against the same budget. Those
+mechanical side calls can run on a cheaper configured tier
+(`side_calls` in `config.json`, M-H5 — see
+[configuration.md](configuration.md)): a failed or low-confidence
+cheap result escalates once to the main model, and both attempts
+are metered into the turn log's `side=` tag, so `orion stats cost`
+reports the side-call TOKEN share honestly before and after
+enabling the tier. The USD estimate does not split the tiers:
+side tokens fold into the turn total with no separate
+(provider, model) bucket and are priced at the main serving
+model's rate, so the dollar figure overstates cheap-tier spend
+and understates the saving — compare the token share line, not
+dollars (and watch the daemon log's
+`side-call … escalated to main model` lines for how often the
+cheap tier needed rescuing). Metering of
 `/compress` itself landed in rc11 (Audit 6, F-A6-1 — no production
 caller passed the metering sink on the `/compress` path in rc10);
 Audit 7 verified it live (the 218-token `/compress` summarisation

@@ -110,6 +110,42 @@
   // skips the model call entirely when a session holds nothing
   // durable. Every run is recorded in review/review-log.jsonl.
   //   "background_review": {"enabled": true, "token_budget": 4000, "min_turns": 3},
+  // Side-call routing tier (M-H5; absent = mechanical sub-tasks
+  // run on the main model with no cheap-tier validator — same
+  // routing as before, though error-path metering, the config
+  // show line and some error strings are new): name ONE configured
+  // provider/model for the mechanical sub-tasks — memory selector,
+  // session extraction, auto-compaction, /compress, background
+  // review — and they run there first instead of at main-model
+  // prices. The main turn never routes. Orion never picks a model
+  // for you: the tier is only ever the provider/model named here
+  // (a key-requiring provider needs its key configured, checked at
+  // load). "model" empty = that provider's configured model;
+  // naming the configured model (or omitting it) reuses the entry
+  // as-is, free_pool included — so side calls can ride the native
+  // free pool; naming a different model pins it for side calls
+  // only and bypasses the pool. "tasks" limits routing to the
+  // named sub-tasks (empty = all five; unlisted tasks stay on the
+  // main model). A cheap result that is unparseable or
+  // low-confidence (selector names only unknown memories,
+  // extraction is prose not bullets, a summary fails the
+  // preservation bar, review proposals are all low-confidence) or
+  // a cheap-provider error escalates ONCE to the main model —
+  // bounded, never a cascade; "escalate": false makes the cheap
+  // result final. Naming the main provider/model itself is a
+  // no-op (no validator, one main-model call). Unknown keys
+  // inside side_calls are rejected at load, so a typo cannot
+  // silently drop "tasks"/"escalate". Both attempts are metered
+  // (turn log side= tag). Measure before/after with
+  // `orion stats cost`: the side-call TOKEN share line is
+  // computed over turns carrying the side= tag and is honest;
+  // the USD estimate is not split by tier — side tokens fold
+  // into the turn total and are priced at the main model's
+  // rate, so dollars overstate cheap-tier spend and understate
+  // the saving. Compare token share, not dollars.
+  //   "side_calls": {"provider": "openrouter", "model": "vendor/cheap:free"},
+  //   "side_calls": {"provider": "openrouter"},  // reuse entry + free pool
+  //   "side_calls": {"provider": "ollama", "model": "tiny", "tasks": ["selector"], "escalate": true},
   // Multi-agent rooms (OFF unless "enabled": true; CLI-only, no
   // Telegram surface): `orion room create <id> --lead <provider>
   // --peer <name>=<provider>` hosts durable lead/peer/router

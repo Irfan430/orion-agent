@@ -833,10 +833,6 @@ func (c *compactor) summariserFor(a *Agent) compactionSummariser {
 // /compress: preserve facts, decisions, names, numbers and anything
 // the user asked to remember; invent nothing.
 func (a *Agent) defaultCompactionSummariser(ctx context.Context, old []model.Message) (string, error) {
-	provider := a.getProvider()
-	if provider == nil {
-		return "", errors.New("no provider available for auto-compaction")
-	}
 	// Bound the TOTAL provider-bound input (Audit 6 F-A6-P2-2):
 	// a direct caller may pass an unbounded slice, so re-apply
 	// the cap here — messages plus prompt overhead fit
@@ -855,26 +851,24 @@ func (a *Agent) defaultCompactionSummariser(ctx context.Context, old []model.Mes
 		fmt.Fprintf(&b, "%s: %s\n", m.Role, security.RedactSecrets(m.Content))
 	}
 	temp := 0.0
-	resp, err := provider.Chat(ctx, model.ChatRequest{
+	// M-H5: cheap tier when configured for compaction,
+	// escalating once to the main model when the cheap summary
+	// fails the preservation bar — instead of that degenerate
+	// summary tripping the compaction circuit breaker.
+	// runSideCall meters every attempt (F-A5-5): auto-compaction
+	// runs outside the main loop, so without this its tokens
+	// never reach TurnFinished or the budget.
+	resp, err := a.runSideCall(ctx, SideTaskCompaction, model.ChatRequest{
 		Messages: []model.Message{
 			{Role: "system", Content: "You summarise conversations into compact memories."},
 			{Role: "user", Content: b.String()},
 		},
 		MaxTokens:   800,
 		Temperature: &temp,
-	})
+	}, summaryValidator(old))
 	if err != nil {
 		return "", fmt.Errorf("auto-compaction provider call: %w", err)
 	}
-	if resp == nil {
-		return "", errors.New("auto-compaction provider returned nil response")
-	}
-	// Meter the summarisation call (F-A5-5): auto-compaction runs
-	// outside the main loop, so without this its tokens never
-	// reach TurnFinished or the budget. A failed call reports no
-	// usage (resp is nil on error); a successful call's reported
-	// usage is folded into this turn's usage by finishTurn.
-	a.AddSideChannelUsage(resp.Usage)
 	return strings.TrimSpace(resp.Message.Content), nil
 }
 

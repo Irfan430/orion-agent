@@ -378,6 +378,13 @@ func (a *App) ModelDetail() string {
 		}
 		lines = append(lines, fmt.Sprintf("Free pool: native router ON for openrouter (live 0/0-priced models only, never paid — pool failures do not fail over to another provider, max %d attempts; an explicit model pin bypasses the pool and persists pool-off)", attempts))
 	}
+	if s := a.Config.SideCallSettings(); s.Configured {
+		modelName := s.Model
+		if modelName == "" {
+			modelName = "the provider's configured model (free pool included when enabled there)"
+		}
+		lines = append(lines, fmt.Sprintf("Side calls: mechanical sub-tasks (%s) route to %s/%s; a failed or low-confidence result escalates once to the main model (escalate=%v). Measure the share with `orion stats cost` (side= tag)", strings.Join(s.Tasks, ", "), s.Provider, modelName, s.Escalate))
+	}
 	if len(a.Config.ProviderAliases) > 0 {
 		aliases := make([]string, 0, len(a.Config.ProviderAliases))
 		for alias, target := range a.Config.ProviderAliases {
@@ -1114,7 +1121,7 @@ func (a *App) compressWith(ctx context.Context, keepRecent int, sessionMemory st
 	if ag := a.agent(); ag != nil {
 		sink = ag.AddSideChannelUsage
 	}
-	before, after, summaryLen, summary, err := compressWithOn(ctx, a.Memory, a.provider(), keepRecent, sessionMemory, sink, a.cliCompressUsageSink())
+	before, after, summaryLen, summary, err := compressWithOn(ctx, a.Memory, a.compressSideRoute(a.agent(), a.provider()), keepRecent, sessionMemory, sink, a.cliCompressUsageSink())
 	if err == nil && summaryLen > 0 {
 		// A successful manual /compress clears the auto-compaction
 		// circuit breaker: the operator just proved summarisation
@@ -1382,7 +1389,91 @@ func boundedCompressPrefix(old []model.Message, maxTokens int) []model.Message {
 	return old[:n]
 }
 
-func compressWithOn(ctx context.Context, store memory.Store, provider model.Provider, keepRecent int, sessionMemory string, recordUsage ...func(model.Usage)) (before, after, summaryLen int, summary string, err error) {
+// sideRoute is one mechanical task's M-H5 routing decision:
+// try primary first; on a rejected or failed cheap result,
+// retry once on escalation (nil = no escalation). routed
+// false means primary IS the main provider and no cheap-tier
+// validator applies — the unconfigured single main-model
+// call.
+type sideRoute struct {
+	primary    model.Provider
+	escalation model.Provider
+	routed     bool
+}
+
+// compressSideRoute resolves /compress routing: the owning
+// agent's tier when an agent exists (it was built from the
+// same config, so its route is authoritative, task list
+// included), else a tier built from config for a chat whose
+// agent has not been built yet. main is the provider the
+// summarisation would have used before M-H5 and the
+// escalation target.
+func (a *App) compressSideRoute(ag *core.Agent, main model.Provider) sideRoute {
+	if ag != nil {
+		primary, escalation, routed := ag.SideCallRoute(core.SideTaskCompress)
+		if routed {
+			return sideRoute{primary: primary, escalation: escalation, routed: true}
+		}
+		return sideRoute{primary: main}
+	}
+	if a != nil && a.Config != nil {
+		settings := a.Config.SideCallSettings()
+		if settings.Configured && sideTaskListed(settings.Tasks, core.SideTaskCompress) {
+			if provider, _, err := BuildSideCallProvider(a.Config); err == nil && provider != nil {
+				// Same route as main is not routing (the core
+				// guard): a validator here would become final,
+				// escalation being suppressed as an identical
+				// repeat — stricter than unconfigured.
+				if model.SameRoute(provider, main) {
+					return sideRoute{primary: main}
+				}
+				route := sideRoute{primary: provider, routed: true}
+				if settings.Escalate {
+					route.escalation = main
+				}
+				return route
+			} else if err != nil && a.Logger != nil {
+				a.Logger.Printf("side-calls: cannot build compress tier (%v); summarising on the main model", err)
+			}
+		}
+	}
+	return sideRoute{primary: main}
+}
+
+func sideTaskListed(tasks []string, want string) bool {
+	for _, task := range tasks {
+		if task == want {
+			return true
+		}
+	}
+	return false
+}
+
+// BuildSideCallProvider builds the configured M-H5 cheap tier
+// from config alone (the review CLI has no agent). It returns
+// a nil provider when side_calls is unconfigured. The build
+// goes through resolveProviderPair, so the free-pool pin rule
+// applies exactly as for a provider switch: an explicit side
+// model different from the entry's configured model pins it;
+// the configured model (or none) reuses the entry as-is,
+// free pool included.
+func BuildSideCallProvider(cfg *config.Config) (model.Provider, config.SideCallSettings, error) {
+	if cfg == nil {
+		return nil, config.SideCallSettings{Escalate: true}, nil
+	}
+	settings := cfg.SideCallSettings()
+	if !settings.Configured {
+		return nil, settings, nil
+	}
+	a := &App{Config: cfg}
+	provider, _, _, err := a.resolveProviderPair(settings.Provider, settings.Model)
+	if err != nil {
+		return nil, settings, err
+	}
+	return provider, settings, nil
+}
+
+func compressWithOn(ctx context.Context, store memory.Store, route sideRoute, keepRecent int, sessionMemory string, recordUsage ...func(model.Usage)) (before, after, summaryLen int, summary string, err error) {
 	if keepRecent < 1 {
 		keepRecent = compressRecentWindow
 	}
@@ -1396,7 +1487,7 @@ func compressWithOn(ctx context.Context, store memory.Store, provider model.Prov
 	}
 	old := all[:len(all)-keepRecent]
 	recent := all[len(all)-keepRecent:]
-	if provider == nil {
+	if route.primary == nil {
 		return before, before, 0, "", errors.New("app: compress: no provider configured")
 	}
 	// Bound the TOTAL provider-bound input (F-A6-P2-2) and redact
@@ -1435,7 +1526,21 @@ func compressWithOn(ctx context.Context, store memory.Store, provider model.Prov
 	for _, m := range toSummarise {
 		fmt.Fprintf(&b, "%s: %s\n", m.Role, security.RedactSecrets(m.Content))
 	}
-	resp, err := provider.Chat(ctx, model.ChatRequest{
+	// M-H5: cheap tier first when routed, escalating once to
+	// the main provider when the cheap summary fails
+	// core.ValidateSummary — the downstream pipeline below
+	// (redact, what-not-to-save filter, preservation on the
+	// kept subset) mirrored step for step, so a summary that
+	// would be refused downstream is rescued by escalation
+	// instead of refusing the /compress. Unrouted: one
+	// main-model call, no validator.
+	var validate model.SideCallValidator
+	if route.routed {
+		validate = func(content string) error {
+			return core.ValidateSummary(content, toSummarise)
+		}
+	}
+	sideRes, err := model.RunSideCall(ctx, route.primary, route.escalation, model.ChatRequest{
 		Messages: []model.Message{
 			{Role: "system", Content: "You summarise conversations into compact memories."},
 			{Role: "user", Content: b.String()},
@@ -1449,23 +1554,21 @@ func compressWithOn(ctx context.Context, store memory.Store, provider model.Prov
 		// completion allowance, so admission only happens
 		// when input + capped completion fit the budget.
 		MaxTokens: compressMaxSummaryTokens,
-	})
+	}, validate)
+	// Meter the summarisation call (F-A5-5): report every
+	// attempt's summed usage to the caller's sinks before any
+	// early return below can skip it — a rejected cheap
+	// attempt spent real tokens even when escalation then
+	// fails. Zero usage records nothing, as before.
+	for _, record := range recordUsage {
+		if record != nil {
+			record(sideRes.Usage)
+		}
+	}
 	if err != nil {
 		return before, before, 0, "", fmt.Errorf("app: compress: summarisation call: %w", err)
 	}
-	// Meter the summarisation call (F-A5-5): report its usage to
-	// the caller's sink before any early return below can skip
-	// it. A nil response has no usage to report.
-	if resp != nil {
-		for _, record := range recordUsage {
-			if record != nil {
-				record(resp.Usage)
-			}
-		}
-	}
-	if resp == nil {
-		return before, before, 0, "", errors.New("app: compress: provider returned a nil response")
-	}
+	resp := sideRes.Response
 	summary = strings.TrimSpace(resp.Message.Content)
 	if summary == "" {
 		return before, before, 0, "", errors.New("app: compress: provider returned an empty summary")

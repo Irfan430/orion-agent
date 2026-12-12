@@ -3,6 +3,7 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -465,6 +466,16 @@ type Config struct {
 	// spends model tokens, so it is opt-in config, never a
 	// surprise. See BackgroundReviewConfig.
 	BackgroundReview *BackgroundReviewConfig `json:"background_review,omitempty"`
+
+	// SideCalls routes mechanical sub-tasks (memory selector,
+	// session extraction, auto-compaction and /compress
+	// summarisation, background review) to a cheaper configured
+	// provider/model (M-H5). Nil (absent — the default) means
+	// side calls run on the main model, exactly as before: the
+	// tier is opt-in config, never a surprise, and Orion never
+	// routes a side call to a model the owner did not name here.
+	// See SideCallConfig.
+	SideCalls *SideCallConfig `json:"side_calls,omitempty"`
 
 	// Rooms configures multi-agent rooms (M-E7, P2-19): durable
 	// CLI collaboration surfaces where configured provider/model
@@ -929,6 +940,90 @@ func (c *Config) BackgroundReviewSettings() BackgroundReviewSettings {
 	}
 	if c.BackgroundReview.MinTurns > 0 {
 		s.MinTurns = c.BackgroundReview.MinTurns
+	}
+	return s
+}
+
+// SideCallTasks is the closed set of mechanical sub-tasks that
+// may route to the side-call tier (M-H5). There is deliberately
+// no "classification" task: Orion has no model-based classifier
+// side call today (drift and review signal detection are
+// deterministic), so naming one would route nothing.
+var SideCallTasks = []string{"selector", "extraction", "compaction", "compress", "review"}
+
+// SideCallConfig is the side-call routing tier (M-H5).
+//
+// Provider names a configured provider entry (required when the
+// section is present); Model is the exact model id for that
+// provider (empty means the entry's configured model, else the
+// top-level model — the ResolveProviderModel rule). Naming a
+// model different from the entry's configured model is a pin:
+// it bypasses that entry's free_pool for side calls only, while
+// naming the configured model (or omitting Model) reuses the
+// entry exactly as configured, free pool included. Tasks limits
+// routing to the named sub-tasks (empty = all of SideCallTasks);
+// an unlisted task stays on the main model. Escalate (default
+// true) retries a failed or low-confidence cheap-tier result
+// ONCE on the main model; false makes the cheap result final
+// (its failure is the task's failure, handled as today).
+// Unknown keys inside the section are rejected at load
+// (UnmarshalJSON): a typo'd "task"/"escalat" silently ignored
+// would route every task with escalation on while the owner
+// believes otherwise. The rest of the config keeps ignoring
+// unknown keys (forward compatibility); this section is
+// small, closed, and spend-bearing, so it is strict.
+type SideCallConfig struct {
+	Provider string   `json:"provider,omitempty"`
+	Model    string   `json:"model,omitempty"`
+	Tasks    []string `json:"tasks,omitempty"`
+	Escalate *bool    `json:"escalate,omitempty"`
+}
+
+// UnmarshalJSON decodes the side_calls section strictly:
+// unknown fields are a load error naming the field.
+func (c *SideCallConfig) UnmarshalJSON(data []byte) error {
+	type alias SideCallConfig // alias drops this method: no recursion
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var v alias
+	if err := dec.Decode(&v); err != nil {
+		return fmt.Errorf("config: side_calls: %w", err)
+	}
+	*c = SideCallConfig(v)
+	return nil
+}
+
+// SideCallSettings is the resolved side_calls configuration:
+// defaults applied (all tasks, escalation on). Configured
+// reports whether the section is present at all.
+type SideCallSettings struct {
+	Configured bool
+	Provider   string
+	Model      string
+	Tasks      []string
+	Escalate   bool
+}
+
+// SideCallSettings resolves the side_calls settings. Absent
+// section: Configured false and no routing anywhere. Validate
+// has already rejected a malformed section at load.
+func (c *Config) SideCallSettings() SideCallSettings {
+	s := SideCallSettings{Escalate: true}
+	if c == nil || c.SideCalls == nil {
+		return s
+	}
+	s.Configured = true
+	s.Provider = strings.ToLower(strings.TrimSpace(c.SideCalls.Provider))
+	s.Model = strings.TrimSpace(c.SideCalls.Model)
+	if len(c.SideCalls.Tasks) == 0 {
+		s.Tasks = append([]string(nil), SideCallTasks...)
+	} else {
+		for _, task := range c.SideCalls.Tasks {
+			s.Tasks = append(s.Tasks, strings.ToLower(strings.TrimSpace(task)))
+		}
+	}
+	if c.SideCalls.Escalate != nil {
+		s.Escalate = *c.SideCalls.Escalate
 	}
 	return s
 }
@@ -1681,6 +1776,39 @@ func (c *Config) Validate() error {
 		}
 		if br.MinTurns != 0 && (br.MinTurns < 1 || br.MinTurns > 100) {
 			return errors.New("config: background_review.min_turns must be 0 (the 3 default) or between 1 and 100")
+		}
+	}
+	// Side calls (M-H5): absent means no routing. A present
+	// section must name a known, configured provider that can
+	// actually run (ResolveProviderModel: entry exists, model
+	// resolves, key present for key-requiring providers) and
+	// only known tasks, each once — a typo'd task would
+	// otherwise silently leave that sub-task on main-model
+	// prices while the owner believes it routes cheap.
+	if sc := c.SideCalls; sc != nil {
+		if strings.TrimSpace(sc.Provider) == "" {
+			return errors.New("config: side_calls.provider must name a configured provider (or remove the side_calls section to keep side calls on the main model)")
+		}
+		if _, _, err := c.ResolveProviderModel(sc.Provider, sc.Model); err != nil {
+			return fmt.Errorf("config: side_calls: %w", err)
+		}
+		seen := map[string]bool{}
+		for _, task := range sc.Tasks {
+			key := strings.ToLower(strings.TrimSpace(task))
+			known := false
+			for _, want := range SideCallTasks {
+				if key == want {
+					known = true
+					break
+				}
+			}
+			if !known {
+				return fmt.Errorf("config: side_calls.tasks entry %q is not a side-call task (want one of: %s)", task, strings.Join(SideCallTasks, ", "))
+			}
+			if seen[key] {
+				return fmt.Errorf("config: duplicate side_calls.tasks entry %q", task)
+			}
+			seen[key] = true
 		}
 	}
 	// Every trusted egress CIDR must parse: a typo here would

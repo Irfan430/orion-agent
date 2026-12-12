@@ -590,6 +590,17 @@ func cmdConfig(args []string) error {
 			}
 			fmt.Printf("background_review: %s token_budget=%d min_turns=%d\n", state, s.TokenBudget, s.MinTurns)
 		}
+		// M-H5: side-call routing tier state. Unconfigured
+		// means mechanical sub-tasks run on the main model.
+		if s := cfg.SideCallSettings(); !s.Configured {
+			fmt.Printf("side_calls: main model (not configured)\n")
+		} else {
+			modelName := s.Model
+			if modelName == "" {
+				modelName = "(provider's configured model)"
+			}
+			fmt.Printf("side_calls: %s/%s tasks=%s escalate=%v\n", s.Provider, modelName, strings.Join(s.Tasks, ","), s.Escalate)
+		}
 		// M-E7: multi-agent rooms state (opt-in, CLI-only).
 		if cfg.RoomsEnabled() {
 			fmt.Printf("rooms: enabled (CLI-only, no Telegram surface)\n")

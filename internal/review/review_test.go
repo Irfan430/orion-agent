@@ -18,9 +18,11 @@ type fakeProvider struct {
 	reply   string
 	usage   model.Usage
 	err     error
+	model   string // ModelName for M-H5 same-route tests; "" = unnamed
 }
 
-func (f *fakeProvider) Name() string { return "fake" }
+func (f *fakeProvider) Name() string      { return "fake" }
+func (f *fakeProvider) ModelName() string { return f.model }
 func (f *fakeProvider) Chat(ctx context.Context, req model.ChatRequest) (*model.ChatResponse, error) {
 	f.calls++
 	f.lastReq = req

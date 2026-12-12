@@ -20,11 +20,18 @@ import (
 // Engine runs reviews and owner decisions. Provider may be nil
 // when only List/Apply/Reject are used (those never call a model).
 type Engine struct {
-	Settings  Settings
-	Provider  model.Provider
-	Store     *Store
-	Typed     *memory.TypedStore // apply target for memory/feedback
-	SkillsDir string             // apply target for skills
+	Settings Settings
+	Provider model.Provider
+	// SideProvider is the M-H5 cheap tier for the review call
+	// (config side_calls, task "review"). Nil — or the same
+	// route as Provider — = review runs on Provider with no
+	// cheap-tier validator, as unconfigured. SideEscalate
+	// retries a rejected cheap reply once on Provider.
+	SideProvider model.Provider
+	SideEscalate bool
+	Store        *Store
+	Typed        *memory.TypedStore // apply target for memory/feedback
+	SkillsDir    string             // apply target for skills
 	// KnownTools bounds a skill proposal's ## Tools list; empty
 	// means the built-in tool set (skills.KnownBuiltInTools).
 	KnownTools []string
@@ -179,24 +186,42 @@ func (e *Engine) Run(ctx context.Context, sess Session) (Result, error) {
 	if !ok {
 		return finish(Result{Outcome: OutcomeSkippedBudget, Signals: signals}, nil)
 	}
-	resp, err := e.Provider.Chat(ctx, req)
+	// M-H5: cheap tier first when configured, one escalation
+	// to the main provider on an unparseable or low-confidence
+	// cheap reply. Unconfigured: Provider only, no validator.
+	// A SideProvider on the SAME route as Provider is not
+	// routing either (model.SameRoute, the core guard): with a
+	// validator set, RunSideCall would suppress escalation as
+	// an identical repeat and the cheap confidence bar would
+	// become final — stricter than unconfigured, where
+	// low-confidence proposals are stored for the owner.
+	// TokensUsed sums every attempt.
+	primary, escalation := e.Provider, model.Provider(nil)
+	var validate model.SideCallValidator
+	if e.SideProvider != nil && !model.SameRoute(e.SideProvider, e.Provider) {
+		primary = e.SideProvider
+		validate = reviewValidator(sess, e.knownToolSet())
+		if e.SideEscalate {
+			escalation = e.Provider
+		}
+	}
+	sideRes, err := model.RunSideCall(ctx, primary, escalation, req, validate)
+	tokens := sideRes.Usage.TotalTokens
+	if tokens <= 0 {
+		tokens = sideRes.Usage.PromptTokens + sideRes.Usage.CompletionTokens
+	}
 	if err != nil {
-		return finish(Result{Outcome: OutcomeError, Signals: signals},
+		return finish(Result{Outcome: OutcomeError, Signals: signals, TokensUsed: tokens},
 			fmt.Errorf("review: provider call: %w", err))
 	}
-	if resp == nil {
-		return finish(Result{Outcome: OutcomeError, Signals: signals},
-			fmt.Errorf("review: provider returned nil response"))
-	}
-	tokens := resp.Usage.TotalTokens
-	if tokens <= 0 {
-		tokens = resp.Usage.PromptTokens + resp.Usage.CompletionTokens
-	}
+	resp := sideRes.Response
 	if tokens <= 0 {
 		// Provider reported nothing: estimate, so the log never
-		// claims a model call was free.
-		tokens = model.CountTokens(req.Messages[0].Content) +
-			model.CountTokens(req.Messages[1].Content) +
+		// claims a model call was free. An escalated call sent
+		// the prompt twice, so the prompt estimate doubles.
+		promptTokens := model.CountTokens(req.Messages[0].Content) +
+			model.CountTokens(req.Messages[1].Content)
+		tokens = promptTokens*sideRes.Attempts +
 			model.CountTokens(resp.Message.Content)
 	}
 
@@ -223,6 +248,39 @@ func (e *Engine) Run(ctx context.Context, sess Session) (Result, error) {
 		res.Outcome = OutcomeNone
 	}
 	return finish(res, nil)
+}
+
+// reviewConfidenceFloor is the cheap-tier confidence bar
+// (M-H5): a cheap reply whose every surviving proposal sits
+// below it is low-confidence and escalates to the main model.
+// An empty proposal list is a valid answer ("nothing durable")
+// and never escalates — escalating every empty would double
+// the cost of the common case.
+const reviewConfidenceFloor = 0.5
+
+// reviewValidator gates only the cheap tier: the reply must
+// parse as proposals, must not have every proposal dropped by
+// validation, and must carry at least one proposal at or
+// above the confidence floor.
+func reviewValidator(sess Session, knownTools map[string]bool) model.SideCallValidator {
+	return func(content string) error {
+		valid, dropped, err := parseProposals(content, sess, knownTools)
+		if err != nil {
+			return err
+		}
+		if len(valid) == 0 {
+			if dropped > 0 {
+				return fmt.Errorf("review: every cheap-tier proposal failed validation (%d dropped)", dropped)
+			}
+			return nil
+		}
+		for _, p := range valid {
+			if p.Confidence >= reviewConfidenceFloor {
+				return nil
+			}
+		}
+		return fmt.Errorf("review: cheap-tier proposals all below confidence %.1f", reviewConfidenceFloor)
+	}
 }
 
 // buildRequest renders the review prompt inside the hard budget:
