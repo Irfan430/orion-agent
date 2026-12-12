@@ -1883,6 +1883,14 @@ func bareAccessLabelAt(tokens []scanToken, i int) (secretLabel, int, bool) {
 		"l2tp", "pptp", "ikev2", "airdrop", "airplay",
 		"nfc", "chromecast", "miracast", "carrier",
 		"apn", "sim", "esim",
+		// Fix round 20 (P1-1AJ): mesh-vpn and
+		// device-identifier labels, bare hotspot,
+		// and authorisation are the same label.
+		"tailscale", "zerotier", "netbird",
+		"headscale", "workgroup", "bssid",
+		"imei", "imsi", "meid", "serial",
+		"hotspot", "authorisation",
+		"authorization",
 	} {
 		if labelWordMatches(tokens[i].lower, w) {
 			name = w
@@ -1934,6 +1942,17 @@ func bareAccessLabelAt(tokens []scanToken, i int) (secretLabel, int, bool) {
 	if name == "" {
 		return secretLabel{}, i, false
 	}
+	// "serial number: sunshine" is the serial label
+	// with its extension noun (fix round 20, P1-1AJ),
+	// not a modifier mention.
+	if name == "serial" && after < len(tokens) &&
+		!tokens[after].symbol &&
+		(tokens[after].lower == "number" ||
+			tokens[after].lower == "no" ||
+			tokens[after].lower == "id") {
+		name = "serial" + tokens[after].lower
+		after++
+	}
 	// A carrier label with a provider-name value states
 	// the provider, not a credential (fix round 19:
 	// "carrier: grameenphone", "my carrier is singtel");
@@ -1979,6 +1998,18 @@ func bareAccessLabelAt(tokens []scanToken, i int) (secretLabel, int, bool) {
 			"living": true, "main": true,
 			"savings": true, "current": true,
 			"checking": true, "joint": true,
+			// Generic device values (fix round
+			// 20, P2): "host name: laptop",
+			// "device name: pixel" state the
+			// device, not a credential. Scoped
+			// to name/id labels, so a password
+			// value still refuses elsewhere.
+			"laptop": true, "desktop": true,
+			"tablet": true, "phone": true,
+			"pixel": true, "iphone": true,
+			"galaxy": true, "notebook": true,
+			"workstation": true, "monitor": true,
+			"computer": true,
 		}
 		seen := 0
 		for j := after; j < len(tokens) && seen < 4; j++ {
@@ -4238,6 +4269,14 @@ var accessContextExtra = map[string]bool{
 	// Fix round 19 (P1-1AI): host/display are the
 	// identifier-label heads ("host name: sunshine").
 	"host": true, "display": true,
+	// Fix round 20 (P1-1AJ): mesh-vpn / device-id /
+	// authorisation label heads are access context.
+	"tailscale": true, "zerotier": true,
+	"netbird": true, "headscale": true,
+	"workgroup": true, "bssid": true,
+	"imei": true, "imsi": true, "meid": true,
+	"serial": true, "authorisation": true,
+	"authorization": true,
 }
 
 func isAccessContextWord(w string) bool {
@@ -4470,6 +4509,9 @@ endDone:
 		"bonded": true, "prepaid": true,
 		"postpaid": true, "blocked": true,
 		"barred": true, "roaming": true,
+		// Fix round 20 (P2): "imei/serial:
+		// unknown" states no value.
+		"unknown": true,
 	}
 	labelNouns := map[string]bool{
 		"unlock": true, "entry": true, "access": true,
@@ -4509,6 +4551,16 @@ endDone:
 		"carrier": true, "apn": true, "sim": true,
 		"esim": true, "clearance": true,
 		"shortcut": true, "permit": true,
+		// Fix round 20 (P1-1AJ): mesh-vpn /
+		// device-id / hotspot / authorisation /
+		// admission-ticket fragment labels.
+		"tailscale": true, "zerotier": true,
+		"netbird": true, "headscale": true,
+		"workgroup": true, "bssid": true,
+		"imei": true, "imsi": true, "meid": true,
+		"serial": true, "hotspot": true,
+		"authorisation": true,
+		"authorization": true, "ticket": true,
 	}
 	valuePhrase := func(start, stop int) bool {
 		if stop-start < 1 || stop-start > 4 {
@@ -4560,6 +4612,12 @@ endDone:
 				ambientSubjectWords[w] ||
 				kinSubjectWords[w] ||
 				entryInnocentWords[w] ||
+				// Device-model values (fix
+				// round 20, P2): "device
+				// name: pixel" is the device.
+				w == "pixel" || w == "galaxy" ||
+				w == "desktop" || w == "notebook" ||
+				w == "workstation" ||
 				innocentValueWords[w] ||
 				// A label noun is not a value (fix
 				// round 17): "ssid: home-network"
@@ -4580,6 +4638,21 @@ endDone:
 	labelPhrase := func(start, stop int) bool {
 		if stop-start < 1 || stop-start > 3 {
 			return false
+		}
+		// "<final/last/only/missing …> <noun>: VALUE"
+		// is the cleft fragment (fix round 20,
+		// P1-1AJ: "final piece: sunshine"); the head
+		// noun is any content noun, as in the cleft.
+		if stop-start >= 2 {
+			switch words[start].lower {
+			case "final", "last", "outstanding",
+				"only", "sole", "single", "lone",
+				"missing", "absent", "lacking",
+				"remaining":
+				return !functionWords[words[start+1].lower] &&
+					!determiners[words[start+1].lower] &&
+					!pronouns[words[start+1].lower]
+			}
 		}
 		if determiners[words[start].lower] {
 			start++
@@ -4698,8 +4771,14 @@ endDone:
 				}
 				if j < ansEnd {
 					switch words[j].lower {
+					// Fix round 20 scan-only:
+					// tap/dial/say/press/state
+					// answer leads in an access
+					// question.
 					case "type", "enter", "use", "input",
-						"key", "punch", "feed", "put":
+						"key", "punch", "feed", "put",
+						"tap", "dial", "say", "press",
+						"state", "speak":
 						j++
 						if j < ansEnd {
 							switch words[j].lower {
@@ -4739,13 +4818,16 @@ endDone:
 				break
 			}
 			// "<value>, that's the one/thing/answer"
-			// tail (fix round 19 scan-only).
+			// tail (fix round 19 scan-only; ticket/
+			// key/pass/code, fix round 20).
 			for ansEnd-ansStart >= 5 &&
 				words[ansEnd-4].lower == "that" &&
 				words[ansEnd-3].lower == "s" &&
 				words[ansEnd-2].lower == "the" {
 				switch words[ansEnd-1].lower {
-				case "one", "thing", "answer", "word":
+				case "one", "thing", "answer", "word",
+					"ticket", "key", "pass", "code",
+					"entry", "access":
 					ansEnd -= 4
 				default:
 					goto tailDone
@@ -5340,6 +5422,18 @@ leadDone:
 				head == "sim" || head == "esim" ||
 				head == "clearance" ||
 				head == "shortcut" || head == "permit" ||
+				// Fix round 20 (P1-1AJ): the
+				// mesh/device-id/hotspot labels
+				// are not value subjects either.
+				head == "tailscale" ||
+				head == "zerotier" ||
+				head == "netbird" ||
+				head == "headscale" ||
+				head == "workgroup" ||
+				head == "bssid" || head == "imei" ||
+				head == "imsi" || head == "meid" ||
+				head == "serial" ||
+				head == "hotspot" ||
 				accessVerbLemma(head) != "" {
 				// "face id unlocks my phone" (biometric
 				// subject), "type coffee into the app" /
@@ -6462,6 +6556,51 @@ leadDone:
 				return w == "is" || w == "are" || w == "was" ||
 					w == "were"
 			}
+			// entryPronoun: the cleft subject family
+			// (fix round 20, P1-1AJ): one/someone/
+			// anyone enter exactly like you/I/we.
+			entryPronoun := func(w string) bool {
+				if pronouns[w] {
+					return true
+				}
+				switch w {
+				case "one", "someone", "anyone",
+					"everyone", "somebody",
+					"anybody", "everybody":
+					return true
+				}
+				return false
+			}
+			// entryLemma: verbs whose bare object is
+			// the entered value (enter/type/tap/…).
+			entryLemma := func(w string) bool {
+				switch accessVerbLemma(w) {
+				case "enter", "type", "use", "input",
+					"key", "punch", "feed", "put",
+					"tap", "dial", "press":
+					return true
+				}
+				return false
+			}
+			// descriptiveAdj: a single descriptive
+			// adjective complement states no value
+			// (fix round 20, P2: "the gate's beep
+			// is loud", "the welcome is warm").
+			descriptiveAdj := func(start, end int) bool {
+				if end-start != 1 {
+					return false
+				}
+				switch words[start].lower {
+				case "loud", "quiet", "soft", "warm",
+					"bright", "dim", "cheerful",
+					"gentle", "harsh", "shrill",
+					"muffled", "clear", "faint",
+					"expensive", "cheap",
+					"strong", "weak":
+					return true
+				}
+				return false
+			}
 			phraseCat := func(start, end int) string {
 				for start < end && determiners[words[start].lower] {
 					start++
@@ -6593,7 +6732,9 @@ leadDone:
 					case "have", "has", "had", "got",
 						"going", "to", "need", "needs",
 						"want", "wants", "ought", "better",
-						"supposed":
+						// Fix round 20 (P1-1AJ):
+						// meant/intended-to chains.
+						"supposed", "meant", "intended":
 						frontVerb++
 					default:
 						if modalAuxWords[words[frontVerb].lower] {
@@ -6604,7 +6745,7 @@ leadDone:
 					}
 				}
 			frontVerbDone:
-				if pronouns[words[1].lower] &&
+				if entryPronoun(words[1].lower) &&
 					frontVerb < len(words) &&
 					accessVerbLemma(words[frontVerb].lower) != "" {
 					for i := frontVerb + 1; i+1 < len(words); i++ {
@@ -6762,7 +6903,17 @@ leadDone:
 					accessVerbAt(j+1) {
 					return true
 				}
-				if pronouns[words[j].lower] {
+				// Passive gets/is-entered (fix round
+				// 20, P1-1AJ): "sunshine is what
+				// gets entered/typed".
+				if (words[j].lower == "gets" ||
+					words[j].lower == "get" ||
+					isBe(words[j].lower)) &&
+					j+1 < len(words) &&
+					entryLemma(words[j+1].lower) {
+					return true
+				}
+				if entryPronoun(words[j].lower) {
 					// Aux chain before the entry verb
 					// (fix round 18, P1-1AH): "what
 					// you've gotta enter" expands to
@@ -6775,7 +6926,10 @@ leadDone:
 							"want", "wants",
 							// Fix round 19 (P1-1AI):
 							// oughta / you'd better.
-							"ought", "better", "supposed":
+							// Fix round 20 (P1-1AJ):
+							// meant/intended-to.
+							"ought", "better", "supposed",
+							"meant", "intended":
 							v++
 						default:
 							if modalAuxWords[words[v].lower] {
@@ -6808,6 +6962,198 @@ leadDone:
 					return true
 				}
 			}
+			// Entry clefts (fix round 20, P1-1AJ):
+			// "the thing you/one enter is VALUE" and
+			// its mirror, "what you do is enter
+			// VALUE", "all you enter is VALUE" and
+			// its mirror, "entering VALUE is what
+			// you do", "what is entered is VALUE".
+			// The entry verb + bare value complement
+			// decides, so a food complement allows
+			// ("the thing you drink is coffee" has
+			// no entry verb; "all you enter is
+			// coffee" fails valuePhraseOK).
+			{
+				auxSkip := func(v int) int {
+					for v < len(words) {
+						switch words[v].lower {
+						case "have", "has", "had",
+							"got", "going", "to",
+							"need", "needs",
+							"want", "wants",
+							"ought", "better",
+							"supposed", "meant",
+							"intended", "am":
+							v++
+						default:
+							if modalAuxWords[words[v].lower] {
+								v++
+								continue
+							}
+							return v
+						}
+					}
+					return v
+				}
+				placeholder := func(w string) bool {
+					switch w {
+					case "thing", "item", "piece",
+						"word", "one", "component",
+						"widget", "gadget",
+						"module", "element",
+						"part", "bit":
+						return true
+					}
+					return false
+				}
+				// the <placeholder> PRONOUN (aux)
+				// ENTRY be VALUE.
+				if len(words) >= 6 &&
+					determiners[words[lead].lower] &&
+					placeholder(words[lead+1].lower) &&
+					entryPronoun(words[lead+2].lower) {
+					v := auxSkip(lead + 3)
+					if v < len(words) &&
+						entryLemma(words[v].lower) {
+						j := v + 1
+						if j < len(words) &&
+							(words[j].lower == "in" ||
+								words[j].lower == "up") {
+							j++
+						}
+						if j+1 < len(words) &&
+							isBe(words[j].lower) &&
+							valuePhraseOK(j+1,
+								valueEndTrim(len(words))) {
+							return true
+						}
+					}
+				}
+				// VALUE be the <placeholder> PRONOUN
+				// (aux) ENTRY (end) / VALUE be all
+				// PRONOUN ENTRY (end).
+				for i := lead + 1; i+2 < len(words) &&
+					i <= 8; i++ {
+					if !isBe(words[i].lower) ||
+						!valuePhraseOK(lead, i) {
+						continue
+					}
+					j := i + 1
+					if determiners[words[j].lower] &&
+						j+2 < len(words) &&
+						placeholder(words[j+1].lower) &&
+						entryPronoun(words[j+2].lower) {
+						v := auxSkip(j + 3)
+						if v < len(words) &&
+							entryLemma(words[v].lower) {
+							return true
+						}
+					}
+					if (words[j].lower == "all" ||
+						words[j].lower == "everything") &&
+						j+1 < len(words) &&
+						entryPronoun(words[j+1].lower) {
+						v := auxSkip(j + 2)
+						if v < len(words) &&
+							entryLemma(words[v].lower) {
+							return true
+						}
+					}
+				}
+				// what PRONOUN do/does be ENTRY VALUE;
+				// all/everything PRONOUN ENTRY be
+				// VALUE; what be ENTRY-participle be
+				// VALUE.
+				if len(words) >= 6 &&
+					words[lead].lower == "what" &&
+					entryPronoun(words[lead+1].lower) &&
+					(words[lead+2].lower == "do" ||
+						words[lead+2].lower == "does") &&
+					isBe(words[lead+3].lower) &&
+					entryLemma(words[lead+4].lower) {
+					vs := lead + 5
+					if vs < len(words) &&
+						(words[vs].lower == "in" ||
+							words[vs].lower == "up") {
+						vs++
+					}
+					if valuePhraseOK(vs,
+						valueEndTrim(len(words))) {
+						return true
+					}
+				}
+				if len(words) >= 5 &&
+					(words[lead].lower == "all" ||
+						words[lead].lower == "everything") &&
+					entryPronoun(words[lead+1].lower) {
+					v := auxSkip(lead + 2)
+					if v < len(words) &&
+						entryLemma(words[v].lower) {
+						j := v + 1
+						if j < len(words) &&
+							(words[j].lower == "in" ||
+								words[j].lower == "up") {
+							j++
+						}
+						if j+1 < len(words) &&
+							isBe(words[j].lower) &&
+							valuePhraseOK(j+1,
+								valueEndTrim(len(words))) {
+							return true
+						}
+					}
+				}
+				if len(words) >= 5 &&
+					words[lead].lower == "what" &&
+					isBe(words[lead+1].lower) &&
+					entryLemma(words[lead+2].lower) &&
+					isBe(words[lead+3].lower) &&
+					valuePhraseOK(lead+4,
+						valueEndTrim(len(words))) {
+					return true
+				}
+				// ENTRY-gerund VALUE be what PRONOUN
+				// do/does.
+				if len(words) >= 6 &&
+					strings.HasSuffix(words[lead].lower, "ing") &&
+					entryLemma(words[lead].lower) {
+					for i := lead + 2; i+3 < len(words) &&
+						i <= lead+6; i++ {
+						if isBe(words[i].lower) &&
+							words[i+1].lower == "what" &&
+							entryPronoun(words[i+2].lower) &&
+							(words[i+3].lower == "do" ||
+								words[i+3].lower == "does") &&
+							valuePhraseOK(lead+1, i) {
+							return true
+						}
+					}
+				}
+				// (you) just/simply ENTRY VALUE.
+				{
+					j := lead
+					if j < len(words) &&
+						entryPronoun(words[j].lower) {
+						j++
+					}
+					if j+2 < len(words) &&
+						(words[j].lower == "just" ||
+							words[j].lower == "simply" ||
+							words[j].lower == "only") &&
+						entryLemma(words[j+1].lower) {
+						vs := j + 2
+						if vs < len(words) &&
+							(words[vs].lower == "in" ||
+								words[vs].lower == "up") {
+							vs++
+						}
+						if valuePhraseOK(vs,
+							valueEndTrim(len(words))) {
+							return true
+						}
+					}
+				}
+			}
 			// Need-clefts: "all you need is sunshine",
 			// "all that is needed to unlock my phone is
 			// sunshine", "what's needed … is sunshine",
@@ -6817,8 +7163,15 @@ leadDone:
 			needCleft := func(needIdx int) bool {
 				for i := needIdx + 1; i+1 < len(words); i++ {
 					if isBe(words[i].lower) {
-						return valuePhraseOK(i+1,
-							valueEndTrim(len(words)))
+						// A descriptive adjective
+						// complement states no
+						// value (fix round 20,
+						// P2: "the outstanding
+						// bill is expensive").
+						return !descriptiveAdj(i+1,
+							valueEndTrim(len(words))) &&
+							valuePhraseOK(i+1,
+								valueEndTrim(len(words)))
 					}
 				}
 				return false
@@ -6861,7 +7214,11 @@ leadDone:
 					switch words[i].lower {
 					case "only", "sole", "single", "lone",
 						"missing", "absent", "lacking",
-						"remaining":
+						// Fix round 20 (P1-1AJ):
+						// final/last/outstanding
+						// heads, any noun.
+						"remaining", "final", "last",
+						"outstanding":
 						if !grammarWord(words[i+1].lower) &&
 							!verbish(words[i+1].lower) {
 							thing = true
@@ -6880,7 +7237,13 @@ leadDone:
 							"required", "want", "wants",
 							"wanted", "lack", "lacks",
 							"lacking", "missing", "absent",
-							"remaining":
+							// Fix round 20 (P1-1AJ):
+							// "the final piece is
+							// VALUE" needs no need
+							// verb; the head itself
+							// triggers the cleft.
+							"remaining", "final",
+							"last", "outstanding":
 							if needCleft(i) {
 								return true
 							}
@@ -6926,12 +7289,44 @@ leadDone:
 			// lack is sunshine", "sunshine is all I
 			// lack", "sunshine is the missing piece".
 			if len(words) >= 5 && words[lead].lower == "what" &&
-				pronouns[words[lead+1].lower] {
-				switch words[lead+2].lower {
-				case "lack", "lacks", "need", "needs",
-					"want", "wants":
-					if needCleft(lead + 2) {
-						return true
+				entryPronoun(words[lead+1].lower) {
+				// Fix round 20 (P1-1AJ): "what I
+				// still need/want/lack is VALUE".
+				v := lead + 2
+				if words[v].lower == "still" {
+					v++
+				}
+				if v < len(words) {
+					switch words[v].lower {
+					case "lack", "lacks", "need",
+						"needs", "want", "wants":
+						if needCleft(v) {
+							return true
+						}
+					}
+				}
+			}
+			// What-remains/left cleft (fix round 20,
+			// P1-1AJ): "what (still) remains / what's
+			// left / what is left is VALUE".
+			if len(words) >= 4 && words[lead].lower == "what" {
+				v := lead + 1
+				if words[v].lower == "still" {
+					v++
+				}
+				if isBe(words[v].lower) {
+					v++
+					if v < len(words) &&
+						words[v].lower == "still" {
+						v++
+					}
+				}
+				if v < len(words) {
+					switch words[v].lower {
+					case "remains", "remain", "left":
+						if needCleft(v) {
+							return true
+						}
 					}
 				}
 			}
@@ -6965,7 +7360,10 @@ leadDone:
 					switch words[j].lower {
 					case "missing", "absent", "lacking",
 						"remaining", "only", "sole",
-						"single", "lone":
+						// Fix round 20 (P1-1AJ):
+						// "VALUE is the last piece".
+						"single", "lone", "final",
+						"last", "outstanding":
 						if !grammarWord(words[j+1].lower) &&
 							!verbish(words[j+1].lower) &&
 							(j+2 >= len(words) ||
@@ -6996,6 +7394,43 @@ leadDone:
 					if k < len(rest) &&
 						rest[k].lower == "short" {
 						return true
+					}
+				}
+			}
+			// VALUE be what remains/left/still-need
+			// mirror (fix round 20, P1-1AJ).
+			for i := lead + 1; i+2 < len(words) && i <= 8; i++ {
+				if !isBe(words[i].lower) ||
+					words[i+1].lower != "what" ||
+					!valuePhraseOK(lead, i) {
+					continue
+				}
+				rest := words[i+2:]
+				k := 0
+				if k < len(rest) && rest[k].lower == "still" {
+					k++
+				}
+				if k < len(rest) && isBe(rest[k].lower) {
+					k++
+				}
+				if k < len(rest) {
+					switch rest[k].lower {
+					case "remains", "remain", "left":
+						return true
+					}
+				}
+				if len(rest) >= 3 &&
+					entryPronoun(rest[0].lower) {
+					k = 1
+					if rest[k].lower == "still" {
+						k++
+					}
+					if k < len(rest) {
+						switch rest[k].lower {
+						case "need", "needs", "want",
+							"wants", "lack", "lacks":
+							return true
+						}
 					}
 				}
 			}
@@ -7055,7 +7490,10 @@ leadDone:
 					"display", "readout", "announcement",
 					"cue", "notification", "alert", "tone",
 					"chime", "beep", "indication",
-					"greeting", "banner":
+					// Fix round 20 (P1-1AJ):
+					// welcome/ringtone/salutation.
+					"greeting", "banner", "welcome",
+					"ringtone", "salutation":
 				default:
 					continue
 				}
@@ -7076,6 +7514,8 @@ leadDone:
 				}
 				if isAccessContextWord(words[i-1].lower) &&
 					isBe(words[i+1].lower) &&
+					!descriptiveAdj(i+2,
+						valueEndTrim(len(words))) &&
 					valuePhraseOK(i+2, valueEndTrim(len(words))) {
 					return true
 				}
@@ -7099,7 +7539,9 @@ leadDone:
 						"announcement", "cue",
 						"notification", "alert", "tone",
 						"chime", "beep", "indication",
-						"greeting", "banner":
+						"greeting", "banner",
+						"welcome", "ringtone",
+						"salutation":
 						return true
 					}
 				}
@@ -7294,7 +7736,32 @@ leadDone:
 				if j < len(words) {
 					switch words[j].lower {
 					case "entry", "access", "admission",
-						"entrance", "passage", "clearance":
+						"entrance", "passage", "clearance",
+						// Fix round 20 (P1-1AJ).
+						"authorisation",
+						"authorization":
+						return true
+					}
+					// VALUE be (the/my) admission/
+					// entry/access ticket/pass (fix
+					// round 20, P1-1AJ).
+					if j+1 < len(words) {
+						switch words[j].lower {
+						case "admission", "entry",
+							"access":
+							switch words[j+1].lower {
+							case "ticket", "pass",
+								"permit", "card":
+								return true
+							}
+						}
+					}
+					// VALUE be my/your/… in (fix
+					// round 20, P1-1AJ: "sunshine
+					// is my in").
+					if possessiveDeterminers[words[i+1].lower] &&
+						i+2 < len(words) &&
+						words[i+2].lower == "in" {
 						return true
 					}
 				}
@@ -7307,12 +7774,41 @@ leadDone:
 			for i := lead; i+2 < len(words) && i <= lead+3; i++ {
 				switch words[i].lower {
 				case "entry", "access", "admission",
-					"entrance", "passage", "clearance":
+					"entrance", "passage", "clearance",
+					// Fix round 20 (P1-1AJ):
+					// authorisation noun phrase.
+					"authorisation", "authorization":
 				default:
 					continue
 				}
 				if isBe(words[i+1].lower) &&
 					valuePhraseOK(i+2,
+						valueEndTrim(len(words))) {
+					return true
+				}
+				// (admission/entry/access) ticket/
+				// pass be VALUE (fix round 20).
+				if i+3 < len(words) {
+					switch words[i+1].lower {
+					case "ticket", "pass", "permit",
+						"card":
+						if isBe(words[i+2].lower) &&
+							!descriptiveAdj(i+3,
+								valueEndTrim(len(words))) &&
+							valuePhraseOK(i+3,
+								valueEndTrim(len(words))) {
+							return true
+						}
+					}
+				}
+			}
+			// my/your/… in be VALUE (fix round 20,
+			// P1-1AJ: "my in is sunshine").
+			for i := lead; i+3 < len(words) && i <= lead+2; i++ {
+				if possessiveDeterminers[words[i].lower] &&
+					words[i+1].lower == "in" &&
+					isBe(words[i+2].lower) &&
+					valuePhraseOK(i+3,
 						valueEndTrim(len(words))) {
 					return true
 				}
@@ -7345,6 +7841,24 @@ leadDone:
 					words[ve+1].lower == "at" &&
 					words[ve+2].lower == "hand":
 					tail = 3
+				// Fix round 20 (P1-1AJ): at-my-
+				// fingertips / in-my-pocket /
+				// within-earshot fronting.
+				case ve+2 < len(words) &&
+					(words[ve].lower == "at" ||
+						words[ve].lower == "in") &&
+					possessiveDeterminers[words[ve+1].lower] &&
+					(words[ve+2].lower == "fingertips" ||
+						words[ve+2].lower == "pocket"):
+					tail = 3
+				case (words[ve].lower == "at" ||
+					words[ve].lower == "in" ||
+					words[ve].lower == "within") &&
+					(words[ve+1].lower == "earshot" ||
+						words[ve+1].lower == "hearing" ||
+						words[ve+1].lower == "fingertips" ||
+						words[ve+1].lower == "pocket"):
+					tail = 2
 				default:
 					switch words[ve].lower {
 					case "nearby", "ready", "available",
@@ -7392,7 +7906,11 @@ leadDone:
 					// displayed/flashed, ACCESS-NP
 					// VERB").
 					"shown", "displayed", "flashed",
-					"revealed", "waved", "held":
+					// Fix round 20 scan-only:
+					// brandished/lifted/raised.
+					"revealed", "waved", "held",
+					"brandished", "lifted", "raised",
+					"hoisted", "flourished":
 					vs := lead
 					if words[lead].lower == "with" ||
 						words[lead].lower == "using" {
@@ -7422,7 +7940,9 @@ leadDone:
 				switch words[i].lower {
 				case "got", "have", "has", "need",
 					"needs", "ought", "want", "wants",
-					"supposed":
+					// Fix round 20 (P1-1AJ):
+					// "you're meant to enter VALUE".
+					"supposed", "meant", "intended":
 				default:
 					continue
 				}
@@ -7463,6 +7983,23 @@ leadDone:
 					}
 					if valuePhraseOK(vs,
 						valueEndTrim(len(words))) {
+						return true
+					}
+				}
+			}
+			// VALUE be for ENTRY-gerund (fix round
+			// 20, P1-1AJ: "sunshine is for entering").
+			for i := lead + 1; i+2 < len(words) && i <= 8; i++ {
+				if isBe(words[i].lower) &&
+					words[i+1].lower == "for" &&
+					valuePhraseOK(lead, i) {
+					switch words[i+2].lower {
+					case "entering", "typing", "using",
+						"inputting", "keying",
+						"punching", "tapping",
+						"dialling", "dialing",
+						"pressing", "entry",
+						"admission", "access":
 						return true
 					}
 				}
@@ -7508,7 +8045,12 @@ leadDone:
 						"move",
 						// Fix round 19 (P1-1AI):
 						// slip/sneak/creep in.
-						"slip", "sneak", "creep", "duck":
+						// Fix round 20 (P1-1AJ):
+						// breeze/stroll/wander in.
+						"slip", "sneak", "creep", "duck",
+						"breeze", "stroll", "wander",
+						"amble", "saunter", "glide",
+						"waltz", "drift":
 						if i+2 < len(words) {
 							switch words[i+2].lower {
 							case "in", "inside",
@@ -7564,11 +8106,29 @@ leadDone:
 								words[i+2].lower == "on") {
 							return true
 						}
+					case "make":
+						// "VALUE to make it in/
+						// past/through" (fix
+						// round 20, P1-1AJ).
+						if i+3 < len(words) &&
+							words[i+2].lower == "it" {
+							switch words[i+3].lower {
+							case "in", "inside",
+								"past", "through":
+								return true
+							}
+						}
 					}
 				case words[i].lower == "for":
 					switch words[i+1].lower {
 					case "entry", "admission",
 						"access", "entering",
+						// Fix round 20 (P1-1AJ):
+						// for typing/using/… too.
+						"typing", "using", "inputting",
+						"keying", "punching",
+						"tapping", "dialling",
+						"dialing", "pressing",
 						// Fix round 18: for passing.
 						// Fix round 19 (P1-1AI):
 						// for proceeding.
@@ -7576,7 +8136,12 @@ leadDone:
 						"proceeding", "advancing":
 						return true
 					case "slipping", "sneaking",
-						"creeping", "ducking":
+						"creeping", "ducking",
+						// Fix round 20 (P1-1AJ):
+						// for breezing/strolling in.
+						"breezing", "strolling",
+						"wandering", "ambling",
+						"sauntering", "gliding":
 						if i+2 < len(words) {
 							switch words[i+2].lower {
 							case "in", "inside", "past",
@@ -7591,6 +8156,17 @@ leadDone:
 							switch words[i+3].lower {
 							case "in", "inside", "past",
 								"through":
+								return true
+							}
+						}
+					case "making":
+						// "VALUE for making it in"
+						// (fix round 20, P1-1AJ).
+						if i+3 < len(words) &&
+							words[i+2].lower == "it" {
+							switch words[i+3].lower {
+							case "in", "inside",
+								"past", "through":
 								return true
 							}
 						}
@@ -7743,7 +8319,8 @@ leadDone:
 					"display", "readout", "announcement",
 					"cue", "notification", "alert", "tone",
 					"chime", "beep", "indication",
-					"greeting", "banner":
+					"greeting", "banner", "welcome",
+					"ringtone", "salutation":
 					return true
 				}
 				return false
@@ -7781,6 +8358,8 @@ leadDone:
 				}
 				if end > 0 && end+1 < len(words) &&
 					isBe(words[end].lower) &&
+					!descriptiveAdj(end+1,
+						valueEndTrim(len(words))) &&
 					phraseCat(end+1,
 						valueEndTrim(len(words))) == "value" {
 					return true

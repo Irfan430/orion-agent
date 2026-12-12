@@ -153,13 +153,17 @@ var heuristicRules = []heuristicRule{
 // thing:"). Fix round 19 (P2): "While that's in my
 // head:", "While I have you:", "Before it slips out of
 // my mind:", and any vocative lead ("Buddy/Cuz/Chief,
-// quick one:"). Fix round 18 (P2): "Before I forget it:",
+// quick one:"). Fix round 20 (P2): "Off the top of my
+// head:", "Remind me later/tomorrow:", "Jot/Write/Note
+// this down:", and the reversed "Quick one while I
+// remember:" / "While I remember, quick one:". Fix
+// round 18 (P2): "Before I forget it:",
 // "While it's on my mind:", and a bro/mate/alright or
 // stacked lead ("Bro, quick one:", "Okay listen, quick
 // one:", "Look here, quick one:"). The separator is
 // still required, so ordinary
 // sentences are not stripped.
-var rememberPrefixRe = regexp.MustCompile(`(?i)^(please\s+)?(?:oh(?:\s+and)?\s*[:,—–-]?\s*|also\s+note\s*[:,—–-]|(?:and\s+)?also(?:\s*[:,—–-]|\s+)|(?:[a-z]+\s+)?question\s+aside\s*[:,—–-]\s*|while\s+(?:i|we)\s+(?:still\s+)?remember(?:\s+it)?\s*[:,—–-]\s*|while\s+(?:it(?:'s|\s+is)|that(?:'s|\s+is))\s+(?:on|in)\s+(?:my|our)\s+(?:mind|head)\s*[:,—–-]\s*|while\s+(?:i|we)\s+have\s+(?:you|your\s+attention)\s*[:,—–-]\s*|while\s+you(?:'re|\s+are)\s+here\s*[:,—–-]\s*|before\s+(?:i|we)\s+forget(?:\s+(?:it|this|that))?\s*[:,—–-]\s*|before\s+it\s+slips\s+(?:out\s+of\s+)?(?:my|our)\s+(?:mind|head)\s*[:,—–-]\s*|(?:[a-z]+(?:\s+[a-z]+)?\s*,\s+|(?:bro|mate|alright|dude|fam|sis|man)\s+|(?:wait|hey|hi|hello|yo|listen|look|okay|ok|right|then|so)(?:\s+(?:here|up|listen|look|bro|mate|then|so))?\s*[:,—–-]\s*){0,2}(?:here(?:'s|\s+is)\s+|for\s+you\s*[:,—–-]\s*)?(?:just\s+)?(?:a\s+|an\s+|one\s+|two\s+|three\s+|another\s+)?(?:[a-z]+\s+){0,3}(?:one|things?|point|aside|question|note|reminder|word|fyi|heads[ -]up)(?:\s+for\s+(?:you(?:\s+all)?|everyone|everybody))?\s*[:,—–-]\s*|one\s+(?:[a-z]+\s+)?thing\s*[:,—–-]?\s*|speaking\s+of\s+which\s*[:,—–-]?\s*|(?:incidentally|actually|well|right|okay|ok|so|now)\s*[:,—–-]|(?:one\s+last\s+thing|last\s+thing)\s*[:,—–-]|p\.?s\.?\s*[:,—–-]|just so you know|for the record|by the way|for future reference\s*[:,—–-]|for your information\s*[:,—–-]|bear in mind|(?:worth noting|take note|also note)\s*[:,—–-]|(?:just\s+)?noting\s*[:,—–-]|(?:save|keep)\s+(?:this|that|it)\s*[:,—–-]|(?:one(?:\s+more)?\s+thing|another thing)\s*[:,—–-]|note to self\s*[:,—–-]?|memo(?:\s+to self)?\s*[:,—–-]|(?:just\s+)?(?:a\s+)?(?:[a-z]+\s+)?reminder\s*[:,—–-]|(?:just\s+)?(?:a\s+)?(?:[a-z]+\s+)?note\s*[:,—–-]|important(?:\s+note)?\s*[:,—–-]|forgetfulness aside\s*[:,—–-]?|(?:a\s+)?quick[ -]note|fyi|(?:(?:just|quick)\s+)?(?:a\s+)?heads[ -]up|keep\s+(?:this|that|it)\s+in mind|help\s+me\s+(?:to\s+)?remember(?:ing)?|note(?:\s+that|\s*:)|(?:(?:i|we)\s+)?(?:(?:want|need|must|should|will|would\s+like|have|ought|try|hope|wish)\s+(?:to\s+)?)?(?:do\s+)?(?:remember(?:ing)?|keep in mind|remind me))(\s+that)?\s*[:,—–-]?\s*`)
+var rememberPrefixRe = regexp.MustCompile(`(?i)^(please\s+)?(?:oh(?:\s+and)?\s*[:,—–-]?\s*|also\s+note\s*[:,—–-]|(?:and\s+)?also(?:\s*[:,—–-]|\s+)|(?:[a-z]+\s+)?question\s+aside\s*[:,—–-]\s*|(?:off|from)\s+the\s+top\s+of\s+(?:my|our)\s+heads?\s*[:,—–-]\s*|remind\s+(?:me|us)\s+(?:later(?:\s+today)?|tomorrow|tonight|soon|afterwards?|in\s+the\s+(?:morning|evening|afternoon))\s*[:,—–-]\s*|(?:jot|write|note|scribble)\s+(?:(?:this|that|it)\s+down|down(?:\s+(?:this|that|it))?)\s*[:,—–-]\s*|while\s+(?:i|we)\s+(?:still\s+)?remember(?:\s+it)?(?:,\s*(?:[a-z]+\s+){0,2}(?:one|things?)\s*[:,—–-]\s*|\s*[:,—–-]\s*)|while\s+(?:it(?:'s|\s+is)|that(?:'s|\s+is))\s+(?:on|in)\s+(?:my|our)\s+(?:mind|head)\s*[:,—–-]\s*|while\s+(?:i|we)\s+have\s+(?:you|your\s+attention)\s*[:,—–-]\s*|while\s+you(?:'re|\s+are)\s+here\s*[:,—–-]\s*|before\s+(?:i|we)\s+forget(?:\s+(?:it|this|that))?\s*[:,—–-]\s*|before\s+it\s+slips\s+(?:out\s+of\s+)?(?:my|our)\s+(?:mind|head)\s*[:,—–-]\s*|(?:[a-z]+(?:\s+[a-z]+)?\s*,\s+|(?:bro|mate|alright|dude|fam|sis|man)\s+|(?:wait|hey|hi|hello|yo|listen|look|okay|ok|right|then|so)(?:\s+(?:here|up|listen|look|bro|mate|then|so))?\s*[:,—–-]\s*){0,2}(?:here(?:'s|\s+is)\s+|for\s+you\s*[:,—–-]\s*)?(?:just\s+)?(?:a\s+|an\s+|one\s+|two\s+|three\s+|another\s+)?(?:[a-z]+\s+){0,3}(?:one|things?|point|aside|question|note|reminder|word|fyi|heads[ -]up)(?:\s+for\s+(?:you(?:\s+all)?|everyone|everybody))?(?:\s+while\s+(?:i|we)\s+(?:still\s+)?remember(?:\s+it)?|\s+before\s+(?:i|we)\s+forget(?:\s+(?:it|this|that))?)?\s*[:,—–-]\s*|one\s+(?:[a-z]+\s+)?thing\s*[:,—–-]?\s*|speaking\s+of\s+which\s*[:,—–-]?\s*|(?:incidentally|actually|well|right|okay|ok|so|now)\s*[:,—–-]|(?:one\s+last\s+thing|last\s+thing)\s*[:,—–-]|p\.?s\.?\s*[:,—–-]|just so you know|for the record|by the way|for future reference\s*[:,—–-]|for your information\s*[:,—–-]|bear in mind|(?:worth noting|take note|also note)\s*[:,—–-]|(?:just\s+)?noting\s*[:,—–-]|(?:save|keep)\s+(?:this|that|it)\s*[:,—–-]|(?:one(?:\s+more)?\s+thing|another thing)\s*[:,—–-]|note to self\s*[:,—–-]?|memo(?:\s+to self)?\s*[:,—–-]|(?:just\s+)?(?:a\s+)?(?:[a-z]+\s+)?reminder\s*[:,—–-]|(?:just\s+)?(?:a\s+)?(?:[a-z]+\s+)?note\s*[:,—–-]|important(?:\s+note)?\s*[:,—–-]|forgetfulness aside\s*[:,—–-]?|(?:a\s+)?quick[ -]note|fyi|(?:(?:just|quick)\s+)?(?:a\s+)?heads[ -]up|keep\s+(?:this|that|it)\s+in mind|help\s+me\s+(?:to\s+)?remember(?:ing)?|note(?:\s+that|\s*:)|(?:(?:i|we)\s+)?(?:(?:want|need|must|should|will|would\s+like|have|ought|try|hope|wish)\s+(?:to\s+)?)?(?:do\s+)?(?:remember(?:ing)?|keep in mind|remind me))(\s+that)?\s*[:,—–-]?\s*`)
 
 // forgettingBadRe / terribleForgetRe: "Forgetting that <fact>
 // would be terrible" and "It would be terrible to forget that
@@ -885,6 +889,13 @@ func noteSubjectFact(stmt string) (string, bool) {
 	switch strings.ToLower(fields[i+1]) {
 	case "i", "we", "my", "the", "this":
 	default:
+		return "", false
+	}
+	// "Note this down: <fact>" is jot-down framing
+	// (fix round 20, P2), not a note-subject fact;
+	// rememberPrefixRe strips it whole.
+	if len(fields) > i+2 &&
+		strings.HasPrefix(strings.ToLower(fields[i+2]), "down") {
 		return "", false
 	}
 	// Fact starts at the subject word in the original text.
