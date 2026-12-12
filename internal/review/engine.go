@@ -397,6 +397,11 @@ func parseProposals(reply string, sess Session, knownTools map[string]bool) (val
 		// existing memory.
 		p.Op = ""
 		p.TargetSlug = ""
+		p.TargetHash = ""
+		p.KeepSlug = ""
+		p.KeepHash = ""
+		p.Preview = ""
+		p.CandidateSource = ""
 		if err := validateProposal(p, validRefs, userRefs, knownTools); err != nil {
 			dropped++
 			continue
@@ -489,19 +494,18 @@ func (e *Engine) apply(idOrPrefix string, force bool) (Proposal, error) {
 		if desc == "" {
 			desc = p.Title
 		}
+		note, provenance := proposalProvenanceNote(p)
 		m := memory.TypedMemory{
 			Name:        p.Title,
 			Description: desc,
 			Type:        memory.MemoryType(p.MemoryType),
-			Body:        p.Body + "\n\n(Proposed by background review of session " + p.SessionID + "; approved by the owner.)\n",
-			// Owner approval does not launder provenance: the text
-			// is still model-derived and recall renders it as data.
-			Provenance: memory.ProvenanceModelDerived,
+			Body:        p.Body + note,
+			Provenance:  provenance,
 		}
 		if err := e.Typed.Save(m); err != nil {
 			return Proposal{}, fmt.Errorf("review: apply memory proposal: %w", err)
 		}
-		target = "memory:" + memory.Slugify(p.Title)
+		target = "memory-added:" + memory.Slugify(p.Title)
 	case KindFeedback:
 		if e.Typed == nil {
 			return Proposal{}, fmt.Errorf("review: no typed-memory store wired for apply")
@@ -523,7 +527,7 @@ func (e *Engine) apply(idOrPrefix string, force bool) (Proposal, error) {
 		if err := e.Typed.Save(m); err != nil {
 			return Proposal{}, fmt.Errorf("review: apply feedback proposal: %w", err)
 		}
-		target = "memory:" + memory.Slugify(p.Title)
+		target = "memory-added:" + memory.Slugify(p.Title)
 	case KindSkill:
 		path, err := e.applySkill(p)
 		if err != nil {
@@ -548,17 +552,66 @@ func (e *Engine) apply(idOrPrefix string, force bool) (Proposal, error) {
 	return p, nil
 }
 
+// proposalDetail is the audit-log label for a proposal decision:
+// kind + operation + target, so add/update/delete/reject lines
+// are distinguishable in the log.
+func proposalDetail(p Proposal) string {
+	op := p.Op
+	if op == "" {
+		op = ProposalOpAdd
+	}
+	slug := p.TargetSlug
+	if slug == "" {
+		slug = memory.Slugify(p.Title)
+	}
+	return fmt.Sprintf("%s-%s:%s", p.Kind, op, slug)
+}
+
+// ownerOriginCandidate reports whether the candidate source claims
+// the owner's own words (explicit statement or verbatim heuristic
+// extraction). Only then may an applied memory carry user
+// provenance; anything else stays model-derived — owner approval
+// alone does not launder origin.
+func ownerOriginCandidate(p Proposal) bool {
+	return p.Source == ProposalSourceMemoryPipeline &&
+		(p.CandidateSource == "user-stated" || p.CandidateSource == "heuristic")
+}
+
+// proposalProvenanceNote renders the applied body's provenance
+// note honestly: pipeline adds are not "background review", and a
+// sanitised session id is only cited when present.
+func proposalProvenanceNote(p Proposal) (string, memory.MemoryProvenance) {
+	if p.Source == ProposalSourceMemoryPipeline {
+		note := "\n\n(Proposed by the memory pipeline"
+		if p.CandidateSource != "" {
+			note += " from a " + p.CandidateSource + " candidate"
+		}
+		if p.SessionID != "" {
+			note += " in session " + p.SessionID
+		}
+		note += "; approved by the owner.)\n"
+		if ownerOriginCandidate(p) {
+			return note, memory.ProvenanceUser
+		}
+		return note, memory.ProvenanceModelDerived
+	}
+	return "\n\n(Proposed by background review of session " + p.SessionID + "; approved by the owner.)\n",
+		memory.ProvenanceModelDerived
+}
+
 // applyMemoryOp applies an owner-approved update/delete proposal
-// (M-I1) against its target memory. The target must still exist —
-// applying against a memory that vanished since the proposal was
-// stored fails and leaves the proposal pending, never recreates
-// or silently succeeds. An update preserves the target's name and
-// type (the proposal changes the fact, not its slot), keeps the
-// previous body as history, and carries model-derived provenance:
-// owner approval does not launder origin. Feedback memories are
-// never rewritten by a memory update (guidance changes go through
-// feedback proposals); deleting one is allowed — forget must be
-// able to remove guidance too.
+// (M-I1) against its target memory. The target must still exist,
+// must be the memory the proposal addressed (frontmatter name
+// slug == target slug; a name/file mismatch refuses rather than
+// deleting/overwriting the wrong file), and must still be the
+// version the owner was shown (TargetHash). A consolidation drop
+// additionally requires its survivor to exist unchanged. An
+// update preserves the target's name and type, keeps the FULL
+// previous body as history (never truncated lossily), preserves
+// the stale flag, and carries user provenance only for an
+// owner-origin candidate updating a user/legacy memory. Feedback
+// memories are never rewritten by a memory update; deleting one
+// is allowed — forget must be able to remove guidance too.
 func (e *Engine) applyMemoryOp(p Proposal) (string, error) {
 	existing, found, err := e.Typed.Load(p.TargetSlug)
 	if err != nil {
@@ -566,6 +619,20 @@ func (e *Engine) applyMemoryOp(p Proposal) (string, error) {
 	}
 	if !found {
 		return "", fmt.Errorf("review: proposal %s targets memory %q, which no longer exists; reject the proposal", p.ID, p.TargetSlug)
+	}
+	if memory.Slugify(existing.Name) != p.TargetSlug {
+		return "", fmt.Errorf("review: proposal %s targets %q but that file's frontmatter names %q (slug %q); refusing to touch a mismatched memory file — fix the file or reject the proposal",
+			p.ID, p.TargetSlug, existing.Name, memory.Slugify(existing.Name))
+	}
+	if p.TargetHash != "" && TargetHash(existing) != p.TargetHash {
+		return "", fmt.Errorf("review: memory %q changed since proposal %s was stored; refusing to apply against a version the owner was not shown — reject it and re-propose", p.TargetSlug, p.ID)
+	}
+	if p.KeepSlug != "" {
+		keep, found, err := e.Typed.Load(p.KeepSlug)
+		if err != nil || !found || memory.Slugify(keep.Name) != p.KeepSlug ||
+			(p.KeepHash != "" && TargetHash(keep) != p.KeepHash) {
+			return "", fmt.Errorf("review: consolidation survivor %q for proposal %s no longer exists unchanged; refusing to drop %q", p.KeepSlug, p.ID, p.TargetSlug)
+		}
 	}
 	if p.Op == ProposalOpDelete {
 		if err := e.Typed.Delete(existing.Name); err != nil {
@@ -580,24 +647,26 @@ func (e *Engine) applyMemoryOp(p Proposal) (string, error) {
 	if desc == "" {
 		desc = p.Title
 	}
-	prev := existing.Body
-	if r := []rune(prev); len(r) > 1000 {
-		prev = string(r[:1000]) + " […]"
+	provenance := memory.ProvenanceModelDerived
+	if ownerOriginCandidate(p) &&
+		(existing.Provenance == memory.ProvenanceUser || existing.Provenance == "") {
+		provenance = memory.ProvenanceUser
 	}
 	m := memory.TypedMemory{
 		Name:        existing.Name,
 		Description: desc,
 		Type:        existing.Type,
-		Body: p.Body + "\n\n## History\n\nPrevious version (replaced by owner-approved proposal " + p.ID + "):\n" + prev +
+		Body: p.Body + "\n\n## History\n\nPrevious version (replaced by owner-approved proposal " + p.ID + "):\n" + existing.Body +
 			"\n\n(Proposed by the memory pipeline; approved by the owner.)\n",
-		Provenance: memory.ProvenanceModelDerived,
+		Provenance: provenance,
 		Source:     "memory-pipeline:" + p.ID,
 		Confidence: p.Confidence,
+		Stale:      existing.Stale,
 	}
 	if err := e.Typed.Save(m); err != nil {
 		return "", fmt.Errorf("review: apply update proposal: %w", err)
 	}
-	return "memory:" + p.TargetSlug, nil
+	return "memory-updated:" + p.TargetSlug, nil
 }
 
 // applySkill writes the skill file without ever overwriting an
@@ -697,6 +766,7 @@ func (e *Engine) Reject(idOrPrefix string) (Proposal, error) {
 	}
 	if err := e.Store.AppendLog(LogEntry{
 		Time: e.now(), Event: "reject", SessionID: p.SessionID, ProposalID: p.ID,
+		Detail: proposalDetail(p),
 	}); err != nil {
 		return p, fmt.Errorf("review: proposal %s was rejected but appending to the review log failed: %w", p.ID, err)
 	}

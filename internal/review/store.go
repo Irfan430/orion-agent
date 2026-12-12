@@ -76,7 +76,10 @@ func (s *Store) Add(p Proposal) (stored Proposal, deduped bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p.DedupHash = dedupHashFor(p)
-	p.ID = "rev-" + p.DedupHash[:12]
+	// 24 hex chars (96 bits): the old 12-char id made a collision
+	// between different substances plausible at pipeline volume,
+	// and Add would silently overwrite the earlier proposal file.
+	p.ID = "rev-" + p.DedupHash[:24]
 	existing, err := s.listLocked()
 	if err != nil {
 		return Proposal{}, false, err
@@ -84,6 +87,9 @@ func (s *Store) Add(p Proposal) (stored Proposal, deduped bool, err error) {
 	for _, e := range existing {
 		if e.DedupHash == p.DedupHash {
 			return e, true, nil
+		}
+		if e.ID == p.ID {
+			return Proposal{}, false, fmt.Errorf("review: proposal id %s already exists with different substance; refusing to overwrite it", p.ID)
 		}
 	}
 	// Bookkeeping is ours, never the proposer's: a model-set

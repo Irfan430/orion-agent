@@ -47,6 +47,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -151,6 +152,26 @@ type Proposal struct {
 	// TargetSlug is the existing memory an update/delete
 	// proposal addresses, by slug. Empty for adds.
 	TargetSlug string `json:"target_slug,omitempty"`
+	// TargetHash is the hash of the target memory's content when
+	// the proposal was stored (TargetHash). Apply refuses if the
+	// memory changed since — the owner signed the version shown,
+	// not whatever it became. Empty on legacy proposals (no check).
+	TargetHash string `json:"target_hash,omitempty"`
+	// KeepSlug/KeepHash name the consolidation survivor that must
+	// still exist unchanged when a drop applies, so deleting the
+	// survivor first cannot take both copies.
+	KeepSlug string `json:"keep_slug,omitempty"`
+	KeepHash string `json:"keep_hash,omitempty"`
+	// Preview is the current content an update/delete would
+	// replace/remove, redacted when it matches the never-store
+	// list (memory.RedactedPreview). Display only: never applied,
+	// never copied into a memory.
+	Preview string `json:"preview,omitempty"`
+	// CandidateSource is the extractor's claimed origin for a
+	// pipeline candidate ("heuristic", "user-stated", a provider
+	// name), sanitised and shown to the owner. A claim, not proof:
+	// the owner gate is the defence.
+	CandidateSource string `json:"candidate_source,omitempty"`
 	// Rule/Why/How/SaveKind are set for KindFeedback.
 	Rule     string `json:"rule,omitempty"`
 	Why      string `json:"why,omitempty"`
@@ -228,17 +249,49 @@ func dedupHashFor(p Proposal) string {
 	norm := func(s string) string {
 		return strings.Join(strings.Fields(strings.ToLower(s)), " ")
 	}
+	// "" and "add" are the same operation (legacy model add vs
+	// pipeline add): identical substance must dedup together.
+	op := p.Op
+	if op == "" {
+		op = ProposalOpAdd
+	}
 	h := sha256.Sum256([]byte(strings.Join([]string{
 		string(p.Kind), norm(p.Title), norm(p.Description), norm(p.Body),
 		norm(p.Rule), norm(p.Why), norm(p.How), norm(p.SaveKind),
 		norm(p.MemoryType), strings.Join(p.Tools, "\x01"),
 		// Op+target are substance (M-I1): an update and a delete
 		// of the same memory with the same wording are different
-		// proposals, never deduped into each other.
-		norm(p.Op), norm(p.TargetSlug),
+		// proposals, never deduped into each other. TargetHash is
+		// substance too: the same update against a changed target
+		// is a new decision, not a duplicate of the stale one.
+		norm(op), norm(p.TargetSlug), norm(p.TargetHash), norm(p.KeepSlug),
 	}, "\x00")))
 	return hex.EncodeToString(h[:])
 }
+
+// TargetHash hashes a memory's decision-relevant content. A
+// proposal stores it at propose time; apply compares it so an
+// owner signature covers exactly the version that was shown.
+func TargetHash(m memory.TypedMemory) string {
+	h := sha256.Sum256([]byte(strings.Join([]string{
+		m.Name, m.Description, string(m.Type), m.Body,
+		string(m.Provenance), fmt.Sprintf("%v", m.Stale),
+	}, "\x00")))
+	return hex.EncodeToString(h[:])
+}
+
+// Provenance identifier shapes (fix round 1, P2-1/P2-3): plain
+// identifiers only, bounded length.
+var (
+	safeIdentifierRe      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$`)
+	safeCandidateSourceRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$`)
+	proposalIDRe          = regexp.MustCompile(`^rev-[A-Za-z0-9-]{1,64}$`)
+)
+
+// maxTurnRef bounds a claimed transcript turn ref; anything beyond
+// is a forged or corrupt provenance claim, dropped at propose time
+// and refused here.
+const maxTurnRef = 1000000
 
 // validateProposal checks one model-proposed update against the
 // session it claims to come from. Anything malformed is dropped by
@@ -276,10 +329,75 @@ func validateProposal(p Proposal, validRefs, userRefs map[int]bool, knownTools m
 	// Never-store (M-I1): secrets/credentials/IDs are refused
 	// before a proposal exists and again here, so a hand-edited
 	// stored proposal cannot smuggle one past apply. Only the
-	// category is reported, never the matched content.
-	for _, field := range []string{p.Title, p.Description, p.Body, p.Rule, p.Why, p.How} {
-		if category, refused := memory.NeverStoreCategory(field); refused {
-			return fmt.Errorf("proposal matches the never-store list (%s); refused", category)
+	// category is reported, never the matched content. Fields are
+	// checked individually AND concatenated, so a secret split
+	// across title+body does not slip between them. A DELETE is
+	// exempt: it creates nothing and copies nothing, and
+	// never-store must never make a secret-bearing memory
+	// undeletable (our constructors redact its preview instead).
+	// An UPDATE checks only the new content (description+body);
+	// its title/preview describe the existing memory and are
+	// never applied.
+	if p.Op != ProposalOpDelete {
+		fields := []string{p.Title, p.Description, p.Body, p.Rule, p.Why, p.How}
+		if p.Op == ProposalOpUpdate {
+			fields = []string{p.Description, p.Body}
+		}
+		checks := append([]string{}, fields...)
+		checks = append(checks, strings.Join(fields, ""), strings.Join(fields, " "))
+		// Every ordered pair joined directly: a secret split
+		// across any two fields (title+body with a description
+		// between them) still concatenates to the whole.
+		for i, a := range fields {
+			for j, b := range fields {
+				if i != j && a != "" && b != "" {
+					checks = append(checks, a+b)
+				}
+			}
+		}
+		for _, field := range checks {
+			if category, refused := memory.NeverStoreCategory(field); refused {
+				return fmt.Errorf("proposal matches the never-store list (%s); refused", category)
+			}
+		}
+	}
+	// Provenance shapes: session id, proposal id and candidate
+	// source are embedded in applied memory text and audit logs,
+	// so they must be plain identifiers, never secret-shaped
+	// free text (fix round 1, P2-1). Delete exempt as above:
+	// nothing of it is copied anywhere at apply.
+	if p.Op != ProposalOpDelete {
+		if p.SessionID != "" && !safeIdentifierRe.MatchString(p.SessionID) {
+			return fmt.Errorf("session_id is not a plain identifier; refused")
+		}
+		if _, refused := memory.NeverStoreCategory(p.SessionID); refused {
+			return fmt.Errorf("session_id matches the never-store list; refused")
+		}
+		if p.CandidateSource != "" && !safeCandidateSourceRe.MatchString(p.CandidateSource) {
+			return fmt.Errorf("candidate_source is not a plain identifier; refused")
+		}
+		if _, refused := memory.NeverStoreCategory(p.CandidateSource); refused {
+			return fmt.Errorf("candidate_source matches the never-store list; refused")
+		}
+	}
+	if p.ID != "" && !proposalIDRe.MatchString(p.ID) {
+		return fmt.Errorf("proposal id %q is not a plain identifier; refused", p.ID)
+	}
+	if p.TargetHash != "" && !isLowerHex64(p.TargetHash) {
+		return fmt.Errorf("target_hash is not a sha256 hex digest; refused")
+	}
+	if p.KeepHash != "" && !isLowerHex64(p.KeepHash) {
+		return fmt.Errorf("keep_hash is not a sha256 hex digest; refused")
+	}
+	if p.KeepSlug != "" && memory.Slugify(p.KeepSlug) != p.KeepSlug {
+		return fmt.Errorf("keep_slug %q is not a valid slug; refused", p.KeepSlug)
+	}
+	if len([]rune(p.Preview)) > 4000 {
+		return fmt.Errorf("preview over 4000 runes")
+	}
+	for _, ref := range p.TurnRefs {
+		if ref <= 0 || ref > maxTurnRef {
+			return fmt.Errorf("turn_ref %d is out of range; refused", ref)
 		}
 	}
 	// Operation shape (M-I1): update/delete address an existing

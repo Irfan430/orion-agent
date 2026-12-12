@@ -90,8 +90,11 @@ type heuristicRule struct {
 }
 
 var heuristicRules = []heuristicRule{
-	{regexp.MustCompile(`(?i)\b(remember|don'?t forget|do not forget|keep in mind)\b|মনে র(া|ে)খ`), TypeUser, 0.95},
-	{regexp.MustCompile(`(?i)\b(no longer|not anymore|forget)\b|আর না|ভুলে যাও`), TypeUser, 0.9},
+	// Keep-this phrasing first: "never forget" / "don't want to
+	// forget" is a remember instruction, never a removal (P1-4).
+	{regexp.MustCompile(`(?i)\b(remember|don'?t forget|do not forget|never forget|don'?t want to forget|do not want to forget|must not forget|keep in mind)\b|মনে র(া|ে)খ`), TypeUser, 0.95},
+	{regexp.MustCompile(`(?i)\b(no longer|not anymore)\b|(?:^|\s)আর না(?:\s|$|[।,.])|ভুলে যাও`), TypeUser, 0.9},
+	{regexp.MustCompile(`(?i)(?:^|\bplease\s+|\bto\s+)forget\b`), TypeUser, 0.9},
 	{regexp.MustCompile(`(?i)\b(my name is|i live in|i work as|i am from)\b|আমার নাম`), TypeUser, 0.9},
 	{regexp.MustCompile(`(?i)\b(decided|decision|we will use|let'?s use|going with)\b|সিদ্ধান্ত`), TypeProject, 0.8},
 	{regexp.MustCompile(`(?i)\b(i prefer|my preference|i like|i don'?t like|i hate|always|never|from now on)\b|পছন্দ|সবসময়`), TypeUser, 0.8},
@@ -99,7 +102,13 @@ var heuristicRules = []heuristicRule{
 
 // rememberPrefixRe strips the "remember that ..." framing so the
 // statement is the fact, not the request to store it.
-var rememberPrefixRe = regexp.MustCompile(`(?i)^(please\s+)?(remember|don'?t forget|do not forget|keep in mind)(\s+that)?\s*[:,-]?\s*`)
+var rememberPrefixRe = regexp.MustCompile(`(?i)^(please\s+)?(remember|don'?t forget|do not forget|never forget|don'?t want to forget|do not want to forget|must not forget|keep in mind)(\s+that)?\s*[:,-]?\s*`)
+
+// quotedOrLogRe marks sentences that are quoted/pasted third-party
+// text or transcript log lines, not the owner's own statement: a
+// "remember…" inside a quote must not become a 0.95-confidence
+// candidate (fix round 1, P3).
+var quotedOrLogRe = regexp.MustCompile(`(?i)^\s*(["'“”>]|(user|assistant|system|human|ai)\s*:)`)
 
 // HeuristicExtractor is the deterministic Extractor: user-turn
 // sentences carrying a durable-content marker (remember / prefer /
@@ -117,7 +126,10 @@ func (HeuristicExtractor) Extract(turns []SourceTurn) []Candidate {
 		}
 		for _, sentence := range splitSentences(turn.Content) {
 			stmt := strings.TrimSpace(sentence)
-			if len(strings.Fields(stmt)) < 3 || len([]rune(stmt)) > 1000 {
+			// 4000 runes is the proposal body cap: longer sentences
+			// cannot become proposals, so they are skipped here
+			// rather than stored unapplyable.
+			if len(strings.Fields(stmt)) < 3 || len([]rune(stmt)) > 4000 || quotedOrLogRe.MatchString(stmt) {
 				continue
 			}
 			for _, rule := range heuristicRules {
@@ -171,45 +183,292 @@ func DeriveTitle(statement string) string {
 var (
 	// A PEM private-key header alone is enough: the block that
 	// follows is key material whether or not the END line came
-	// along (the security scanner needs the whole block).
-	pemHeaderRe = regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----`)
-	// Digit runs that could be a card number; Luhn decides.
-	cardCandidateRe = regexp.MustCompile(`\b(?:\d[ -]?){12,18}\d\b`)
-	// US SSN shape. Other government IDs have no single shape;
-	// the credential detectors cover the secret-bearing ones.
-	ssnRe = regexp.MustCompile(`\b\d{3}-\d{2}-\d{4}\b`)
+	// along (the security scanner needs the whole block). The bare
+	// "BEGIN PRIVATE KEY" prose form counts too.
+	pemHeaderRe = regexp.MustCompile(`(?i)-----BEGIN [A-Z ]*PRIVATE KEY-----|\bBEGIN (?:RSA |EC |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY\b`)
+	// Digit runs that could be a card number (space/dash/dot
+	// grouped); Luhn decides.
+	cardCandidateRe = regexp.MustCompile(`\b(?:\d[ .-]?){12,18}\d\b`)
+	// US SSN shape, dashed or spaced.
+	ssnRe = regexp.MustCompile(`\b\d{3}[ -]\d{2}[ -]\d{4}\b`)
+	// Singapore NRIC/FIN shape: distinctive enough standalone.
+	nricRe = regexp.MustCompile(`\b[STFGM]\d{7}[A-Z]\b`)
+	// IBAN candidate; mod-97 decides, so ordinary words with a
+	// country-code prefix are not refused.
+	ibanRe = regexp.MustCompile(`\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]{4}){2,7}(?:[ ]?[A-Z0-9]{1,3})?\b`)
+	// A bare 64-char hex string is a private key (or a SHA-256,
+	// indistinguishable from one): refused either way.
+	hexKeyRe = regexp.MustCompile(`\b(?:0x)?[0-9a-fA-F]{64}\b|\b0x[0-9a-fA-F]{40,}\b`)
 )
+
+// labelValueRe builds a prose detector: a secret/ID label, an
+// optional connector ("is", ":", "=", "number is", ...), then the
+// value captured in group 1. Owners state secrets in prose ("my
+// wifi password is …"), not assignments, so the label+value shape
+// is the detector (fix round 1, P1-1). Value-shape requirements
+// per label keep innocent mentions ("the password is hard to
+// remember", "my passport expires in 2028") allowed.
+func labelValueRe(label, value string) *regexp.Regexp {
+	return regexp.MustCompile(`(?i)\b(?:` + label + `)\b\s*(?:number|no\.?|code)?\s*(?:is|:|=|—|-)?\s*["']?(` + value + `)`)
+}
+
+var (
+	// With a connector ("password is …") a long plain word is a
+	// plausible passphrase; bare adjacency ("password hunter2…")
+	// must look secret-shaped, so "changed my password yesterday"
+	// stays innocent.
+	passwordValueRe = regexp.MustCompile(`(?i)\b(?:password|passwd|passphrase|পাসওয়ার্ড)\b\s*(?:is|:|=|—)\s*["']?([^\s"']{4,})`)
+	passwordBareRe  = regexp.MustCompile(`(?i)\b(?:password|passwd|passphrase|পাসওয়ার্ড)\b\s+["']?([^\s"']{4,})`)
+	pinValueRe      = labelValueRe(`pin|পিন`, `\d{4,8}\b`)
+	otpValueRe      = labelValueRe(`otp|one[- ]time (?:code|password)|verification code|auth(?:entication)? code|2fa code`, `[A-Za-z0-9]{4,8}\b`)
+	cvvValueRe      = labelValueRe(`cvv|cvc`, `\d{3,4}\b`)
+	secretValueRe   = labelValueRe(`api[- ]?key|access token|auth token|secret key|private key|client secret`, `[^\s"']{6,}`)
+	// "the secret is …" only: bare "secret" is an ordinary word.
+	secretIsRe  = regexp.MustCompile(`(?i)\bsecret\s+(?:is|:|=)\s*["']?([^\s"']{6,})`)
+	seedLabelRe = regexp.MustCompile(`(?i)\b(?:seed phrase|mnemonic(?: phrase)?|recovery phrase)\b\s*(?:is|:|=)?\s*["']?([a-z]+(?:\s+[a-z]+){3,})`)
+
+	nidValueRe      = labelValueRe(`nid|national id(?:entity)?(?: card)?|identity card`, `\d[\d -]{7,}\d`)
+	passportValueRe = labelValueRe(`passport`, `[A-Za-z0-9]{6,12}\b`)
+	nricLabelRe     = labelValueRe(`nric|fin`, `[A-Za-z0-9]{6,12}\b`)
+	bankValueRe     = labelValueRe(`bank account|account`, `\d[\d -]{6,}\d`)
+	ibanLabelRe     = labelValueRe(`iban`, `[A-Za-z0-9][A-Za-z0-9 ]{12,}[A-Za-z0-9]`)
+	cardLabelRe     = labelValueRe(`credit card|debit card|card`, `\d[\d .-]{10,}\d`)
+	tinValueRe      = labelValueRe(`e-?tin|tax id(?:entification)?`, `\d[\d -]{5,}\d`)
+	licenceValueRe  = labelValueRe(`driving licen[cs]e|driver'?s licen[cs]e`, `[A-Za-z0-9-]{6,}\b`)
+	routingValueRe  = labelValueRe(`routing`, `\d{9}\b`)
+)
+
+// innocentValues are words that follow a secret label in ordinary
+// prose without being the secret ("password is hard/required/…").
+var innocentValues = map[string]bool{
+	"hard": true, "long": true, "short": true, "weak": true,
+	"strong": true, "changed": true, "expired": true, "reset": true,
+	"forgotten": true, "required": true, "protected": true,
+	"policy": true, "manager": true, "field": true, "stored": true,
+	"kept": true, "written": true, "sent": true, "wrong": true,
+	"correct": true, "incorrect": true, "invalid": true,
+	"the": true, "a": true, "an": true, "not": true, "in": true,
+	"on": true, "with": true, "for": true, "to": true, "of": true,
+	"expires": true, "expiring": true, "office": true,
+	"number": true, "code": true, "is": true, "was": true,
+}
+
+// plausibleSecretValue reports whether a captured label value looks
+// like an actual secret rather than the next word of a sentence:
+// not an innocent word, and either digit-bearing, mixed-case, or
+// long enough to be a passphrase word.
+func plausibleSecretValue(v string) bool {
+	v = strings.Trim(v, ".,;:!?\"'")
+	lower := strings.ToLower(v)
+	if innocentValues[lower] || len([]rune(v)) < 4 {
+		return false
+	}
+	hasDigit, hasUpper, hasLower := false, false, false
+	for _, r := range v {
+		switch {
+		case r >= '0' && r <= '9':
+			hasDigit = true
+		case r >= 'A' && r <= 'Z':
+			hasUpper = true
+		case r >= 'a' && r <= 'z':
+			hasLower = true
+		}
+	}
+	return hasDigit || (hasUpper && hasLower) || len([]rune(v)) >= 6
+}
+
+// strongSecretValue is plausibleSecretValue without the
+// long-plain-word arm: digit-bearing or mixed-case only.
+func strongSecretValue(v string) bool {
+	if !plausibleSecretValue(v) {
+		return false
+	}
+	hasDigit, hasUpper, hasLower := false, false, false
+	for _, r := range v {
+		switch {
+		case r >= '0' && r <= '9':
+			hasDigit = true
+		case r >= 'A' && r <= 'Z':
+			hasUpper = true
+		case r >= 'a' && r <= 'z':
+			hasLower = true
+		}
+	}
+	return hasDigit || (hasUpper && hasLower)
+}
+
+func hasDigit(s string) bool {
+	for _, r := range s {
+		if r >= '0' && r <= '9' {
+			return true
+		}
+	}
+	return false
+}
+
+func digitsOnly(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r >= '0' && r <= '9' {
+			return r
+		}
+		return -1
+	}, s)
+}
+
+// ibanValid is the IBAN mod-97 check.
+func ibanValid(s string) bool {
+	s = strings.ReplaceAll(strings.ToUpper(s), " ", "")
+	if len(s) < 15 || len(s) > 34 {
+		return false
+	}
+	rearranged := s[4:] + s[:4]
+	rem := 0
+	for _, r := range rearranged {
+		switch {
+		case r >= '0' && r <= '9':
+			rem = (rem*10 + int(r-'0')) % 97
+		case r >= 'A' && r <= 'Z':
+			v := int(r-'A') + 10
+			rem = (rem*10 + v/10) % 97
+			rem = (rem*10 + v%10) % 97
+		default:
+			return false
+		}
+	}
+	return rem == 1
+}
+
+// mnemonicLike reports whether text contains a run of 12+ distinct
+// short lowercase words with no stopwords — the shape of a BIP39
+// seed phrase. Ordinary prose breaks the run with stopwords and
+// longer words; a bare list of 12+ short distinct nouns would be
+// refused too, which is the safe direction for seed material.
+func mnemonicLike(text string) bool {
+	run := map[string]bool{}
+	count := 0
+	for _, w := range strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+		return !unicode.IsLetter(r)
+	}) {
+		if len(w) < 3 || len(w) > 8 || stopwords[w] || run[w] {
+			run = map[string]bool{}
+			count = 0
+			continue
+		}
+		run[w] = true
+		count++
+		if count >= 12 {
+			return true
+		}
+	}
+	return false
+}
 
 // NeverStoreCategory reports whether text matches the never-store
 // list — authentication secrets, private key material, financial
 // credentials, government IDs — and if so, the category only.
 // The matched content is never returned, logged or stored: a
 // refusal is auditable by category and count, nothing more.
-// Detection reuses the security scanner (the same detectors that
-// redact tool output) plus card/SSN/PEM-header shapes the scanner
-// deliberately leaves alone in prose.
+// Detection layers prose label+value detectors (how an owner
+// actually states a secret) over the security scanner (the same
+// detectors that redact tool output) plus card/SSN/IBAN/NRIC/
+// hex-key/mnemonic shapes.
 func NeverStoreCategory(text string) (category string, refused bool) {
-	if pemHeaderRe.MatchString(text) {
+	if pemHeaderRe.MatchString(text) || hexKeyRe.MatchString(text) {
 		return "credential", true
 	}
 	for _, m := range cardCandidateRe.FindAllString(text, -1) {
-		digits := strings.Map(func(r rune) rune {
-			if r >= '0' && r <= '9' {
-				return r
-			}
-			return -1
-		}, m)
+		digits := digitsOnly(m)
 		if len(digits) >= 13 && len(digits) <= 19 && luhnValid(digits) {
 			return "credit-card", true
 		}
 	}
-	if ssnRe.MatchString(text) {
+	if ssnRe.MatchString(text) || nricRe.MatchString(text) {
 		return "government-id", true
+	}
+	for _, m := range ibanRe.FindAllString(text, -1) {
+		if ibanValid(m) {
+			return "financial-account", true
+		}
+	}
+	// Prose label+value detectors.
+	if m := passwordValueRe.FindStringSubmatch(text); m != nil && plausibleSecretValue(m[1]) {
+		return "credential", true
+	}
+	if m := passwordBareRe.FindStringSubmatch(text); m != nil && strongSecretValue(m[1]) {
+		return "credential", true
+	}
+	if pinValueRe.MatchString(text) || cvvValueRe.MatchString(text) {
+		return "credential", true
+	}
+	if m := otpValueRe.FindStringSubmatch(text); m != nil && hasDigit(m[1]) {
+		return "credential", true
+	}
+	if m := secretValueRe.FindStringSubmatch(text); m != nil && plausibleSecretValue(m[1]) {
+		return "credential", true
+	}
+	if m := secretIsRe.FindStringSubmatch(text); m != nil && plausibleSecretValue(m[1]) {
+		return "credential", true
+	}
+	if m := seedLabelRe.FindStringSubmatch(text); m != nil {
+		first := strings.Fields(m[1])[0]
+		if !innocentValues[first] {
+			return "credential", true
+		}
+	}
+	if mnemonicLike(text) {
+		return "credential", true
+	}
+	if m := nidValueRe.FindStringSubmatch(text); m != nil && len(digitsOnly(m[1])) >= 8 {
+		return "government-id", true
+	}
+	if m := passportValueRe.FindStringSubmatch(text); m != nil && hasDigit(m[1]) && !innocentValues[strings.ToLower(m[1])] {
+		return "government-id", true
+	}
+	if m := nricLabelRe.FindStringSubmatch(text); m != nil && hasDigit(m[1]) {
+		return "government-id", true
+	}
+	if m := tinValueRe.FindStringSubmatch(text); m != nil && len(digitsOnly(m[1])) >= 6 {
+		return "government-id", true
+	}
+	if m := licenceValueRe.FindStringSubmatch(text); m != nil && hasDigit(m[1]) {
+		return "government-id", true
+	}
+	if m := bankValueRe.FindStringSubmatch(text); m != nil && len(digitsOnly(m[1])) >= 8 {
+		return "financial-account", true
+	}
+	if m := ibanLabelRe.FindStringSubmatch(text); m != nil && ibanValid(m[1]) {
+		return "financial-account", true
+	}
+	if m := cardLabelRe.FindStringSubmatch(text); m != nil {
+		if d := digitsOnly(m[1]); len(d) >= 12 && len(d) <= 19 {
+			return "credit-card", true
+		}
+	}
+	if routingValueRe.MatchString(text) {
+		return "financial-account", true
 	}
 	if findings := security.ScanSecrets(text); len(findings) > 0 {
 		return "credential", true
 	}
 	return "", false
+}
+
+// RedactedPreview renders existing memory content for an owner
+// proposal preview without ever copying a secret into the proposal:
+// clean content is shown (truncated with a marker), secret-bearing
+// content is replaced by a category-only redaction note. The owner
+// still sees which memory, its type and that content is withheld.
+func RedactedPreview(m TypedMemory) string {
+	joined := m.Name + "\n" + m.Description + "\n" + m.Body
+	if category, refused := NeverStoreCategory(joined); refused {
+		return fmt.Sprintf("[redacted: current content matches the never-store list (%s) and is withheld from this proposal; applying acts on memory %q without copying it]",
+			category, Slugify(m.Name))
+	}
+	preview := "description: " + m.Description + "\n" + strings.TrimSpace(m.Body)
+	if r := []rune(preview); len(r) > 1500 {
+		preview = string(r[:1500]) + "\n[…truncated in preview; full current content is in the memory file]"
+	}
+	return preview
 }
 
 // luhnValid is the card-number checksum, so order numbers and
@@ -265,8 +524,32 @@ const (
 	deleteSimilarity = 0.35
 )
 
-var removalRe = regexp.MustCompile(`(?i)\b(no longer|not anymore|forget|remove|removed|stopped|quit|delete|deleted)\b|আর না|ভুলে যাও`)
-var negationRe = regexp.MustCompile(`(?i)\b(not|no|never|don'?t|doesn'?t|didn'?t|isn'?t|aren'?t|won'?t|can'?t)\b|না|নয়`)
+// removalRe is removal INTENT, not the bare token "forget":
+// imperative forget ("forget that…", "please forget…", "want to
+// forget…"), no-longer phrasing, and explicit remove/delete.
+// Keep-this phrasing ("never forget", "don't want to forget") is
+// checked first and never resolves to deletion (fix round 1, P1-4).
+var removalRe = regexp.MustCompile(`(?i)\b(no longer|not anymore|remove|removed|stopped|quit|delete|deleted)\b|(?:^|\bplease\s+|\bto\s+)forget\b|(?:^|\s)আর না(?:\s|$|[।,.])|ভুলে যাও`)
+var keepRe = regexp.MustCompile(`(?i)\b(never forget|don'?t forget|do not forget|don'?t want to forget|do not want to forget|must not forget|remember|keep in mind)\b|মনে র(া|ে)খ`)
+var negationRe = regexp.MustCompile(`(?i)\b(not|no|never|don'?t|doesn'?t|didn'?t|isn'?t|aren'?t|won'?t|can'?t)\b|(?:^|\s)(?:না|নয়)(?:\s|$|[।,.])`)
+
+// stripKeepFraming removes remember/never-forget framing so the
+// fact itself is what resolution compares.
+func stripKeepFraming(stmt string) string {
+	clean := strings.TrimSpace(rememberPrefixRe.ReplaceAllString(stmt, ""))
+	// Mid-sentence framing: "I don't want to forget that I prefer…"
+	if loc := keepRe.FindStringIndex(clean); loc != nil && loc[0] > 0 {
+		rest := strings.TrimSpace(clean[loc[1]:])
+		rest = strings.TrimSpace(strings.TrimPrefix(rest, "that"))
+		if len(strings.Fields(rest)) >= 3 {
+			return rest
+		}
+	}
+	if len(strings.Fields(clean)) >= 3 {
+		return clean
+	}
+	return stmt
+}
 
 // stopwords are dropped before similarity so shared grammar does
 // not make two different facts look alike.
@@ -285,14 +568,32 @@ var stopwords = map[string]bool{
 
 // contentTokens is the normalised token set of a statement:
 // lowercase letter/digit runs (Bengali words survive whole),
-// stopwords dropped.
+// stopwords dropped, a light trailing-s stem so "prefers" and
+// "prefer" are the same token.
 func contentTokens(text string) map[string]bool {
 	out := map[string]bool{}
 	for _, w := range strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
 		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
 	}) {
-		if w != "" && !stopwords[w] {
-			out[w] = true
+		if w == "" || stopwords[w] {
+			continue
+		}
+		if len(w) > 3 && strings.HasSuffix(w, "s") && !strings.HasSuffix(w, "ss") {
+			w = w[:len(w)-1]
+		}
+		out[w] = true
+	}
+	return out
+}
+
+// numericTokens is the set of digit-bearing tokens (dates, amounts,
+// counts): a changed number is a changed fact however alike the
+// surrounding words are.
+func numericTokens(text string) map[string]bool {
+	out := map[string]bool{}
+	for tok := range contentTokens(text) {
+		if hasDigit(tok) {
+			out[tok] = true
 		}
 	}
 	return out
@@ -301,7 +602,10 @@ func contentTokens(text string) map[string]bool {
 // StatementSimilarity is the Jaccard similarity of two statements'
 // content-token sets, 0..1. Deterministic and symmetric.
 func StatementSimilarity(a, b string) float64 {
-	ta, tb := contentTokens(a), contentTokens(b)
+	return tokenSimilarity(contentTokens(a), contentTokens(b))
+}
+
+func tokenSimilarity(ta, tb map[string]bool) float64 {
 	if len(ta) == 0 || len(tb) == 0 {
 		return 0
 	}
@@ -328,22 +632,85 @@ func tokenSubset(sub, super map[string]bool) bool {
 	return true
 }
 
-// memorySimilarity scores a candidate statement against one memory:
-// the best of description, body, and name+description, with exact
-// containment treated as identity (a stored body carries provenance
-// notes around the fact, which must not dilute a duplicate).
+func tokenEqual(a, b map[string]bool) bool {
+	return len(a) == len(b) && tokenSubset(a, b)
+}
+
+// currentBody is the memory body without its ## History section:
+// history holds superseded facts, and a fact that only survives
+// there must be re-assertable, never NOOPed as already stored
+// (fix round 1, P1-5).
+func currentBody(body string) string {
+	if idx := strings.Index(body, "\n## History"); idx >= 0 {
+		return body[:idx]
+	}
+	if strings.HasPrefix(body, "## History") {
+		return ""
+	}
+	return body
+}
+
+// memorySimilarity scores a candidate statement against one memory
+// for TARGETING (which memory is this about): the best Jaccard of
+// description, current body, name+description, and each body line.
+// Containment alone is not identity — a short statement contained
+// in a long body scores its Jaccard, not 1.0; isDuplicate decides
+// NOOP separately and strictly.
 func memorySimilarity(stmt string, m TypedMemory) float64 {
-	stmtTokens := contentTokens(stmt)
 	best := 0.0
-	for _, field := range []string{m.Description, m.Body, m.Name + " " + m.Description} {
+	body := currentBody(m.Body)
+	for _, field := range []string{m.Description, body, m.Name + " " + m.Description} {
 		if s := StatementSimilarity(stmt, field); s > best {
 			best = s
 		}
-		if tokenSubset(stmtTokens, contentTokens(field)) {
-			return 1
+	}
+	for _, line := range strings.Split(body, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "(") {
+			continue // provenance notes are not facts
+		}
+		if s := StatementSimilarity(stmt, line); s > best {
+			best = s
 		}
 	}
 	return best
+}
+
+// isDuplicate reports whether the statement says exactly what the
+// memory already says — the only NOOP case. Strict by design
+// (fix round 1, P1-5): token-equal to the description, contained
+// in it, or contained in a single current-body line it mostly
+// covers; negation parity and numeric tokens must agree. Anything
+// else that is merely similar is a changed fact and proposes an
+// UPDATE for the owner, never a silent NOOP.
+func isDuplicate(stmt string, m TypedMemory) bool {
+	stmtTokens := contentTokens(stmt)
+	if len(stmtTokens) < 3 {
+		return false
+	}
+	if negationRe.MatchString(stmt) != negationRe.MatchString(m.Description) {
+		return false
+	}
+	if nums := numericTokens(stmt); len(nums) > 0 &&
+		!tokenSubset(nums, numericTokens(m.Description+" "+currentBody(m.Body))) {
+		return false
+	}
+	descTokens := contentTokens(m.Description)
+	if tokenEqual(stmtTokens, descTokens) || tokenSubset(stmtTokens, descTokens) {
+		return true
+	}
+	for _, line := range strings.Split(currentBody(m.Body), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "(") {
+			continue
+		}
+		lineTokens := contentTokens(line)
+		if tokenSubset(stmtTokens, lineTokens) &&
+			float64(len(stmtTokens)) >= 0.6*float64(len(lineTokens)) {
+			return true
+		}
+	}
+	return false
 }
 
 // ResolveCandidate resolves one candidate against the existing
@@ -355,11 +722,16 @@ func ResolveCandidate(c Candidate, existing []TypedMemory) Resolution {
 		res.Op, res.Reason = OpNoop, "empty statement"
 		return res
 	}
+	keep := keepRe.MatchString(stmt)
+	matchStmt := stmt
+	if keep {
+		matchStmt = stripKeepFraming(stmt)
+	}
 	// Best-matching existing memory, deterministic on ties
 	// (existing order is name-sorted from TypedStore.List).
 	bestIdx, bestSim := -1, 0.0
 	for i, m := range existing {
-		if s := memorySimilarity(stmt, m); s > bestSim {
+		if s := memorySimilarity(matchStmt, m); s > bestSim {
 			bestIdx, bestSim = i, s
 		}
 	}
@@ -381,13 +753,17 @@ func ResolveCandidate(c Candidate, existing []TypedMemory) Resolution {
 		res.TargetName = existing[idx].Name
 	}
 
-	if removalRe.MatchString(stmt) {
+	if !keep && removalRe.MatchString(stmt) {
 		if bestIdx >= 0 && bestSim >= deleteSimilarity {
 			target(bestIdx)
 			res.Op, res.Reason = OpDelete, "removal statement matches existing memory"
-		} else if slugIdx >= 0 {
+		} else if slugIdx >= 0 && tokenSubset(contentTokens(existing[slugIdx].Name), contentTokens(stmt)) {
+			// Title-addressed deletion additionally requires the
+			// statement itself to name the memory: an extractor
+			// must not target an arbitrary slug with an unrelated
+			// removal statement (fix round 1, P2-3).
 			target(slugIdx)
-			res.Op, res.Reason = OpDelete, "removal statement addresses existing memory by title"
+			res.Op, res.Reason = OpDelete, "removal statement names the memory it addresses by title"
 		} else {
 			res.Op, res.Reason = OpNoop, "removal statement matches no existing memory; nothing to delete"
 		}
@@ -396,7 +772,7 @@ func ResolveCandidate(c Candidate, existing []TypedMemory) Resolution {
 
 	if slugIdx >= 0 {
 		target(slugIdx)
-		if bestSim >= noopSimilarity && bestIdx == slugIdx {
+		if isDuplicate(matchStmt, existing[slugIdx]) {
 			res.Op, res.Reason = OpNoop, "same title and same fact already stored"
 		} else {
 			res.Op, res.Reason = OpUpdate, "same title, changed fact"
@@ -409,37 +785,35 @@ func ResolveCandidate(c Candidate, existing []TypedMemory) Resolution {
 	}
 	target(bestIdx)
 	m := existing[bestIdx]
-	// A negation flip is a contradiction, never a duplicate, however
-	// many tokens the two statements share.
-	if negationRe.MatchString(stmt) != negationRe.MatchString(m.Description+" "+m.Body) {
-		res.Op, res.Reason = OpUpdate, "contradicts existing memory (negation flip)"
-		return res
-	}
-	// A refinement keeps every stored token and adds detail: that
-	// is new information, so UPDATE rather than NOOP.
-	descTokens := contentTokens(m.Description)
-	stmtTokens := contentTokens(stmt)
-	if tokenSubset(descTokens, stmtTokens) && len(stmtTokens) >= len(descTokens)+3 {
-		res.Op, res.Reason = OpUpdate, "refines existing memory with new detail"
-		return res
-	}
-	if bestSim >= noopSimilarity {
+	if isDuplicate(matchStmt, m) {
 		res.Op, res.Reason = OpNoop, "fact already stored"
 		return res
 	}
-	res.Op, res.Reason = OpUpdate, "same fact, changed content"
+	// Similar but not identical is a changed fact: negation flip,
+	// refinement, changed value/number, or rewording with different
+	// content. All propose UPDATE; the owner decides.
+	switch {
+	case negationRe.MatchString(matchStmt) != negationRe.MatchString(m.Description):
+		res.Reason = "contradicts existing memory (negation flip)"
+	case tokenSubset(contentTokens(m.Description), contentTokens(matchStmt)):
+		res.Reason = "refines existing memory with new detail"
+	default:
+		res.Reason = "same fact, changed content"
+	}
+	res.Op = OpUpdate
 	return res
 }
 
 // ResolveBatch resolves candidates sequentially against a working
-// set. An ADD joins the set (so a fact repeated inside one batch
-// resolves NOOP/UPDATE against its own first copy instead of
-// proposing the same memory twice), and updates/deletes of those
-// batch-added entries mutate the set. Updates/deletes of
-// PRE-EXISTING memories do not: they are only proposals until the
-// owner applies them, so a later candidate still resolves against
-// what is actually stored (a duplicate of the stored fact stays
-// NOOP even when an earlier candidate proposed changing it).
+// set, then collapses dependent operations so no proposal dangles
+// on another proposal's outcome (fix round 1, P2-5): ADD+UPDATE of
+// a batch-added memory becomes one ADD with the final statement,
+// ADD+DELETE cancels both, DELETE+re-ADD of an existing slug
+// becomes one UPDATE, and a second UPDATE/DELETE of the same slug
+// supersedes the first. Updates/deletes of PRE-EXISTING memories
+// do not mutate the working set — they are only proposals until
+// the owner applies them, so a later candidate still resolves
+// against what is actually stored.
 func ResolveBatch(cands []Candidate, existing []TypedMemory) []Resolution {
 	working := append([]TypedMemory(nil), existing...)
 	batchAdded := make([]bool, len(existing))
@@ -481,33 +855,108 @@ func ResolveBatch(cands []Candidate, existing []TypedMemory) []Resolution {
 			working, batchAdded = kept, keptAdded
 		}
 	}
+	return collapseBatch(out)
+}
+
+// collapseBatch merges dependent resolutions on the same slug into
+// a single order-independent proposal (see ResolveBatch).
+func collapseBatch(out []Resolution) []Resolution {
+	pending := map[string]int{} // slug -> index of effective proposal
+	slugOf := func(r Resolution) string {
+		if r.TargetSlug != "" {
+			return r.TargetSlug
+		}
+		title := strings.TrimSpace(r.Candidate.Title)
+		if title == "" {
+			title = DeriveTitle(r.Candidate.Statement)
+		}
+		return Slugify(title)
+	}
+	supersede := func(i int, reason string) {
+		out[i].Op = OpNoop
+		out[i].Reason = reason
+	}
+	for i := range out {
+		if out[i].Op == OpNoop {
+			continue
+		}
+		slug := slugOf(out[i])
+		prevIdx, hasPrev := pending[slug]
+		if !hasPrev {
+			pending[slug] = i
+			continue
+		}
+		prev := out[prevIdx]
+		switch {
+		case prev.Op == OpAdd && out[i].Op == OpUpdate:
+			// One ADD carrying the final statement/title.
+			out[i].Op = OpAdd
+			out[i].TargetSlug, out[i].TargetName = "", ""
+			out[i].Candidate.Title = prev.Candidate.Title
+			out[i].Reason = "batch add with later in-batch update collapsed to one add"
+			supersede(prevIdx, "superseded by later statement in the same batch")
+			pending[slug] = i
+		case prev.Op == OpAdd && out[i].Op == OpDelete:
+			supersede(prevIdx, "added and removed within the same batch; nothing to store")
+			supersede(i, "added and removed within the same batch; nothing to store")
+			delete(pending, slug)
+		case prev.Op == OpDelete && out[i].Op == OpAdd:
+			out[i].Op = OpUpdate
+			out[i].TargetSlug = prev.TargetSlug
+			out[i].TargetName = prev.TargetName
+			out[i].Reason = "batch delete and re-add collapsed to one update"
+			supersede(prevIdx, "superseded by re-add in the same batch (collapsed to update)")
+			pending[slug] = i
+		case prev.Op == OpDelete && out[i].Op == OpUpdate:
+			supersede(prevIdx, "superseded by later update in the same batch")
+			pending[slug] = i
+		case prev.Op == OpUpdate && out[i].Op == OpDelete:
+			supersede(prevIdx, "superseded by deletion in the same batch")
+			pending[slug] = i
+		case prev.Op == OpUpdate && out[i].Op == OpUpdate:
+			supersede(prevIdx, "superseded by later update in the same batch")
+			pending[slug] = i
+		case out[i].Op == OpDelete && prev.Op == OpDelete:
+			supersede(i, "already proposed for deletion in the same batch")
+		default:
+			pending[slug] = i
+		}
+	}
 	return out
 }
 
 // --- Forget target resolution ---
 
 // FindForgetTargets resolves a forget query to candidate memories:
-// an exact slug/name match wins outright; otherwise every memory
-// whose name, description or body contains the query (or all its
-// content tokens) is returned for the owner to disambiguate. An
-// empty query matches nothing — forget never defaults to all.
+// an exact slug/name match wins outright (all of them, if several
+// memories slug-collide — ambiguity is the owner's to resolve, not
+// first-wins); otherwise every memory whose name/description/body
+// contains all the query's content tokens as whole tokens ("tea"
+// does not match "steak"). An empty query matches nothing — forget
+// never defaults to all.
 func FindForgetTargets(existing []TypedMemory, query string) []TypedMemory {
 	q := strings.TrimSpace(query)
 	if q == "" {
 		return nil
 	}
 	slug := Slugify(q)
+	var exact []TypedMemory
 	for _, m := range existing {
 		if Slugify(m.Name) == slug || strings.EqualFold(m.Name, q) {
-			return []TypedMemory{m}
+			exact = append(exact, m)
 		}
 	}
-	lower := strings.ToLower(q)
+	if len(exact) > 0 {
+		return exact
+	}
 	qTokens := contentTokens(q)
+	if len(qTokens) == 0 {
+		return nil
+	}
 	var out []TypedMemory
 	for _, m := range existing {
-		hay := strings.ToLower(m.Name + " " + m.Description + " " + m.Body)
-		if strings.Contains(hay, lower) || tokenSubset(qTokens, contentTokens(hay)) {
+		hay := contentTokens(m.Name + " " + m.Description + " " + currentBody(m.Body))
+		if tokenSubset(qTokens, hay) {
 			out = append(out, m)
 		}
 	}
@@ -522,6 +971,7 @@ func FindForgetTargets(existing []TypedMemory, query string) []TypedMemory {
 type ConsolidationFinding struct {
 	Kind       string // exact-duplicate | near-duplicate | stale
 	KeepSlug   string
+	KeepName   string
 	DropSlug   string
 	DropName   string
 	DropType   MemoryType
@@ -530,18 +980,80 @@ type ConsolidationFinding struct {
 }
 
 // nearDuplicateSimilarity is the consolidation merge band: two
-// memories this alike describe one fact twice.
+// memories this alike in BOTH description and body describe one
+// fact twice.
 const nearDuplicateSimilarity = 0.85
 
+// survivorRank orders duplicate copies by what must not be lost:
+// owner provenance first, then guidance/durable types, then the
+// copy carrying more body detail. Recency is only a tiebreak —
+// touching a file must not flip the survivor (fix round 1, P2-6).
+func survivorRank(m TypedMemory) (prov, typ, bodyLen int) {
+	switch m.Provenance {
+	case ProvenanceUser, "":
+		prov = 3
+	case ProvenanceMigrated:
+		prov = 2
+	default:
+		prov = 1
+	}
+	switch m.Type {
+	case TypeFeedback:
+		typ = 4
+	case TypeUser:
+		typ = 3
+	case TypeReference:
+		typ = 2
+	default:
+		typ = 1
+	}
+	return prov, typ, len([]rune(currentBody(m.Body)))
+}
+
+func survivorIs(a, b TypedMemory) bool { // is a the better survivor than b?
+	ap, at, ab := survivorRank(a)
+	bp, bt, bb := survivorRank(b)
+	if ap != bp {
+		return ap > bp
+	}
+	if at != bt {
+		return at > bt
+	}
+	if ab != bb {
+		return ab > bb
+	}
+	if !a.UpdatedAt.Equal(b.UpdatedAt) {
+		return a.UpdatedAt.After(b.UpdatedAt)
+	}
+	return Slugify(a.Name) < Slugify(b.Name)
+}
+
 // ConsolidationPlan finds exact/near duplicates and stale memories
-// deterministically. The survivor of a duplicate pair is the most
-// recently updated (ties: the name-sorted first, matching
-// TypedStore.List order). Stale means drift-flagged (any type), or
-// a project memory untouched for longer than staleAfter — durable
-// user/feedback/reference facts never age out by time alone. Each
+// deterministically. Exact means description AND body both equal;
+// near means both description and body similarity in the merge
+// band with identical numeric tokens and negation parity — same
+// description with different bodies, or a different date, is two
+// distinct facts and is never proposed for dropping. The survivor
+// is the copy that loses least (provenance, type, detail), not
+// merely the newest. Stale means drift-flagged project/reference,
+// or a project memory untouched for longer than staleAfter —
+// user/feedback memories are never dropped for staleness. Each
 // memory is dropped at most once, and a survivor is never also
 // dropped. Nothing is deleted here; the owner approves each drop.
 func ConsolidationPlan(existing []TypedMemory, now time.Time, staleAfter time.Duration) []ConsolidationFinding {
+	type prepared struct {
+		descTokens, bodyTokens, numeric map[string]bool
+		negated                         bool
+	}
+	prep := make([]prepared, len(existing))
+	for i, m := range existing {
+		prep[i] = prepared{
+			descTokens: contentTokens(m.Description),
+			bodyTokens: contentTokens(currentBody(m.Body)),
+			numeric:    numericTokens(m.Description + " " + currentBody(m.Body)),
+			negated:    negationRe.MatchString(m.Description),
+		}
+	}
 	type pair struct {
 		keep, drop int
 		kind       string
@@ -551,23 +1063,26 @@ func ConsolidationPlan(existing []TypedMemory, now time.Time, staleAfter time.Du
 	for i := 0; i < len(existing); i++ {
 		for j := i + 1; j < len(existing); j++ {
 			a, b := existing[i], existing[j]
-			sim := StatementSimilarity(a.Description, b.Description)
-			if s := StatementSimilarity(a.Body, b.Body); s > sim {
-				sim = s
-			}
-			exact := (a.Description != "" && strings.EqualFold(strings.TrimSpace(a.Description), strings.TrimSpace(b.Description))) ||
-				(a.Body != "" && strings.EqualFold(strings.TrimSpace(a.Body), strings.TrimSpace(b.Body)))
-			if !exact && sim < nearDuplicateSimilarity {
+			exact := a.Description != "" && a.Body != "" &&
+				strings.EqualFold(strings.TrimSpace(a.Description), strings.TrimSpace(b.Description)) &&
+				strings.EqualFold(strings.TrimSpace(currentBody(a.Body)), strings.TrimSpace(currentBody(b.Body)))
+			descSim := tokenSimilarity(prep[i].descTokens, prep[j].descTokens)
+			bodySim := tokenSimilarity(prep[i].bodyTokens, prep[j].bodyTokens)
+			near := descSim >= nearDuplicateSimilarity && bodySim >= nearDuplicateSimilarity &&
+				tokenEqual(prep[i].numeric, prep[j].numeric) && prep[i].negated == prep[j].negated
+			if !exact && !near {
 				continue
 			}
 			keep, drop := i, j
-			if b.UpdatedAt.After(a.UpdatedAt) {
+			if survivorIs(b, a) {
 				keep, drop = j, i
 			}
-			kind := "near-duplicate"
+			kind, sim := "near-duplicate", descSim
+			if bodySim < sim {
+				sim = bodySim
+			}
 			if exact {
-				kind = "exact-duplicate"
-				sim = 1
+				kind, sim = "exact-duplicate", 1
 			}
 			pairs = append(pairs, pair{keep: keep, drop: drop, kind: kind, sim: sim})
 		}
@@ -590,8 +1105,8 @@ func ConsolidationPlan(existing []TypedMemory, now time.Time, staleAfter time.Du
 		dropped[dropSlug] = true
 		kept[keepSlug] = true
 		findings = append(findings, ConsolidationFinding{
-			Kind: p.kind, KeepSlug: keepSlug, DropSlug: dropSlug,
-			DropName: existing[p.drop].Name, DropType: existing[p.drop].Type,
+			Kind: p.kind, KeepSlug: keepSlug, KeepName: existing[p.keep].Name,
+			DropSlug: dropSlug, DropName: existing[p.drop].Name, DropType: existing[p.drop].Type,
 			Reason:     fmt.Sprintf("%s of %q", p.kind, existing[p.keep].Name),
 			Similarity: p.sim,
 		})
@@ -599,6 +1114,11 @@ func ConsolidationPlan(existing []TypedMemory, now time.Time, staleAfter time.Du
 	for _, m := range existing {
 		slug := Slugify(m.Name)
 		if dropped[slug] || kept[slug] {
+			continue
+		}
+		// User/feedback facts never age or drift out via prune:
+		// only project/reference memories are stale-droppable.
+		if m.Type == TypeUser || m.Type == TypeFeedback {
 			continue
 		}
 		stale := m.Stale ||

@@ -249,8 +249,11 @@ func Slugify(name string) string {
 	if s == "" {
 		return "memory"
 	}
-	if len(s) > 100 {
-		s = strings.Trim(s[:100], "-")
+	// Cap at 100 RUNES, not bytes: a byte cut can split a
+	// multi-byte rune (e.g. a long Bengali name) and yield an
+	// invalid-UTF-8 slug.
+	if r := []rune(s); len(r) > 100 {
+		s = strings.Trim(string(r[:100]), "-")
 		if s == "" {
 			return "memory"
 		}

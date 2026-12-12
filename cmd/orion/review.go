@@ -291,61 +291,121 @@ func cmdReviewDecide(action, id string, force bool) error {
 }
 
 // printProposal renders one proposal for the owner: identity,
-// kind, confidence, provenance, and the full substance — the owner
-// approves exactly what is printed here, nothing hidden. A pending
-// proposal whose target already exists carries a warning line, so
-// the collision is visible before apply, not discovered by it.
+// kind, operation, target, source, confidence, provenance, and
+// the full substance — for update/delete, the current content
+// being replaced/removed beside the proposed content — so the
+// owner approves exactly what is printed here, nothing hidden.
+// Warnings state what apply will actually do: an add colliding
+// with an existing memory refuses without --force; an
+// update/delete applies to its target (and refuses if the target
+// changed since the proposal was stored).
 func printProposal(engine *review.Engine, p review.Proposal) {
+	fmt.Print(renderProposal(engine, p))
+}
+
+func renderProposal(engine *review.Engine, p review.Proposal) string {
+	var b strings.Builder
 	refs := make([]string, len(p.TurnRefs))
 	for i, r := range p.TurnRefs {
 		refs[i] = fmt.Sprintf("%d", r)
 	}
-	fmt.Printf("%s [%s] %s — %s (confidence %.2f, session %s, turns %s)\n",
+	fmt.Fprintf(&b, "%s [%s] %s — %s (confidence %.2f, session %s, turns %s)\n",
 		p.ID, p.Status, p.Kind, p.Title, p.Confidence, p.SessionID, strings.Join(refs, ","))
-	if p.Source == review.ProposalSourceMistakeLedger {
+	// Operation + target + source: the owner must know whether
+	// they are signing a creation, a rewrite, or a deletion.
+	switch {
+	case p.Kind == review.KindMemory && p.Op == review.ProposalOpUpdate:
+		fmt.Fprintf(&b, "  op: UPDATE memory %q — applying rewrites it (previous version kept as history)\n", p.TargetSlug)
+	case p.Kind == review.KindMemory && p.Op == review.ProposalOpDelete:
+		fmt.Fprintf(&b, "  op: DELETE memory %q — applying removes it permanently\n", p.TargetSlug)
+	case p.Kind == review.KindMemory:
+		fmt.Fprintf(&b, "  op: ADD new memory %q\n", memory.Slugify(p.Title))
+	}
+	if p.KeepSlug != "" {
+		fmt.Fprintf(&b, "  consolidation survivor kept: %q\n", p.KeepSlug)
+	}
+	switch p.Source {
+	case review.ProposalSourceMemoryPipeline:
+		src := "  source: memory-pipeline (deterministic extraction/resolution, no model call)"
+		if p.CandidateSource != "" {
+			src += ", candidate source: " + p.CandidateSource
+		}
+		b.WriteString(src + "\n")
+	case review.ProposalSourceMistakeLedger:
 		// M-D4: no model proposed this and there are no turns to
 		// cite — the provenance is the distinct sessions/chats
 		// the deterministic finding recurred in.
-		fmt.Printf("  source: mistake ledger (deterministic, no model call), fingerprint %s, seen in %d distinct session(s): %s\n",
+		fmt.Fprintf(&b, "  source: mistake ledger (deterministic, no model call), fingerprint %s, seen in %d distinct session(s): %s\n",
 			p.Fingerprint, p.OccurrenceCount, strings.Join(p.Occurrences, ", "))
 	}
 	if p.Description != "" {
-		fmt.Printf("  %s\n", p.Description)
+		fmt.Fprintf(&b, "  %s\n", p.Description)
+	}
+	if p.Preview != "" {
+		label := "current content"
+		if p.Op == review.ProposalOpUpdate {
+			label = "current content (being replaced)"
+		} else if p.Op == review.ProposalOpDelete {
+			label = "current content (being deleted)"
+		}
+		fmt.Fprintf(&b, "  %s:\n", label)
+		for _, line := range strings.Split(strings.TrimSpace(p.Preview), "\n") {
+			fmt.Fprintf(&b, "    %s\n", line)
+		}
 	}
 	if p.Kind == review.KindFeedback {
-		fmt.Printf("  rule: %s\n  why: %s\n  how: %s\n", p.Rule, p.Why, p.How)
+		fmt.Fprintf(&b, "  rule: %s\n  why: %s\n  how: %s\n", p.Rule, p.Why, p.How)
 	} else if p.Body != "" {
+		if p.Op == review.ProposalOpUpdate {
+			b.WriteString("  proposed new content:\n")
+		}
 		for _, line := range strings.Split(strings.TrimSpace(p.Body), "\n") {
-			fmt.Printf("  %s\n", line)
+			fmt.Fprintf(&b, "  %s\n", line)
 		}
 	}
 	if len(p.Tools) > 0 {
-		fmt.Printf("  tools: %s\n", strings.Join(p.Tools, ", "))
+		fmt.Fprintf(&b, "  tools: %s\n", strings.Join(p.Tools, ", "))
 	}
 	if p.AppliedTarget != "" {
-		fmt.Printf("  applied -> %s\n", p.AppliedTarget)
+		fmt.Fprintf(&b, "  applied -> %s\n", p.AppliedTarget)
 	}
-	if p.Status == review.StatusPending && engine != nil {
-		switch p.Kind {
-		case review.KindMemory, review.KindFeedback:
-			if engine.Typed != nil {
-				if existing, found, err := engine.Typed.Load(p.Title); err == nil && found {
-					prov := string(existing.Provenance)
-					if prov == "" {
-						prov = "user (legacy)"
-					}
-					fmt.Printf("  WARNING: memory %q already exists (type %s, provenance %s) — apply will refuse; use apply --force only if replacing it is intended\n",
-						memory.Slugify(p.Title), existing.Type, prov)
-				} else if err != nil {
-					fmt.Printf("  WARNING: memory %q exists but cannot be read (%v) — apply will refuse without --force\n",
-						memory.Slugify(p.Title), err)
+	if p.Status == review.StatusPending && engine != nil && engine.Typed != nil {
+		switch {
+		case p.Kind == review.KindMemory && (p.Op == review.ProposalOpUpdate || p.Op == review.ProposalOpDelete):
+			existing, found, err := engine.Typed.Load(p.TargetSlug)
+			switch {
+			case err != nil:
+				fmt.Fprintf(&b, "  WARNING: target memory %q exists but cannot be read (%v) — apply will refuse\n", p.TargetSlug, err)
+			case !found:
+				fmt.Fprintf(&b, "  WARNING: target memory %q no longer exists — apply will refuse; reject this proposal\n", p.TargetSlug)
+			case memory.Slugify(existing.Name) != p.TargetSlug:
+				fmt.Fprintf(&b, "  WARNING: file %q names %q in its frontmatter (name/file mismatch) — apply will refuse\n", p.TargetSlug, existing.Name)
+			case p.TargetHash != "" && review.TargetHash(existing) != p.TargetHash:
+				fmt.Fprintf(&b, "  WARNING: memory %q changed since this proposal was stored — apply will refuse; reject and re-propose\n", p.TargetSlug)
+			}
+			if p.KeepSlug != "" {
+				if _, found, err := engine.Typed.Load(p.KeepSlug); err != nil || !found {
+					fmt.Fprintf(&b, "  WARNING: consolidation survivor %q no longer exists — apply will refuse\n", p.KeepSlug)
 				}
 			}
-		case review.KindSkill:
+		case p.Kind == review.KindMemory || p.Kind == review.KindFeedback:
+			if existing, found, err := engine.Typed.Load(p.Title); err == nil && found {
+				prov := string(existing.Provenance)
+				if prov == "" {
+					prov = "user (legacy)"
+				}
+				fmt.Fprintf(&b, "  WARNING: memory %q already exists (type %s, provenance %s) — apply will refuse; use apply --force only if replacing it is intended\n",
+					memory.Slugify(p.Title), existing.Type, prov)
+			} else if err != nil {
+				fmt.Fprintf(&b, "  WARNING: memory %q exists but cannot be read (%v) — apply will refuse without --force\n",
+					memory.Slugify(p.Title), err)
+			}
+		case p.Kind == review.KindSkill:
 			target := filepath.Join(engine.SkillsDir, memory.Slugify(p.Title)+".md")
 			if _, err := os.Stat(target); err == nil {
-				fmt.Printf("  WARNING: skill file %s already exists — apply will refuse to overwrite it\n", target)
+				fmt.Fprintf(&b, "  WARNING: skill file %s already exists — apply will refuse to overwrite it\n", target)
 			}
 		}
 	}
+	return b.String()
 }

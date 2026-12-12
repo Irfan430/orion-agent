@@ -113,8 +113,11 @@ func TestResolveSameTitleChangedBodyIsUpdate(t *testing.T) {
 }
 
 // Within one batch the second copy of a fact resolves against the
-// first: duplicate-in-batch is NOOP, changed-in-batch is UPDATE of
-// the pending ADD, so a batch can never propose the same fact twice.
+// first: duplicate-in-batch is NOOP, and changed-in-batch collapses
+// with the pending ADD into a single ADD carrying the final
+// statement (fix round 1, P2-5: no proposal may dangle on another
+// proposal's apply order), so a batch can never propose the same
+// fact twice.
 func TestResolveBatchDuplicatesWithinBatch(t *testing.T) {
 	cands := []Candidate{
 		{Title: "Tea preference", Statement: "Irfan prefers green tea in the morning", Type: TypeUser},
@@ -123,7 +126,7 @@ func TestResolveBatchDuplicatesWithinBatch(t *testing.T) {
 		{Title: "Home", Statement: "Irfan lives in Kaki Bukit", Type: TypeUser},
 	}
 	res := ResolveBatch(cands, nil)
-	want := []ResolutionOp{OpAdd, OpNoop, OpUpdate, OpAdd}
+	want := []ResolutionOp{OpNoop, OpNoop, OpAdd, OpAdd}
 	if len(res) != len(want) {
 		t.Fatalf("got %d resolutions, want %d", len(res), len(want))
 	}
@@ -132,8 +135,8 @@ func TestResolveBatchDuplicatesWithinBatch(t *testing.T) {
 			t.Fatalf("res[%d].Op = %s (%s), want %s", i, res[i].Op, res[i].Reason, w)
 		}
 	}
-	if res[2].TargetSlug != "tea-preference" {
-		t.Fatalf("batch update target = %q, want tea-preference", res[2].TargetSlug)
+	if !strings.Contains(res[2].Candidate.Statement, "black tea") || res[2].Candidate.Title != "Tea preference" {
+		t.Fatalf("collapsed add = %+v, want final black-tea statement under the original title", res[2].Candidate)
 	}
 }
 
