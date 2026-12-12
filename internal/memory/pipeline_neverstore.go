@@ -387,7 +387,18 @@ var predicateWords = map[string]bool{
 	"ready": true, "refused": true, "melodic": true,
 	"loud": true, "welcome": true, "expensive": true,
 	"cheap": true,
-	"চালু":  true, "বন্ধ": true, "দেখায়": true, "দেখাচ্ছে": true,
+	// Descriptive complements (fix round 23, P2):
+	// "my badge is shiny", "my wristband is tight",
+	// "my membership is yearly", "my ringtone is
+	// cheerful", "the gate's parting is sad" state
+	// no credential.
+	"shiny": true, "tight": true, "tangled": true,
+	"yearly": true, "cheerful": true, "gentle": true,
+	"sad": true, "polished": true, "loose": true,
+	"knotted": true, "monthly": true, "annual": true,
+	"mellow": true, "soft": true, "scratched": true,
+	"snug": true, "late": true, "early": true,
+	"চালু": true, "বন্ধ": true, "দেখায়": true, "দেখাচ্ছে": true,
 	"ভালো": true, "খারাপ": true, "ভাঙা": true, "নতুন": true,
 	"পুরনো": true, "শক্ত": true, "নষ্ট": true, "ঠিক": true,
 }
@@ -1915,6 +1926,16 @@ func bareAccessLabelAt(tokens []scanToken, i int) (secretLabel, int, bool) {
 		"lanyard", "membership", "passkey", "fob",
 		"keycard", "buzzer", "intercom", "chime",
 		"ringtone",
+		// Fix round 23 (P1-1AM): psid/oaid/oid/did
+		// identifier labels, submission/response
+		// entry nouns, parting/farewell/goodbye and
+		// bare alarm/bell, authenticator/yubikey/
+		// dongle access devices, bare permit.
+		"psid", "oaid", "oid", "did",
+		"submission", "response", "filing",
+		"contribution", "permit", "authenticator",
+		"yubikey", "dongle", "alarm", "bell",
+		"parting", "farewell", "goodbye",
 	} {
 		if labelWordMatches(tokens[i].lower, w) {
 			name = w
@@ -1973,10 +1994,12 @@ func bareAccessLabelAt(tokens []scanToken, i int) (secretLabel, int, bool) {
 		}
 	}
 	if name == "" {
-		// Any-modifier id/identifier/fingerprint
-		// compound is the identifier label (fix
-		// round 22, P1-1AL: vendor/session/customer
-		// id, device/browser fingerprint); the
+		// Any-modifier id/identifier/fingerprint/
+		// number compound is the identifier label
+		// (fix round 22, P1-1AL: vendor/session/
+		// customer id, device/browser fingerprint;
+		// fix round 23, P1-1AM: chassis/engine/
+		// frame number and X-number generally); the
 		// colon/connector shape below still decides,
 		// so an ordinary mention states no value.
 		j := i + 1
@@ -1990,7 +2013,8 @@ func bareAccessLabelAt(tokens []scanToken, i int) (secretLabel, int, bool) {
 			!connectorWords[tokens[i].lower] &&
 			!functionWords[tokens[i].lower] {
 			switch tokens[j].lower {
-			case "id", "identifier", "fingerprint":
+			case "id", "identifier", "fingerprint",
+				"number":
 				name = tokens[i].lower + tokens[j].lower
 				after = j + 1
 			}
@@ -1999,6 +2023,27 @@ func bareAccessLabelAt(tokens []scanToken, i int) (secretLabel, int, bool) {
 	if name == "" {
 		return secretLabel{}, i, false
 	}
+	// Parting/farewell/goodbye word(s) and
+	// authenticator app/device are the same label
+	// with its head noun (fix round 23, P1-1AM:
+	// "my parting word is sunshine", "my
+	// authenticator app is sunshine").
+	if after < len(tokens) && !tokens[after].symbol {
+		switch name {
+		case "parting", "farewell", "goodbye":
+			if tokens[after].lower == "word" ||
+				tokens[after].lower == "words" {
+				name += tokens[after].lower
+				after++
+			}
+		case "authenticator":
+			if tokens[after].lower == "app" ||
+				tokens[after].lower == "device" {
+				name += tokens[after].lower
+				after++
+			}
+		}
+	}
 	// "serial number: sunshine" is the serial label
 	// with its extension noun (fix round 20, P1-1AJ),
 	// not a modifier mention.
@@ -2006,7 +2051,9 @@ func bareAccessLabelAt(tokens []scanToken, i int) (secretLabel, int, bool) {
 		name == "meid" || name == "iccid" || name == "eid" ||
 		name == "msisdn" || name == "uuid" || name == "guid" ||
 		name == "vin" || name == "esn" || name == "cid" ||
-		name == "uid" || name == "sid") &&
+		name == "uid" || name == "sid" ||
+		name == "psid" || name == "oaid" ||
+		name == "oid" || name == "did") &&
 		after < len(tokens) &&
 		!tokens[after].symbol &&
 		(tokens[after].lower == "number" ||
@@ -2084,6 +2131,7 @@ func bareAccessLabelAt(tokens []scanToken, i int) (secretLabel, int, bool) {
 		strings.HasSuffix(name, "name") ||
 		strings.HasSuffix(name, "id") ||
 		strings.HasSuffix(name, "address") ||
+		strings.HasSuffix(name, "number") ||
 		strings.HasSuffix(name, "identifier") {
 		descriptive := map[string]bool{
 			"home": true, "office": true, "network": true,
@@ -2167,9 +2215,46 @@ func bareAccessLabelAt(tokens []scanToken, i int) (secretLabel, int, bool) {
 		strings.HasSuffix(name, "id") ||
 		strings.HasSuffix(name, "address") ||
 		strings.HasSuffix(name, "identifier") ||
+		strings.HasSuffix(name, "number") ||
 		strings.HasSuffix(name, "fingerprint") {
 		if !colon && !connector {
 			return secretLabel{}, i, false
+		}
+	}
+	// "my permit in is through the side door" is
+	// way-in prose, not a permit value (fix round
+	// 23); the fragment/structural way-in shapes
+	// still refuse a stated value.
+	if name == "permit" {
+		if next, _, ok := nextWordInClause(tokens, after); ok &&
+			(next.lower == "in" || next.lower == "through") {
+			return secretLabel{}, i, false
+		}
+	}
+	// "alarm: 6:30" is a clock time, not a value
+	// (fix round 23, cf. fragment clock exemption).
+	if name == "alarm" {
+		j := after
+		for j < len(tokens) && tokens[j].symbol &&
+			(tokens[j].text == ":" || tokens[j].text == "=") {
+			j++
+		}
+		if j+2 < len(tokens) &&
+			digitsOnly(tokens[j].text) == tokens[j].text &&
+			tokens[j].text != "" &&
+			tokens[j+1].symbol && tokens[j+1].text == ":" &&
+			digitsOnly(tokens[j+2].text) == tokens[j+2].text &&
+			tokens[j+2].text != "" {
+			h, m := 0, 0
+			for _, r := range tokens[j].text {
+				h = h*10 + int(r-'0')
+			}
+			for _, r := range tokens[j+2].text {
+				m = m*10 + int(r-'0')
+			}
+			if h <= 23 && m < 60 {
+				return secretLabel{}, i, false
+			}
 		}
 	}
 	// A pass/access-object/sound noun with a
@@ -2183,7 +2268,18 @@ func bareAccessLabelAt(tokens []scanToken, i int) (secretLabel, int, bool) {
 	case "pass", "licence", "license", "badge",
 		"wristband", "lanyard", "membership",
 		"passkey", "fob", "keycard", "buzzer",
-		"intercom", "chime", "ringtone", "doorbell":
+		"intercom", "chime", "ringtone", "doorbell",
+		// Fix round 23 (P1-1AM/P2): submission/
+		// permit/parting/alarm/bell/authenticator
+		// family descriptive room.
+		"submission", "response", "filing",
+		"contribution", "permit", "authenticator",
+		"authenticatorapp", "authenticatordevice",
+		"yubikey", "dongle", "alarm", "bell",
+		"parting", "farewell", "goodbye",
+		"partingword", "partingwords",
+		"farewellword", "farewellwords",
+		"goodbyeword", "goodbyewords":
 		seen := 0
 		for j := after; j < len(tokens) && seen < 4; j++ {
 			t := tokens[j]
@@ -2198,6 +2294,12 @@ func bareAccessLabelAt(tokens []scanToken, i int) (secretLabel, int, bool) {
 				determiners[t.lower] {
 				continue
 			}
+			// A kin value states a person, not a
+			// credential ("the gate's response is
+			// mother", fix round 23).
+			if kinSubjectWords[t.lower] {
+				return secretLabel{}, i, false
+			}
 			switch t.lower {
 			case "blue", "red", "green", "black",
 				"white", "yellow", "orange",
@@ -2207,7 +2309,16 @@ func bareAccessLabelAt(tokens []scanToken, i int) (secretLabel, int, bool) {
 				"loud", "quiet", "melodic",
 				"expired", "active", "valid",
 				"expensive", "cheap", "broken",
-				"ready", "refused", "warm":
+				"ready", "refused", "warm",
+				// Fix round 23 (P2).
+				"shiny", "tight", "tangled",
+				"yearly", "cheerful", "gentle",
+				"sad", "polished", "loose",
+				"knotted", "monthly", "annual",
+				"mellow", "soft", "scratched",
+				"snug", "late", "early", "small",
+				"new", "lost", "muted", "stopped",
+				"silenced", "snoozed":
 				return secretLabel{}, i, false
 			}
 			break
@@ -2625,6 +2736,9 @@ var accessVerbLemmas = map[string]bool{
 	"bridge": true, "tether": true, "onboard": true,
 	"provision": true, "disconnect": true, "detach": true,
 	"demand": true, "expect": true, "want": true,
+	// Fix round 23 (P1-1AM): anticipate/await are
+	// expect-kin ("what the system anticipates").
+	"anticipate": true, "await": true,
 	"request": true, "ask": true, "insist": true,
 	"call": true, "respond": true, "answer": true,
 	"react": true, "reply": true, "recognise": true,
@@ -4437,6 +4551,15 @@ var accessContextExtra = map[string]bool{
 	"fob": true, "buzzer": true,
 	"intercom": true, "chime": true,
 	"ringtone": true,
+	// Fix round 23 (P1-1AM).
+	"psid": true, "oaid": true, "oid": true,
+	"did": true, "submission": true,
+	"response": true, "filing": true,
+	"contribution": true, "permit": true,
+	"authenticator": true, "yubikey": true,
+	"dongle": true, "alarm": true, "bell": true,
+	"parting": true, "farewell": true,
+	"goodbye": true,
 }
 
 func isAccessContextWord(w string) bool {
@@ -4745,6 +4868,15 @@ endDone:
 		"fob": true, "keycard": true,
 		"buzzer": true, "intercom": true,
 		"chime": true, "ringtone": true,
+		// Fix round 23 (P1-1AM).
+		"psid": true, "oaid": true, "oid": true,
+		"did": true, "submission": true,
+		"response": true, "filing": true,
+		"contribution":  true,
+		"authenticator": true, "yubikey": true,
+		"dongle": true, "alarm": true, "bell": true,
+		"parting": true, "farewell": true,
+		"goodbye": true,
 	}
 	valuePhrase := func(start, stop int) bool {
 		if stop-start < 1 || stop-start > 4 {
@@ -4839,7 +4971,10 @@ endDone:
 				"terminal", "ultimate",
 				// Fix round 22 (P1-1AL).
 				"tail", "trailing", "rear",
-				"endmost", "rearmost", "end":
+				"endmost", "rearmost", "end",
+				// Fix round 23 (P1-1AM):
+				// home-stretch/tailmost heads.
+				"home", "tailmost":
 				return !functionWords[words[start+1].lower] &&
 					!determiners[words[start+1].lower] &&
 					!pronouns[words[start+1].lower]
@@ -4861,13 +4996,28 @@ endDone:
 					!pronouns[words[start].lower]
 			}
 		}
-		// "<any modifier> id/identifier/fingerprint"
-		// fragment label (fix round 22, P1-1AL:
-		// "vendor/session/customer id: VALUE",
-		// "device/browser fingerprint: VALUE").
+		// "still/yet to add/come/include: VALUE"
+		// completion fragment (fix round 23,
+		// P1-1AM).
+		if stop-start == 3 &&
+			(words[start].lower == "still" ||
+				words[start].lower == "yet") &&
+			words[start+1].lower == "to" {
+			switch words[start+2].lower {
+			case "add", "come", "include", "supply",
+				"provide", "enter", "input", "give":
+				return true
+			}
+		}
+		// "<any modifier> id/identifier/fingerprint/
+		// number" fragment label (fix round 22,
+		// P1-1AL: "vendor/session/customer id:
+		// VALUE"; fix round 23, P1-1AM:
+		// "chassis/engine/frame number: VALUE").
 		if stop-start >= 2 {
 			switch words[stop-1].lower {
-			case "id", "identifier", "fingerprint":
+			case "id", "identifier", "fingerprint",
+				"number":
 				return !functionWords[words[start].lower] &&
 					!determiners[words[start].lower] &&
 					!pronouns[words[start].lower] &&
@@ -4882,7 +5032,13 @@ endDone:
 			// is not a label.
 			if k > start && (w == "name" || w == "id" ||
 				w == "address" || w == "identifier" ||
-				w == "fingerprint") {
+				w == "number" || w == "fingerprint" ||
+				// parting/farewell/goodbye
+				// word(s) head (fix round 23).
+				((w == "word" || w == "words") &&
+					(words[start].lower == "parting" ||
+						words[start].lower == "farewell" ||
+						words[start].lower == "goodbye"))) {
 				continue
 			}
 			// "<any modifier> ticket/pass" is the
@@ -5012,7 +5168,17 @@ endDone:
 						"mumble", "sing", "shout",
 						// Fix round 22 (P1-1AL).
 						"intone", "breathe",
-						"voice", "exhale":
+						"voice", "exhale",
+						// Fix round 23 (P1-1AM):
+						// enunciate/vocalise/
+						// croon/hiss/sigh/mouth
+						// and call-out/announce/
+						// declare answer leads.
+						"enunciate", "vocalise",
+						"vocalize", "croon",
+						"hiss", "sigh", "mouth",
+						"articulate", "call",
+						"announce", "declare":
 						j++
 						if j < ansEnd {
 							switch words[j].lower {
@@ -5059,10 +5225,13 @@ endDone:
 				words[ansEnd-4].lower == "s" &&
 				words[ansEnd-3].lower == "the" &&
 				(words[ansEnd-1].lower == "word" ||
-					words[ansEnd-1].lower == "phrase") {
+					words[ansEnd-1].lower == "phrase" ||
+					// "that's the open sesame"
+					// (fix round 23, P1-1AM).
+					words[ansEnd-1].lower == "sesame") {
 				switch words[ansEnd-2].lower {
 				case "magic", "secret", "code",
-					"entry", "access":
+					"entry", "access", "open":
 					ansEnd -= 5
 				default:
 					goto tail2Done
@@ -5088,7 +5257,14 @@ endDone:
 					"pin", "credential",
 					// Fix round 22 (P1-1AL).
 					"knack", "incantation",
-					"chant", "spell", "passphrase":
+					"chant", "spell", "passphrase",
+					// Fix round 23 (P1-1AM).
+					"charm", "mantra", "codeword",
+					"watchword", "countersign",
+					"shibboleth", "abracadabra",
+					"phrase", "wording", "line",
+					"greeting", "catchphrase",
+					"catchword", "slogan":
 					ansEnd -= 4
 				default:
 					goto tailDone
@@ -6892,7 +7068,15 @@ leadDone:
 					"bearer", "adult", "adults",
 					"boy", "girl", "teen",
 					"gentleman", "fellow",
-					"men", "women":
+					"men", "women",
+					// Fix round 23 (P1-1AM):
+					// neighbour/pupil/lady and
+					// kin generic persons.
+					"neighbour", "neighbours",
+					"neighbor", "neighbors",
+					"pupil", "pupils",
+					"ladies", "teacher",
+					"teachers":
 					return true
 				}
 				return false
@@ -6927,7 +7111,12 @@ leadDone:
 				switch accessVerbLemma(w) {
 				case "enter", "type", "use", "input",
 					"key", "punch", "feed", "put",
-					"tap", "dial", "press":
+					"tap", "dial", "press",
+					// Presentation verbs (fix
+					// round 23, P1-1AM).
+					"present", "show", "submit",
+					"give", "deliver", "supply",
+					"provide":
 					return true
 				}
 				// Vocal entry verbs (fix round 21,
@@ -6950,7 +7139,16 @@ leadDone:
 						"mumble", "sing", "shout",
 						// Fix round 22 (P1-1AL).
 						"intone", "breathe", "voice",
-						"exhale":
+						"exhale",
+						// Fix round 23 (P1-1AM):
+						// presentation verbs
+						// (tell/hand over) and
+						// the vocal family.
+						"tell", "hand", "enunciate",
+						"vocalise", "vocalize",
+						"croon", "hiss", "sigh",
+						"mouth", "articulate",
+						"announce", "declare":
 						return true
 					}
 				}
@@ -6986,7 +7184,14 @@ leadDone:
 					// refused/ready/active/welcome
 					// complements state no value.
 					"melodic", "refused", "ready",
-					"active", "welcome":
+					"active", "welcome",
+					// Fix round 23 (P2).
+					"shiny", "tight", "tangled",
+					"yearly", "sad", "polished",
+					"loose", "knotted", "monthly",
+					"annual", "mellow", "scratched",
+					"snug", "late", "early", "small",
+					"new":
 					return true
 				}
 				return false
@@ -7120,7 +7325,10 @@ leadDone:
 						"requires", "require", "asks",
 						"ask", "demands", "demand",
 						"checks", "check", "takes",
-						"take", "accepts", "accept":
+						"take", "accepts", "accept",
+						// Fix round 23 (P1-1AM).
+						"anticipates", "anticipate",
+						"awaits", "await":
 						j := verbIdx + 1
 						if words[j].lower == "for" {
 							j++
@@ -7173,7 +7381,12 @@ leadDone:
 			frontVerbDone:
 				if frontSubjOK &&
 					frontVerb < len(words) &&
-					accessVerbLemma(words[frontVerb].lower) != "" {
+					(accessVerbLemma(words[frontVerb].lower) != "" ||
+						// Presentation verbs
+						// (fix round 23, P1-1AM):
+						// what a neighbour says /
+						// pupil hands over.
+						entryLemma(words[frontVerb].lower)) {
 					for i := frontVerb + 1; i+1 < len(words); i++ {
 						if isBe(words[i].lower) &&
 							bareValueAt(i+1) {
@@ -7347,7 +7560,9 @@ leadDone:
 						"requires", "require", "asks",
 						"ask", "expects", "expect",
 						"demands", "demand", "checks",
-						"check", "takes", "take":
+						"check", "takes", "take",
+						"anticipates", "anticipate",
+						"awaits", "await":
 						return true
 					}
 				}
@@ -7383,7 +7598,8 @@ leadDone:
 					}
 				auxDone:
 					if v < len(words) &&
-						accessVerbLemma(words[v].lower) != "" {
+						(accessVerbLemma(words[v].lower) != "" ||
+							entryLemma(words[v].lower)) {
 						return true // what I type/enter
 					}
 				}
@@ -7666,7 +7882,9 @@ leadDone:
 						// Fix round 18 (P1-1AH):
 						// "all I lack is sunshine".
 						"lack", "lacks", "lacking", "missing", "remains", "remain", "left",
-						"absent":
+						"absent",
+						// Fix round 23 (P1-1AM).
+						"wanting", "outstanding", "pending":
 						if needCleft(i) {
 							return true
 						}
@@ -7704,7 +7922,10 @@ leadDone:
 						// Fix round 22 (P1-1AL):
 						// tail-end/trailing heads.
 						"tail", "trailing", "rear",
-						"endmost", "rearmost", "end":
+						"endmost", "rearmost", "end",
+						// Fix round 23 (P1-1AM):
+						// home-stretch/tailmost.
+						"home", "tailmost":
 						if !grammarWord(words[i+1].lower) &&
 							!verbish(words[i+1].lower) {
 							thing = true
@@ -7734,7 +7955,9 @@ leadDone:
 							"terminal", "ultimate", "left",
 							"remains", "remain",
 							"tail", "trailing", "rear",
-							"endmost", "rearmost", "end":
+							"endmost", "rearmost", "end",
+							"home", "tailmost",
+							"wanting", "pending":
 							if needCleft(i) {
 								return true
 							}
@@ -7759,11 +7982,46 @@ leadDone:
 						switch words[j+1].lower {
 						case "add", "enter", "type",
 							"provide", "supply",
-							"input", "use":
+							"input", "use",
+							// Fix round 23
+							// (P1-1AM): piece
+							// yet to come/include.
+							"come", "include":
 							if needCleft(j + 1) {
 								return true
 							}
 						}
+					}
+				}
+			}
+			// Placeholder mirror (fix round 23,
+			// P1-1AM): "VALUE be the piece yet/still
+			// to come/add/include".
+			for i := lead + 1; i+5 < len(words) &&
+				i <= 8; i++ {
+				if !isBe(words[i].lower) ||
+					!valuePhraseOK(lead, i) ||
+					!determiners[words[i+1].lower] {
+					continue
+				}
+				switch words[i+2].lower {
+				case "thing", "item", "piece", "part",
+					"bit", "element", "component":
+				default:
+					continue
+				}
+				j := i + 3
+				if words[j].lower == "still" ||
+					words[j].lower == "yet" {
+					j++
+				}
+				if j+1 < len(words) &&
+					words[j].lower == "to" {
+					switch words[j+1].lower {
+					case "add", "come", "include",
+						"supply", "provide",
+						"enter", "input", "use":
+						return true
 					}
 				}
 			}
@@ -7786,9 +8044,30 @@ leadDone:
 						case "needed", "required",
 							"missing", "lacking",
 							"absent", "left",
-							"remains", "remain":
+							"remains", "remain",
+							// Fix round 23
+							// (P1-1AM).
+							"wanting",
+							"outstanding",
+							"pending":
 							if needCleft(v) {
 								return true
+							}
+						case "to":
+							// what is still/yet
+							// to come/add/include
+							// (fix round 23).
+							if v+1 < len(words) {
+								switch words[v+1].lower {
+								case "come", "add",
+									"include",
+									"supply",
+									"provide",
+									"enter":
+									if needCleft(v + 1) {
+										return true
+									}
+								}
 							}
 						}
 					}
@@ -7821,8 +8100,22 @@ leadDone:
 							case "needed", "required",
 								"missing", "lacking",
 								"absent", "left",
-								"remains", "remain":
+								"remains", "remain",
+								"wanting",
+								"outstanding",
+								"pending":
 								return true
+							case "to":
+								if v+1 < len(words) {
+									switch words[v+1].lower {
+									case "come", "add",
+										"include",
+										"supply",
+										"provide",
+										"enter":
+										return true
+									}
+								}
 							}
 						}
 					}
@@ -7868,7 +8161,8 @@ leadDone:
 									"type", "provide",
 									"supply", "give",
 									"input", "use",
-									"need", "get":
+									"need", "get",
+									"include":
 									if needCleft(k + 1) {
 										return true
 									}
@@ -7919,7 +8213,8 @@ leadDone:
 						case "left", "remains", "remain",
 							"missing", "needed",
 							"required", "lacking",
-							"absent":
+							"absent", "wanting",
+							"outstanding", "pending":
 							return true
 						}
 					}
@@ -7934,7 +8229,10 @@ leadDone:
 							case "left", "remains",
 								"remain", "missing",
 								"needed", "required",
-								"lacking", "absent":
+								"lacking", "absent",
+								"wanting",
+								"outstanding",
+								"pending":
 								return true
 							}
 						}
@@ -7986,7 +8284,8 @@ leadDone:
 						// placeholder noun may
 						// follow the head noun.
 						"tail", "trailing", "rear",
-						"endmost", "rearmost", "end":
+						"endmost", "rearmost", "end",
+						"home", "tailmost":
 						if !grammarWord(words[j+1].lower) &&
 							!verbish(words[j+1].lower) &&
 							(j+2 >= len(words) ||
@@ -8078,7 +8377,8 @@ leadDone:
 										"type", "provide",
 										"supply", "give",
 										"input", "use",
-										"need", "get":
+										"need", "get",
+										"include":
 										return true
 									}
 								}
@@ -8465,7 +8765,18 @@ leadDone:
 						"intercom", "chime",
 						"ringtone", "vin", "esn",
 						"cid", "uid", "sid",
-						"fingerprint":
+						"fingerprint",
+						// Fix round 23
+						// (P1-1AM).
+						"psid", "oaid", "oid",
+						"did", "submission",
+						"response", "filing",
+						"contribution", "permit",
+						"authenticator",
+						"yubikey", "dongle",
+						"alarm", "bell",
+						"parting", "farewell",
+						"goodbye":
 						return true
 					}
 					// VALUE be (the/my) admission/
@@ -8487,8 +8798,20 @@ leadDone:
 							// id / device
 							// fingerprint.
 							"id", "identifier",
-							"fingerprint":
+							"fingerprint",
+							// Fix round 23
+							// (P1-1AM): engine
+							// number, parting
+							// word mirrors.
+							"number":
 							return true
+						case "word", "words":
+							switch words[j].lower {
+							case "parting",
+								"farewell",
+								"goodbye":
+								return true
+							}
 						}
 						// VALUE be the typed/
 						// entered text (fix
@@ -8552,18 +8875,27 @@ leadDone:
 						valueEndTrim(len(words))) {
 					return true
 				}
-				// the typed/entered text be VALUE
-				// (fix round 22, P1-1AL).
+				// the typed/entered/keyed(-in) text
+				// be VALUE (fix round 22, P1-1AL;
+				// keyed-in, fix round 23, P1-1AM).
 				if i+3 < len(words) {
 					switch words[i].lower {
 					case "typed", "entered", "keyed":
-						switch words[i+1].lower {
-						case "text", "entry",
-							"word", "input":
-							if isBe(words[i+2].lower) &&
-								valuePhraseOK(i+3,
-									valueEndTrim(len(words))) {
-								return true
+						j := i + 1
+						if words[j].lower == "in" {
+							j++
+						}
+						if j+2 < len(words) {
+							switch words[j].lower {
+							case "text", "entry",
+								"word", "input":
+								if isBe(words[j+1].lower) &&
+									!descriptiveAdj(j+2,
+										valueEndTrim(len(words))) &&
+									valuePhraseOK(j+2,
+										valueEndTrim(len(words))) {
+									return true
+								}
 							}
 						}
 					}
@@ -8837,6 +9169,31 @@ leadDone:
 					}
 				}
 			}
+			// Modal-enter imperative (fix round 23,
+			// P1-1AM): "(you) must/shall/should
+			// enter/type VALUE" — the core scan
+			// refuses directly. A food complement
+			// allows through valuePhraseOK.
+			for i := lead; i+2 < len(words) && i <= lead+3; i++ {
+				switch words[i].lower {
+				case "must", "shall", "should":
+				default:
+					continue
+				}
+				if entryLemma(words[i+1].lower) {
+					vs := i + 2
+					if vs < len(words) {
+						switch words[vs].lower {
+						case "in", "up", "over":
+							vs++
+						}
+					}
+					if valuePhraseOK(vs,
+						valueEndTrim(len(words))) {
+						return true
+					}
+				}
+			}
 			// "(you'd / you had) better enter VALUE"
 			// (fix round 19, P1-1AI).
 			for i := lead; i+2 < len(words) && i <= lead+3; i++ {
@@ -8935,7 +9292,15 @@ leadDone:
 						"scurry", "scamper",
 						"scuttle", "bolt", "sprint",
 						"jog", "trot", "roam",
-						"prowl":
+						"prowl",
+						// Fix round 23 (P1-1AM):
+						// sidle/shuffle/charge/
+						// barrel/barge/bustle kin.
+						"sidle", "shuffle", "charge",
+						"barrel", "barge", "bustle",
+						"wriggle", "gallop", "mosey",
+						"trudge", "plod", "stomp",
+						"waddle", "squirm":
 						if i+2 < len(words) {
 							switch words[i+2].lower {
 							case "in", "inside",
@@ -9036,7 +9401,12 @@ leadDone:
 						"scurrying", "scampering",
 						"scuttling", "bolting",
 						"sprinting", "jogging",
-						"trotting", "roaming":
+						"trotting", "roaming",
+						"sidling", "shuffling",
+						"charging", "barrelling",
+						"barreling", "barging",
+						"bustling", "wriggling",
+						"galloping":
 						if i+2 < len(words) {
 							switch words[i+2].lower {
 							case "in", "inside", "past",
