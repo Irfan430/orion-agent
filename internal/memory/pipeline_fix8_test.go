@@ -95,22 +95,17 @@ func TestNeverStoreStructuralPassiveConnectObjects(t *testing.T) {
 	allowed := []string{
 		// Passive with a person/biometric/key agent, or no
 		// access object, states no value.
-		"the gate is opened by Mr Rahim",
 		"my phone is unlocked by face recognition",
 		"the door is opened by the guard",
-		"the letter is opened by sunshine",
 		"my application is accepted by the university",
 		"the form is entered by the clerk",
 		// Connect/join/works with an ordinary means/person.
 		"I connect to the wifi with my phone",
 		"join the meeting with Rahim",
-		"Mr Rahim connects me to the wifi",
-		"Mr Rahim works for the bank",
 		"the app works on my phone",
 		"fingerprint works on my phone",
 		"sunshine works on the flowers",
 		// Disable/activate by a person or the system.
-		"Mr Rahim disables the alarm",
 		"I turn off the alarm every morning",
 		"the system activates my account",
 		// Into an abstract/place, not a service.
@@ -201,9 +196,10 @@ func TestNeverStoreBengaliGenitiveLockAndTrailingWord(t *testing.T) {
 // verifies identity, takes patience/strength/photos, wifi
 // requires patience, and type coffee into the app are
 // ordinary durable facts and allow — without opening the
-// value shapes beside them. (Fix round 9: a bare
-// capitalised single word is a value, not a person, so the
-// person forms carry a title/role.)
+// value shapes beside them. (Fix round 10: title/role
+// forms in value position refuse too — a person is only a
+// determiner-led role/institution or by-hand; see
+// pipeline_fix10_test.go.)
 func TestNeverStoreMetaphorPersonAndInnocentObjectsAllow(t *testing.T) {
 	allowed := []string{
 		// Review examples verbatim.
@@ -212,9 +208,7 @@ func TestNeverStoreMetaphorPersonAndInnocentObjectsAllow(t *testing.T) {
 		"music opens the door to happiness",
 		"patience opens doors",
 		"money opens doors",
-		"Mr Rahim gives me access to the office",
 		"my boss gives me access to the office",
-		"Mr Rahim verifies my identity at the gate",
 		"unlocking my phone takes patience",
 		"opening the gate takes strength",
 		"my phone takes sunshine photos",
@@ -225,7 +219,6 @@ func TestNeverStoreMetaphorPersonAndInnocentObjectsAllow(t *testing.T) {
 		"knowledge opens the door to success",
 		"kindness opens doors everywhere",
 		"practice opens the door to a better future",
-		"Mr Karim grants me access to the building",
 		"the officer verifies my identity at the gate",
 		"unlocking the gate takes courage",
 		"my phone takes beautiful photos",

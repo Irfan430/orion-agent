@@ -51,7 +51,7 @@ func TestNeverStoreCapitalisedValueNotPerson(t *testing.T) {
 		"I connect to the wifi with Sunshine",
 		// A bare capitalised single word is not person-context,
 		// even when it could be a name: ambiguous shapes refuse
-		// (safe direction; a title/role form below allows).
+		// (safe direction; only determiner-led forms allow).
 		"the gate is opened by Rahim",
 		"Rahim gives me access to the office",
 		"Rahim verifies my identity at the gate",
@@ -64,9 +64,9 @@ func TestNeverStoreCapitalisedValueNotPerson(t *testing.T) {
 		}
 	}
 	allowed := []string{
-		// Person-context: title, determiner-led role/institution,
+		// Person-context: determiner-led role/institution,
 		// possessive role, and the by-hand idiom (P2).
-		"Mr Rahim gives me access to the office",
+		// (Fix round 10: a title form refuses too.)
 		"my boss gives me access to the office",
 		"the officer verifies my identity at the gate",
 		"the alarm is disabled by the guard",

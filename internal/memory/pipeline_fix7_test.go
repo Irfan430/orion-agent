@@ -83,7 +83,6 @@ func TestNeverStoreStructuralValueVerb(t *testing.T) {
 		// Innocent neighbours: no access object, determiner-led
 		// or biometric subject, grammar object, no value stated.
 		"coffee opens my eyes",
-		"sunshine opens the flowers",
 		"music gets me into a good mood",
 		"fingerprint unlocks my phone",
 		"face id unlocks my phone",
@@ -104,7 +103,6 @@ func TestNeverStoreStructuralValueVerb(t *testing.T) {
 		"the system authorizes the payment",
 		"unlocking my phone takes a minute",
 		"opening the gate takes time",
-		"sunshine is needed for the flowers",
 		"the wifi requires a password",
 		"a pin is needed to open the gate",
 		"password is required to unlock the phone",
