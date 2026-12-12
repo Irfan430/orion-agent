@@ -103,18 +103,24 @@ var heuristicRules = []heuristicRule{
 // rememberPrefixRe strips remember-framing so the statement is
 // the fact, not the request to store it: bare "remember that…",
 // modal wrappers ("I want/must/need/should remember that…", fix
-// round 4 P2), "keep in mind", "remind me that…", and the fix
+// round 4 P2), "keep in mind", "remind me that…", the fix
 // round 5 P2 variants "help me remember that…" and
-// "note that…/note: …".
-var rememberPrefixRe = regexp.MustCompile(`(?i)^(please\s+)?(?:help\s+me\s+(?:to\s+)?remember(?:ing)?|note(?:\s+that|\s*:)|(?:(?:i|we)\s+)?(?:(?:want|need|must|should|will|would\s+like|have|ought|try|hope|wish)\s+(?:to\s+)?)?(?:remember(?:ing)?|keep in mind|remind me))(\s+that)?\s*[:,-]?\s*`)
+// "note that…/note: …", and the fix round 6 P2 variants
+// "just so you know, …", "for the record, …", "by the way, …"
+// and "please note I …" (note + fact subject, no "that").
+var rememberPrefixRe = regexp.MustCompile(`(?i)^(please\s+)?(?:just so you know|for the record|by the way|help\s+me\s+(?:to\s+)?remember(?:ing)?|note(?:\s+that|\s*:)|(?:(?:i|we)\s+)?(?:(?:want|need|must|should|will|would\s+like|have|ought|try|hope|wish)\s+(?:to\s+)?)?(?:remember(?:ing)?|keep in mind|remind me))(\s+that)?\s*[:,-]?\s*`)
 
 // forgettingBadRe / terribleForgetRe: "Forgetting that <fact>
 // would be terrible" and "It would be terrible to forget that
 // <fact>" are keep-framing; the fact is captured without the
 // aversion tail, so an unchanged fact NOOPs instead of updating
 // the memory into the framed sentence (fix round 4, P2).
-var forgettingBadRe = regexp.MustCompile(`(?i)^forgetting\s+(?:that\s+)?(.+?)\s+(?:would be|is|was)\s+(?:terrible|awful|bad|sad|a shame|a pity|unfortunate|horrible|dreadful)\b.*$`)
+var forgettingBadRe = regexp.MustCompile(`(?i)^forgetting\s+(?:that\s+)?(.+?)\s+(?:(?:would be|is|was)\s+(?:terrible|awful|bad|sad|a shame|a pity|unfortunate|horrible|dreadful|not an option|no option)|isn'?t an option)\b.*$`)
 var terribleForgetRe = regexp.MustCompile(`(?i)^it would be\s+(?:terrible|awful|bad|sad|a shame|a pity|unfortunate|horrible|dreadful)(?:\s+for me)?\s+to forget\s+(?:that\s+)?(.+)$`)
+
+// lostForgetRe: "I'd be lost if I forgot that <fact>" is
+// keep-framing (fix round 6, P2); the fact follows forgot.
+var lostForgetRe = regexp.MustCompile(`(?i)^i(?:'d| would| will)? be lost if i forgot\s+(?:that\s+)?(.+)$`)
 
 // quotedOrLogRe marks sentences that are quoted/pasted third-party
 // text or transcript log lines, not the owner's own statement: a
@@ -467,6 +473,11 @@ func neverStoreCategory(text string, includeMnemonic bool) (category string, ref
 	if category, refused := neverStoreLabelScan(text); refused {
 		return category, true
 	}
+	// Value-verb shapes state a value with no label at all
+	// ("4821 unlocks my phone", "sunshine logs me into the wifi").
+	if valueVerbRefuses(text) {
+		return "credential", true
+	}
 	// Prose label+value detectors (assignment-shaped backstops).
 	if m := passwordValueRe.FindStringSubmatch(text); m != nil && plausibleSecretValue(m[1]) {
 		return "credential", true
@@ -771,7 +782,8 @@ func bengaliFact(stmt string) string {
 	for _, prefix := range []string{
 		"আমি ভুলে যেতে চাই না", "আমি ভুলতে চাই না", "ভুলে যেতে চাই না",
 		"ভুলতে চাই না", "আমি মনে রাখতে চাই", "মনে রাখতে চাই",
-		"মনে রাখো", "মনে রেখো", "খেয়াল রেখো", "খেয়াল রাখো",
+		"মনে রাখবেন", "মনে রাখবে", "মনে রাখিস", "মনে রাখো", "মনে রেখো",
+		"খেয়াল রাখবেন", "খেয়াল রাখবে", "খেয়াল রেখো", "খেয়াল রাখো",
 		"ভুলে যাও", "ভুলে যান", "ভুলে যা",
 		"আমি ভুলতে চাই", "ভুলতে চাই", "মুছে ফেলো", "মুছে দাও",
 		"সরিয়ে ফেলো", "বাদ দাও",
@@ -784,6 +796,32 @@ func bengaliFact(stmt string) string {
 	return strings.TrimLeft(fact, " :,-")
 }
 
+// noteSubjectFact strips "please note I …" / "note I …" framing
+// (note + fact subject, no "that"): RE2 has no lookahead, so the
+// subject word is checked by hand and kept in the fact.
+func noteSubjectFact(stmt string) (string, bool) {
+	fields := strings.Fields(stmt)
+	i := 0
+	if len(fields) > 0 && strings.EqualFold(fields[0], "please") {
+		i++
+	}
+	if len(fields) <= i+1 || !strings.EqualFold(fields[i], "note") {
+		return "", false
+	}
+	switch strings.ToLower(fields[i+1]) {
+	case "i", "we", "my", "the", "this":
+	default:
+		return "", false
+	}
+	// Fact starts at the subject word in the original text.
+	rest := stmt
+	for n := 0; n <= i; n++ {
+		idx := strings.Index(rest, fields[n])
+		rest = rest[idx+len(fields[n]):]
+	}
+	return strings.TrimSpace(rest), true
+}
+
 // analyzeFraming decides keep vs removal vs neither for one
 // statement, structurally (see the section comment).
 func analyzeFraming(stmt string) framing {
@@ -793,6 +831,9 @@ func analyzeFraming(stmt string) framing {
 		return framing{keep: true, fact: strings.TrimSpace(m[1])}
 	}
 	if m := terribleForgetRe.FindStringSubmatch(stmt); m != nil {
+		return framing{keep: true, fact: strings.TrimSpace(m[1])}
+	}
+	if m := lostForgetRe.FindStringSubmatch(stmt); m != nil {
 		return framing{keep: true, fact: strings.TrimSpace(m[1])}
 	}
 	// Bengali keep/removal shapes (fix round 4, P2): মনে রাখা /
@@ -861,6 +902,9 @@ func analyzeFraming(stmt string) framing {
 		return framing{removal: true, fact: stmt}
 	}
 	// Remember framing is keep-this.
+	if fact, ok := noteSubjectFact(stmt); ok {
+		return framing{keep: true, fact: fact}
+	}
 	if loc := rememberPrefixRe.FindStringIndex(stmt); loc != nil {
 		return framing{keep: true, fact: strings.TrimSpace(stmt[loc[1]:])}
 	}
@@ -1045,6 +1089,11 @@ func seqContiguousStarts(sub, super []string) []int {
 // candidate's. Any other outside token (qualifier, modal, scope,
 // anything) is a changed fact and proposes UPDATE for the owner,
 // never a silent NOOP. There is no qualifier list to walk around.
+// Subject/possessive identity must also MATCH (fix round 6,
+// P1-3V): identity tokens join the matched sequence, so
+// "Alice/Mother/He prefers…" never NOOPs against "I prefer…"
+// and "at his home" never NOOPs against "at home"; the only
+// equivalence is the owner (I/me/Irfan/user/owner/আমি).
 
 // outsideSpanAllowlist is the complete set of tokens that may sit
 // outside a contained span without changing what the memory
@@ -1139,21 +1188,62 @@ func nameClassToken(t dupToken) bool {
 	return true
 }
 
+// identityToken maps a subject/object pronoun, possessive, or
+// demonstrative to the identity it asserts, for containment
+// matching (fix round 6, P1-3V): these tokens are stopwords, so
+// without this a contained span never sees them and any subject
+// outside the span was allowlisted as framing — "Alice/Mother/He
+// prefers…" NOOPed against "I prefer…", and "at his home" NOOPed
+// against "at home". Identity tokens join the matched sequence
+// itself, so a subject/possessive must MATCH the candidate's,
+// not merely be allowlisted. The only equivalence is the owner:
+// I/me/Irfan/user/owner/আমি (possessive my/mine/আমার). A
+// subjectless fragment asserts no identity and still NOOPs
+// against its memory; every other identity is its own.
+func identityToken(t dupToken) (string, bool) {
+	switch t.lower {
+	case "i", "me", "irfan", "user", "owner", "আমি":
+		return "\x00owner", true
+	case "my", "mine", "আমার":
+		return "\x00owner-poss", true
+	case "your", "yours":
+		return "\x00you-poss", true
+	case "his":
+		return "\x00his-poss", true
+	case "her", "hers":
+		return "\x00her", true
+	case "their", "theirs":
+		return "\x00their-poss", true
+	case "our", "ours":
+		return "\x00our-poss", true
+	case "you", "he", "she", "we", "they", "him", "us", "them",
+		"it", "this", "that", "these", "those":
+		return "\x00" + t.lower, true
+	}
+	return "", false
+}
+
 // containmentAllowlisted reports whether the candidate's content
 // sequence is contained in the field's at some position with
 // only allowlisted tokens outside the span (see the section
-// comment) and matching auxiliary/modal grammar inside it.
+// comment), matching auxiliary/modal grammar inside it, and
+// matching subject/possessive identity (identityToken).
 func containmentAllowlisted(stmt, field string) bool {
 	stmtToks, fieldToks := dupTokens(stmt), dupTokens(field)
 	var stmtSeq, fieldSeq []string
 	var fieldRaw []int // raw index of each field content token
 	for _, t := range stmtToks {
-		if t.content {
+		if id, ok := identityToken(t); ok {
+			stmtSeq = append(stmtSeq, id)
+		} else if t.content {
 			stmtSeq = append(stmtSeq, t.stem)
 		}
 	}
 	for i, t := range fieldToks {
-		if t.content {
+		if id, ok := identityToken(t); ok {
+			fieldSeq = append(fieldSeq, id)
+			fieldRaw = append(fieldRaw, i)
+		} else if t.content {
 			fieldSeq = append(fieldSeq, t.stem)
 			fieldRaw = append(fieldRaw, i)
 		}
@@ -1282,10 +1372,12 @@ func memorySimilarity(stmt string, m TypedMemory) float64 {
 // contiguous ordered run inside the field (a body line must also
 // be mostly covered, so a short statement inside a long line is
 // not identity), with ONLY allowlisted subject/framing grammar
-// outside the contained span and matching auxiliary/modal
-// grammar inside it (fix round 5, P1-3U: the allowlist replaces
-// the round-4 qualifier denylist — any other outside token,
-// qualifier/modal/scope/anything, is a changed fact) — with
+// outside the contained span, matching auxiliary/modal grammar
+// inside it (fix round 5, P1-3U: the allowlist replaces the
+// round-4 qualifier denylist — any other outside token,
+// qualifier/modal/scope/anything, is a changed fact), and
+// matching subject/possessive identity (fix round 6, P1-3V:
+// I<->Irfan equivalence only) — with
 // negation parity per matched field/line and numeric agreement.
 // There is no similarity-based NOOP and no relation-marker
 // list: reordered, role-reversed, or merely similar statements
@@ -1355,6 +1447,13 @@ func ResolveCandidate(c Candidate, existing []TypedMemory) Resolution {
 		// not read as a negation flip, removal phrasing must not
 		// dilute the match.
 		matchStmt = framing.fact
+	}
+	if framing.keep && len(strings.Fields(framing.fact)) >= 2 {
+		// A keep-framed candidate carries the fact itself, so
+		// an ADD/UPDATE proposal stores the fact, never the
+		// framing sentence ("মনে রাখবে, …" / "just so you
+		// know, …" added verbatim, fix round 6 P2).
+		res.Candidate.Statement = framing.fact
 	}
 	// Best-matching existing memory, deterministic on ties
 	// (existing order is name-sorted from TypedStore.List).
@@ -1450,6 +1549,10 @@ func ResolveBatch(cands []Candidate, existing []TypedMemory) []Resolution {
 	for _, c := range cands {
 		res := ResolveCandidate(c, working)
 		out = append(out, res)
+		// The resolved candidate carries the unframed fact for
+		// keep framing; the working set must match what a
+		// proposal would store.
+		c = res.Candidate
 		title := strings.TrimSpace(c.Title)
 		if title == "" {
 			title = DeriveTitle(c.Statement)
