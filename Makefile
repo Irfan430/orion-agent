@@ -5,6 +5,7 @@
 #                  (same rules as install.sh; prefer ./install.sh for
 #                  the full flow including default config + --systemd)
 #   make test      run the full test suite
+#   make golden    run the M-G1 golden set (offline, recorded turns)
 #   make vet       go vet ./...
 #   make fmt       gofmt -l (fails if any file needs formatting)
 #   make version   print the version the next build will report
@@ -86,7 +87,7 @@ LDFLAGS := -X $(VERSION_PKG).Commit=$(COMMIT) -X $(VERSION_PKG).BuildDate=$(DATE
 
 BIN_DIR ?= bin
 
-.PHONY: build install test vet fmt version clean release-check check-version check-version-fallback check-changelog check-readme-counts
+.PHONY: build install test vet fmt version clean release-check check-version check-version-fallback check-changelog check-readme-counts golden
 
 # Release gate (Audit 7, F-A7-P2-7; Audit 8, F-A8-P2-4). The
 # version-vs-tag check used to be a doc-only checklist item in
@@ -205,6 +206,11 @@ install:
 
 test:
 	$(GO) test ./...
+
+# Golden set (M-G1): recorded turn cases, offline scripted provider,
+# code-based checks. Non-zero exit on regression.
+golden:
+	$(GO) test ./internal/core/ -run TestGoldenSet -count=1 -v
 
 vet:
 	$(GO) vet ./...

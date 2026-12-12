@@ -91,6 +91,13 @@ type ProgressEvent struct {
 	// instead of recording "ok".
 	ToolCalls       int
 	GateDeniedCalls int
+	// ToolErrors counts tool calls that ran and failed (result
+	// text starting "Error"), excluding gate denials, which
+	// GateDeniedCalls already counts. Set on TurnFinished only.
+	// M-G1: with ToolCalls/GateDeniedCalls it lets the turn log
+	// record the first-error category, so a turn that recovered
+	// from a tool failure is distinguishable from a clean turn.
+	ToolErrors int
 	// ServingProvider / ServingModel name the provider and model
 	// that answered the turn's final step (set on TurnFinished
 	// only). They differ from the provider the turn STARTED on
@@ -187,6 +194,9 @@ type TurnStats struct {
 	// failure (F-C8) instead of recording "ok".
 	ToolCalls       int
 	GateDeniedCalls int
+	// ToolErrors counts tool calls that ran and failed this turn
+	// (gate denials excluded; see ProgressEvent.ToolErrors).
+	ToolErrors int
 	// FallbackHops records every provider switch inside the turn
 	// (copied from the TurnFinished event; empty when the turn
 	// never switched).

@@ -93,6 +93,8 @@ func main() {
 		err = cmdBackup(os.Args[2:])
 	case "errors":
 		err = cmdErrors(os.Args[2:])
+	case "stats":
+		err = cmdStats(os.Args[2:])
 	case "version", "--version", "-v":
 		if len(os.Args) > 2 {
 			fmt.Fprintf(os.Stderr, "version: takes no arguments\n")
@@ -243,6 +245,8 @@ Usage:
   orion backup                snapshot ~/.orion (newest 7 kept)
   orion errors [--tail N] [--level error|warn] [--component NAME] [--grep TEXT]
                               tail the dedicated error log (~/.orion/errors.log)
+  orion stats failures [--log PATH]
+                              failure baseline: per-turn pass/fail + first-error rates
   orion version               print version
 `, version.Version)
 }

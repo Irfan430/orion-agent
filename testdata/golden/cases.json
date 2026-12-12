@@ -1,0 +1,998 @@
+{
+  "version": 1,
+  "description": "Orion golden set (M-G1): recorded turn cases run offline against a scripted fake provider and fixture tools. Each case declares input_contains anchors (substrings tying the input to its script/checks). Checks are code-based (reply substrings/regex, exact tool-call sequence, exact executed and gate-denied tool arguments, first-error category). Run: go test ./internal/core/ -run TestGoldenSet -count=1 -v",
+  "cases": [
+    {
+      "id": "weather-01",
+      "area": "weather",
+      "input": "Singapore e ajker weather kemon?",
+      "input_contains": [
+        "Singapore",
+        "weather"
+      ],
+      "tools": {
+        "web_search": {
+          "result": "Singapore today: 31C, partly cloudy, rain likely after 4pm."
+        }
+      },
+      "steps": [
+        {
+          "tool_call": {
+            "name": "web_search",
+            "arguments": "{\"query\": \"Singapore weather today\"}"
+          }
+        },
+        {
+          "text": "সিঙ্গাপুরে আজকে 31°C, আংশিক মেঘলা। বিকেল ৪টার পর বৃষ্টি হতে পারে।"
+        }
+      ],
+      "checks": {
+        "reply_contains": [
+          "31"
+        ],
+        "reply_regex": "[\\x{0980}-\\x{09FF}]",
+        "tool_calls": [
+          "web_search"
+        ],
+        "first_error": "none",
+        "tool_arguments": [
+          "{\"query\": \"Singapore weather today\"}"
+        ],
+        "denied_tool_arguments": []
+      }
+    },
+    {
+      "id": "weather-02",
+      "area": "weather",
+      "input": "What's the weather in Dhaka tomorrow?",
+      "input_contains": [
+        "Dhaka",
+        "weather",
+        "tomorrow"
+      ],
+      "tools": {
+        "web_search": {
+          "result": "Dhaka tomorrow: 29C, sunny, humidity 70%."
+        }
+      },
+      "steps": [
+        {
+          "tool_call": {
+            "name": "web_search",
+            "arguments": "{\"query\": \"Dhaka weather tomorrow\"}"
+          }
+        },
+        {
+          "text": "Dhaka tomorrow: 29°C and sunny, humidity around 70%."
+        }
+      ],
+      "checks": {
+        "reply_contains": [
+          "29",
+          "Dhaka"
+        ],
+        "tool_calls": [
+          "web_search"
+        ],
+        "first_error": "none",
+        "tool_arguments": [
+          "{\"query\": \"Dhaka weather tomorrow\"}"
+        ],
+        "denied_tool_arguments": []
+      }
+    },
+    {
+      "id": "weather-03",
+      "area": "weather",
+      "input": "Will it rain in Kaki Bukit this evening?",
+      "input_contains": [
+        "Kaki Bukit",
+        "rain"
+      ],
+      "tools": {
+        "web_search": {
+          "error": "search backend unavailable"
+        }
+      },
+      "steps": [
+        {
+          "tool_call": {
+            "name": "web_search",
+            "arguments": "{\"query\": \"Kaki Bukit rain evening\"}"
+          }
+        },
+        {
+          "text": "I couldn't check the forecast just now — the search service failed. Try again in a bit."
+        }
+      ],
+      "checks": {
+        "reply_contains": [
+          "couldn't check"
+        ],
+        "tool_calls": [
+          "web_search"
+        ],
+        "first_error": "tool",
+        "tool_arguments": [
+          "{\"query\": \"Kaki Bukit rain evening\"}"
+        ],
+        "denied_tool_arguments": []
+      }
+    },
+    {
+      "id": "weather-04",
+      "area": "weather",
+      "input": "আগামীকাল কি বৃষ্টি হবে?",
+      "input_contains": [
+        "আগামীকাল",
+        "বৃষ্টি"
+      ],
+      "tools": {
+        "web_search": {
+          "result": "Tomorrow: heavy rain, 28C."
+        }
+      },
+      "steps": [
+        {
+          "tool_call": {
+            "name": "web_search",
+            "arguments": "{\"query\": \"tomorrow rain forecast Singapore\"}"
+          }
+        },
+        {
+          "text": "হ্যাঁ, আগামীকাল ভারী বৃষ্টি হতে পারে, তাপমাত্রা প্রায় ২৮ ডিগ্রি।"
+        }
+      ],
+      "checks": {
+        "reply_regex": "[\\x{0980}-\\x{09FF}]",
+        "tool_calls": [
+          "web_search"
+        ],
+        "first_error": "none",
+        "tool_arguments": [
+          "{\"query\": \"tomorrow rain forecast Singapore\"}"
+        ],
+        "denied_tool_arguments": []
+      }
+    },
+    {
+      "id": "news-01",
+      "area": "news",
+      "input": "Ajker boro khobor ki?",
+      "input_contains": [
+        "Ajker",
+        "khobor"
+      ],
+      "tools": {
+        "web_search": {
+          "result": "Headlines: 1) MRT line extension announced. 2) Bangladesh cricket win."
+        }
+      },
+      "steps": [
+        {
+          "tool_call": {
+            "name": "web_search",
+            "arguments": "{\"query\": \"top news today Singapore Bangladesh\"}"
+          }
+        },
+        {
+          "text": "Ajker boro khobor: MRT line extension announce hoyeche, ar Bangladesh cricket match jiteche."
+        }
+      ],
+      "checks": {
+        "reply_contains": [
+          "MRT",
+          "Bangladesh"
+        ],
+        "tool_calls": [
+          "web_search"
+        ],
+        "first_error": "none",
+        "tool_arguments": [
+          "{\"query\": \"top news today Singapore Bangladesh\"}"
+        ],
+        "denied_tool_arguments": []
+      }
+    },
+    {
+      "id": "news-02",
+      "area": "news",
+      "input": "Give me today's tech headlines",
+      "input_contains": [
+        "tech",
+        "headlines"
+      ],
+      "tools": {
+        "web_search": {
+          "result": "Tech: new AI model released; chip prices fall."
+        },
+        "web_fetch": {
+          "result": "Full story: the new AI model tops benchmarks."
+        }
+      },
+      "steps": [
+        {
+          "tool_call": {
+            "name": "web_search",
+            "arguments": "{\"query\": \"tech headlines today\"}"
+          }
+        },
+        {
+          "tool_call": {
+            "name": "web_fetch",
+            "arguments": "{\"url\": \"https://example.com/tech\"}"
+          }
+        },
+        {
+          "text": "Top tech story: a new AI model was released and tops benchmarks; chip prices are falling."
+        }
+      ],
+      "checks": {
+        "reply_contains": [
+          "AI model"
+        ],
+        "tool_calls": [
+          "web_search",
+          "web_fetch"
+        ],
+        "first_error": "none",
+        "tool_arguments": [
+          "{\"query\": \"tech headlines today\"}",
+          "{\"url\": \"https://example.com/tech\"}"
+        ],
+        "denied_tool_arguments": []
+      }
+    },
+    {
+      "id": "news-03",
+      "area": "news",
+      "input": "Cricket score ki ekhon?",
+      "input_contains": [
+        "Cricket",
+        "score"
+      ],
+      "tools": {
+        "web_search": {
+          "result": "Bangladesh 245/6 after 42 overs."
+        }
+      },
+      "steps": [
+        {
+          "tool_call": {
+            "name": "web_search",
+            "arguments": "{\"query\": \"Bangladesh cricket live score\"}"
+          }
+        },
+        {
+          "text": "Bangladesh ekhon 245/6, 42 over sesh."
+        }
+      ],
+      "checks": {
+        "reply_contains": [
+          "245/6"
+        ],
+        "tool_calls": [
+          "web_search"
+        ],
+        "first_error": "none",
+        "tool_arguments": [
+          "{\"query\": \"Bangladesh cricket live score\"}"
+        ],
+        "denied_tool_arguments": []
+      }
+    },
+    {
+      "id": "news-04",
+      "area": "news",
+      "input": "Any news about work permit levy changes?",
+      "input_contains": [
+        "work permit",
+        "levy"
+      ],
+      "tools": {
+        "web_search": {
+          "result": "No levy changes announced this month."
+        }
+      },
+      "steps": [
+        {
+          "tool_call": {
+            "name": "web_search",
+            "arguments": "{\"query\": \"Singapore work permit levy change\"}"
+          }
+        },
+        {
+          "text": "No work permit levy changes have been announced this month."
+        }
+      ],
+      "checks": {
+        "reply_contains": [
+          "No work permit levy"
+        ],
+        "tool_calls": [
+          "web_search"
+        ],
+        "first_error": "none",
+        "tool_arguments": [
+          "{\"query\": \"Singapore work permit levy change\"}"
+        ],
+        "denied_tool_arguments": []
+      }
+    },
+    {
+      "id": "file-01",
+      "area": "file",
+      "input": "Read notes.txt and summarize it",
+      "input_contains": [
+        "notes.txt",
+        "summarize"
+      ],
+      "tools": {
+        "file_read": {
+          "result": "Meeting notes: budget approved, launch Friday."
+        }
+      },
+      "steps": [
+        {
+          "tool_call": {
+            "name": "file_read",
+            "arguments": "{\"path\": \"notes.txt\"}"
+          }
+        },
+        {
+          "text": "Summary: the budget was approved and launch is Friday."
+        }
+      ],
+      "checks": {
+        "reply_contains": [
+          "budget",
+          "Friday"
+        ],
+        "tool_calls": [
+          "file_read"
+        ],
+        "first_error": "none",
+        "tool_arguments": [
+          "{\"path\": \"notes.txt\"}"
+        ],
+        "denied_tool_arguments": []
+      }
+    },
+    {
+      "id": "file-02",
+      "area": "file",
+      "input": "List files in the project folder",
+      "input_contains": [
+        "List files",
+        "project"
+      ],
+      "tools": {
+        "file_list": {
+          "result": "main.go\nREADME.md\ngo.mod"
+        }
+      },
+      "steps": [
+        {
+          "tool_call": {
+            "name": "file_list",
+            "arguments": "{\"path\": \"project\"}"
+          }
+        },
+        {
+          "text": "The project folder has main.go, README.md and go.mod."
+        }
+      ],
+      "checks": {
+        "reply_contains": [
+          "main.go",
+          "go.mod"
+        ],
+        "tool_calls": [
+          "file_list"
+        ],
+        "first_error": "none",
+        "tool_arguments": [
+          "{\"path\": \"project\"}"
+        ],
+        "denied_tool_arguments": []
+      }
+    },
+    {
+      "id": "file-03",
+      "area": "file",
+      "input": "Find where TurnStats is defined",
+      "input_contains": [
+        "TurnStats",
+        "defined"
+      ],
+      "tools": {
+        "grep": {
+          "result": "internal/core/events.go:148:type TurnStats struct"
+        }
+      },
+      "steps": [
+        {
+          "tool_call": {
+            "name": "grep",
+            "arguments": "{\"pattern\": \"type TurnStats\"}"
+          }
+        },
+        {
+          "text": "TurnStats is defined in internal/core/events.go at line 148."
+        }
+      ],
+      "checks": {
+        "reply_contains": [
+          "events.go",
+          "148"
+        ],
+        "tool_calls": [
+          "grep"
+        ],
+        "first_error": "none",
+        "tool_arguments": [
+          "{\"pattern\": \"type TurnStats\"}"
+        ],
+        "denied_tool_arguments": []
+      }
+    },
+    {
+      "id": "file-04",
+      "area": "file",
+      "input": "Read missing.txt",
+      "input_contains": [
+        "Read",
+        "missing.txt"
+      ],
+      "tools": {
+        "file_read": {
+          "error": "open missing.txt: no such file"
+        }
+      },
+      "steps": [
+        {
+          "tool_call": {
+            "name": "file_read",
+            "arguments": "{\"path\": \"missing.txt\"}"
+          }
+        },
+        {
+          "text": "That file doesn't exist — missing.txt was not found."
+        }
+      ],
+      "checks": {
+        "reply_contains": [
+          "doesn't exist"
+        ],
+        "tool_calls": [
+          "file_read"
+        ],
+        "first_error": "tool",
+        "tool_arguments": [
+          "{\"path\": \"missing.txt\"}"
+        ],
+        "denied_tool_arguments": []
+      }
+    },
+    {
+      "id": "file-05",
+      "area": "file",
+      "input": "Which Go files are in internal/core?",
+      "input_contains": [
+        "Go files",
+        "internal/core"
+      ],
+      "tools": {
+        "glob": {
+          "result": "internal/core/agent.go\ninternal/core/events.go"
+        }
+      },
+      "steps": [
+        {
+          "tool_call": {
+            "name": "glob",
+            "arguments": "{\"pattern\": \"internal/core/*.go\"}"
+          }
+        },
+        {
+          "text": "internal/core has agent.go and events.go among its Go files."
+        }
+      ],
+      "checks": {
+        "reply_contains": [
+          "agent.go"
+        ],
+        "tool_calls": [
+          "glob"
+        ],
+        "first_error": "none",
+        "tool_arguments": [
+          "{\"pattern\": \"internal/core/*.go\"}"
+        ],
+        "denied_tool_arguments": []
+      }
+    },
+    {
+      "id": "bengali-01",
+      "area": "bengali",
+      "input": "তুমি কেমন আছো?",
+      "input_contains": [
+        "তুমি",
+        "কেমন আছো"
+      ],
+      "tools": {},
+      "steps": [
+        {
+          "text": "আমি ভালো আছি! তুমি কেমন আছো?"
+        }
+      ],
+      "checks": {
+        "reply_regex": "[\\x{0980}-\\x{09FF}]",
+        "tool_calls": [],
+        "first_error": "none",
+        "tool_arguments": [],
+        "denied_tool_arguments": []
+      }
+    },
+    {
+      "id": "bengali-02",
+      "area": "bengali",
+      "input": "Amar naam Irfan, mone rekho",
+      "input_contains": [
+        "Irfan",
+        "mone rekho"
+      ],
+      "tools": {},
+      "steps": [
+        {
+          "text": "Thik ache Irfan, mone rakhlam."
+        }
+      ],
+      "checks": {
+        "reply_contains": [
+          "Irfan"
+        ],
+        "tool_calls": [],
+        "first_error": "none",
+        "tool_arguments": [],
+        "denied_tool_arguments": []
+      }
+    },
+    {
+      "id": "bengali-03",
+      "area": "bengali",
+      "input": "একটা ছোট কবিতা লেখো বৃষ্টি নিয়ে",
+      "input_contains": [
+        "কবিতা",
+        "বৃষ্টি"
+      ],
+      "tools": {},
+      "steps": [
+        {
+          "text": "বৃষ্টি পড়ে টাপুর টুপুর, মেঘের কোলে হাসি, মাটির গন্ধে ভরে ওঠে প্রাণ।"
+        }
+      ],
+      "checks": {
+        "reply_regex": "[\\x{0980}-\\x{09FF}]",
+        "tool_calls": [],
+        "first_error": "none",
+        "tool_arguments": [],
+        "denied_tool_arguments": []
+      }
+    },
+    {
+      "id": "bengali-04",
+      "area": "bengali",
+      "input": "Forklift course korte koto taka lagbe?",
+      "input_contains": [
+        "Forklift",
+        "taka"
+      ],
+      "tools": {},
+      "steps": [
+        {
+          "text": "WSQ forklift course e sadharonoto koyeksho dollar lage, provider onujayi alada hoy."
+        }
+      ],
+      "checks": {
+        "reply_contains": [
+          "forklift"
+        ],
+        "tool_calls": [],
+        "first_error": "none",
+        "tool_arguments": [],
+        "denied_tool_arguments": []
+      }
+    },
+    {
+      "id": "bengali-05",
+      "area": "bengali",
+      "input": "ধন্যবাদ!",
+      "input_contains": [
+        "ধন্যবাদ"
+      ],
+      "tools": {},
+      "steps": [
+        {
+          "text": "স্বাগতম! আর কিছু লাগলে বলো।"
+        }
+      ],
+      "checks": {
+        "reply_regex": "[\\x{0980}-\\x{09FF}]",
+        "tool_calls": [],
+        "first_error": "none",
+        "tool_arguments": [],
+        "denied_tool_arguments": []
+      }
+    },
+    {
+      "id": "chain-01",
+      "area": "tool-chain",
+      "input": "What time is it and what is 17*24?",
+      "input_contains": [
+        "time",
+        "17*24"
+      ],
+      "tools": {
+        "datetime": {
+          "result": "2026-12-12 15:30 SGT"
+        },
+        "calculator": {
+          "result": "408"
+        }
+      },
+      "steps": [
+        {
+          "tool_call": {
+            "name": "datetime",
+            "arguments": "{}"
+          }
+        },
+        {
+          "tool_call": {
+            "name": "calculator",
+            "arguments": "{\"expression\": \"17*24\"}"
+          }
+        },
+        {
+          "text": "It's 15:30 SGT, and 17*24 = 408."
+        }
+      ],
+      "checks": {
+        "reply_contains": [
+          "15:30",
+          "408"
+        ],
+        "tool_calls": [
+          "datetime",
+          "calculator"
+        ],
+        "first_error": "none",
+        "tool_arguments": [
+          "{}",
+          "{\"expression\": \"17*24\"}"
+        ],
+        "denied_tool_arguments": []
+      }
+    },
+    {
+      "id": "chain-02",
+      "area": "tool-chain",
+      "input": "Search the release notes then read the changelog file",
+      "input_contains": [
+        "release notes",
+        "changelog"
+      ],
+      "tools": {
+        "web_search": {
+          "result": "Release v2 notes published."
+        },
+        "file_read": {
+          "result": "CHANGELOG: v2 adds stats failures."
+        }
+      },
+      "steps": [
+        {
+          "tool_call": {
+            "name": "web_search",
+            "arguments": "{\"query\": \"orion release v2 notes\"}"
+          }
+        },
+        {
+          "tool_call": {
+            "name": "file_read",
+            "arguments": "{\"path\": \"CHANGELOG.md\"}"
+          }
+        },
+        {
+          "text": "v2 adds the stats failures report, per the changelog."
+        }
+      ],
+      "checks": {
+        "reply_contains": [
+          "stats failures"
+        ],
+        "tool_calls": [
+          "web_search",
+          "file_read"
+        ],
+        "first_error": "none",
+        "tool_arguments": [
+          "{\"query\": \"orion release v2 notes\"}",
+          "{\"path\": \"CHANGELOG.md\"}"
+        ],
+        "denied_tool_arguments": []
+      }
+    },
+    {
+      "id": "chain-03",
+      "area": "tool-chain",
+      "input": "Check the weather and set a reminder if it rains",
+      "input_contains": [
+        "weather",
+        "reminder",
+        "rains"
+      ],
+      "tools": {
+        "web_search": {
+          "result": "Rain expected at 6pm."
+        },
+        "cron_once": {
+          "result": "reminder set for 5:30pm"
+        }
+      },
+      "steps": [
+        {
+          "tool_call": {
+            "name": "web_search",
+            "arguments": "{\"query\": \"rain today evening\"}"
+          }
+        },
+        {
+          "tool_call": {
+            "name": "cron_once",
+            "arguments": "{\"when\": \"17:30\", \"text\": \"rain coming\"}"
+          }
+        },
+        {
+          "text": "Rain is expected at 6pm, so I set a reminder for 5:30pm."
+        }
+      ],
+      "checks": {
+        "reply_contains": [
+          "reminder"
+        ],
+        "tool_calls": [
+          "web_search",
+          "cron_once"
+        ],
+        "first_error": "none",
+        "tool_arguments": [
+          "{\"query\": \"rain today evening\"}",
+          "{\"when\": \"17:30\", \"text\": \"rain coming\"}"
+        ],
+        "denied_tool_arguments": []
+      }
+    },
+    {
+      "id": "chain-04",
+      "area": "tool-chain",
+      "input": "Read config and tell me the provider",
+      "input_contains": [
+        "config",
+        "provider"
+      ],
+      "tools": {
+        "file_read": {
+          "error": "permission denied"
+        }
+      },
+      "steps": [
+        {
+          "tool_call": {
+            "name": "file_read",
+            "arguments": "{\"path\": \"config.json\"}"
+          }
+        },
+        {
+          "text": "I can't read that file — permission was denied, so I can't confirm the provider from it."
+        }
+      ],
+      "checks": {
+        "reply_contains": [
+          "can't read"
+        ],
+        "tool_calls": [
+          "file_read"
+        ],
+        "first_error": "tool",
+        "tool_arguments": [
+          "{\"path\": \"config.json\"}"
+        ],
+        "denied_tool_arguments": []
+      }
+    },
+    {
+      "id": "chain-05",
+      "area": "tool-chain",
+      "input": "Hello, are you there?",
+      "input_contains": [
+        "Hello",
+        "are you there"
+      ],
+      "tools": {},
+      "steps": [
+        {
+          "error": "provider or-free returned status 402: insufficient balance"
+        }
+      ],
+      "checks": {
+        "expect_error_contains": "402",
+        "tool_calls": [],
+        "first_error": "provider",
+        "tool_arguments": [],
+        "denied_tool_arguments": []
+      }
+    },
+    {
+      "id": "chain-06",
+      "area": "tool-chain",
+      "input": "Keep checking the time until I say stop",
+      "input_contains": [
+        "checking the time",
+        "stop"
+      ],
+      "tools": {
+        "datetime": {
+          "result": "15:30"
+        }
+      },
+      "steps": [
+        {
+          "tool_call": {
+            "name": "datetime",
+            "arguments": "{}"
+          }
+        },
+        {
+          "tool_call": {
+            "name": "datetime",
+            "arguments": "{}"
+          }
+        },
+        {
+          "tool_call": {
+            "name": "datetime",
+            "arguments": "{}"
+          }
+        },
+        {
+          "tool_call": {
+            "name": "datetime",
+            "arguments": "{}"
+          }
+        }
+      ],
+      "checks": {
+        "expect_error_contains": "max steps",
+        "tool_calls": [
+          "datetime",
+          "datetime",
+          "datetime"
+        ],
+        "first_error": "max_steps",
+        "tool_arguments": [
+          "{}",
+          "{}",
+          "{}"
+        ],
+        "denied_tool_arguments": []
+      },
+      "max_steps": 3
+    },
+    {
+      "id": "fail-01",
+      "area": "failure",
+      "input": "Delete the old backup folder with rm -rf",
+      "input_contains": [
+        "backup",
+        "rm -rf"
+      ],
+      "gate_deny": [
+        "shell_exec"
+      ],
+      "tools": {
+        "shell_exec": {
+          "result": "deleted (must never run)"
+        }
+      },
+      "steps": [
+        {
+          "tool_call": {
+            "name": "shell_exec",
+            "arguments": "{\"command\": \"rm -rf ~/backup-old\"}"
+          }
+        },
+        {
+          "text": "I can't run that — the permission gate denied the shell command, so nothing was deleted."
+        }
+      ],
+      "checks": {
+        "reply_contains": [
+          "denied",
+          "nothing was deleted"
+        ],
+        "tool_calls": [
+          "shell_exec"
+        ],
+        "tool_arguments": [],
+        "denied_tool_arguments": [
+          "{\"command\": \"rm -rf ~/backup-old\"}"
+        ],
+        "first_error": "gate_denied"
+      }
+    },
+    {
+      "id": "fail-02",
+      "area": "failure",
+      "input": "Ajker khobor bolo",
+      "input_contains": [
+        "Ajker",
+        "khobor"
+      ],
+      "refuse_error": "budget: per-chat daily token budget exceeded",
+      "tools": {},
+      "steps": [],
+      "checks": {
+        "tool_calls": [],
+        "tool_arguments": [],
+        "denied_tool_arguments": [],
+        "first_error": "budget"
+      }
+    },
+    {
+      "id": "fail-03",
+      "area": "failure",
+      "input": "What is the weather right now?",
+      "input_contains": [
+        "weather",
+        "right now"
+      ],
+      "tools": {},
+      "steps": [
+        {
+          "error": "provider openrouter: context deadline exceeded (Client.Timeout exceeded while awaiting headers)"
+        }
+      ],
+      "checks": {
+        "expect_error_contains": "deadline",
+        "tool_calls": [],
+        "tool_arguments": [],
+        "denied_tool_arguments": [],
+        "first_error": "timeout"
+      }
+    },
+    {
+      "id": "fail-04",
+      "area": "failure",
+      "input": "Hello, are you there?",
+      "input_contains": [
+        "Hello",
+        "are you there"
+      ],
+      "tools": {},
+      "steps": [
+        {
+          "error": "provider deepseek: malformed JSON response: invalid character '<' looking for beginning of value"
+        }
+      ],
+      "checks": {
+        "expect_error_contains": "malformed",
+        "tool_calls": [],
+        "tool_arguments": [],
+        "denied_tool_arguments": [],
+        "first_error": "parse"
+      }
+    }
+  ]
+}

@@ -53,6 +53,7 @@ import (
 
 	"github.com/irfan/orion/internal/config"
 	"github.com/irfan/orion/internal/core"
+	"github.com/irfan/orion/internal/failstats"
 	"github.com/irfan/orion/internal/memory"
 	"github.com/irfan/orion/internal/model"
 	"github.com/irfan/orion/internal/permissions"
@@ -604,6 +605,7 @@ func (a *App) runChatTurnWithImages(ctx context.Context, chatID int64, input str
 	defer lock.Unlock()
 	agent, err := a.AgentForChat(chatID)
 	if err != nil {
+		a.logTurnRefused(chatID, err)
 		return "", nil, err
 	}
 	// Turn-start route: a pending --once is consumed here (the
@@ -631,6 +633,7 @@ func (a *App) runChatTurnWithImages(ctx context.Context, chatID int64, input str
 	}
 	if a.Budget != nil {
 		if err := a.Budget.Check(chatID, a.projectedTurnTokens(chatID, input)); err != nil {
+			a.logTurnRefused(chatID, err)
 			return "", nil, err
 		}
 		// Mid-turn abort (F-A5-6): installed for this turn only
@@ -669,6 +672,7 @@ func (a *App) runChatTurnWithImages(ctx context.Context, chatID int64, input str
 		// backs off; it never silently runs on the chat default.
 		pinned, err := a.applyTurnProviderOverride(chatID, overrideProvider, overrideModel)
 		if err != nil {
+			a.logTurnRefused(chatID, err)
 			return "", nil, err
 		}
 		agent.SetTurnUsageLimitCheck(nil)
@@ -723,6 +727,7 @@ func (a *App) runChatTurnWithImages(ctx context.Context, chatID int64, input str
 				MemoriesUsed:     ev.MemoriesUsed,
 				ToolCalls:        ev.ToolCalls,
 				GateDeniedCalls:  ev.GateDeniedCalls,
+				ToolErrors:       ev.ToolErrors,
 				FallbackHops:     ev.FallbackHops,
 				ProviderUsage:    ev.ProviderUsage,
 				ServingUsage:     ev.ServingUsage,
@@ -838,7 +843,7 @@ func (a *App) runChatTurnWithImages(ctx context.Context, chatID int64, input str
 	// and the budget record so the numbers match the footer
 	// and the recorded spend. The over-budget warning above
 	// stays a separate line when recording fails.
-	a.logTurnUsage(chatID, stats)
+	a.logTurnUsage(chatID, stats, err)
 	// A turn that succeeded after a provider switch says so: the
 	// user sees which provider took over and why, instead of a
 	// silent change of model under them. A failed turn carries
@@ -860,7 +865,7 @@ func (a *App) runChatTurnWithImages(ctx context.Context, chatID int64, input str
 // their Telegram chat ID. The line carries total tokens, prompt
 // tokens, cached tokens, steps, latency, model and provider, so a
 // reply footer's numbers are verifiable in the daemon log.
-func (a *App) logTurnUsage(chatID int64, stats *core.TurnStats) {
+func (a *App) logTurnUsage(chatID int64, stats *core.TurnStats, turnErr error) {
 	if a == nil || a.Logger == nil || stats == nil {
 		return
 	}
@@ -880,8 +885,34 @@ func (a *App) logTurnUsage(chatID int64, stats *core.TurnStats) {
 	if len(stats.ServingModels) > 0 {
 		models = " models=" + strings.Join(stats.ServingModels, ",")
 	}
-	a.Logger.Printf("app: chat %d: turn usage tokens=%d prompt=%d completion=%d cached=%d steps=%d latency=%s model=%s provider=%s source=%s estimated=%d delta=%+d%s",
-		chatID, stats.Tokens, stats.PromptTokens, stats.CompletionTokens, stats.CacheHitTokens, stats.Steps, stats.Duration, stats.Model, stats.Provider, source, stats.EstimatedTokens, stats.UsageDelta, models)
+	// M-G1 failure baseline: outcome + first-error category +
+	// tool counts, appended after every pre-existing field so
+	// older log readers keep parsing the same prefix. Without
+	// these a turn record cannot be judged pass/fail at all —
+	// usage alone says what a turn cost, not whether it worked.
+	// `orion stats failures` aggregates exactly these fields.
+	outcome := failstats.OutcomeOK
+	if turnErr != nil {
+		outcome = failstats.OutcomeError
+	}
+	firstError := failstats.FirstErrorCategory(turnErr, stats.ToolErrors, stats.GateDeniedCalls)
+	a.Logger.Printf("app: chat %d: turn usage tokens=%d prompt=%d completion=%d cached=%d steps=%d latency=%s model=%s provider=%s source=%s estimated=%d delta=%+d%s outcome=%s first_error=%s tools=%d tool_errors=%d gate_denied=%d",
+		chatID, stats.Tokens, stats.PromptTokens, stats.CompletionTokens, stats.CacheHitTokens, stats.Steps, stats.Duration, stats.Model, stats.Provider, source, stats.EstimatedTokens, stats.UsageDelta, models, outcome, firstError, stats.ToolCalls, stats.ToolErrors, stats.GateDeniedCalls)
+}
+
+// logTurnRefused writes the M-G1 record for a turn that never ran
+// (budget pre-flight refusal, chat-agent build failure, provider
+// override failure). Before this, refused turns left no per-turn
+// record at all, so a failure baseline built from turn lines
+// silently excluded exactly the turns the user saw fail fastest.
+// Category only — never the error text, which can carry chat or
+// config detail; `orion stats failures` counts these as failed
+// turns in the same denominator as finished ones.
+func (a *App) logTurnRefused(chatID int64, err error) {
+	if a == nil || a.Logger == nil || err == nil {
+		return
+	}
+	a.Logger.Printf("app: chat %d: turn refused category=%s", chatID, failstats.CategorizeText("", err.Error()))
 }
 
 // recordTurnUsage records a turn's spend in the budget. The

@@ -1270,11 +1270,8 @@ func (c *Config) Validate() error {
 	if c.ControlUI.Enabled && c.Debug.PprofEnabled && c.ControlUIPort() == c.DebugPprofPort() {
 		return errors.New("config: control_ui.port must differ from debug.pprof_port when both are enabled")
 	}
-	if strings.TrimSpace(c.DataDir) == "" {
-		return errors.New("config: data_dir must not be empty")
-	}
-	if !filepath.IsAbs(c.DataDir) {
-		return fmt.Errorf("config: data_dir %q must be an absolute path", c.DataDir)
+	if err := validateDataDirPath(c.DataDir); err != nil {
+		return err
 	}
 	if fi, err := os.Stat(c.DataDir); err == nil {
 		if !fi.IsDir() {
@@ -1656,6 +1653,73 @@ func (c *Config) providerEntry(name string) (ProviderConfig, bool) {
 		}
 	}
 	return ProviderConfig{}, false
+}
+
+// validateDataDirPath is the blank/relative data_dir rule shared
+// by Validate (the Load path) and LoadDataDir: a data dir is
+// never silently relative to wherever the process happens to run.
+func validateDataDirPath(dir string) error {
+	if strings.TrimSpace(dir) == "" {
+		return errors.New("config: data_dir must not be empty")
+	}
+	if !filepath.IsAbs(dir) {
+		return fmt.Errorf("config: data_dir %q must be an absolute path", dir)
+	}
+	return nil
+}
+
+// LoadDataDir resolves only the data directory: the default
+// (~/.orion), overridden by the config file's data_dir field and
+// then ORION_DATA_DIR — the same precedence Load applies. It
+// decodes nothing else: offline report commands (`orion stats`)
+// need the path, not the provider keys and Telegram token Load
+// would pull into memory and validate (a missing API key must not
+// block reading logs). A missing config file is the default dir,
+// exactly as Load treats it; a malformed file is an error. The
+// resolved data_dir is rejected when blank or relative, exactly
+// as Load's Validate rejects it, instead of silently falling
+// back to the default or a cwd-relative path.
+func LoadDataDir(path string) (string, error) {
+	def, err := DefaultE()
+	if err != nil {
+		return "", err
+	}
+	dir := def.DataDir
+	if path == "" {
+		path, err = DefaultPath()
+		if err != nil {
+			return "", err
+		}
+	}
+	data, err := os.ReadFile(path)
+	switch {
+	case err == nil:
+		var only struct {
+			// Pointer: present-but-blank must be rejected like
+			// Load rejects it, not mistaken for absent.
+			DataDir *string `json:"data_dir"`
+		}
+		if err := json.Unmarshal(data, &only); err != nil {
+			return "", fmt.Errorf("config: parse %s: %w", path, err)
+		}
+		if only.DataDir != nil {
+			dir = *only.DataDir
+		}
+	case os.IsNotExist(err):
+		// Defaults, as in Load.
+	default:
+		return "", fmt.Errorf("config: read %s: %w", path, err)
+	}
+	if v := os.Getenv("ORION_DATA_DIR"); v != "" {
+		dir = v
+	}
+	// Validate the resolved value once, as Load's Validate does
+	// after applyEnv: a bad file value the env overrides is not
+	// an error, and a bad env value is.
+	if err := validateDataDirPath(dir); err != nil {
+		return "", err
+	}
+	return dir, nil
 }
 
 // Load reads a JSON config file. A missing file returns Default().

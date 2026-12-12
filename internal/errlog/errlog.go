@@ -161,6 +161,16 @@ var (
 	// "orion: 2026/12/12 03:00:00 msg" / "orion/core: 2026/.. msg"
 	lineRe      = regexp.MustCompile(`^orion(?:/([a-z0-9_-]+))?: (?:\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} )?(.*)$`)
 	componentRe = regexp.MustCompile(`^([a-z][a-z0-9_-]*)(?: [a-z]+)*: (.*)$`)
+	// turnRecordRe matches the M-A1/M-G1 per-turn stats lines
+	// ("app: chat N: turn usage ..." / "turn refused ...", with
+	// the "app: " prefix already stripped or not). They are
+	// records for `orion stats failures`, never errors: the
+	// usage line carries first_error=/tool_errors=/gate_denied=
+	// and outcome=error, and "refused" is an error word, so
+	// without this skip EVERY finished turn filed into
+	// errors.log — flooding/rotating it and double-counting
+	// turns in the stats error table (M-G1 fix round 1, P1-1).
+	turnRecordRe = regexp.MustCompile(`^(?:app: )?chat -?\d+: turn (?:usage|refused)\b`)
 )
 
 var errorWords = []string{
@@ -194,6 +204,9 @@ func classify(line string) (level, component, message string, ok bool) {
 				component, message = m[1], message[i+2:]
 			}
 		}
+	}
+	if turnRecordRe.MatchString(message) {
+		return "", component, message, false
 	}
 	lower := strings.ToLower(message)
 	for _, w := range errorWords {

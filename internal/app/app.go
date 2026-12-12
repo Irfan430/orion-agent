@@ -886,6 +886,7 @@ func (a *App) Handle(ctx context.Context, input string) (string, error) {
 				MemoriesUsed:     ev.MemoriesUsed,
 				ToolCalls:        ev.ToolCalls,
 				GateDeniedCalls:  ev.GateDeniedCalls,
+				ToolErrors:       ev.ToolErrors,
 				FallbackHops:     ev.FallbackHops,
 				ProviderUsage:    ev.ProviderUsage,
 				ServingUsage:     ev.ServingUsage,
@@ -898,7 +899,7 @@ func (a *App) Handle(ctx context.Context, input string) (string, error) {
 	})
 	// Chat 0 is the global (non-chat) turn path: `orion run` and
 	// `orion chat` have no chat ID.
-	a.logTurnUsage(0, stats)
+	a.logTurnUsage(0, stats, err)
 	if a.Audit != nil {
 		_, _ = a.Audit.Append("user", "agent_run", truncateRunes(security.RedactSecrets(input), 200))
 	}

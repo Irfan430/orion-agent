@@ -1,0 +1,495 @@
+// Package failstats is the failure-trace baseline (M-G1): it reads
+// Orion's real per-turn records and error log, judges each turn
+// pass/fail, and reports first-error categories with rates — the
+// error-analysis loop (collect traces, label the first thing that
+// went wrong, compute rates) as a repeatable command instead of a
+// one-off reading.
+//
+// Sources, both already on disk under the data dir:
+//
+//   - the daemon log's per-turn lines: "turn usage" (M-A1, one per
+//     finished turn) and "turn refused" (M-G1, one per turn refused
+//     before it ran, e.g. budget). Lines written before M-G1 carry
+//     usage but no outcome, so those turns are counted as legacy /
+//     unjudgeable rather than silently assumed passed.
+//   - errors.log (M-F8 structured entries), categorised the same
+//     way. It is NOT per-turn and has no turn correlation id, so it
+//     is reported as its own table, never merged into turn rates.
+//
+// The report is aggregate-only by construction: counts, rates and
+// date ranges. Chat ids and message text never leave this package.
+package failstats
+
+import (
+	"bufio"
+	"fmt"
+	"io"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/irfan/orion/internal/errlog"
+)
+
+// Category is a first-error category: the first thing that went
+// wrong in a turn (or the class of an error-log entry). Categories
+// were grounded in the real logs first (M-G1 trace reading), not
+// brainstormed: provider 402/429s, transcription failures, budget
+// refusals, gate denials, max-steps, telegram transport blips,
+// memory/context notices — including CategoryNoise, the info
+// notices errors.log files as warnings (typed-memory backfill and
+// context-window lines were 23 of the first 32 real entries).
+type Category string
+
+const (
+	CategoryNone          Category = "none"          // clean turn
+	CategoryProvider      Category = "provider"      // provider HTTP/auth/balance/rate-limit
+	CategoryTool          Category = "tool"          // a tool call failed (turn may have recovered)
+	CategoryTimeout       Category = "timeout"       // deadline / timeout
+	CategoryTranscription Category = "transcription" // voice transcription failed
+	CategoryParse         Category = "parse"         // malformed JSON/arguments/response
+	CategoryBudget        Category = "budget"        // daily token budget refusal/abort
+	CategoryGateDenied    Category = "gate_denied"   // permission gate denied every/any tool call
+	CategoryMaxSteps      Category = "max_steps"     // step budget exhausted
+	CategoryTransport     Category = "transport"     // telegram polling / network transport
+	CategoryMemory        Category = "memory"        // memory store/selector/transcript failure
+	CategoryNoise         Category = "noise"         // info notice filed as warn in errors.log
+	CategoryCancelled     Category = "cancelled"     // user/turn cancelled: not a failure
+	CategoryOther         Category = "other"
+	CategoryUnknown       Category = "unknown" // legacy turn: no outcome was recorded
+)
+
+// Outcome is a turn's judged result.
+type Outcome string
+
+const (
+	OutcomeOK      Outcome = "ok"
+	OutcomeError   Outcome = "error"   // ran and failed
+	OutcomeRefused Outcome = "refused" // never ran (budget, build failure, ...)
+)
+
+// ThinThreshold is the trace count below which rates are flagged
+// thin: error analysis wants ~100 traces before categories stop
+// changing, so anything under that says so in the report.
+const ThinThreshold = 100
+
+// TurnRecord is one parsed per-turn log line.
+type TurnRecord struct {
+	Time       time.Time
+	ChatID     int64 // parsed for completeness; never printed
+	Tokens     int
+	Steps      int
+	Latency    time.Duration
+	Model      string
+	Provider   string
+	HasOutcome bool // false for pre-M-G1 lines (unjudgeable)
+	Outcome    Outcome
+	Category   Category // first-error category; unknown when !HasOutcome
+	ToolCalls  int
+	ToolErrors int
+	GateDenied int
+}
+
+var (
+	// turnLineRe is anchored to the real writer shape (logTurnUsage
+	// / logTurnRefused behind the standard logger prefix): an
+	// unanchored match counted a fake turn line embedded inside
+	// another message (M-G1 fix round 1, P2-2). A journal export
+	// must be trimmed to the daemon's own lines to be read.
+	turnLineRe = regexp.MustCompile(`^(?:orion: )?(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}) app: chat (-?\d+): turn (usage|refused)\b(.*)$`)
+	kvRe       = regexp.MustCompile(`(\w+)=(\S+)`)
+)
+
+// knownCategories is the closed set a log line may name. Category
+// values come from log input and are printed in the report, so an
+// unvalidated value is both a leak (crafted category=sk-<token>
+// printed verbatim) and unbounded cardinality; anything outside
+// the set falls back to CategoryOther (P2-2).
+var knownCategories = map[Category]bool{
+	CategoryNone: true, CategoryProvider: true, CategoryTool: true,
+	CategoryTimeout: true, CategoryTranscription: true, CategoryParse: true,
+	CategoryBudget: true, CategoryGateDenied: true, CategoryMaxSteps: true,
+	CategoryTransport: true, CategoryMemory: true, CategoryNoise: true,
+	CategoryCancelled: true, CategoryOther: true,
+}
+
+// validCategory validates a category read from a judged turn line.
+// CategoryUnknown is legacy-only: a judged turn claiming it (or
+// none on a failed/refused turn) is inconsistent input and counts
+// as other, so every judged category is rated and rates sum.
+func validCategory(raw string, outcome Outcome) Category {
+	c := Category(raw)
+	if !knownCategories[c] {
+		return CategoryOther
+	}
+	if c == CategoryNone && outcome != OutcomeOK {
+		return CategoryOther
+	}
+	return c
+}
+
+// ParseTurnLine parses one daemon-log line. ok is false for any
+// line that is not a per-turn record.
+func ParseTurnLine(line string) (TurnRecord, bool) {
+	m := turnLineRe.FindStringSubmatch(line)
+	if m == nil {
+		return TurnRecord{}, false
+	}
+	rec := TurnRecord{Category: CategoryUnknown}
+	if t, err := time.ParseInLocation("2006/01/02 15:04:05", m[1], time.Local); err == nil {
+		rec.Time = t
+	}
+	rec.ChatID, _ = strconv.ParseInt(m[2], 10, 64)
+	kv := map[string]string{}
+	for _, pair := range kvRe.FindAllStringSubmatch(m[4], -1) {
+		kv[pair[1]] = pair[2]
+	}
+	rec.Tokens, _ = strconv.Atoi(kv["tokens"])
+	rec.Steps, _ = strconv.Atoi(kv["steps"])
+	rec.Latency, _ = time.ParseDuration(kv["latency"])
+	rec.Model = kv["model"]
+	rec.Provider = kv["provider"]
+	rec.ToolCalls, _ = strconv.Atoi(kv["tools"])
+	rec.ToolErrors, _ = strconv.Atoi(kv["tool_errors"])
+	rec.GateDenied, _ = strconv.Atoi(kv["gate_denied"])
+	switch m[3] {
+	case "refused":
+		if _, ok := kv["category"]; !ok {
+			return TurnRecord{}, false // not the writer's shape
+		}
+		rec.HasOutcome = true
+		rec.Outcome = OutcomeRefused
+		rec.Category = validCategory(kv["category"], OutcomeRefused)
+	case "usage":
+		if _, ok := kv["tokens"]; !ok {
+			return TurnRecord{}, false // not the writer's shape
+		}
+		if o := Outcome(kv["outcome"]); o == OutcomeOK || o == OutcomeError {
+			rec.HasOutcome = true
+			rec.Outcome = o
+			if _, ok := kv["first_error"]; ok {
+				rec.Category = validCategory(kv["first_error"], o)
+			} else if o == OutcomeOK {
+				rec.Category = CategoryNone
+			} else {
+				rec.Category = CategoryOther
+			}
+		}
+	}
+	return rec, true
+}
+
+// maxLogLineBytes bounds one daemon-log line ParseLog will parse.
+// Turn lines are short; a longer line is some other payload.
+const maxLogLineBytes = 1 << 20
+
+// ParseLog reads a daemon log and returns every per-turn record in
+// file order, plus the count of oversized lines skipped. A
+// bufio.Scanner silently stopped at the first >1MiB line and
+// dropped every turn after it; here the oversized line is skipped,
+// counted (the caller surfaces it), and parsing continues.
+func ParseLog(r io.Reader) (turns []TurnRecord, skippedOversized int) {
+	br := bufio.NewReaderSize(r, 64<<10)
+	for {
+		line, oversized, err := readLogLine(br)
+		if oversized {
+			skippedOversized++
+		} else if rec, ok := ParseTurnLine(line); ok {
+			turns = append(turns, rec)
+		}
+		if err != nil {
+			return turns, skippedOversized
+		}
+	}
+}
+
+// readLogLine reads one line, discarding (and flagging) a line
+// longer than maxLogLineBytes instead of buffering it whole.
+func readLogLine(br *bufio.Reader) (line string, oversized bool, err error) {
+	var buf []byte
+	for {
+		chunk, rerr := br.ReadSlice('\n')
+		if !oversized {
+			if len(buf)+len(chunk) > maxLogLineBytes {
+				oversized = true
+				buf = nil
+			} else {
+				buf = append(buf, chunk...)
+			}
+		}
+		switch rerr {
+		case nil:
+			return strings.TrimRight(string(buf), "\r\n"), oversized, nil
+		case bufio.ErrBufferFull:
+			continue
+		default: // io.EOF or a read error: last partial line
+			return strings.TrimRight(string(buf), "\r\n"), oversized, rerr
+		}
+	}
+}
+
+// CategorizeText classifies an error message (optionally with its
+// errors.log component) into a first-error category. Rule order is
+// the priority: the most specific, most actionable class wins, so
+// a transcription 500 is transcription (not provider) and a
+// provider deadline is timeout (not provider).
+func CategorizeText(component, message string) Category {
+	s := strings.ToLower(component + " " + message)
+	switch {
+	case strings.Contains(s, "transcription") || strings.Contains(s, "transcribe"):
+		return CategoryTranscription
+	case strings.Contains(s, "budget"):
+		return CategoryBudget
+	case strings.Contains(s, "max steps") || strings.Contains(s, "max_steps"):
+		return CategoryMaxSteps
+	case strings.Contains(s, "getupdates") || strings.Contains(s, "telegram poll") ||
+		strings.Contains(s, "dial tcp") || strings.Contains(s, "connection refused"):
+		return CategoryTransport
+	case strings.Contains(s, "deadline") || strings.Contains(s, "timeout") || strings.Contains(s, "timed out"):
+		return CategoryTimeout
+	case isNoiseNotice(component, s):
+		// Info notices the error log files as warnings: a typed
+		// backfill summary and the context-window announcement
+		// are not failures, and counting them as such would
+		// drown every real category.
+		return CategoryNoise
+	case strings.Contains(s, "invalid json") || strings.Contains(s, "unmarshal") ||
+		strings.Contains(s, "malformed") || strings.Contains(s, "parse"):
+		return CategoryParse
+	case strings.Contains(s, "provider") || strings.Contains(s, "status 4") ||
+		strings.Contains(s, "status 5") || strings.Contains(s, "rate limit") ||
+		strings.Contains(s, "insufficient balance"):
+		// Bare "402"/"429" are deliberately NOT matched: they
+		// occur inside chat ids and token counts (found in the
+		// real log — two command lines classified provider).
+		return CategoryProvider
+	case strings.Contains(s, "memory") || strings.Contains(s, "transcript unavailable"):
+		return CategoryMemory
+	case strings.Contains(s, "cancelled") || strings.Contains(s, "canceled"):
+		// A user-cancelled turn is not a failure; without its
+		// own category it inflated the tool/failure rates.
+		// (After timeout: "deadline exceeded" wins a mixed text;
+		// gate approval-cancelled lands here too — it IS a
+		// cancellation, and the typed gate count on the turn
+		// line is the precise signal for denials.)
+		return CategoryCancelled
+	case isGateDenial(s):
+		return CategoryGateDenied
+	case strings.Contains(s, "tool "):
+		return CategoryTool
+	default:
+		return CategoryOther
+	}
+}
+
+var (
+	// The exact success shapes the writers emit (app.go context
+	// window announcement, memory_v2.go backfill summary),
+	// anchored at the end: a failure that merely mentions the
+	// window or carries created= must not be masked as noise.
+	contextWindowNoticeRe = regexp.MustCompile(`window \d+ tokens \((?:detected via /models|static table fallback)\)$`)
+	backfillSummaryRe     = regexp.MustCompile(`typed backfill created=\d+ skipped=\d+ duplicate=\d+ redacted=\d+ malformed=\d+$`)
+)
+
+func isNoiseNotice(component, s string) bool {
+	if component == "context" && contextWindowNoticeRe.MatchString(s) {
+		return true
+	}
+	return backfillSummaryRe.MatchString(s)
+}
+
+// isGateDenial matches phrases that mean the permission gate
+// denied a call — the core log line ("denied by permission
+// gate"), the model-facing result ("permission denied for
+// tool"), and the gate's own reasons ("denied: ...", "denied by
+// permission rule"). A bare "gate" substring categorised Discord
+// gateway errors (and aggregate/delegate/investigate) as
+// gate_denied (P2-1).
+func isGateDenial(s string) bool {
+	for _, phrase := range []string{
+		"permission denied", "denied by permission", "permission gate",
+		"gate denied", "gate denial", "denied:",
+	} {
+		if strings.Contains(s, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
+// FirstErrorCategory judges a finished turn: a turn-level error is
+// the failure the user saw and outranks recovered tool errors;
+// otherwise the first recovered failure (tool error, then gate
+// denial) names the category; a clean turn is CategoryNone.
+func FirstErrorCategory(turnErr error, toolErrors, gateDenied int) Category {
+	if turnErr != nil {
+		return CategorizeText("", turnErr.Error())
+	}
+	if toolErrors > 0 {
+		return CategoryTool
+	}
+	if gateDenied > 0 {
+		return CategoryGateDenied
+	}
+	return CategoryNone
+}
+
+// CategoryStat is one row of a category table.
+type CategoryStat struct {
+	Category Category
+	Count    int
+	Rate     float64 // share of the table's denominator; 0 when unrated
+}
+
+// Report is the aggregated failure baseline.
+type Report struct {
+	Turns     int // every per-turn record found
+	Judged    int // records carrying an outcome (pass/fail known)
+	Legacy    int // pre-M-G1 records: usage only, unjudgeable
+	Passed    int // judged ok (including recovered tool errors)
+	Failed    int // judged error + refused, excluding cancelled
+	Cancelled int // judged turns the user cancelled: not failures
+	Thin      bool
+	From      time.Time
+	To        time.Time
+	// Categories counts first-error categories over judged turns
+	// (rates over Judged), plus the legacy unknown count unrated.
+	Categories []CategoryStat
+	// Error-log table (separate denominator: entries, not turns).
+	ErrorEntries    int
+	ErrorLevel      int
+	WarnLevel       int
+	Suppressed      int
+	ErrorCategories []CategoryStat
+	ErrorFrom       time.Time
+	ErrorTo         time.Time
+}
+
+// Aggregate builds the report from parsed turns and error-log
+// entries. Either slice may be empty; the report says so honestly
+// instead of inventing a rate.
+func Aggregate(turns []TurnRecord, errs []errlog.Entry) Report {
+	rep := Report{Turns: len(turns)}
+	counts := map[Category]int{}
+	for _, t := range turns {
+		if rep.From.IsZero() || t.Time.Before(rep.From) {
+			rep.From = t.Time
+		}
+		if t.Time.After(rep.To) {
+			rep.To = t.Time
+		}
+		if !t.HasOutcome {
+			rep.Legacy++
+			counts[CategoryUnknown]++
+			continue
+		}
+		rep.Judged++
+		cat := t.Category
+		if !knownCategories[cat] {
+			cat = CategoryOther // judged unknown/invalid: rated as other
+		}
+		switch {
+		case cat == CategoryCancelled:
+			rep.Cancelled++
+		case t.Outcome == OutcomeOK:
+			rep.Passed++
+		default:
+			rep.Failed++
+		}
+		counts[cat]++
+	}
+	rep.Thin = rep.Judged < ThinThreshold
+	rep.Categories = categoryStats(counts, rep.Judged, CategoryUnknown)
+
+	rep.ErrorEntries = len(errs)
+	ecounts := map[Category]int{}
+	for _, e := range errs {
+		if rep.ErrorFrom.IsZero() || e.Time.Before(rep.ErrorFrom) {
+			rep.ErrorFrom = e.Time
+		}
+		if e.Time.After(rep.ErrorTo) {
+			rep.ErrorTo = e.Time
+		}
+		switch e.Level {
+		case "error":
+			rep.ErrorLevel++
+		case "warn":
+			rep.WarnLevel++
+		}
+		rep.Suppressed += e.Suppressed
+		ecounts[CategorizeText(e.Component, e.Message)]++
+	}
+	rep.ErrorCategories = categoryStats(ecounts, rep.ErrorEntries, "")
+	return rep
+}
+
+// categoryStats sorts rows by count desc (name asc on ties) and
+// rates them over denom, except the unrated category (legacy
+// unknown: counted, never rated — its pass/fail is unknown).
+func categoryStats(counts map[Category]int, denom int, unrated Category) []CategoryStat {
+	stats := make([]CategoryStat, 0, len(counts))
+	for cat, n := range counts {
+		st := CategoryStat{Category: cat, Count: n}
+		if denom > 0 && cat != unrated {
+			st.Rate = float64(n) / float64(denom)
+		}
+		stats = append(stats, st)
+	}
+	sort.Slice(stats, func(i, j int) bool {
+		if stats[i].Count != stats[j].Count {
+			return stats[i].Count > stats[j].Count
+		}
+		return stats[i].Category < stats[j].Category
+	})
+	return stats
+}
+
+// Format writes the human report: sample size and date range
+// first, the thin-data warning when it applies, then the
+// first-error table and the separate error-log table.
+func Format(w io.Writer, rep Report) {
+	fmt.Fprintf(w, "Orion failure baseline (M-G1)\n")
+	if rep.Turns == 0 {
+		fmt.Fprintf(w, "turns: 0 turn records found — no per-turn log lines to judge yet\n")
+	} else {
+		fmt.Fprintf(w, "turns: %d turn records, %s .. %s\n",
+			rep.Turns, rep.From.Format("2006-01-02 15:04"), rep.To.Format("2006-01-02 15:04"))
+	}
+	fmt.Fprintf(w, "judged: %d (pass %d, fail %d, cancelled %d), legacy unjudgeable: %d\n",
+		rep.Judged, rep.Passed, rep.Failed, rep.Cancelled, rep.Legacy)
+	if rep.Thin {
+		fmt.Fprintf(w, "WARNING thin data: %d judged turns < %d target — rates are indicative, not a baseline yet\n",
+			rep.Judged, ThinThreshold)
+	}
+	if decided := rep.Passed + rep.Failed; decided > 0 {
+		// Cancelled turns are excluded: the user stopping a turn
+		// is not the agent failing it.
+		fmt.Fprintf(w, "pass rate: %.1f%% of decided turns (cancelled excluded)\n",
+			100*float64(rep.Passed)/float64(decided))
+	}
+	fmt.Fprintf(w, "\nfirst-error categories (rate = share of judged turns):\n")
+	writeTable(w, rep.Categories, rep.Judged)
+	fmt.Fprintf(w, "\nerror log: %d entries (%d error, %d warn, %d suppressed repeats)",
+		rep.ErrorEntries, rep.ErrorLevel, rep.WarnLevel, rep.Suppressed)
+	if rep.ErrorEntries > 0 {
+		fmt.Fprintf(w, ", %s .. %s", rep.ErrorFrom.Format("2006-01-02 15:04"), rep.ErrorTo.Format("2006-01-02 15:04"))
+	}
+	fmt.Fprintf(w, "\nerror-log categories (rate = share of entries; not per-turn):\n")
+	writeTable(w, rep.ErrorCategories, rep.ErrorEntries)
+}
+
+func writeTable(w io.Writer, stats []CategoryStat, denom int) {
+	if len(stats) == 0 {
+		fmt.Fprintf(w, "  (none)\n")
+		return
+	}
+	for _, st := range stats {
+		if denom > 0 && st.Category != CategoryUnknown {
+			fmt.Fprintf(w, "  %-14s %4d  %5.1f%%\n", st.Category, st.Count, 100*st.Rate)
+		} else {
+			fmt.Fprintf(w, "  %-14s %4d  (unrated)\n", st.Category, st.Count)
+		}
+	}
+}

@@ -174,3 +174,32 @@ func TestReadTailFiltersAndMissingFile(t *testing.T) {
 		t.Fatalf("filter contains case-insensitive: %+v", got)
 	}
 }
+
+// M-G1 fix round 1 (P1-1): per-turn records are stats lines, not
+// errors. The turn-usage line carries first_error=/tool_errors=/
+// gate_denied= and outcome=error, and "turn refused" matches
+// "refused" — classify must skip both shapes or errors.log floods
+// with every finished turn and stats double-counts them.
+func TestClassifySkipsTurnRecords(t *testing.T) {
+	skip := []string{
+		"orion: 2026/12/12 05:00:00 app: chat 7: turn usage tokens=10 prompt=8 completion=2 cached=0 steps=1 latency=1s model=m provider=p source=provider estimated=9 delta=+1 outcome=ok first_error=none tools=0 tool_errors=0 gate_denied=0",
+		"orion: 2026/12/12 05:01:00 app: chat 7: turn usage tokens=10 prompt=8 completion=2 cached=0 steps=1 latency=1s model=m provider=p source=provider estimated=9 delta=+1 outcome=error first_error=provider tools=3 tool_errors=1 gate_denied=1",
+		"orion: 2026/12/12 05:02:00 app: chat 7: turn refused category=budget",
+		"orion: 2026/12/12 05:03:00 app: chat -100: turn usage tokens=5 prompt=4 completion=1 cached=0 steps=1 latency=1s model=m provider=p source=provider estimated=5 delta=+0",
+	}
+	for _, line := range skip {
+		if level, _, msg, ok := classify(line); ok {
+			t.Errorf("classify(%q) = %q %q, want skipped (turn record, not an error)", line, level, msg)
+		}
+	}
+	// Real error lines still land.
+	for _, line := range []string{
+		"orion: 2026/12/12 05:04:00 app: chat 7: provider call failed: status 402",
+		"orion: 2026/12/12 05:05:00 telegram poll: getUpdates failed: connection refused",
+		"orion: 2026/12/12 05:06:00 core: tool \"shell_exec\" denied by permission gate: denied: the user declined",
+	} {
+		if _, _, _, ok := classify(line); !ok {
+			t.Errorf("classify(%q) skipped, want error entry", line)
+		}
+	}
+}

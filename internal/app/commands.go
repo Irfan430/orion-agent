@@ -119,6 +119,9 @@ func (a *App) HandleStream(ctx context.Context, input string, emit func(core.Pro
 				// (the agent counts typed memories injected this
 				// turn); the footer renders it when non-zero.
 				MemoriesUsed:    ev.MemoriesUsed,
+				ToolCalls:       ev.ToolCalls,
+				GateDeniedCalls: ev.GateDeniedCalls,
+				ToolErrors:      ev.ToolErrors,
 				FallbackHops:    ev.FallbackHops,
 				ProviderUsage:   ev.ProviderUsage,
 				ServingUsage:    ev.ServingUsage,
@@ -135,7 +138,7 @@ func (a *App) HandleStream(ctx context.Context, input string, emit func(core.Pro
 	reply, err := agent.RunWithEventHandler(ctx, input, wrapped)
 	// M-A1 (P1-4, P2-20): the streaming global path logs its
 	// turn usage like every other finished turn (chat 0: no chat).
-	a.logTurnUsage(0, stats)
+	a.logTurnUsage(0, stats, err)
 	if stats != nil && err == nil && len(stats.FallbackHops) > 0 {
 		reply = appendFallbackNotice(reply, stats.FallbackHops)
 	}

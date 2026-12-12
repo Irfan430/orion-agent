@@ -1130,7 +1130,7 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 	// they ran; both are carried on TurnFinished for TurnStats,
 	// so a scheduled turn whose every tool call was denied can
 	// count toward the job's failure accounting (F-C8).
-	var turnToolCalls, turnGateDeniedCalls int
+	var turnToolCalls, turnGateDeniedCalls, turnToolErrors int
 	lastStep := 0
 	turnFinished := false
 	finishTurn := func(err error) {
@@ -1197,6 +1197,7 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 			SubagentTokens:  subagentTokens,
 			ToolCalls:       turnToolCalls,
 			GateDeniedCalls: turnGateDeniedCalls,
+			ToolErrors:      turnToolErrors,
 			ServingProvider: servingProvider,
 			ServingModel:    finalServingModel,
 			ServingUsage:    append([]ServingUsageBucket(nil), servingUsage...),
@@ -1673,6 +1674,12 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 			var toolErr error
 			if strings.HasPrefix(result, "Error") {
 				toolErr = errors.New(result)
+				// M-G1: a gate denial also returns "Error: ..."
+				// text but is counted in GateDeniedCalls; only
+				// calls that ran and failed are tool errors.
+				if !gateDenied {
+					turnToolErrors++
+				}
 			}
 			a.emit(ProgressEvent{Kind: EventToolCallFinished, Step: step + 1, ToolName: tc.Name, Arguments: tc.Arguments, Duration: time.Since(toolStart), Err: toolErr, Usage: usage})
 			toolMsg := model.Message{Role: "tool", Content: result, ToolCallID: tc.ID, Images: toolResult.Images}
