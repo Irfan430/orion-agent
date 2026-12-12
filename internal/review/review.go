@@ -541,7 +541,8 @@ func validateProposal(p Proposal, validRefs, userRefs map[int]bool, knownTools m
 					continue
 				}
 				if memory.DescriptiveComplementWord(lastToken(a)) &&
-					!bareValuePhrase(b) {
+					!bareValuePhrase(b) &&
+					!memory.UnknownLabelField(a) {
 					// A field ending in a
 					// descriptive/status complement
 					// states no value; splicing the
@@ -571,7 +572,19 @@ func validateProposal(p Proposal, validRefs, userRefs map[int]bool, knownTools m
 					// cross-field label check still judge
 					// the pair.
 					closing := lastToken(b)
+					// An unknown label-like field
+					// keeps the splice check (fix
+					// round 30, P1-1AY: "Morning
+					// zorblax notes" + closing
+					// "sunshine" splices to a
+					// core-refusing fragment); an
+					// innocent multiword title
+					// ("Editor choice" +
+					// "replacement") is not
+					// unknown-label-shaped and
+					// keeps its relief.
 					fragmentShaped := labelField(a) ||
+						memory.UnknownLabelField(a) ||
 						len(strings.Fields(a)) <= 1 ||
 						isCopulaWord(strings.ToLower(lastToken(a))) ||
 						isLabelNoun(strings.ToLower(lastToken(a))) ||

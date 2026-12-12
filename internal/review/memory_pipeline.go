@@ -937,13 +937,55 @@ func crossFieldSplit(fields []string, extra ...string) bool {
 func crossFieldSplitTyped(all []crossField) bool {
 	for i, fa := range all {
 		a := fa.text
-		if strings.TrimSpace(a) == "" || !labelField(a) {
+		// Known credential/descriptive labels and
+		// unknown label-like fields alike (fix
+		// round 30, P1-1AY): a hand-edited split
+		// "my zorblax" + "sunshine" refuses like
+		// the candidate path, not only beside a
+		// known label. An unknown label splits
+		// only against a value-like content field;
+		// provenance/metadata beside it keeps its
+		// strict-pattern relief.
+		knownLabel := labelField(a)
+		unknownLabel := !knownLabel &&
+			fa.role == fieldContent &&
+			memory.UnknownLabelField(a)
+		if strings.TrimSpace(a) == "" ||
+			(!knownLabel && !unknownLabel) {
 			continue
 		}
 		for j, fb := range all {
 			b := fb.text
 			if i == j || strings.TrimSpace(b) == "" {
 				continue
+			}
+			// Single-char SessionID beside a label
+			// (fix round 30, P3): below the strict
+			// session-pattern minimum, a lone
+			// character in the provenance role can
+			// carry the split value ("4"/"a"/"x"
+			// beside the hint label refuse; the
+			// candidate path sanitises it to empty).
+			if fb.role == fieldSession &&
+				len(strings.TrimSpace(b)) == 1 {
+				return true
+			}
+			if unknownLabel {
+				if fb.role != fieldContent ||
+					!memory.ValueLikeField(b) ||
+					innocentMetadataFieldFor(b, fb.role) ||
+					normField(a) == normField(b) {
+					continue
+				}
+				if templateField(b) &&
+					!templateTailValueBearing(a, b) {
+					continue
+				}
+				if exactDerivedPair(i, j, a, b) &&
+					!derivedTailValueBearing(a, b) {
+					continue
+				}
+				return true
 			}
 			if innocentMetadataFieldFor(b, fb.role) ||
 				!valueBearingField(b) {
@@ -982,7 +1024,12 @@ func crossFieldSplitTyped(all []crossField) bool {
 // drops anything else to "": dropped provenance is
 // honest, a retained secret is not.
 func sanitizeSessionID(id string) string {
-	if id == "" || !validSessionIDField(id) {
+	// A single character is below the strict
+	// session-pattern minimum (fix round 30, P3):
+	// dropped provenance, never retained beside a
+	// label statement.
+	if len(strings.TrimSpace(id)) <= 1 ||
+		!validSessionIDField(id) {
 		return ""
 	}
 	if _, refused := memory.NeverStoreCategory(id); refused {

@@ -3653,6 +3653,11 @@ var abstractWords = map[string]bool{
 	// strengthen; concrete access objects still refuse.
 	"travel": true, "exercise": true,
 	"rest": true, "sleep": true,
+	// Fix round 30 (P1-1AY): ordinary abstract
+	// nouns in authored titles/descriptions
+	// ("Editor choice", "Replacement") are known
+	// vocabulary, not an unknown label/value split.
+	"choice": true, "replacement": true,
 }
 
 // abstractQualityWords are the abstract words that state no
