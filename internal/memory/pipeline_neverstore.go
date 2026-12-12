@@ -492,6 +492,10 @@ var descriptiveComplementWords = map[string]bool{
 	// hot", "my hands are cold", "the river is
 	// wide") describe the subject, not a value.
 	"clear": true, "hot": true, "cold": true,
+	// Fix round 33 (P2): basic state adjectives
+	// ("keeps me calm/awake/alive/sane").
+	"calm": true, "awake": true, "alive": true,
+	"sane": true, "fit": true,
 	"wide": true, "cool": true, "dry": true,
 	"wet": true, "deep": true, "narrow": true,
 	"thick": true, "thin": true, "rough": true,
@@ -508,7 +512,7 @@ func isDescriptiveComplement(w string) bool {
 	// Adjective morphology: a participial/derived
 	// adjective complement ("frayed", "rusty",
 	// "tearful", "muffled") describes the object.
-	for _, suf := range []string{"ful", "less", "ous", "ish", "like", "ive", "ent", "ant", "ed", "y"} {
+	for _, suf := range []string{"ful", "less", "ous", "ish", "like", "ive", "ent", "ant", "ed", "y", "ible", "able"} {
 		if strings.HasSuffix(w, suf) {
 			return true
 		}

@@ -321,8 +321,13 @@ func complementInnocent(words []scanToken) bool {
 			if complementInnocent(words[1:]) {
 				return true
 			}
+			// A determiner + concrete ordinary noun
+			// is an ordinary object NP ("the bus",
+			// "the train", "the shop"), not a bare
+			// value (fix round 33, P2).
 			return isAccessObjectWord(head) ||
-				isAccessContextWord(head)
+				isAccessContextWord(head) ||
+				concreteNounWord(head)
 		}
 		// Determiner + modifier(s) + noun is a
 		// value phrase ("is the wooden door",
@@ -598,6 +603,41 @@ func colourWord(w string) bool {
 	return false
 }
 
+// materialAdjectiveWord reports whether w is a
+// material adjective/noun: nominalised after a
+// determiner ("the golden/wooden/bronze/copper",
+// "my golden/bronze") it is a bare adjective value
+// like a nominalised colour, not descriptive
+// company (fix round 33, P1-1BD). The class is the
+// material vocabulary already judged descriptive
+// in complement position (keyMaterials and the
+// material complements), not a list of attacks.
+func materialAdjectiveWord(w string) bool {
+	if keyMaterials[w] {
+		return true
+	}
+	switch w {
+	case "leather", "glass", "marble", "granite",
+		"tin", "clay", "paper", "cardboard",
+		"rubber", "silk", "wool", "cotton", "linen",
+		"velvet", "satin", "denim", "canvas",
+		"porcelain", "ceramic", "stone", "brick",
+		"concrete", "ivory", "jade", "pearl",
+		"crystal", "diamond", "ruby", "emerald",
+		"sapphire", "amber", "coral", "bamboo",
+		"cork", "felt", "fur", "bone", "horn":
+		return true
+	}
+	return false
+}
+
+// bareAdjectiveValueWord reports whether w is a
+// colour or material adjective that stands as a
+// bare value after a determiner.
+func bareAdjectiveValueWord(w string) bool {
+	return colourWord(w) || materialAdjectiveWord(w)
+}
+
 // metaContentWord reports whether w is pipeline
 // template/meta vocabulary, not unknown content.
 func metaContentWord(w string) bool {
@@ -825,8 +865,166 @@ func stripTailPhrase(words []scanToken) []scanToken {
 			"morning", "evening", "night":
 			headOK = true
 		}
-		if company && headOK {
+		// The core left behind must end in content,
+		// not grammar residue ("zorblax sunshine
+		// when all is said and done" must not strip
+		// to "zorblax sunshine when" — fix round
+		// 33, P1-1BD).
+		lastCore := words[i-1].lower
+		corePronoun := false
+		for _, t := range words[:i] {
+			if pronouns[t.lower] {
+				corePronoun = true
+			}
+		}
+		if company && headOK && !corePronoun &&
+			!pronouns[lastCore] &&
+			!functionWords[lastCore] &&
+			!copulaWords[lastCore] &&
+			!modalAuxWords[lastCore] &&
+			!determiners[lastCore] &&
+			!connectiveCompanyWord(lastCore) {
 			return words[:i]
+		}
+	}
+	// Any tail phrase after a fragment core is
+	// filtered, whatever its wording (fix round 33,
+	// P1-1BD): "zorblax sunshine in the long run /
+	// needless to say / on second thought / when
+	// all is said and done / in name only / so to
+	// speak / in the second place / truth be told"
+	// is the bare fragment with discourse company,
+	// and a determiner value with a locative tail
+	// ("zorblaxing the sunshine at home") is the
+	// same value. The core is a complete fragment:
+	// a label+value phrase (two unknown content
+	// tokens), a single bare value, or a determiner
+	// value, with no clause grammar (pronoun,
+	// preposition, copula, modal, known verb) of
+	// its own — an ordinary clause/NP core ("I take
+	// the bus …", "the gate opens …", "my passport
+	// photo in the drawer") keeps its tail. The
+	// tail is discourse-shaped: it opens with
+	// preposition/connective/quantifier/abstract/
+	// descriptive-adjective company, never a copula
+	// predicate ("the input text is long"), a
+	// subordinate clause carrier ("sunshine once I
+	// wake"), a determiner label phrase ("sunshine
+	// my zorblax") or a bare noun continuation
+	// ("zorblax blue tiger moon").
+	// Longest fragment core first, so the value
+	// itself is never stripped as tail company
+	// ("zorblax sunshine …" keeps both tokens).
+	for i := len(words) - 2; i >= 1; i-- {
+		core, tail := words[:i], words[i:]
+		if len(core) > 4 || hasDigit(tail[0].text) {
+			continue
+		}
+		unknowns := 0
+		coreOK := true
+		for ci, t := range core {
+			w := t.lower
+			if pronouns[w] || functionWords[w] ||
+				copulaWords[w] || modalAuxWords[w] ||
+				connectorWords[w] ||
+				knownClauseVerbWord(w) ||
+				consumptionVerbs[w] ||
+				innocentPronounVerbs[w] ||
+				discourseVerbWord(w) {
+				coreOK = false
+				break
+			}
+			if unknownContentToken(t) || hasDigit(t.text) {
+				unknowns++
+			}
+			// An unknown finite verb form inside the
+			// core is a clause subject+verb
+			// ("applying acts on this memory …"),
+			// not a label+value fragment. A
+			// participle after having/being or a
+			// determiner is the fragment verb/value.
+			if ci > 0 && unknownContentToken(t) &&
+				(hasSuffix(w, "s") || hasSuffix(w, "ed")) &&
+				!descriptiveCompanyWord(w) {
+				prev := core[ci-1].lower
+				if prev != "having" && prev != "being" &&
+					!determiners[prev] {
+					coreOK = false
+				}
+			}
+		}
+		if !coreOK || unknowns == 0 {
+			continue
+		}
+		lastCore := core[len(core)-1]
+		completeCore := unknowns >= 2 ||
+			len(core) == 1 ||
+			(len(core) == 2 &&
+				determiners[core[0].lower])
+		if !completeCore ||
+			(!unknownContentToken(lastCore) &&
+				!hasDigit(lastCore.text)) {
+			continue
+		}
+		intro := tail[0].lower
+		whenDiscourse := false
+		if copulaWords[intro] || modalAuxWords[intro] ||
+			determiners[intro] {
+			continue // predicate / label phrase tail
+		}
+		switch intro {
+		case "once", "after", "before", "until",
+			"since", "while", "if", "unless",
+			"whenever", "wherever":
+			continue // subordinate clause carrier
+		case "when":
+			// "when all is said …" is discourse;
+			// "when I wake" is a temporal clause.
+			switch tail[1].lower {
+			case "all", "any", "every", "each":
+				whenDiscourse = true
+			default:
+				continue
+			}
+		}
+		// Descriptive-adjective intro ("needless to
+		// say"), never a colour/material
+		// value modifier ("blue tiger …") or a verb
+		// form ("zorblaxed …", "fixed the deploy").
+		descriptiveIntro := !bareAdjectiveValueWord(intro) &&
+			(hasSuffix(intro, "less") ||
+				hasSuffix(intro, "ful") ||
+				hasSuffix(intro, "ous") ||
+				hasSuffix(intro, "ish") ||
+				hasSuffix(intro, "ive") ||
+				hasSuffix(intro, "ible") ||
+				hasSuffix(intro, "able"))
+		discourseIntro := whenDiscourse ||
+			functionWords[intro] ||
+			connectiveCompanyWord(intro) ||
+			abstractWords[intro] ||
+			discourseVerbWord(intro) ||
+			descriptiveIntro
+		switch intro {
+		case "all", "any", "some", "each", "every",
+			"both", "neither", "either", "none",
+			"one", "another", "other", "mind",
+			"believe", "speaking", "frankly":
+			discourseIntro = true
+		}
+		if pronouns[intro] && intro != "when" {
+			// "you know / I mean" discourse, not a
+			// subject clause ("sunshine I wake").
+			switch tail[1].lower {
+			case "know", "mean", "guess", "suppose",
+				"see":
+				discourseIntro = true
+			default:
+				discourseIntro = false
+			}
+		}
+		if discourseIntro {
+			return core
 		}
 	}
 	return words
@@ -1622,6 +1820,29 @@ func pronounVerbRefuses(words []scanToken, answerContext bool) bool {
 		verb = rest[0].lower
 		rest = rest[1:]
 	}
+	// Ordinary clause: a known verb with a
+	// determiner + concrete-noun object and only
+	// known destination/locative company after it
+	// ("I take the bus to work/home", "I take the
+	// train to work" — fix round 33, P2) is prose,
+	// not a pronoun presenting a bare value. An
+	// unknown object head ("I take the sunshine
+	// home") keeps the refusal.
+	if (knownClauseVerbWord(verb) ||
+		purposeVerbKnownOrdinary(verb) ||
+		accessVerbLemma(verb) != "") &&
+		len(rest) >= 2 && determiners[rest[0].lower] &&
+		concreteNounWord(rest[1].lower) {
+		tailOK := true
+		for _, t := range rest[2:] {
+			if unknownContentToken(t) || hasDigit(t.text) {
+				tailOK = false
+			}
+		}
+		if tailOK {
+			return false
+		}
+	}
 	if !bareValueComplement(rest) {
 		return false
 	}
@@ -1779,6 +2000,12 @@ func purposeValuePhrase(words []scanToken) bool {
 		// phrase a clause subject+verb, not a
 		// fragment value ("my phone checks for
 		// updates", "the wifi responds to touch").
+		// A known clause verb counts even when it
+		// is also status/predicate company ("the
+		// train arrives at 7" — fix round 33, P2).
+		if i > 0 && knownClauseVerbWord(w) {
+			return false
+		}
 		if (hasSuffix(w, "s") || hasSuffix(w, "ed")) &&
 			!descriptiveCompanyWord(w) &&
 			!isInnocentValueWord(w) && i > 0 {
@@ -1830,6 +2057,12 @@ func concreteNounWord(w string) bool {
 		"cafe", "bank", "hospital", "station",
 		"airport", "hotel", "library", "park",
 		"bakery", "pharmacy", "checklist", "journal",
+		// Ordinary transport nouns are known heads
+		// ("the train leaves at 7", "I take the bus
+		// to work" — fix round 33, P2).
+		"train", "bus", "tram", "ferry", "car",
+		"bike", "bicycle", "boat", "ship", "plane",
+		"flight", "taxi", "van", "truck",
 		"moment", "instant",
 		"second", "minute", "end", "way", "case",
 		"word", "words":
@@ -2079,6 +2312,83 @@ func purposeVerbPhraseRefuses(verbPhrase []scanToken,
 // "in order to" / "so as to" / "for when". What
 // remains must be the bare value phrase itself.
 func purposeValueSide(words []scanToken) []scanToken {
+	// Any prepositional phrase containing the value
+	// is carrier company (fix round 33, P1-1BD):
+	// "at the back/front/side/top/bottom/heart of
+	// sunshine", "given/like/bar sunshine", "away
+	// from (the/my) sunshine" — a prep-carrier
+	// prefix (grammar/known company, with a carrier
+	// noun allowed before its preposition: "heart
+	// of", "verge of") before a determiner value
+	// phrase at the end. A known innocent object
+	// ("given coffee", "at the back of the house",
+	// "away from home") is no value suffix and
+	// keeps its room.
+	for k := 1; k < len(words); k++ {
+		suffix := words[k:]
+		if len(suffix) > 4 {
+			continue
+		}
+		value := suffix
+		if determiners[value[0].lower] {
+			value = value[1:]
+		}
+		if len(value) == 0 || len(value) > 3 ||
+			!unknownContentToken(value[len(value)-1]) ||
+			isCapitalised(value[len(value)-1].text) {
+			continue
+		}
+		valueOK := true
+		for _, t := range value {
+			if unknownContentToken(t) ||
+				descriptiveCompanyWord(t.lower) ||
+				colourWord(t.lower) {
+				continue
+			}
+			valueOK = false
+		}
+		if !valueOK {
+			continue
+		}
+		prefix := words[:k]
+		if len(prefix) > 5 {
+			continue // a prep phrase, not long prose
+		}
+		// A discourse verb prefix is an imperative
+		// instruction ("Summarise tool results in a
+		// few Bengali lines"), not a preposition.
+		prepCarrier := accessVerbLemma(prefix[0].lower) != "" ||
+			consumptionVerbs[prefix[0].lower] ||
+			connectiveCompanyWord(prefix[0].lower)
+		prefixOK := true
+		for i, t := range prefix {
+			w := t.lower
+			if copulaWords[w] || modalAuxWords[w] ||
+				pronouns[w] ||
+				(i > 0 && knownClauseVerbWord(w)) {
+				prefixOK = false
+			}
+			if functionWords[w] {
+				prepCarrier = true
+			}
+			if knownContentWord(w) || determiners[w] ||
+				pronouns[w] || connectiveCompanyWord(w) ||
+				descriptiveCompanyWord(w) ||
+				grammarCompanyWord(w) {
+				continue
+			}
+			// Carrier noun before its preposition
+			// ("the heart/verge/edge of sunshine").
+			if i+1 < len(prefix) &&
+				functionWords[prefix[i+1].lower] {
+				continue
+			}
+			prefixOK = false
+		}
+		if prefixOK && prepCarrier {
+			return suffix
+		}
+	}
 	// Any prepositional phrase fronting the value is
 	// carrier company (fix round 32, P1-1BB):
 	// "through/via/by/from/on/in/under/over/against/
@@ -2153,6 +2463,88 @@ func purposeCarrierVerb(w string) bool {
 	return false
 }
 
+// adjectiveCarrierClauseRefuses judges a carrier
+// clause headed by a linking/carrier verb plus an
+// adjective complement or a particle, carrying an
+// infinitive or gerund label verb (fix round 33,
+// P1-1BD): "sunshine is ready/set/bound/free/
+// happy/slow to zorblax", "sunshine seems ready to
+// zorblax", "sunshine ends/winds up zorblaxing".
+// The adjective identity does not matter — any
+// adjective-slot company between the carrier verb
+// and the infinitive/gerund is the same shape; a
+// known ordinary final verb ("coffee is ready to
+// drink", "sunshine is ready to drink") allows
+// through the final-phrase judgement.
+func adjectiveCarrierClauseRefuses(clause []scanToken) bool {
+	if len(clause) < 3 {
+		return false
+	}
+	head := clause[0].lower
+	verbHead := copulaWords[head] ||
+		knownClauseVerbWord(head) ||
+		purposeVerbKnownOrdinary(head) ||
+		(unknownContentToken(clause[0]) &&
+			(hasSuffix(head, "s") || hasSuffix(head, "ed") ||
+				hasSuffix(head, "ing")))
+	if !verbHead {
+		return false
+	}
+	// Verb + particle + gerund ("ends/winds/turns
+	// up zorblaxing", "goes/keeps on zorblaxing").
+	switch clause[1].lower {
+	case "up", "down", "out", "off", "away", "back",
+		"on", "in", "over", "through":
+		if hasSuffix(clause[2].lower, "ing") {
+			return purposeVerbPhraseRefuses(clause[2:],
+				true, false)
+		}
+	}
+	// Adjective slot + infinitive/gerund.
+	slotOK := func(t scanToken) bool {
+		w := t.lower
+		if determiners[w] || pronouns[w] ||
+			functionWords[w] || copulaWords[w] ||
+			(modalAuxWords[w] && w != "set") {
+			return false
+		}
+		if knownNounWord(w) || isInnocentValueWord(w) ||
+			isAccessObjectWord(w) ||
+			isAccessContextWord(w) || kinSubjectWords[w] ||
+			entryInnocentWords[w] || metaContentWord(w) {
+			return false // noun complement, not adjective
+		}
+		return true
+	}
+	for j := 1; j < len(clause) && j <= 5; j++ {
+		// Slot is clause[1:j]; clause[j] introduces
+		// the infinitive or is the gerund itself.
+		if j == 1 {
+			continue // empty slot: plain carrier clause
+		}
+		slot := true
+		for _, t := range clause[1:j] {
+			if !slotOK(t) {
+				slot = false
+				break
+			}
+		}
+		if !slot {
+			continue
+		}
+		if clause[j].lower == "to" && j+1 < len(clause) {
+			return purposeVerbPhraseRefuses(clause[j+1:],
+				true, false)
+		}
+		if hasSuffix(clause[j].lower, "ing") &&
+			unknownContentToken(clause[j]) {
+			return purposeVerbPhraseRefuses(clause[j:],
+				true, false)
+		}
+	}
+	return false
+}
+
 // purposeClauseRefuses judges the clause after a
 // value phrase: carrier grammar (with enablement/
 // carrier content between grammar tokens — "helps
@@ -2163,6 +2555,9 @@ func purposeCarrierVerb(w string) bool {
 // ("alice hired bob", "the meeting starts at
 // nine") is prose, judged by the other layers.
 func purposeClauseRefuses(clause []scanToken) bool {
+	if adjectiveCarrierClauseRefuses(clause) {
+		return true
+	}
 	if len(clause) > 0 && copulaWords[clause[0].lower] {
 		// Copula complement is judged by the
 		// NP-copula rule with its subject relief
@@ -2457,11 +2852,12 @@ func bareValueSideMode(words []scanToken, clauseTail bool) bool {
 	if unknown && fragmentBareValueMode(words, true) {
 		return true
 	}
-	// Nominalised colour value ("the blue", "my
-	// red") is descriptive by morphology but a bare
-	// adjective value after a determiner.
+	// Nominalised colour/material value ("the blue",
+	// "my red", "the golden", "my bronze") is
+	// descriptive by morphology but a bare adjective
+	// value after a determiner (fix round 33).
 	head := words[len(words)-1].lower
-	if colourWord(head) && len(words) >= 2 &&
+	if bareAdjectiveValueWord(head) && len(words) >= 2 &&
 		determiners[words[0].lower] {
 		for _, t := range words[1 : len(words)-1] {
 			if !descriptiveCompanyWord(t.lower) &&
@@ -2504,6 +2900,38 @@ func frontedCarrierRefuses(words []scanToken) bool {
 		if len(right) == 1 && hasDigit(right[0].text) {
 			switch left[len(left)-1].lower {
 			case "sess", "session", "chat", "rev":
+				continue
+			}
+		}
+		// Gerund-subject main clause, not a fronted
+		// carrier (fix round 33, P2): an activity
+		// gerund subject with a known finite verb
+		// and an object pronoun, ending in an
+		// adjective complement ("stretching daily
+		// keeps me flexible", "praying daily keeps
+		// me calm") is ordinary prose. A noun value
+		// in the complement slot ("zorblaxing daily
+		// keeps me sunshine") is not descriptive
+		// company and keeps the refusal.
+		if len(left) >= 3 && len(right) <= 2 &&
+			hasSuffix(left[0].lower, "ing") {
+			mainClause := false
+			for v := 1; v+1 < len(left); v++ {
+				if knownClauseVerbWord(left[v].lower) &&
+					pronouns[left[v+1].lower] {
+					mainClause = true
+				}
+			}
+			adjective := true
+			for _, t := range right {
+				if descriptiveCompanyWord(t.lower) ||
+					isDescriptiveComplement(t.lower) ||
+					adverbWords[t.lower] {
+					continue
+				}
+				adjective = false
+			}
+			if mainClause && adjective {
 				continue
 			}
 		}
@@ -2661,7 +3089,7 @@ func nonFiniteVerbValueRefuses(words []scanToken) bool {
 	if metaContentWord(head.lower) {
 		return false // title/meta object, not a value
 	}
-	if colourWord(head.lower) && len(rest) >= 2 &&
+	if bareAdjectiveValueWord(head.lower) && len(rest) >= 2 &&
 		(determiners[rest[0].lower] ||
 			pronouns[rest[0].lower]) {
 		return true
@@ -2966,9 +3394,9 @@ func copulaTailPhrase(words []scanToken) bool {
 			determiners[w] {
 			return false
 		}
-		if colourWord(w) && len(tail) >= 2 &&
+		if bareAdjectiveValueWord(w) && len(tail) >= 2 &&
 			determiners[tail[0].lower] {
-			content = true // nominalised colour tail
+			content = true // nominalised colour/material tail
 			continue
 		}
 		if descriptiveCompanyWord(w) ||
@@ -4007,7 +4435,10 @@ func fragmentJuxtapositionRefuses(seg structuralSegment) bool {
 	// thing sunshine") and discourse tails after
 	// the value ("zorblax sunshine please/ok")
 	// are the same juxtaposition. The value side
-	// carries no determiner of its own.
+	// carries no determiner of its own, except a
+	// determiner bare value / bare adjective value
+	// after the label ("zorblax the sunshine / the
+	// golden / the blue" — fix round 33, P1-1BD).
 	for i := 1; i < len(words); i++ {
 		label, value := words[:i], words[i:]
 		hasDet := false
@@ -4017,6 +4448,11 @@ func fragmentJuxtapositionRefuses(seg structuralSegment) bool {
 			}
 		}
 		if hasDet {
+			if determiners[value[0].lower] &&
+				fragmentLabelShape(label, false) &&
+				bareValueSide(value) {
+				return true
+			}
 			continue
 		}
 		if fragmentLabelShape(label, false) &&
