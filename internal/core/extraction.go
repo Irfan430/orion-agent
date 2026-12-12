@@ -147,7 +147,17 @@ func (a *Agent) maybeExtractSessionMemory(ctx context.Context, turns []model.Mes
 	a.extractMu.Unlock()
 
 	// The run's ctx may be cancelled as soon as the turn returns,
-	// so the background work gets its own timeout-bounded ctx.
+	// so the background work gets its own timeout-bounded
+	// Background ctx — exactly as before M-D4. Turn context values
+	// (sender/approval/unattended marks) are never retained in the
+	// goroutine (m-d4-review.md P3-3): when a mistake recorder is
+	// wired, only the source identity string is captured here,
+	// before the goroutine starts. Disabled recorder = literal
+	// zero change.
+	source := ""
+	if a.mistakeRecorder() != nil {
+		source = a.mistakeSource(ctx)
+	}
 	bgCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	go func() {
 		defer cancel()
@@ -156,7 +166,7 @@ func (a *Agent) maybeExtractSessionMemory(ctx context.Context, turns []model.Mes
 			a.extractRunning = false
 			a.extractMu.Unlock()
 		}()
-		a.runSessionExtraction(bgCtx, turns)
+		a.runSessionExtractionFromSource(bgCtx, source, turns)
 	}()
 }
 
@@ -164,6 +174,17 @@ func (a *Agent) maybeExtractSessionMemory(ctx context.Context, turns []model.Mes
 // session memory. Every failure path logs and returns; nothing here
 // can fail a turn.
 func (a *Agent) runSessionExtraction(ctx context.Context, turns []model.Message) {
+	source := ""
+	if a.mistakeRecorder() != nil {
+		source = a.mistakeSource(ctx)
+	}
+	a.runSessionExtractionFromSource(ctx, source, turns)
+}
+
+// runSessionExtractionFromSource is runSessionExtraction with the
+// mistake-ledger source identity already captured as a string, so
+// the background goroutine needs no turn context values.
+func (a *Agent) runSessionExtractionFromSource(ctx context.Context, source string, turns []model.Message) {
 	extractor := a.sessionExtractorFor()
 	summary, err := extractor(ctx, turns)
 	if err != nil {
@@ -184,6 +205,12 @@ func (a *Agent) runSessionExtraction(ctx context.Context, turns []model.Message)
 		summary = kept
 	} else {
 		a.logf("session extraction dropped: gate found nothing worth saving")
+		// M-D4: a whole-summary gate drop is a deterministic
+		// finding for the mistake ledger — the extractor keeps
+		// summarising derivable content. Partial drops are not
+		// recorded: FilterExplicitSave does not report what it
+		// dropped, so there is no exact finding to fingerprint.
+		a.recordMistakeFromSource(source, "extraction-gate", "session-memory extraction", extractionGateRule, extractionGateHow)
 		return
 	}
 	if err := a.sessionAppender().Append(summary); err != nil {

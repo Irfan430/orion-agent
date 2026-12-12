@@ -586,7 +586,7 @@ func (t *enterPlanModeTool) HandleCallback(ctx context.Context, gw CallbackGatew
 		// Not our shape (the router only routes our prefix here,
 		// so this is a malformed payload): acknowledge it and
 		// leave the plan alone.
-		_ = gw.AnswerCallback(ctx, q.CallbackID(), planNoLongerPendingNotice)
+		_ = gw.AnswerCallback(ctx, q.CallbackID(), planNoLongerPendingNotice) // best-effort toast/spinner-clear
 		return nil
 	}
 	// Normalize to the result vocabulary: the button says
@@ -627,7 +627,7 @@ func (t *enterPlanModeTool) HandleCallback(ctx context.Context, gw CallbackGatew
 	} else {
 		toast = planNoLongerPendingNotice
 	}
-	_ = gw.AnswerCallback(ctx, q.CallbackID(), toast)
+	_ = gw.AnswerCallback(ctx, q.CallbackID(), toast) // best-effort toast; the decision itself is settled above
 	return nil
 }
 
@@ -730,13 +730,16 @@ func (t *enterPlanModeTool) clearStoredPlanIfBestEffort(ctx context.Context, pla
 }
 
 // editOutcomeBestEffort edits the plan message to its terminal
-// state. Errors are ignored (a failed edit must never fail the
-// decision), and a cancelled context simply skips the edit.
+// state. A failed edit is logged (chat id + error, never the
+// plan content) but never fails the decision, and a cancelled
+// context simply skips the edit.
 func (t *enterPlanModeTool) editOutcomeBestEffort(ctx context.Context, gw CallbackGateway, plan *planState, w *planWaiter, d planDecision) {
 	if gw == nil || w.msgID == 0 {
 		return
 	}
-	_ = gw.EditTextRemoveKeyboard(ctx, w.chatID, w.msgID, renderPlanOutcome(plan, d))
+	if err := gw.EditTextRemoveKeyboard(ctx, w.chatID, w.msgID, renderPlanOutcome(plan, d)); err != nil {
+		fmt.Fprintf(os.Stderr, "plan_mode: outcome edit for chat %d failed: %v\n", w.chatID, err)
+	}
 }
 
 // finishWait is the single cleanup site for a decided wait: clear
@@ -830,6 +833,12 @@ func (t *enterPlanModeTool) Execute(ctx context.Context, args json.RawMessage) (
 	}
 	if senderID == 0 {
 		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: errors.New("enter_plan_mode needs a sender: this run has no sender in its context")}
+	}
+	// M-E1: plan cards are Telegram inline keyboards; a Discord
+	// session id cannot be addressed there. Refuse cleanly
+	// instead of storing a plan whose card send then fails.
+	if permissions.IsDiscordSessionID(chatID) {
+		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: errors.New("enter_plan_mode is not available from Discord yet: plan approval cards are Telegram-only — use Telegram for plan mode")}
 	}
 	t.mu.Lock()
 	gw := t.gw

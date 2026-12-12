@@ -171,7 +171,7 @@ func mediaGateway(t *testing.T, fake *mediaFake, dir string) (*TelegramGateway, 
 	srv := httptest.NewServer(fake)
 	t.Cleanup(srv.Close)
 	mc := config.MediaDeliveryConfig{Enabled: true, AllowDirs: []string{dir}, MaxFiles: 5, MaxBytes: 50 << 20}
-	g, err := NewTelegramGateway(testToken, WithBaseURL(srv.URL), WithMediaDelivery(mc))
+	g, err := NewTelegramGateway(testToken, WithBaseURL(srv.URL), WithMediaDelivery(mc), WithAllowAll(time.Hour))
 	if err != nil {
 		t.Fatalf("NewTelegramGateway: %v", err)
 	}
@@ -923,7 +923,7 @@ func TestCallMultipartEnforcesCapWhileStreaming(t *testing.T) {
 	}()
 
 	mc := config.MediaDeliveryConfig{Enabled: true, MaxFiles: 5, MaxBytes: limit}
-	g, err := NewTelegramGateway(testToken, WithBaseURL(srv.URL), WithMediaDelivery(mc))
+	g, err := NewTelegramGateway(testToken, WithBaseURL(srv.URL), WithMediaDelivery(mc), WithAllowAll(time.Hour))
 	if err != nil {
 		t.Fatalf("NewTelegramGateway: %v", err)
 	}
@@ -1128,7 +1128,7 @@ func TestPollStreamMediaDelivery(t *testing.T) {
 	srv := httptest.NewServer(fake)
 	defer srv.Close()
 	mc := config.MediaDeliveryConfig{Enabled: true, AllowDirs: []string{dir}, MaxFiles: 5, MaxBytes: 50 << 20}
-	g, err := NewTelegramGateway(testToken, WithBaseURL(srv.URL), WithMediaDelivery(mc))
+	g, err := NewTelegramGateway(testToken, WithBaseURL(srv.URL), WithMediaDelivery(mc), WithAllowAll(time.Hour))
 	if err != nil {
 		t.Fatalf("NewTelegramGateway: %v", err)
 	}

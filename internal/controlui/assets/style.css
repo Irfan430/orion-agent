@@ -1,0 +1,13 @@
+:root { color-scheme: light dark; }
+body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 52rem; padding: 0 1rem; line-height: 1.5; }
+table { border-collapse: collapse; }
+th, td { border: 1px solid #888; padding: 0.35rem 0.8rem; text-align: left; }
+pre { overflow-x: auto; border: 1px solid #888; padding: 0.8rem; }
+.note { opacity: 0.85; }
+label { display: block; margin-bottom: 0.3rem; }
+input { padding: 0.4rem; min-width: 18rem; }
+button { padding: 0.45rem 1rem; cursor: pointer; }
+:focus-visible { outline: 3px solid currentColor; outline-offset: 2px; }
+.skip { position: absolute; left: -9999px; }
+.skip:focus { position: static; }
+@media (prefers-reduced-motion: reduce) { * { transition: none; animation: none; } }

@@ -55,6 +55,21 @@ func TestDefaultOpenRouterEntry(t *testing.T) {
 	if !providerNeedsAPIKey("openrouter") {
 		t.Fatal("providerNeedsAPIKey(openrouter) = false, want true (OpenRouter is a hosted API)")
 	}
+	// or-free is the local aggregator: no key of its own, virtual
+	// model id, aggregator endpoint.
+	entry, ok = cfg.Providers["or-free"]
+	if !ok {
+		t.Fatal("default config should include or-free")
+	}
+	if entry.BaseURL != "http://127.0.0.1:8791/v1" {
+		t.Fatalf("default or-free base_url = %q, want http://127.0.0.1:8791/v1 (local aggregator)", entry.BaseURL)
+	}
+	if entry.Model != "or-free" {
+		t.Fatalf("default or-free model = %q, want or-free (virtual cascade id)", entry.Model)
+	}
+	if providerNeedsAPIKey("or-free") {
+		t.Fatal("providerNeedsAPIKey(or-free) = true, want false (the local aggregator holds the key)")
+	}
 }
 
 func TestValidateErrors(t *testing.T) {
@@ -545,7 +560,7 @@ func TestKnownProviderHelpers(t *testing.T) {
 		t.Error("KnownProvider must reject unknown/empty names")
 	}
 	names := KnownProviderNames()
-	want := []string{"anthropic", "deepseek", "ollama", "openai", "openrouter"}
+	want := []string{"anthropic", "custom", "deepseek", "ollama", "openai", "openrouter", "or-free"}
 	if len(names) != len(want) {
 		t.Fatalf("KnownProviderNames() = %v, want %v", names, want)
 	}

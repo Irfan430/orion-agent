@@ -381,3 +381,24 @@ func TestChatExportOnlyExportsCaller(t *testing.T) {
 		t.Error("export leaked chat B's message")
 	}
 }
+
+// /model lists only providers actually configured (added): the
+// shipped default entries Load merges in (keyless anthropic /
+// openrouter / or-free spares) must not appear. testAppOnDir
+// configures ollama (default) + a keyed openai.
+func TestModelInfoForChatListsConfiguredOnly(t *testing.T) {
+	a := testAppOnDir(t, t.TempDir())
+	defer a.Close()
+	_, _, providers := a.ModelInfoForChat(111)
+	if strings.Join(providers, ",") != "ollama,openai" {
+		t.Errorf("ModelInfoForChat providers = %v, want [ollama openai] (configured only)", providers)
+	}
+	// Adding a key adds the provider; nothing else changes.
+	e := a.Config.Providers["deepseek"]
+	e.APIKey = "test-fake-key"
+	a.Config.Providers["deepseek"] = e
+	_, _, providers = a.ModelInfoForChat(111)
+	if strings.Join(providers, ",") != "deepseek,ollama,openai" {
+		t.Errorf("ModelInfoForChat providers after adding deepseek key = %v, want [deepseek ollama openai]", providers)
+	}
+}

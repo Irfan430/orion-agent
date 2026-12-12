@@ -25,6 +25,7 @@ import (
 	"github.com/irfan/orion/internal/model"
 	"github.com/irfan/orion/internal/permissions"
 	"github.com/irfan/orion/internal/sandbox"
+	"github.com/irfan/orion/internal/skills"
 	"github.com/irfan/orion/internal/version"
 )
 
@@ -78,20 +79,26 @@ func main() {
 		err = cmdSubagent(ctx, os.Args[2:])
 	case "agents":
 		err = cmdAgents(ctx, os.Args[2:])
+	case "room":
+		err = cmdRoom(ctx, os.Args[2:])
 	case "telegram":
 		err = cmdTelegram(ctx, os.Args[2:])
 	case "daemon":
 		err = cmdDaemon(ctx, os.Args[2:])
 	case "sessions":
 		err = cmdSessions(os.Args[2:])
+	case "review":
+		err = cmdReview(ctx, os.Args[2:])
 	case "backup":
 		err = cmdBackup(os.Args[2:])
+	case "errors":
+		err = cmdErrors(os.Args[2:])
 	case "version", "--version", "-v":
 		if len(os.Args) > 2 {
 			fmt.Fprintf(os.Stderr, "version: takes no arguments\n")
 			os.Exit(2)
 		}
-		fmt.Printf("orion %s (go, model-agnostic, telegram-only)\n", version.String())
+		fmt.Printf("orion %s (go, model-agnostic, telegram + opt-in discord)\n", version.String())
 	case "help", "--help", "-h":
 		if len(os.Args) > 2 {
 			fmt.Fprintf(os.Stderr, "help: takes no arguments (try: orion <command> --help)\n")
@@ -207,9 +214,9 @@ Usage:
   orion run [--config <path>] "prompt"   run one prompt through the agent
   orion chat                  interactive CLI chat (same agent, same memory)
   orion config show           show config (secrets masked)
-  orion config set-provider <openai|anthropic|ollama|deepseek>
+  orion config set-provider <openai|anthropic|ollama|deepseek|openrouter|or-free|custom>
   orion config set-model <model>
-  orion config set-api-key <openai|anthropic|ollama|deepseek> <key>
+  orion config set-api-key <openai|anthropic|ollama|deepseek|openrouter|or-free|custom> <key>
   orion config set-api-key <provider> -   read the key from stdin (avoids shell history / process list)
   orion status                provider, memory, tools, telegram status
   orion tools                 list tools
@@ -222,13 +229,20 @@ Usage:
   orion skills search <query>
   orion subagent run "brief"  run a brief as a managed child agent
   orion agents                list subagent tasks (same view as /agents)
+  orion room create|list|say|transcript   multi-agent rooms (opt-in, CLI-only)
   orion telegram test         verify the Telegram bot token (getMe)
   orion telegram poll         start the Telegram gateway (polling)
   orion daemon                run Telegram polling until interrupted
   orion sessions              list CLI sessions (transcripts)
   orion sessions resume <id>  resume a CLI session
   orion sessions new          start a fresh CLI session
+  orion review run [session]  background-review a session into pending proposals (opt-in)
+  orion review list [--all]   list review proposals (pending, or all)
+  orion review apply <id>     approve a pending proposal
+  orion review reject <id>    reject a pending proposal
   orion backup                snapshot ~/.orion (newest 7 kept)
+  orion errors [--tail N] [--level error|warn] [--component NAME] [--grep TEXT]
+                              tail the dedicated error log (~/.orion/errors.log)
   orion version               print version
 `, version.Version)
 }
@@ -267,13 +281,32 @@ func maskSecret(s string) string {
 	return "****"
 }
 
+// maskProviderKeys is maskSecret for a provider entry: set when
+// the entry has any credential in its pool (api_key or api_keys),
+// revealing nothing about the values or their lengths.
+func maskProviderKeys(p config.ProviderConfig) string {
+	if !p.HasAPIKey() {
+		return "(not set)"
+	}
+	return "****"
+}
+
 // providerKey returns the canonical map key for a provider name,
 // matched case-insensitively, so "OpenAI" finds the "openai" entry.
+// A known provider with no entry yet (custom, P2-1: it has no
+// shipped defaults, so it exists only once written by hand) still
+// resolves to its canonical name, so set-provider/set-api-key fail
+// in Save's validation with the real problem ("not in providers" /
+// the missing base_url) instead of calling a supported provider
+// "unknown".
 func providerKey(cfg *config.Config, name string) (string, bool) {
 	for key := range cfg.Providers {
 		if strings.EqualFold(key, name) {
 			return key, true
 		}
+	}
+	if config.KnownProvider(name) {
+		return strings.ToLower(strings.TrimSpace(name)), true
 	}
 	return "", false
 }
@@ -379,9 +412,9 @@ Type /quit to exit. Takes no arguments.
 func configUsage() {
 	fmt.Print(`Usage:
   orion config show                          show config (secrets masked)
-  orion config set-provider <openai|anthropic|ollama|deepseek>
+  orion config set-provider <openai|anthropic|ollama|deepseek|openrouter|or-free|custom>
   orion config set-model <model>
-  orion config set-api-key <openai|anthropic|ollama|deepseek> <key>
+  orion config set-api-key <openai|anthropic|ollama|deepseek|openrouter|or-free|custom> <key>
   orion config set-api-key <provider> -      read the key from stdin (avoids shell history / process list)
 `)
 }
@@ -412,12 +445,163 @@ func cmdConfig(args []string) error {
 		}
 		fmt.Printf("data_dir:        %s\n", cfg.DataDir)
 		fmt.Printf("default_provider: %s\n", cfg.DefaultProvider)
+		// M-B1b: the configured fallback chain, as configured
+		// (not FallbackChain(): the default is the chain head by
+		// construction and must not be re-listed here). Empty
+		// means no fallback — say so honestly, like the
+		// "(not set)" style used for unset secrets.
+		if len(cfg.FallbackProviders) == 0 {
+			fmt.Printf("fallback_providers: (none)\n")
+		} else {
+			fmt.Printf("fallback_providers: [%s]\n", strings.Join(cfg.FallbackProviders, ", "))
+		}
 		fmt.Printf("model:           %s\n", active.Model)
-		fmt.Printf("provider api_key: %s\n", maskSecret(active.APIKey))
+		// M-C3 (P2-4): report the credential pool size, count
+		// only — never a value. A pool-only entry (api_keys
+		// without api_key) is set, not "(not set)".
+		if n := len(active.Keys()); n > 1 {
+			fmt.Printf("provider api_key: **** (%d keys configured)\n", n)
+		} else if n == 1 {
+			fmt.Printf("provider api_key: ****\n")
+		} else {
+			fmt.Printf("provider api_key: (not set)\n")
+		}
 		fmt.Printf("provider base_url: %s\n", active.BaseURL)
 		fmt.Printf("telegram_token:  %s\n", maskSecret(cfg.TelegramToken))
+		// P0 #9: who the owner is and where that came from —
+		// explicit telegram_owner_id, the first-allowlist-entry
+		// fallback, or nobody (owner-only ops refused for all).
+		if cfg.TelegramOwnerID > 0 {
+			fmt.Printf("telegram_owner_id: %d (explicit)\n", cfg.TelegramOwnerID)
+		} else if ownerID := messaging.ResolveOwnerID(0, cfg.TelegramAllowedChats); ownerID != 0 {
+			fmt.Printf("telegram_owner_id: (unset; owner %d via first telegram_allowed_chats entry)\n", ownerID)
+		} else {
+			fmt.Printf("telegram_owner_id: (unset; no owner)\n")
+		}
 		fmt.Printf("max_steps:       %d\n", cfg.MaxSteps)
 		fmt.Printf("timeout_seconds: %d\n", cfg.TimeoutSeconds)
+		// M-B3b: the budget fields, as configured. 0 is a real
+		// setting for both (unlimited / alert disabled) — say
+		// so honestly, like the "(none)" style above, instead
+		// of printing a bare 0 an operator could misread.
+		if cfg.PerChatDailyTokenBudget == 0 {
+			fmt.Printf("per_chat_daily_token_budget: (unlimited)\n")
+		} else {
+			fmt.Printf("per_chat_daily_token_budget: %d\n", cfg.PerChatDailyTokenBudget)
+		}
+		if cfg.DailyBudgetAlertThresholdTokens == 0 {
+			fmt.Printf("daily_budget_alert_threshold_tokens: (disabled)\n")
+		} else {
+			fmt.Printf("daily_budget_alert_threshold_tokens: %d\n", cfg.DailyBudgetAlertThresholdTokens)
+		}
+		// M-B4b: the debug pprof state, as configured. The
+		// port is the EFFECTIVE port (DebugPprofPort: config
+		// 0 means the 6060 default) — printing the raw 0
+		// would hide where the endpoint actually listens.
+		// Disabled says so honestly, like the "(disabled)"
+		// style above.
+		if cfg.Debug.PprofEnabled {
+			fmt.Printf("debug_pprof: enabled (port %d)\n", cfg.DebugPprofPort())
+		} else {
+			fmt.Printf("debug_pprof: (disabled)\n")
+		}
+		// M-E6: the localhost control UI state, same style.
+		if cfg.ControlUI.Enabled {
+			fmt.Printf("control_ui: enabled (port %d, 127.0.0.1 only)\n", cfg.ControlUIPort())
+		} else {
+			fmt.Printf("control_ui: (disabled)\n")
+		}
+		// M-C9a (P2-8a): image generation state, as configured.
+		// Absent means the image_generate tool is gated off — say
+		// so honestly, like the "(disabled)" style above. Only the
+		// provider/model names print, never a key.
+		if cfg.ImageGeneration == nil {
+			fmt.Printf("image_generation: (disabled)\n")
+		} else {
+			fmt.Printf("image_generation: provider=%s model=%s\n", cfg.ImageGeneration.Provider, cfg.ImageGeneration.Model)
+		}
+		// Text-to-speech state (P2-8b; explicit toggle + Indic
+		// backend, owner order 2026-12-11): the enabled state
+		// plus the configured backend and model/voice print
+		// even while disabled, so the owner can see what
+		// flipping "enabled": true would turn on. A custom
+		// command is reported as such, never echoed.
+		if s := cfg.TextToSpeechSettings(); !s.Configured {
+			fmt.Printf("text_to_speech: disabled (not configured)\n")
+		} else {
+			state := "disabled"
+			if s.Enabled {
+				state = "enabled"
+			}
+			switch {
+			case len(s.Command) > 0:
+				fmt.Printf("text_to_speech: %s backend=%s voice=%s synthesizer=custom command\n", state, s.Backend, s.Voice)
+			case s.Backend == "indic":
+				fmt.Printf("text_to_speech: %s backend=indic model=%s voice=%s\n", state, s.ModelDir, s.Voice)
+			default:
+				fmt.Printf("text_to_speech: %s backend=%s voice=%s synthesizer=ffmpeg-flite\n", state, s.Backend, s.Voice)
+			}
+		}
+		// Speech-to-text state (owner order 2026-12-11): the
+		// toggle plus model/language print even while disabled,
+		// so the owner can see what flipping "enabled": true
+		// would turn on. The API key is masked, never printed.
+		if s := cfg.SpeechToTextSettings(); !s.Configured {
+			fmt.Printf("speech_to_text: disabled (not configured)\n")
+		} else {
+			state := "disabled"
+			if s.Enabled {
+				state = "enabled"
+			}
+			fmt.Printf("speech_to_text: %s model=%s language=%s api_key=%s\n", state, s.Model, s.Language, maskSecret(s.APIKey))
+		}
+		// M-E1 (P2-13): discord channel state. Allowlist sizes
+		// print; the token is masked, never printed.
+		if s := cfg.DiscordSettings(); !s.Configured {
+			fmt.Printf("discord: disabled (not configured)\n")
+		} else {
+			state := "disabled"
+			if s.Enabled {
+				state = "enabled"
+			}
+			fmt.Printf("discord: %s allowed_users=%d allowed_channels=%d token=%s\n", state, len(s.AllowedUserIDs), len(s.AllowedChannelIDs), maskSecret(s.Token))
+		}
+		// P2-10: background-review state. The budget/min-turns
+		// print even while disabled, so the owner can see what
+		// flipping "enabled": true would turn on.
+		if s := cfg.BackgroundReviewSettings(); !s.Configured {
+			fmt.Printf("background_review: disabled (not configured)\n")
+		} else {
+			state := "disabled"
+			if s.Enabled {
+				state = "enabled"
+			}
+			fmt.Printf("background_review: %s token_budget=%d min_turns=%d\n", state, s.TokenBudget, s.MinTurns)
+		}
+		// M-E7: multi-agent rooms state (opt-in, CLI-only).
+		if cfg.RoomsEnabled() {
+			fmt.Printf("rooms: enabled (CLI-only, no Telegram surface)\n")
+		} else {
+			fmt.Printf("rooms: disabled (opt in with \"rooms\": {\"enabled\": true})\n")
+		}
+		// M-C9c (P2-8c): browser tool state, as configured.
+		// Absent means the browser tool is gated off. Only the
+		// binary choice and sandbox opt-in print.
+		if cfg.Browser == nil {
+			fmt.Printf("browser: (disabled)\n")
+		} else {
+			binary, noSandbox, _ := cfg.BrowserSettings()
+			if binary == "" {
+				binary = "auto"
+			}
+			fmt.Printf("browser: binary=%s no_sandbox=%v\n", binary, noSandbox)
+		}
+		// M-F8: dedicated error log state (on by default).
+		if s := cfg.ErrorLogSettings(); s.Enabled {
+			fmt.Printf("error_log: enabled path=%s max_bytes=%d max_files=%d\n", filepath.Join(cfg.DataDir, "errors.log"), s.MaxBytes, s.MaxFiles)
+		} else {
+			fmt.Printf("error_log: disabled (errors go to stderr/journal only)\n")
+		}
 		fmt.Printf("sandbox_enabled: %v\n", cfg.Sandbox.Enabled)
 		fmt.Printf("sandbox_root:    %s\n", cfg.Sandbox.Root)
 		// F-A21-11: the probe RESULT, not just the config flag — a
@@ -444,7 +628,7 @@ func cmdConfig(args []string) error {
 		sort.Strings(names)
 		for _, n := range names {
 			p := cfg.Providers[n]
-			fmt.Printf("  %s: model=%s base_url=%s api_key=%s\n", n, p.Model, p.BaseURL, maskSecret(p.APIKey))
+			fmt.Printf("  %s: model=%s base_url=%s api_key=%s api_keys=%d\n", n, p.Model, p.BaseURL, maskProviderKeys(p), len(p.Keys()))
 		}
 		return nil
 	}
@@ -464,7 +648,7 @@ func cmdConfig(args []string) error {
 	switch args[0] {
 	case "set-provider":
 		if len(args) < 2 {
-			return fmt.Errorf("config set-provider: provide a provider name (openai|anthropic|ollama|deepseek)")
+			return fmt.Errorf("config set-provider: provide a provider name (openai|anthropic|ollama|deepseek|openrouter|or-free|custom)")
 		}
 		if len(args) > 2 {
 			return fmt.Errorf("config set-provider: takes exactly one provider name (got %q)", strings.Join(args[1:], " "))
@@ -504,7 +688,7 @@ func cmdConfig(args []string) error {
 		// default provider, so the CLI needs a way to store a key for
 		// a provider before switching to it.
 		if len(args) < 3 {
-			return fmt.Errorf("config set-api-key: usage: orion config set-api-key <openai|anthropic|ollama|deepseek> <key>")
+			return fmt.Errorf("config set-api-key: usage: orion config set-api-key <openai|anthropic|ollama|deepseek|openrouter|or-free|custom> <key>")
 		}
 		if len(args) > 3 {
 			return fmt.Errorf("config set-api-key: takes exactly a provider name and a key")
@@ -535,7 +719,14 @@ func cmdConfig(args []string) error {
 		if err := cfg.Save(defaultPath); err != nil {
 			return err
 		}
-		fmt.Printf("api key set for %s\n", key)
+		if len(p.APIKeys) > 0 {
+			// The new key becomes the pool head; the api_keys
+			// spares stay configured behind it. Say so (count
+			// only) so the operator is not surprised later.
+			fmt.Printf("api key set for %s (%d additional key(s) in api_keys remain configured)\n", key, len(p.APIKeys))
+		} else {
+			fmt.Printf("api key set for %s\n", key)
+		}
 		return nil
 	default:
 		return fmt.Errorf("config: unknown subcommand %q (try: show, set-provider, set-model, set-api-key)", args[0])
@@ -647,6 +838,9 @@ func memoryUsage() {
   orion memory add <key> <value>
   orion memory get <key>
   orion memory search <query>
+  orion memory backfill [--dry-run] [--include-chat-sessions]
+                              promote v1 facts + session extraction
+                              into typed memories (idempotent)
 `)
 }
 
@@ -680,8 +874,34 @@ func cmdMemory(args []string) error {
 		if len(args) < 2 {
 			return fmt.Errorf("memory search: usage: orion memory search <query>")
 		}
+	case "backfill":
+		dryRun, includeChats := false, false
+		for _, a := range args[1:] {
+			switch a {
+			case "--dry-run":
+				dryRun = true
+			case "--include-chat-sessions":
+				includeChats = true
+			default:
+				return fmt.Errorf("memory backfill: unknown flag %q (try: --dry-run, --include-chat-sessions)", a)
+			}
+		}
+		rep, err := app.BackfillMemory(dryRun, includeChats)
+		if err != nil {
+			return err
+		}
+		mode := ""
+		if rep.DryRun {
+			mode = " (dry run, no memories written; empty store directories may be created)"
+		}
+		fmt.Printf("backfill%s: created=%d skipped=%d duplicate=%d redacted=%d malformed=%d\n",
+			mode, rep.Created, rep.Skipped, rep.Duplicate, rep.Redacted, rep.Malformed)
+		for _, name := range rep.Names {
+			fmt.Printf("  + %s\n", name)
+		}
+		return nil
 	default:
-		return fmt.Errorf("memory: unknown subcommand %q (try: list, add, get, search)", args[0])
+		return fmt.Errorf("memory: unknown subcommand %q (try: list, add, get, search, backfill)", args[0])
 	}
 	l, err := buildLocal()
 	if err != nil {
@@ -758,9 +978,19 @@ func cmdSkills(args []string) error {
 		return nil
 	}
 	for _, s := range list {
-		fmt.Printf("%s — %s\n", s.Name, s.Description)
+		fmt.Println(formatSkillLine(s))
 	}
 	return nil
+}
+
+// formatSkillLine renders one `orion skills` row, including the
+// skill's source (M-D2): [builtin] for an untouched seeded
+// default, [user] for the user's own file or an edited default.
+func formatSkillLine(s skills.Skill) string {
+	if s.Source == "" {
+		return fmt.Sprintf("%s — %s", s.Name, s.Description)
+	}
+	return fmt.Sprintf("%s [%s] — %s", s.Name, s.Source, s.Description)
 }
 
 func subagentUsage() {
@@ -862,7 +1092,7 @@ func cmdTelegram(ctx context.Context, args []string) error {
 			return fmt.Errorf("telegram: no token configured (set ORION_TELEGRAM_TOKEN or config telegram_token)")
 		}
 		applyTelegramBaseURL()
-		gw, err := messaging.NewTelegramGateway(cfg.TelegramToken, messaging.WithAllowedChats(cfg.TelegramAllowedChats...))
+		gw, err := messaging.NewTelegramGateway(cfg.TelegramToken, messaging.WithAllowedChats(cfg.TelegramAllowedChats...), messaging.WithOwnerID(messaging.ResolveOwnerID(cfg.TelegramOwnerID, cfg.TelegramAllowedChats)))
 		if err != nil {
 			return err
 		}
@@ -914,7 +1144,7 @@ func cmdTelegram(ctx context.Context, args []string) error {
 		// An empty allowlist refuses startup (see
 		// messaging.CheckTelegramAllowlist): polling with no
 		// allowlist would let any Telegram chat drive the agent.
-		if err := messaging.CheckTelegramAllowlist(a.Config.TelegramAllowedChats, a.Config.AllowAllTelegramChats); err != nil {
+		if err := messaging.CheckTelegramAllowlist(a.Config.TelegramAllowedChats, messaging.ResolveOwnerID(a.Config.TelegramOwnerID, a.Config.TelegramAllowedChats), a.Config.AllowAllTelegramChats); err != nil {
 			return err
 		}
 		// F-A6-3: the gate is wired before polling starts, and
@@ -1004,7 +1234,7 @@ Run Telegram polling until interrupted. Takes no arguments.
 	// An empty allowlist refuses startup (see
 	// messaging.CheckTelegramAllowlist): polling with no allowlist
 	// would let any Telegram chat drive the agent.
-	if err := messaging.CheckTelegramAllowlist(a.Config.TelegramAllowedChats, a.Config.AllowAllTelegramChats); err != nil {
+	if err := messaging.CheckTelegramAllowlist(a.Config.TelegramAllowedChats, messaging.ResolveOwnerID(a.Config.TelegramOwnerID, a.Config.TelegramAllowedChats), a.Config.AllowAllTelegramChats); err != nil {
 		return err
 	}
 	// F-A6-3: the permission gate is wired before polling
@@ -1067,9 +1297,10 @@ func startDebugEndpoint(a *app.App) *debug.Server {
 // cmd/oriond's buildCommandEnv, so the env stays valid even before
 // wireGate installs the gate; a dispatch before the gate exists
 // replies that rules are unavailable instead of guessing. The
-// owner is the first allowlisted chat, as in wireGate.
+// owner is ResolveOwnerID (explicit telegram_owner_id, else
+// first positive allowlisted chat), as in wireGate.
 func newRulesCommandEnv(a *app.App) *messaging.CommandEnv {
-	ownerID := messaging.OwnerIDFromAllowlist(a.Config.TelegramAllowedChats)
+	ownerID := messaging.ResolveOwnerID(a.Config.TelegramOwnerID, a.Config.TelegramAllowedChats)
 	return &messaging.CommandEnv{
 		OwnerID: ownerID,
 		IsOwner: func(chatID int64) bool {
@@ -1255,11 +1486,18 @@ func pollTelegram(a *app.App, gw *messaging.TelegramGateway, ctx context.Context
 func newTelegramGateway(a *app.App) (*messaging.TelegramGateway, error) {
 	gwOpts := []messaging.GatewayOption{
 		messaging.WithAllowedChats(a.Config.TelegramAllowedChats...),
-		// Polling-health notes and dropped-chat IDs go to stderr,
-		// where the rest of the CLI's lifecycle logging goes.
-		messaging.WithLogger(func(format string, args ...any) {
-			fmt.Fprintf(os.Stderr, "orion: "+format+"\n", args...)
-		}),
+		// Owner (P0 #9): explicit telegram_owner_id wins, else
+		// first positive allowlist entry. The owner passes the
+		// gateway checks even with an empty allowlist; everyone
+		// else fails closed.
+		messaging.WithOwnerID(messaging.ResolveOwnerID(a.Config.TelegramOwnerID, a.Config.TelegramAllowedChats)),
+		// Polling-health notes and dropped-chat IDs go through
+		// the app logger: stderr as before, plus the error-log
+		// tee (M-F8 review P2-2).
+		messaging.WithLogger(a.Logf),
+		// Decided-watermark persistence, same as oriond: decided
+		// updates must not replay after a restart.
+		messaging.WithOffsetPersistence(a.Config.DataDir),
 		// Media delivery: the agent's MEDIA: tags send files from
 		// anywhere on the machine (denylist-only by default, or
 		// media_allow_dirs when set) to the chat.
@@ -1277,6 +1515,11 @@ func newTelegramGateway(a *app.App) (*messaging.TelegramGateway, error) {
 			provider, modelName, _ := a.ModelInfoForChat(chatID)
 			return provider, modelName
 		}),
+		// Speech-to-text (owner order 2026-12-11): voice notes
+		// transcribe via Groq Whisper only when the explicit
+		// speech_to_text toggle is enabled; disabled means zero
+		// requests and the honest cannot-process reply.
+		messaging.WithSpeechToText(a.Config.SpeechToTextSettings()),
 	}
 	if a.Config.AllowAllTelegramChats {
 		// P2-O5 / F-A17-4: the opt-in is time-boxed — IsChatAllowed
@@ -1303,13 +1546,14 @@ func newTelegramGateway(a *app.App) (*messaging.TelegramGateway, error) {
 // edit it in place) and the expiry hook, and installs the callback
 // handler that resolves taps. It returns the gate and the card
 // tracker; a nil gate is never returned on success, so callers can
-// assert the loop is gated. The owner is the first allowlisted
-// chat (see messaging.OwnerIDFromAllowlist): daemon-wide decisions
+// assert the loop is gated. The owner is ResolveOwnerID (explicit
+// telegram_owner_id, else first positive allowlisted chat):
+// daemon-wide decisions
 // are owner-only in oriond, and here the owner is the only
 // approver besides the requester.
 func wireGate(a *app.App, gw *messaging.TelegramGateway) (*permissions.Gate, *messaging.ApprovalCards, error) {
 	cards := messaging.NewApprovalCards()
-	ownerID := messaging.OwnerIDFromAllowlist(a.Config.TelegramAllowedChats)
+	ownerID := messaging.ResolveOwnerID(a.Config.TelegramOwnerID, a.Config.TelegramAllowedChats)
 	gate, err := a.NewPermissionGate(messaging.ApprovalPrompter(gw, cards, "orion"))
 	if err != nil {
 		return nil, nil, err
@@ -1326,7 +1570,11 @@ func wireGate(a *app.App, gw *messaging.TelegramGateway) (*permissions.Gate, *me
 	// only in memory, so a restart voids every card sent before it.
 	fmt.Fprintf(os.Stderr, "orion: note: approval/question cards from before this restart are void (pending approvals and questions do not survive a restart); tapping one answers that the request is no longer pending\n")
 	if ownerID != 0 {
-		fmt.Fprintf(os.Stderr, "orion: owner chat %d (first telegram_allowed_chats entry)\n", ownerID)
+		if a.Config.TelegramOwnerID > 0 {
+			fmt.Fprintf(os.Stderr, "orion: owner chat %d (telegram_owner_id)\n", ownerID)
+		} else {
+			fmt.Fprintf(os.Stderr, "orion: owner chat %d (first telegram_allowed_chats entry)\n", ownerID)
+		}
 	}
 	// Daily budget threshold alert (F-A18-11, rc24): same
 	// delivery as oriond — when a chat's usage today reaches

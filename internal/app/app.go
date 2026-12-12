@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -17,6 +18,8 @@ import (
 	"github.com/irfan/orion/internal/budget"
 	"github.com/irfan/orion/internal/config"
 	"github.com/irfan/orion/internal/core"
+	"github.com/irfan/orion/internal/cost"
+	"github.com/irfan/orion/internal/errlog"
 	"github.com/irfan/orion/internal/hooks"
 	"github.com/irfan/orion/internal/mcp"
 	"github.com/irfan/orion/internal/memory"
@@ -60,6 +63,10 @@ type App struct {
 	// so a re-delivered turn replays recorded tool results
 	// instead of re-executing them.
 	toolJournal *core.ToolJournal
+	// errLog is the dedicated error log (M-F8) tee'd from Logger;
+	// nil when disabled in config or it could not be opened
+	// (stderr/journald logging continues either way).
+	errLog *errlog.Log
 	// Hooks is the hook bus (rc9, audit P0 #6), loaded from
 	// <dataDir>/hooks in Build; nil for hand-built Apps, which run
 	// without hooks. The bus is shared by the global agent and
@@ -102,6 +109,19 @@ type App struct {
 	// directory; "" means "process working directory"). It is kept
 	// so SwitchProvider can re-apply it to a replacement agent.
 	driftRoot string
+	// mistakeRecorder is the M-D4 deterministic mistake-ledger
+	// sink shared by the global and per-chat agents; nil unless
+	// background_review is enabled (see wireMistakeLedger). Kept
+	// so provider switches and per-chat agent rebuilds re-apply
+	// it instead of silently dropping the ledger.
+	mistakeRecorder *mistakeLedgerAdapter
+	// priceTable is the live-merged price table (M-F2): nil until
+	// RefreshPrices succeeds, when /usage and the switch-cost
+	// warning price from the dated table and /usage warns if it
+	// is stale. Guarded by priceMu; tables are immutable once
+	// installed (Merged returns a new table).
+	priceMu    sync.RWMutex
+	priceTable *cost.Table
 
 	// mu guards the Agent/Provider pair against a concurrent
 	// SwitchProvider. agent()/provider() take the read lock;
@@ -173,14 +193,69 @@ type App struct {
 	globalSessionID  string
 }
 
+// newAppLogger builds the app logger: stderr (journald) always,
+// plus the dedicated error log tee (M-F8) unless config opts out.
+// An error-log open failure is reported on stderr and never blocks
+// startup — the daemon runs journald-only, as before M-F8.
+func newAppLogger(cfg *config.Config) (*log.Logger, *errlog.Log) {
+	if s := cfg.ErrorLogSettings(); s.Enabled {
+		el, err := errlog.Open(cfg.DataDir, errlog.Options{MaxBytes: s.MaxBytes, MaxFiles: s.MaxFiles})
+		if err != nil {
+			logger := log.New(os.Stderr, "orion: ", log.LstdFlags)
+			logger.Printf("error log: disabled (%v); errors go to stderr/journal only", err)
+			return logger, nil
+		}
+		return log.New(errlog.Tee(os.Stderr, el), "orion: ", log.LstdFlags), el
+	}
+	return log.New(os.Stderr, "orion: ", log.LstdFlags), nil
+}
+
+// Logf writes one daemon lifecycle line through the app logger, so
+// it reaches stderr/journald AND the error-log tee (M-F8). It is the
+// closure cmd/oriond and cmd/orion hand to the Telegram/Discord
+// gateways' WithLogger/WithDiscordLogger — polling-health and
+// Discord failures are exactly the errors errors.log exists for, so
+// they must not bypass the tee with a direct stderr write. A nil App
+// or nil Logger (hand-built Apps in tests) falls back to stderr.
+func (a *App) Logf(format string, args ...any) {
+	if a != nil && a.Logger != nil {
+		a.Logger.Printf(format, args...)
+		return
+	}
+	fmt.Fprintf(os.Stderr, "orion: "+format+"\n", args...)
+}
+
+// AttachLogWriter adds w (the control-UI log ring) as an extra sink
+// for the app logger WITHOUT dropping the existing sinks: output is
+// composed as MultiWriter(stderr, errLog, w), errLog omitted when
+// disabled/unavailable. Replacing the output outright (the old
+// oriond wiring) silently disabled the error-log tee whenever the
+// control UI was enabled (M-F8 review P2-1). A second call replaces
+// the previously attached writer, keeping stderr+errLog.
+func (a *App) AttachLogWriter(w io.Writer) {
+	if a == nil || a.Logger == nil || w == nil {
+		return
+	}
+	writers := []io.Writer{os.Stderr}
+	if a.errLog != nil {
+		writers = append(writers, a.errLog)
+	}
+	a.Logger.SetOutput(io.MultiWriter(append(writers, w)...))
+}
+
 // Build loads config (default path when path == "") and wires every module.
 // Provider selection comes from config only; no provider is hardcoded here.
-func Build(path string) (*App, error) {
-	logger := log.New(os.Stderr, "orion: ", log.LstdFlags)
+func Build(path string) (built *App, buildErr error) {
 	cfg, err := config.Load(path)
 	if err != nil {
 		return nil, fmt.Errorf("app: %w", err)
 	}
+	logger, el := newAppLogger(cfg)
+	defer func() {
+		if buildErr != nil && el != nil {
+			_ = el.Close()
+		}
+	}()
 	active, err := cfg.ActiveProvider()
 	if err != nil {
 		return nil, fmt.Errorf("app: active provider: %w", err)
@@ -188,11 +263,26 @@ func Build(path string) (*App, error) {
 	provider, err := model.NewProvider(model.ProviderConfig{
 		Name:    active.Name,
 		APIKey:  active.APIKey,
+		APIKeys: active.APIKeys,
 		BaseURL: active.BaseURL,
 		Model:   active.Model,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("app: provider %q: %w", active.Name, err)
+	}
+	// Live context-window detection (P2-2): probe the provider's
+	// /models endpoint once at startup so a model whose window
+	// differs from the static table (a new free model, the
+	// aggregator's moving or-free pool window) is budgeted
+	// correctly without a code change. Bounded and failure-proof
+	// by design (model.DetectContextWindow): a dead endpoint
+	// costs at most the probe timeout and the static table
+	// applies — startup never fails on the probe. The log line
+	// is the operator surface for which window is in force.
+	if window, detected := model.DetectContextWindow(context.Background(), provider); detected {
+		logger.Printf("context window: provider %s model %s window %d tokens (detected via /models)", active.Name, active.Model, window)
+	} else {
+		logger.Printf("context window: provider %s model %s window %d tokens (static table fallback)", active.Name, active.Model, window)
 	}
 	// Planning store: created here so the daemon owns it — it is
 	// passed to the registry in ToolDeps (the planning tools share
@@ -214,8 +304,14 @@ func Build(path string) (*App, error) {
 		SandboxCfg:         cfg.Sandbox,
 		TrustedEgressCIDRs: cfg.TrustedEgressCIDRs,
 		PlanningStore:      planningStore,
-		CaptureBudget:      captureBudget,
-		CaptureBudgetOwner: true,
+		// M-E5: cron_schedule validates a per-job provider/model
+		// override against this live config at schedule time.
+		CronOverrideValidator: cronOverrideValidator(cfg),
+		CaptureBudget:         captureBudget,
+		CaptureBudgetOwner:    true,
+		ImageGen:              imageGenDeps(cfg),
+		TTS:                   ttsDeps(cfg),
+		Browser:               browserDeps(cfg),
 	})
 	if err != nil {
 		return nil, err
@@ -239,6 +335,10 @@ func Build(path string) (*App, error) {
 	// time (see chats.go), and re-asserted in Handle so a provider
 	// switch (which rebuilds the agent) cannot silently drop it.
 	hookBus := hooks.NewBus(cfg.DataDir)
+	// Runtime hook failures go through the app logger so the
+	// error-log tee captures them (M-F8 review P2-2); the bus's
+	// default logger writes straight to stderr.
+	hookBus.SetLogger(logger)
 	for _, err := range hookBus.LoadErrors() {
 		logger.Printf("hooks: %v", err)
 	}
@@ -261,7 +361,7 @@ func Build(path string) (*App, error) {
 	// JSON facts), session-memory extraction, and the layers the
 	// Telegram memory commands use. Best-effort by design — see
 	// wireMemoryV2.
-	typedStore, sessionLog, typedAdapter, driftRoot := wireMemoryV2(logger, cfg.DataDir, mem, agent)
+	typedStore, sessionLog, typedAdapter, driftRoot, mistakeRecorder := wireMemoryV2(logger, cfg.DataDir, mem, agent, cfg.BackgroundReviewSettings().Enabled)
 
 	// app is declared here so the usage-sink closure below can close
 	// over it: it is assigned at the return, and the closure only runs
@@ -323,6 +423,21 @@ func Build(path string) (*App, error) {
 	}
 	agent.SetSkills(skillReg)
 
+	// The tool_search tool is the model's discovery path for the
+	// deferred tools (see tools/tool_search.go): it needs the
+	// registry to search, so it is registered late like the skill
+	// tool. Registering after agent creation is safe for the same
+	// reason — the agent loop reads definitions fresh on every
+	// step, and the core set gains tool_search the moment it is
+	// registered. Children get their own registry (see
+	// newChildRegistry): a child without tool_search simply never
+	// reveals deferred tools, it does not break.
+	if searchTool, err := tools.NewToolSearchTool(registry); err != nil {
+		return nil, fmt.Errorf("app: tool_search tool: %w", err)
+	} else if err := registry.Register(searchTool); err != nil {
+		return nil, fmt.Errorf("app: register tool_search tool: %w", err)
+	}
+
 	var audit *security.AuditLog
 	audit, err = security.NewAuditLog(filepath.Join(cfg.DataDir, "audit.jsonl"))
 	if err != nil {
@@ -340,6 +455,7 @@ func Build(path string) (*App, error) {
 		captureBudget: captureBudget,
 		StartedAt:     time.Now(),
 		typedStore:    typedStore, sessionLog: sessionLog, typedAdapter: typedAdapter, driftRoot: driftRoot,
+		mistakeRecorder: mistakeRecorder, errLog: el,
 	}
 	// Provider fallback chain (opt-in via config): the factory
 	// resolves each chain entry through the App, so entries use
@@ -437,6 +553,63 @@ type Local struct {
 	// (rc9); nil when no MCP servers are configured. Closed by
 	// Local.Close.
 	MCP *mcp.Manager
+	// errLog is the M-F8 error log tee'd from the local logger;
+	// closed by Local.Close. Nil when disabled/unopenable.
+	errLog *errlog.Log
+}
+
+// imageGenDeps converts the config's image_generation section to
+// the tools-side endpoint (P2-8a). Absent config converts to the
+// zero deps: image_generate stays registered but gated off, and
+// no request is ever made. The credential pool travels in memory
+// only — it is the named provider's existing pool, never a second
+// copy on disk.
+func imageGenDeps(cfg *config.Config) tools.ImageGenDeps {
+	provider, baseURL, model, keys, outputDir, enabled := cfg.ImageGenerationEndpoint()
+	if !enabled {
+		return tools.ImageGenDeps{}
+	}
+	return tools.ImageGenDeps{
+		Provider:  provider,
+		BaseURL:   baseURL,
+		Model:     model,
+		APIKeys:   keys,
+		OutputDir: outputDir,
+	}
+}
+
+// ttsDeps converts the config's text_to_speech section to the
+// tools-side local synthesizer (P2-8b). The backend/model stay
+// resolved while the toggle is OFF so the tool's disabled
+// error can name the configured backend; Enabled is the
+// explicit toggle and nothing execs while it is false.
+func ttsDeps(cfg *config.Config) tools.TTSDeps {
+	s := cfg.TextToSpeechSettings()
+	return tools.TTSDeps{
+		Enabled:   s.Enabled,
+		Backend:   s.Backend,
+		Voice:     s.Voice,
+		ModelDir:  s.ModelDir,
+		Python:    s.Python,
+		Command:   s.Command,
+		OutputDir: s.OutputDir,
+	}
+}
+
+// browserDeps converts the config's browser section to the
+// tools-side browser configuration (P2-8c). Absent config
+// converts to the zero deps: browser stays registered but gated
+// off, and no browser process is ever launched.
+func browserDeps(cfg *config.Config) tools.BrowserDeps {
+	binary, noSandbox, enabled := cfg.BrowserSettings()
+	if !enabled {
+		return tools.BrowserDeps{}
+	}
+	return tools.BrowserDeps{
+		Enabled:   true,
+		Binary:    binary,
+		NoSandbox: noSandbox,
+	}
 }
 
 // BuildLocal loads config (default path when path == "") and wires the
@@ -444,12 +617,17 @@ type Local struct {
 // steps (including its skills error handling: a partially broken
 // skills dir is logged, not fatal, and a stat failure other than
 // "missing" is logged instead of silently skipped).
-func BuildLocal(path string) (*Local, error) {
-	logger := log.New(os.Stderr, "orion: ", log.LstdFlags)
+func BuildLocal(path string) (built *Local, buildErr error) {
 	cfg, err := config.Load(path)
 	if err != nil {
 		return nil, fmt.Errorf("app: %w", err)
 	}
+	logger, el := newAppLogger(cfg)
+	defer func() {
+		if buildErr != nil && el != nil {
+			_ = el.Close()
+		}
+	}()
 	// Planning store persistence, as in Build: without this the
 	// CLI's todo/task state stays in-memory and is lost on exit.
 	// The store is created here and passed to the registry in
@@ -459,9 +637,13 @@ func BuildLocal(path string) (*Local, error) {
 		return nil, fmt.Errorf("app: planning store: %w", err)
 	}
 	registry, err := tools.DefaultRegistryWithDeps(tools.ToolDeps{
-		SandboxCfg:         cfg.Sandbox,
-		TrustedEgressCIDRs: cfg.TrustedEgressCIDRs,
-		PlanningStore:      planningStore,
+		SandboxCfg:            cfg.Sandbox,
+		TrustedEgressCIDRs:    cfg.TrustedEgressCIDRs,
+		PlanningStore:         planningStore,
+		CronOverrideValidator: cronOverrideValidator(cfg),
+		ImageGen:              imageGenDeps(cfg),
+		TTS:                   ttsDeps(cfg),
+		Browser:               browserDeps(cfg),
 	})
 	if err != nil {
 		return nil, err
@@ -487,7 +669,7 @@ func BuildLocal(path string) (*Local, error) {
 	} else if err := registry.Register(skillTool); err != nil {
 		return nil, fmt.Errorf("app: register skill tool: %w", err)
 	}
-	return &Local{Config: cfg, Tools: registry, Memory: mem, Skills: skillReg, MCP: mcpMgr}, nil
+	return &Local{Config: cfg, Tools: registry, Memory: mem, Skills: skillReg, MCP: mcpMgr, errLog: el}, nil
 }
 
 // wireMCP starts the MCP servers configured in <dataDir>/mcp.json
@@ -561,16 +743,32 @@ func (a *App) ReloadSkills() (int, error) {
 // loadSkills loads skills from the user data dir ONLY
 // (<dataDir>/skills) — never from the repo working directory, so a
 // checked-out project can never smuggle skill instructions into the
-// agent. A missing dir means "no skills", not an error. A partially
-// broken dir is logged, not fatal: the skills that parsed still
-// load. A stat failure other than "missing" (e.g. permission denied)
-// is logged instead of silently skipped. knownTools extends the
-// ## Tools validation set (F-A17-14): unknown names warn at load
-// instead of silently never matching a tool.
+// agent. Before loading it seeds the curated builtin defaults
+// (M-D2) into that dir: first run only per default, never over a
+// user file or edit, and a deleted default stays deleted (see
+// skills.SeedDefaults). Seeding failure is logged, not fatal — the
+// skills already on disk still load. A partially broken dir is
+// likewise logged, not fatal. A stat failure other than "missing"
+// (e.g. permission denied) is logged instead of silently skipped.
+// knownTools extends the ## Tools validation set (F-A17-14):
+// unknown names warn at load instead of silently never matching a
+// tool. ReloadSkills deliberately does not re-seed: reload is a
+// pure re-read of the directory as the user left it.
 func loadSkills(dataDir string, logger *log.Logger, knownTools []string) *skills.Registry {
 	reg := skills.NewRegistry()
 	reg.SetKnownTools(knownTools)
 	skillDir := filepath.Join(dataDir, "skills")
+	// Seed only into an absolute data dir: an empty/relative
+	// dataDir (config validation rejects it, but loadSkills must
+	// not trust that) would otherwise create ./skills in whatever
+	// directory the process happens to run from.
+	if !filepath.IsAbs(skillDir) {
+		logger.Printf("skills: not seeding builtin defaults into non-absolute data dir %q", dataDir)
+	} else if res, err := skills.SeedDefaults(skillDir); err != nil {
+		logger.Printf("skills: seeding builtin defaults failed: %v", err)
+	} else if res.Seeded+res.Updated > 0 {
+		logger.Printf("skills: seeded %d builtin default skills (%d updated) in %s", res.Seeded, res.Updated, skillDir)
+	}
 	if _, err := os.Stat(skillDir); err == nil {
 		if _, err := reg.LoadDir(skillDir); err != nil {
 			logger.Printf("skills: some skills failed to load: %v", err)
@@ -594,11 +792,15 @@ func (l *Local) Close() error {
 			errs = append(errs, err)
 		}
 	}
-	if l.Memory == nil {
-		return errors.Join(errs...)
+	if l.Memory != nil {
+		if err := l.Memory.Close(); err != nil {
+			errs = append(errs, err)
+		}
 	}
-	if err := l.Memory.Close(); err != nil {
-		errs = append(errs, err)
+	if l.errLog != nil {
+		if err := l.errLog.Close(); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -636,6 +838,9 @@ func (a *App) Handle(ctx context.Context, input string) (string, error) {
 	// hooks itself), so re-assert it here on every turn — a switch
 	// must never silently drop the hook policy.
 	a.agent().SetHooks(a.Hooks)
+	// M-D4: attribute mistake-ledger findings from this turn to
+	// the live global session.
+	ctx = a.withGlobalMistakeSource(ctx)
 	// Vision gate (F-M2R-3): mark the run context with the
 	// provider/model, so ground/screenshot refuse the capture on
 	// a model that cannot see images instead of returning an
@@ -650,7 +855,50 @@ func (a *App) Handle(ctx context.Context, input string) (string, error) {
 	// non-vision model instead of returning an unusable image
 	// as a coverage mode.
 	ctx = tools.WithVisionSupport(ctx, model.SupportsVision(a.defaultProviderName(), a.activeModel()))
-	reply, err := a.agent().Run(ctx, input)
+	// M-A1 (P1-4, P2-20): capture the TurnFinished stats with a
+	// per-run handler — exactly the mechanism HandleStream uses —
+	// so this global path (`orion run`, `orion chat`) logs the
+	// turn's usage like the per-chat path. The handler only
+	// observes: RunWithEventHandler behaves exactly like Run
+	// otherwise, and no agent-wide handler is installed on the
+	// global agent in production, so no events are diverted.
+	var stats *core.TurnStats
+	reply, err := a.agent().RunWithEventHandler(ctx, input, func(ev core.ProgressEvent) {
+		if ev.Kind == core.EventTurnFinished {
+			servingProvider, servingModel := ev.ServingProvider, ev.ServingModel
+			if servingProvider == "" {
+				servingProvider = providerName
+			}
+			if servingModel == "" {
+				servingModel = a.activeModel()
+			}
+			stats = &core.TurnStats{
+				Provider:         servingProvider,
+				Model:            servingModel,
+				Tokens:           ev.Usage.TotalTokens,
+				PromptTokens:     ev.Usage.PromptTokens,
+				CompletionTokens: ev.Usage.CompletionTokens,
+				SubagentTokens:   ev.SubagentTokens,
+				CacheHitTokens:   ev.Usage.CacheHit(),
+				CacheReported:    ev.Usage.CacheReported,
+				Steps:            ev.Step,
+				Duration:         ev.Duration,
+				MemoriesUsed:     ev.MemoriesUsed,
+				ToolCalls:        ev.ToolCalls,
+				GateDeniedCalls:  ev.GateDeniedCalls,
+				FallbackHops:     ev.FallbackHops,
+				ProviderUsage:    ev.ProviderUsage,
+				ServingUsage:     ev.ServingUsage,
+				ServingModels:    ev.ServingModels,
+				UsageSource:      ev.UsageSource,
+				EstimatedTokens:  ev.EstimatedTokens,
+				UsageDelta:       ev.UsageDelta,
+			}
+		}
+	})
+	// Chat 0 is the global (non-chat) turn path: `orion run` and
+	// `orion chat` have no chat ID.
+	a.logTurnUsage(0, stats)
 	if a.Audit != nil {
 		_, _ = a.Audit.Append("user", "agent_run", truncateRunes(security.RedactSecrets(input), 200))
 	}
@@ -684,6 +932,22 @@ func (a *App) NewPermissionGate(prompter permissions.Prompter) (*permissions.Gat
 		a.Logger.Printf("permissions: file unusable, starting with no rules: %v", err)
 	}
 	gate := permissions.NewGate(ruleStore, prompter)
+	// Gate diagnostics (e.g. a failed approval-card send) go
+	// through the app logger so the error-log tee captures them
+	// (M-F8 review P2-2). Nil Logger is ignored by the setter.
+	gate.SetLogger(a.Logger)
+	// M-F9: pending approval/question cards persist across restart
+	// in one signed 0600 store under the data dir; restore/resolve
+	// entries go to the hash-chained audit log when one is open.
+	if a.Config.DataDir != "" {
+		cardStore := permissions.NewPendingCardStore(filepath.Join(a.Config.DataDir, "pending-cards.json"))
+		if a.Audit != nil {
+			cardStore.SetAudit(func(action, detail string) {
+				_, _ = a.Audit.Append("system", action, detail)
+			})
+		}
+		gate.SetPendingCardStore(cardStore)
+	}
 	a.SetPermissionGate(gate)
 	// F-C3: the cron_schedule tool warns at schedule time when
 	// this chat holds persisted "always allow" rules for gated
@@ -723,6 +987,11 @@ func (a *App) Close() error {
 	// servers first would turn those calls into errors.
 	if a.MCP != nil {
 		if err := a.MCP.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if a.errLog != nil {
+		if err := a.errLog.Close(); err != nil {
 			errs = append(errs, err)
 		}
 	}

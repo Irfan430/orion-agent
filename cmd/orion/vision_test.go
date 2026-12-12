@@ -129,6 +129,19 @@ func (p *f1VisionFakeProvider) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	p.mu.Unlock()
+	// P2-3: Telegram turns stream (stream:true), so answer SSE
+	// like a real OpenAI-compatible provider; a plain JSON body
+	// would make the provider layer fall back to a second Chat
+	// call and the image would be recorded twice.
+	var streamReq struct {
+		Stream bool `json:"stream"`
+	}
+	_ = json.Unmarshal(data, &streamReq)
+	if streamReq.Stream {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\ndata: [DONE]\n\n")
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`)
 }

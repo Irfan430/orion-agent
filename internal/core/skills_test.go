@@ -496,3 +496,33 @@ func TestSkillSectionSanitisesDescription(t *testing.T) {
 		t.Fatalf("system prompt does not contain the sanitised, quoted description:\n%s", sys)
 	}
 }
+
+// TestBuiltinDefaultSkillSectionCost pins the FULL always-on cost
+// of the curated default set (M-D2 fix round 1): the entire
+// skillSection emitted every turn — fixed header, one catalogue
+// line per default, and the untrusted-data footer — not just the
+// catalogue lines. With no skills the section costs 0; seeding the
+// defaults is what turns the header/footer on, so their price is
+// part of this milestone's price. Budget ~600 tokens at ~4
+// chars/token.
+func TestBuiltinDefaultSkillSectionCost(t *testing.T) {
+	dir := t.TempDir() + "/skills"
+	if _, err := skills.SeedDefaults(dir); err != nil {
+		t.Fatalf("SeedDefaults: %v", err)
+	}
+	reg := skills.NewRegistry()
+	if _, err := reg.LoadDir(dir); err != nil {
+		t.Fatalf("LoadDir: %v", err)
+	}
+	agent := &Agent{}
+	agent.SetSkills(reg)
+	section := agent.skillSection()
+	if section == "" {
+		t.Fatal("skillSection empty with seeded defaults")
+	}
+	const budgetChars = 2400 // ~600 tokens/turn, header+lines+footer
+	if len(section) > budgetChars {
+		t.Errorf("full skillSection = %d chars (~%d tokens/turn), want <= %d chars (~600 tokens)", len(section), len(section)/4, budgetChars)
+	}
+	t.Logf("full skillSection: %d skills, %d chars (~%d tokens/turn)", len(reg.List()), len(section), len(section)/4)
+}

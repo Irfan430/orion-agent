@@ -489,6 +489,12 @@ func (a *Agent) recallTypedFor(ctx context.Context, input string, recent []model
 			} else {
 				a.logf("typed memory %q failed drift check on flag/symbol evidence only (missing: %s); dropping for this turn only, not marking stale", m.Name, formatMissingRefs(missing))
 			}
+			// M-D4: the drift finding feeds the deterministic
+			// mistake ledger (best-effort; unwired = discarded
+			// as before). Flag/symbol-only drift recurs across
+			// sessions because the memory is never marked stale,
+			// which is what lets it reach the proposal threshold.
+			a.recordMistake(ctx, "drift", m.Name, driftMistakeRule(m.Name, missing), driftMistakeHow)
 			continue
 		}
 		kept = append(kept, m)

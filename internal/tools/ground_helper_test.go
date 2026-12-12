@@ -357,6 +357,12 @@ class _Proxy:
                     f.write(oct(os.stat(js_path).st_mode & 0o777))
             with open(js_path) as f:
                 js = f.read()
+            if d:
+                # Keep the exact script KWin was asked to run, so
+                # a test can prove what its print() would put in
+                # the journal (the caption-leak pin).
+                with open(os.path.join(d, "js"), "w") as f:
+                    f.write(js)
             m = re.search(r"ORION-(KWIN-GEOM|INPUT-CURSOR)-[0-9]+-[0-9a-f]+-[0-9]+:", js)
             marker = m.group(0) if m else ""
             if d:
@@ -833,6 +839,50 @@ func TestRealInputKWinHelperScriptUnderOrionDir(t *testing.T) {
 		t.Errorf("D-Bus calls = %q, want %q", string(calls), want)
 	}
 	assertKWinScriptPlacement(t, stateDir, home, tmpdir, "orion-input-cursor-")
+}
+
+// TestRealInputKWinHelperNoCaptionInScript is the behaviour pin
+// for the caption leak: run the REAL input helper with the
+// sensitive patterns as argv (as the Go caller now passes them),
+// capture the exact JS it hands KWin, and prove that script —
+// whose print() output is what lands in the systemd journal —
+// carries the patterns and the sens flag but no caption field,
+// and that the helper's stdout protocol carries sens through to
+// the Go struct with no title text anywhere.
+func TestRealInputKWinHelperNoCaptionInScript(t *testing.T) {
+	home := t.TempDir()
+	stubDir := writeStubGi(t, t.TempDir(), stubKwinSource)
+	payload := `{"nonce": "__NONCE__", "cursor": {"x": 134, "y": 36}, "screen": {"x": 0, "y": 0, "w": 1920, "h": 1080}, "kwin_windows": [{"cls": "keepassxc", "active": true, "minimized": false, "fg": [0, 0, 800, 600], "cg": [0, 0, 800, 600], "sens": "keepass"}]}`
+	stateDir, record := fakeInputJournalctl(t, payload)
+	env := kwinStubEnv(t, stubDir, stateDir, record, nil)
+	env["HOME"] = home
+	stdout, stderr, err := runRealHelper(t, inputKWinHelperSource, sensitiveWindowTitles, stubDir, env)
+	if err != nil {
+		t.Fatalf("helper failed: %v (stderr: %s)", err, stderr)
+	}
+	js, rerr := os.ReadFile(filepath.Join(stateDir, "js"))
+	if rerr != nil {
+		t.Fatalf("read captured KWin script: %v", rerr)
+	}
+	if strings.Contains(string(js), "caption:") || strings.Contains(string(js), `"caption"`) {
+		t.Errorf("KWin script prints a caption into the journal:\n%s", js)
+	}
+	if !strings.Contains(string(js), `"keepass"`) {
+		t.Errorf("KWin script lacks the sensitive patterns passed as argv:\n%s", js)
+	}
+	if !strings.Contains(string(js), "sens") || !strings.Contains(string(js), "w.caption") {
+		t.Errorf("KWin script does not match captions locally into a sens flag:\n%s", js)
+	}
+	var out inputCursorOutput
+	if jerr := json.Unmarshal([]byte(stdout), &out); jerr != nil {
+		t.Fatalf("helper stdout %q does not parse: %v", stdout, jerr)
+	}
+	if len(out.Windows) != 1 || out.Windows[0].Sens != "keepass" {
+		t.Errorf("kwin_windows = %+v, want the one window with sens=keepass", out.Windows)
+	}
+	if strings.Contains(stdout, "caption") || strings.Contains(stderr, "caption") {
+		t.Errorf("helper output mentions a caption (stdout %q, stderr %q)", stdout, stderr)
+	}
 }
 
 // TestKWinHelpersScriptDirSourcePin pins the PrivateTmp fix at

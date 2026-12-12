@@ -96,6 +96,7 @@ func TestTelegramPollDebugEndpointEnabled(t *testing.T) {
 }
 
 func TestTelegramPollDebugEndpointDisabled(t *testing.T) {
+	rc21SkipIfDefaultPprofPortOwned(t)
 	home := scratchHome(t)
 	provider := &rc11FakeProvider{}
 	provSrv := httptest.NewServer(provider)

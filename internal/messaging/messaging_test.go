@@ -21,7 +21,10 @@ const testToken = "test-token-123"
 
 func newTestGateway(t *testing.T, srv *httptest.Server) *TelegramGateway {
 	t.Helper()
-	g, err := NewTelegramGateway(testToken, WithBaseURL(srv.URL))
+	// Explicit allow-all opt-in: production gateways fail closed
+	// with no allowlist (P0 #9), so tests that poll fake updates
+	// from arbitrary chat IDs must opt in by name.
+	g, err := NewTelegramGateway(testToken, WithBaseURL(srv.URL), WithAllowAll(time.Hour))
 	if err != nil {
 		t.Fatalf("NewTelegramGateway: %v", err)
 	}

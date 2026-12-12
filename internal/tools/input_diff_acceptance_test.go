@@ -50,7 +50,12 @@ func diffScreenImage(t *testing.T, changed bool) *image.RGBA {
 func fakeDiffSpectacle(t *testing.T, env *fakeInputEnv, images ...*image.RGBA) {
 	t.Helper()
 	calls := 0
-	env.tool.shot.lookPath = func(name string) (string, error) { return "/usr/bin/" + name, nil }
+	env.tool.shot.lookPath = func(name string) (string, error) { // spectacle-only fake desktop (M-F6 chain)
+		if name == "spectacle" {
+			return "/usr/bin/spectacle", nil
+		}
+		return "", os.ErrNotExist
+	}
 	env.tool.shot.execCmd = func(ctx context.Context, name string, args ...string) (string, error) {
 		if name != "spectacle" {
 			t.Errorf("unexpected shot exec: %s %v", name, args)

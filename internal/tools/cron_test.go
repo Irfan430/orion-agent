@@ -380,7 +380,8 @@ func TestCronScheduleListCancel(t *testing.T) {
 // UTC-only scheduling — the job's first run in UTC, and how to
 // convert it — so an SGT user writing `0 9 * * *` sees the
 // 17:00-local trap before the job ever fires. It must not invent
-// a local time: there is no per-chat timezone source.
+// a local time when no timezone is set on the job (M-F7), and it
+// must say how to set one.
 func TestCronScheduleNoteStatesNextRunUTC(t *testing.T) {
 	store := NewPlanningStore("")
 	sched, _, _ := cronTestTools(store)
@@ -393,8 +394,8 @@ func TestCronScheduleNoteStatesNextRunUTC(t *testing.T) {
 	if !strings.Contains(created.Note, created.Job.NextRun) {
 		t.Fatalf("note %q does not state the first run %s", created.Note, created.Job.NextRun)
 	}
-	if !strings.Contains(created.Note, "no per-chat timezone") {
-		t.Fatalf("note %q does not say there is no per-chat timezone", created.Note)
+	if !strings.Contains(created.Note, "no timezone set") || !strings.Contains(created.Note, "pass timezone") {
+		t.Fatalf("note %q does not say no timezone is set / how to set one", created.Note)
 	}
 	if !strings.Contains(created.Note, "UTC offset") || !strings.Contains(created.Note, "UTC+8") {
 		t.Fatalf("note %q does not give the UTC-offset conversion (want the UTC+8 worked example)", created.Note)
@@ -952,6 +953,7 @@ func TestCronRegistryWiring(t *testing.T) {
 		// (prompted) — a persistent recurring job needs
 		// approval. cron_list and cron_cancel stay Safe.
 		"cron_schedule": permissions.ClassNetwork,
+		"cron_once":     permissions.ClassNetwork,
 		"cron_list":     permissions.ClassSafe,
 		"cron_cancel":   permissions.ClassSafe,
 	} {

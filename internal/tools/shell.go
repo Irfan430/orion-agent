@@ -20,6 +20,7 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -169,7 +170,23 @@ func proxyCarriesCredentials(upperKey, value string) bool {
 // so legitimate large output still reaches the model with a marker.
 // total counts every byte the command produced, including discarded
 // ones, so the marker can report the true output size.
+//
+// cappedWriter is safe for concurrent use (Hermes-audit P0 #1): one
+// writer may be shared between a command's Stdout and Stderr, and
+// mu serialises Write against itself and against snapshot. os/exec
+// already serialises Write when Stdout and Stderr are the same
+// comparable writer (a single pipe and copy goroutine — which is
+// also what preserves combined stdout/stderr ordering in shell_exec),
+// but the type must not depend on that caller-side guarantee: two
+// copy goroutines writing one unsynchronised writer raced on total,
+// exceeded, and the buffer itself. Callers must read the result via
+// snapshot, never by touching buf/exceeded/total directly — a copy
+// goroutine can outlive Run when WaitDelay expires, so an unlocked
+// read after Run is still a race.
 type cappedWriter struct {
+	// mu guards buf, exceeded, and total. limit is set at
+	// construction and never mutated.
+	mu       sync.Mutex
 	buf      *bytes.Buffer
 	limit    int
 	exceeded bool
@@ -177,6 +194,8 @@ type cappedWriter struct {
 }
 
 func (w *cappedWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	w.total += len(p)
 	if w.exceeded {
 		return len(p), nil
@@ -192,6 +211,16 @@ func (w *cappedWriter) Write(p []byte) (int, error) {
 		return len(p), nil
 	}
 	return w.buf.Write(p)
+}
+
+// snapshot returns the buffered output, whether it was truncated,
+// and the total byte count (including discarded bytes), read under
+// the same lock Write holds — the only safe way to read a
+// cappedWriter that a copy goroutine may still be writing to.
+func (w *cappedWriter) snapshot() (output string, exceeded bool, total int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String(), w.exceeded, w.total
 }
 
 // shellExecTool implements "shell_exec". sandboxCfg, when enabled,
@@ -380,12 +409,14 @@ func (t *shellExecTool) Execute(ctx context.Context, args json.RawMessage) (stri
 	cmd.WaitDelay = 2 * time.Second
 	var buf bytes.Buffer
 	out := &cappedWriter{buf: &buf, limit: maxShellOutput}
+	// One shared writer for both streams: exec gives the child a
+	// single pipe for Stdout==Stderr, preserving combined ordering,
+	// and cappedWriter's mutex makes the sharing race-free.
 	cmd.Stdout = out
 	cmd.Stderr = out
 
 	err := cmd.Run()
-	output := buf.String()
-	truncated := out.exceeded
+	output, truncated, total := out.snapshot()
 	if len(output) > maxShellOutput {
 		output = output[:maxShellOutput]
 		truncated = true
@@ -416,7 +447,7 @@ func (t *shellExecTool) Execute(ctx context.Context, args json.RawMessage) (stri
 		// Keep the "[truncated]" marker (existing callers and tests
 		// match on it) and add the true output size, which the
 		// writer counted even for discarded bytes.
-		sb.WriteString(fmt.Sprintf("\n[truncated] (output exceeded %d bytes; total output was %d bytes)", maxShellOutput, out.total))
+		sb.WriteString(fmt.Sprintf("\n[truncated] (output exceeded %d bytes; total output was %d bytes)", maxShellOutput, total))
 	}
 	if sandboxWarn != "" {
 		sb.WriteString("\n[warning: " + sandboxWarn + "]")

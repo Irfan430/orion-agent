@@ -30,6 +30,8 @@ const (
 	defaultDeepSeekModel   = "deepseek-flash"
 	defaultAnthropicModel  = "claude-sonnet-4-5"
 	defaultOpenRouterModel = "deepseek/deepseek-chat"
+	defaultORFreeModel     = "or-free"
+	defaultORFreeBaseURL   = "http://127.0.0.1:8791/v1"
 	defaultOllamaModel     = "llama3.1"
 
 	maxAttempts    = 3
@@ -143,8 +145,8 @@ var sharedHTTPClient = newSharedHTTPClient()
 func NewProvider(cfg ProviderConfig) (Provider, error) {
 	switch strings.ToLower(strings.TrimSpace(cfg.Name)) {
 	case "openai":
-		if strings.TrimSpace(cfg.APIKey) == "" {
-			return nil, fmt.Errorf("openai: API key is required (set ProviderConfig.APIKey)")
+		if len(cfg.Keys()) == 0 {
+			return nil, fmt.Errorf("openai: API key is required (set ProviderConfig.APIKey or APIKeys)")
 		}
 		if strings.TrimSpace(cfg.BaseURL) == "" {
 			cfg.BaseURL = defaultOpenAIBaseURL
@@ -152,14 +154,14 @@ func NewProvider(cfg ProviderConfig) (Provider, error) {
 		if strings.TrimSpace(cfg.Model) == "" {
 			cfg.Model = defaultOpenAIModel
 		}
-		return &openAIProvider{cfg: cfg, client: sharedHTTPClient}, nil
+		return &openAIProvider{cfg: cfg, client: sharedHTTPClient, pool: newCredentialPool("openai", cfg)}, nil
 	case "deepseek":
 		// DeepSeek's API is OpenAI-compatible: same /chat/completions
 		// wire format, reached at its own base URL. It reuses the
 		// OpenAI-compatible client with DeepSeek's name so errors and
 		// Name() are labelled correctly.
-		if strings.TrimSpace(cfg.APIKey) == "" {
-			return nil, fmt.Errorf("deepseek: API key is required (set ProviderConfig.APIKey)")
+		if len(cfg.Keys()) == 0 {
+			return nil, fmt.Errorf("deepseek: API key is required (set ProviderConfig.APIKey or APIKeys)")
 		}
 		if strings.TrimSpace(cfg.BaseURL) == "" {
 			cfg.BaseURL = defaultDeepSeekBaseURL
@@ -167,7 +169,7 @@ func NewProvider(cfg ProviderConfig) (Provider, error) {
 		if strings.TrimSpace(cfg.Model) == "" {
 			cfg.Model = defaultDeepSeekModel
 		}
-		return &openAIProvider{name: "deepseek", cfg: cfg, client: sharedHTTPClient}, nil
+		return &openAIProvider{name: "deepseek", cfg: cfg, client: sharedHTTPClient, pool: newCredentialPool("deepseek", cfg)}, nil
 	case "openrouter":
 		// OpenRouter is OpenAI-compatible: same /chat/completions
 		// wire format, reached at its own base URL. It reuses the
@@ -175,8 +177,8 @@ func NewProvider(cfg ProviderConfig) (Provider, error) {
 		// and Name() are labelled correctly, and so the model id
 		// (vendor/model, e.g. deepseek/deepseek-chat) is passed
 		// through unchanged.
-		if strings.TrimSpace(cfg.APIKey) == "" {
-			return nil, fmt.Errorf("openrouter: API key is required (set ProviderConfig.APIKey)")
+		if len(cfg.Keys()) == 0 {
+			return nil, fmt.Errorf("openrouter: API key is required (set ProviderConfig.APIKey or APIKeys)")
 		}
 		if strings.TrimSpace(cfg.BaseURL) == "" {
 			cfg.BaseURL = defaultOpenRouterBaseURL
@@ -184,10 +186,44 @@ func NewProvider(cfg ProviderConfig) (Provider, error) {
 		if strings.TrimSpace(cfg.Model) == "" {
 			cfg.Model = defaultOpenRouterModel
 		}
-		return &openAIProvider{name: "openrouter", cfg: cfg, client: sharedHTTPClient}, nil
+		return &openAIProvider{name: "openrouter", cfg: cfg, client: sharedHTTPClient, pool: newCredentialPool("openrouter", cfg)}, nil
+	case "or-free":
+		// or-free is the LOCAL aggregator (orfree.service on the
+		// laptop, 127.0.0.1:8791): the virtual model "or-free"
+		// cascades across all live OpenRouter free models — the
+		// aggregator rebuilds the pool from the live catalog,
+		// orders tool-capable first, cools down models that
+		// 429/402/404/5xx, and retries (server-side fallback +
+		// rotation). It holds the OpenRouter key, so Orion needs
+		// none here; the call needs no Authorization header.
+		// Like ollama, it is local and needs no API key.
+		if strings.TrimSpace(cfg.BaseURL) == "" {
+			cfg.BaseURL = defaultORFreeBaseURL
+		}
+		if strings.TrimSpace(cfg.Model) == "" {
+			cfg.Model = defaultORFreeModel
+		}
+		return &openAIProvider{name: "or-free", cfg: cfg, client: sharedHTTPClient, pool: newCredentialPool("or-free", cfg)}, nil
+	case "custom":
+		// custom is a generic OpenAI-compatible endpoint the
+		// operator supplies entirely by config (P2-1): base URL
+		// and model are required — there is no default endpoint
+		// or model to fall back to — and the API key is
+		// optional, so a local endpoint (e.g. the aggregator at
+		// 127.0.0.1:8791) works keyless while a hosted one can
+		// be given a key, sent as Bearer like the other
+		// OpenAI-compatible providers. Exactly one custom entry
+		// exists (config's knownProviders gates the name).
+		if strings.TrimSpace(cfg.BaseURL) == "" {
+			return nil, fmt.Errorf("custom: base_url is required (set providers.custom.base_url to the OpenAI-compatible endpoint)")
+		}
+		if strings.TrimSpace(cfg.Model) == "" {
+			return nil, fmt.Errorf("custom: model is required (set providers.custom.model)")
+		}
+		return &openAIProvider{name: "custom", cfg: cfg, client: sharedHTTPClient, pool: newCredentialPool("custom", cfg)}, nil
 	case "anthropic":
-		if strings.TrimSpace(cfg.APIKey) == "" {
-			return nil, fmt.Errorf("anthropic: API key is required (set ProviderConfig.APIKey)")
+		if len(cfg.Keys()) == 0 {
+			return nil, fmt.Errorf("anthropic: API key is required (set ProviderConfig.APIKey or APIKeys)")
 		}
 		if strings.TrimSpace(cfg.BaseURL) == "" {
 			cfg.BaseURL = defaultAnthropicBaseURL
@@ -195,7 +231,7 @@ func NewProvider(cfg ProviderConfig) (Provider, error) {
 		if strings.TrimSpace(cfg.Model) == "" {
 			cfg.Model = defaultAnthropicModel
 		}
-		return &anthropicProvider{cfg: cfg, client: sharedHTTPClient}, nil
+		return &anthropicProvider{cfg: cfg, client: sharedHTTPClient, pool: newCredentialPool("anthropic", cfg)}, nil
 	case "ollama":
 		// Ollama is local and needs no API key.
 		if strings.TrimSpace(cfg.BaseURL) == "" {
@@ -206,7 +242,7 @@ func NewProvider(cfg ProviderConfig) (Provider, error) {
 		}
 		return &ollamaProvider{cfg: cfg, client: sharedHTTPClient}, nil
 	default:
-		return nil, fmt.Errorf("unknown provider %q: supported providers are openai, deepseek, anthropic, ollama, openrouter", cfg.Name)
+		return nil, fmt.Errorf("unknown provider %q: supported providers are openai, deepseek, anthropic, ollama, openrouter, or-free, custom", cfg.Name)
 	}
 }
 
@@ -512,60 +548,91 @@ func readCappedBody(resp *http.Response, url string) ([]byte, error) {
 // retried, since re-issuing the request would return the same
 // oversized body.
 func doWithRetry(ctx context.Context, client *http.Client, method, url string, headers map[string]string, body []byte) (int, []byte, error) {
+	return doWithRetryPool(ctx, client, method, url, nil, func(string) map[string]string { return headers }, body)
+}
+
+// doWithRetryPool is doWithRetry with credential rotation (P2-4):
+// headersFor builds the headers for one key, and an auth (401/403)
+// or rate-limit (429) response retries the same request with the
+// next key in the pool — at most one attempt per key, rotating
+// immediately rather than waiting out a throttled key's
+// Retry-After. The pre-existing same-key retry (429/5xx and
+// transport faults, with backoff) applies within each key, and a
+// 429 reaches it only when no key remains, so a single-key or
+// keyless provider behaves exactly as doWithRetry always has.
+// Non-rotating statuses (400/402/404/5xx) never consume the next
+// key. A nil pool is the keyless/static-headers case.
+func doWithRetryPool(ctx context.Context, client *http.Client, method, url string, pool *credentialPool, headersFor func(key string) map[string]string, body []byte) (int, []byte, error) {
 	if client == nil {
 		client = sharedHTTPClient
 	}
 	ctx, cancel := context.WithTimeout(ctx, totalTimeout)
 	defer cancel()
 	var lastErr error
-	for attempt := 0; attempt < maxAttempts; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return 0, nil, err
-		}
-		req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(body))
-		if err != nil {
-			return 0, nil, fmt.Errorf("building request to %s: %w", url, err)
-		}
-		for k, v := range headers {
-			req.Header.Set(k, v)
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			lastErr = fmt.Errorf("request to %s failed (attempt %d/%d): %w", url, attempt+1, maxAttempts, err)
-			if ctx.Err() != nil {
-				return 0, nil, ctx.Err()
+	order := pool.order()
+	for ki, idx := range order {
+		key := pool.keyAt(idx)
+		for attempt := 0; attempt < maxAttempts; attempt++ {
+			if err := ctx.Err(); err != nil {
+				return 0, nil, err
 			}
-			if attempt < maxAttempts-1 && isRetryableTransportError(err) {
-				if berr := sleepBackoff(ctx, backoffDelays[attempt]); berr != nil {
+			req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(body))
+			if err != nil {
+				return 0, nil, fmt.Errorf("building request to %s: %w", url, err)
+			}
+			for k, v := range headersFor(key) {
+				req.Header.Set(k, v)
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				lastErr = fmt.Errorf("request to %s failed (attempt %d/%d): %w", url, attempt+1, maxAttempts, err)
+				if ctx.Err() != nil {
+					return 0, nil, ctx.Err()
+				}
+				if attempt < maxAttempts-1 && isRetryableTransportError(err) {
+					if berr := sleepBackoff(ctx, backoffDelays[attempt]); berr != nil {
+						return 0, nil, berr
+					}
+					continue
+				}
+				return 0, nil, lastErr
+			}
+			respBody, readErr := readCappedBody(resp, url)
+			if readErr != nil {
+				// A stalled or reset body is transient: retry the
+				// request like a failed round trip. A truncation
+				// error is not retried — the same oversized body
+				// would come back.
+				if attempt < maxAttempts-1 && (isProgressTimeout(readErr) || isRetryableTransportError(readErr)) {
+					lastErr = fmt.Errorf("request to %s failed reading the response (attempt %d/%d): %w", url, attempt+1, maxAttempts, readErr)
+					if berr := sleepBackoff(ctx, backoffDelays[attempt]); berr != nil {
+						return 0, nil, berr
+					}
+					continue
+				}
+				return 0, nil, readErr
+			}
+			if isRotatingStatus(resp.StatusCode) && ki < len(order)-1 {
+				// The credential was rejected and another key
+				// is untried: rotate at once. This precedes
+				// the 429 same-key retry below — waiting out
+				// this key's Retry-After would only delay a
+				// request a different key can serve now.
+				pool.noteRotation(idx, order[ki+1], resp.StatusCode)
+				break
+			}
+			if isRetryableStatus(resp.StatusCode) && attempt < maxAttempts-1 {
+				lastErr = fmt.Errorf("request to %s returned retryable status %d", url, resp.StatusCode)
+				if berr := sleepBackoff(ctx, retryDelay(resp, attempt)); berr != nil {
 					return 0, nil, berr
 				}
 				continue
 			}
-			return 0, nil, lastErr
-		}
-		respBody, readErr := readCappedBody(resp, url)
-		if readErr != nil {
-			// A stalled or reset body is transient: retry the
-			// request like a failed round trip. A truncation
-			// error is not retried — the same oversized body
-			// would come back.
-			if attempt < maxAttempts-1 && (isProgressTimeout(readErr) || isRetryableTransportError(readErr)) {
-				lastErr = fmt.Errorf("request to %s failed reading the response (attempt %d/%d): %w", url, attempt+1, maxAttempts, readErr)
-				if berr := sleepBackoff(ctx, backoffDelays[attempt]); berr != nil {
-					return 0, nil, berr
-				}
-				continue
+			if !isRotatingStatus(resp.StatusCode) {
+				pool.markAccepted(idx)
 			}
-			return 0, nil, readErr
+			return resp.StatusCode, respBody, nil
 		}
-		if isRetryableStatus(resp.StatusCode) && attempt < maxAttempts-1 {
-			lastErr = fmt.Errorf("request to %s returned retryable status %d", url, resp.StatusCode)
-			if berr := sleepBackoff(ctx, retryDelay(resp, attempt)); berr != nil {
-				return 0, nil, berr
-			}
-			continue
-		}
-		return resp.StatusCode, respBody, nil
 	}
 	if lastErr != nil {
 		return 0, nil, lastErr
@@ -598,48 +665,71 @@ func doWithRetry(ctx context.Context, client *http.Client, method, url string, h
 // totalTimeout for the whole call (setup attempts, scan, fallback)
 // and pass it in.
 func doStreamRequest(ctx context.Context, client *http.Client, method, url string, headers map[string]string, body []byte) (*http.Response, error) {
+	return doStreamRequestPool(ctx, client, method, url, nil, func(string) map[string]string { return headers }, body)
+}
+
+// doStreamRequestPool is doStreamRequest with credential
+// rotation (P2-4), on the same rules as doWithRetryPool: an auth
+// (401/403) or rate-limit (429) setup response retries the setup
+// with the next key, at most one attempt per key, before any
+// chunk has flowed — so rotation can never duplicate streamed
+// output. Once a response is returned the caller owns the body
+// and no further rotation happens.
+func doStreamRequestPool(ctx context.Context, client *http.Client, method, url string, pool *credentialPool, headersFor func(key string) map[string]string, body []byte) (*http.Response, error) {
 	if client == nil {
 		client = sharedHTTPClient
 	}
 	var lastErr error
-	for attempt := 0; attempt < maxAttempts; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(body))
-		if err != nil {
-			return nil, fmt.Errorf("building request to %s: %w", url, err)
-		}
-		for k, v := range headers {
-			req.Header.Set(k, v)
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			lastErr = fmt.Errorf("request to %s failed (attempt %d/%d): %w", url, attempt+1, maxAttempts, err)
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
+	order := pool.order()
+	for ki, idx := range order {
+		key := pool.keyAt(idx)
+		for attempt := 0; attempt < maxAttempts; attempt++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
-			if attempt < maxAttempts-1 && isRetryableTransportError(err) {
-				if berr := sleepBackoff(ctx, backoffDelays[attempt]); berr != nil {
+			req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(body))
+			if err != nil {
+				return nil, fmt.Errorf("building request to %s: %w", url, err)
+			}
+			for k, v := range headersFor(key) {
+				req.Header.Set(k, v)
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				lastErr = fmt.Errorf("request to %s failed (attempt %d/%d): %w", url, attempt+1, maxAttempts, err)
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				if attempt < maxAttempts-1 && isRetryableTransportError(err) {
+					if berr := sleepBackoff(ctx, backoffDelays[attempt]); berr != nil {
+						return nil, berr
+					}
+					continue
+				}
+				return nil, lastErr
+			}
+			if isRotatingStatus(resp.StatusCode) && ki < len(order)-1 {
+				pool.noteRotation(idx, order[ki+1], resp.StatusCode)
+				resp.Body.Close()
+				break
+			}
+			if isRetryableStatus(resp.StatusCode) && attempt < maxAttempts-1 {
+				lastErr = fmt.Errorf("request to %s returned retryable status %d", url, resp.StatusCode)
+				delay := retryDelay(resp, attempt)
+				resp.Body.Close()
+				if berr := sleepBackoff(ctx, delay); berr != nil {
 					return nil, berr
 				}
 				continue
 			}
-			return nil, lastErr
-		}
-		if isRetryableStatus(resp.StatusCode) && attempt < maxAttempts-1 {
-			lastErr = fmt.Errorf("request to %s returned retryable status %d", url, resp.StatusCode)
-			delay := retryDelay(resp, attempt)
-			resp.Body.Close()
-			if berr := sleepBackoff(ctx, delay); berr != nil {
-				return nil, berr
+			if !isRotatingStatus(resp.StatusCode) {
+				pool.markAccepted(idx)
 			}
-			continue
+			// Wrap the body so every read — the stream scan and any
+			// error-body read — aborts on a progress timeout.
+			resp.Body = newProgressReader(resp.Body)
+			return resp, nil
 		}
-		// Wrap the body so every read — the stream scan and any
-		// error-body read — aborts on a progress timeout.
-		resp.Body = newProgressReader(resp.Body)
-		return resp, nil
 	}
 	if lastErr != nil {
 		return nil, lastErr
@@ -649,7 +739,9 @@ func doStreamRequest(ctx context.Context, client *http.Client, method, url strin
 
 // estimateUsage fills in only the usage fields the provider left at
 // zero, from a rough token estimate, and derives the total from the
-// (possibly estimated) components. A reported non-zero field is never
+// (possibly estimated) components. It stamps Usage.Source and
+// Usage.EstimatedTokens (M-F10): provider-reported counts are the
+// charged numbers, the heuristic is the documented fallback only. A reported non-zero field is never
 // overwritten: a provider that reports prompt tokens but no total
 // keeps its prompt count. Cache fields are normalised, never
 // invented: a reported hit above the prompt is clamped to the
@@ -658,11 +750,54 @@ func doStreamRequest(ctx context.Context, client *http.Client, method, url strin
 // an estimated prompt with no cache data stays unreported, so a
 // fabricated estimate is never displayed as a measured 0 hits.
 func estimateUsage(req ChatRequest, msg Message, reported Usage) Usage {
-	if reported.PromptTokens == 0 {
-		reported.PromptTokens = CountTokens(joinContents(req.Messages))
+	// Source + reconciliation (M-F10): the heuristic total is
+	// always computed and kept on EstimatedTokens, but it only
+	// FILLS counts the provider left at zero — provider-reported
+	// numbers are charged verbatim, and Source says which
+	// happened so budgets, the footer and the turn log never
+	// present an estimate as a measurement.
+	estPrompt := CountTokens(joinContents(req.Messages))
+	estCompletion := CountTokens(msg.Content)
+	reported.EstimatedTokens = estPrompt + estCompletion
+	// Source classification (P3): `mixed` only when heuristic
+	// tokens actually fill a field. Two shapes estimated
+	// nothing and stay provider: prompt+completion reported with
+	// no total (the total is the arithmetic sum), and a split
+	// whose total equals prompt+completion with a legitimately
+	// zero side (Anthropic/Ollama construct total that way; a
+	// zero output count is a report, not a gap to fill).
+	// Asymmetric on purpose: a zero PROMPT is never a real
+	// report (the request had tokens), so it stays a gap the
+	// heuristic fills; a zero completion with total == prompt
+	// is a real zero-output report.
+	reportedSplit := reported.PromptTokens > 0 &&
+		(reported.CompletionTokens > 0 || reported.TotalTokens == reported.PromptTokens)
+	switch {
+	case reportedSplit:
+		reported.Source = UsageSourceProvider
+	case reported.PromptTokens == 0 && reported.CompletionTokens == 0 && reported.TotalTokens == 0:
+		reported.Source = UsageSourceEstimated
+	default:
+		filled := 0
+		if reported.PromptTokens == 0 {
+			filled += estPrompt
+		}
+		if reported.CompletionTokens == 0 {
+			filled += estCompletion
+		}
+		if filled > 0 {
+			reported.Source = UsageSourceMixed
+		} else {
+			reported.Source = UsageSourceProvider
+		}
 	}
-	if reported.CompletionTokens == 0 {
-		reported.CompletionTokens = CountTokens(msg.Content)
+	if !reportedSplit {
+		if reported.PromptTokens == 0 {
+			reported.PromptTokens = estPrompt
+		}
+		if reported.CompletionTokens == 0 {
+			reported.CompletionTokens = estCompletion
+		}
 	}
 	if reported.TotalTokens == 0 {
 		reported.TotalTokens = reported.PromptTokens + reported.CompletionTokens

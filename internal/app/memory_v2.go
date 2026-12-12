@@ -17,8 +17,10 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/irfan/orion/internal/config"
 	"github.com/irfan/orion/internal/core"
 	"github.com/irfan/orion/internal/memory"
+	"github.com/irfan/orion/internal/review"
 )
 
 // typedStoreAdapter adapts *memory.TypedStore to core's typed-memory
@@ -94,6 +96,56 @@ func (a *typedStoreAdapter) MarkTypedMemoryStale(name string) error {
 	return a.ts.MarkStale(name)
 }
 
+// mistakeLedgerAdapter adapts *review.Ledger to core's
+// mistake-recorder interface (structural, like typedStoreAdapter:
+// core names no review types).
+type mistakeLedgerAdapter struct {
+	ledger *review.Ledger
+}
+
+func (a *mistakeLedgerAdapter) RecordMistake(kind, subject, rule, how, source string) error {
+	if a == nil || a.ledger == nil {
+		return fmt.Errorf("app: mistake ledger unavailable")
+	}
+	_, err := a.ledger.Record(review.Finding{
+		Kind: kind, Subject: subject, Rule: rule, How: how, Source: source,
+	})
+	return err
+}
+
+// wireMistakeLedger opens the deterministic mistake ledger
+// (M-D4) over the M-D1 proposal store — but only under the same
+// opt-in as the background-review loop
+// (background_review.enabled, default OFF): an owner who never
+// enabled review must not find ledger proposals waiting in
+// `orion review list`, and a disabled wiring creates no review
+// directory at all. Best-effort like the rest of Memory v2: a
+// failure logs and returns nil (findings are then discarded, as
+// before M-D4), never failing startup.
+func wireMistakeLedger(logger *log.Logger, dataDir string, enabled bool) *mistakeLedgerAdapter {
+	if !enabled {
+		return nil
+	}
+	store, err := review.NewStore(dataDir)
+	if err != nil {
+		if logger != nil {
+			logger.Printf("memory: mistake ledger unavailable (%v); repeated-mistake proposals disabled", err)
+		}
+		return nil
+	}
+	ledger, err := review.NewLedger(store)
+	if err != nil {
+		if logger != nil {
+			logger.Printf("memory: mistake ledger unavailable (%v); repeated-mistake proposals disabled", err)
+		}
+		return nil
+	}
+	if logger != nil {
+		logger.Printf("memory: mistake ledger wired (deterministic, threshold %d distinct sessions; proposals are owner-gated)", review.MistakeThreshold)
+	}
+	return &mistakeLedgerAdapter{ledger: ledger}
+}
+
 // wireMemoryV2 opens the typed-memory layer (migrating the JSON facts
 // into typed files on first open) and the session log, and wires both
 // into the agent. Every step is best-effort: a failure degrades to v1
@@ -106,19 +158,16 @@ func (a *typedStoreAdapter) MarkTypedMemoryStale(name string) error {
 // because the adapter can persist stale markers. The fourth return
 // is the drift root (the repo root when discoverable, "" otherwise —
 // driftCheck then falls back to the process working directory).
+// The fifth is the M-D4 mistake-ledger recorder (nil unless
+// background_review is enabled — see wireMistakeLedger).
 // The wiring itself lives in applyMemoryV2Wiring, shared with
 // SwitchProvider, so a provider switch never silently drops Memory
 // v2 (Audit 4 B P1-1).
-func wireMemoryV2(logger *log.Logger, dataDir string, mem *memory.FileStore, agent *core.Agent) (*memory.TypedStore, *memory.SessionLog, *typedStoreAdapter, string) {
+func wireMemoryV2(logger *log.Logger, dataDir string, mem *memory.FileStore, agent *core.Agent, reviewEnabled bool) (*memory.TypedStore, *memory.SessionLog, *typedStoreAdapter, string, *mistakeLedgerAdapter) {
 	var ts *memory.TypedStore
 	var typedAdapter *typedStoreAdapter
-	if store, err := memory.NewTypedStore(dataDir, memory.WithMigrateOnOpen(mem)); err != nil {
-		logger.Printf("memory: typed store with migration failed (%v); retrying without migration", err)
-		if store2, err2 := memory.NewTypedStore(dataDir); err2 != nil {
-			logger.Printf("memory: typed store unavailable (%v); typed recall disabled", err2)
-		} else {
-			ts = store2
-		}
+	if store, err := memory.NewTypedStore(dataDir); err != nil {
+		logger.Printf("memory: typed store unavailable (%v); typed recall disabled", err)
 	} else {
 		ts = store
 	}
@@ -131,18 +180,42 @@ func wireMemoryV2(logger *log.Logger, dataDir string, mem *memory.FileStore, age
 	} else {
 		slog = l
 	}
+	// Backfill (M-D3): promote v1 facts + the global session-
+	// extraction log into typed memories at startup. Idempotent
+	// (slug + content-hash dedup), so this is a no-op once done.
+	// The counts are ALWAYS logged: the pre-M-D3 migration result
+	// was discarded, which is how an empty typed store stayed
+	// invisible. Per-chat session logs are deliberately NOT
+	// promoted here — session memory is per-chat by design (see
+	// chats.go); the owner can include them explicitly via
+	// `orion memory backfill --include-chat-sessions`.
+	if ts != nil {
+		opts := memory.BackfillOptions{Facts: mem}
+		if slog != nil {
+			opts.SessionPaths = []string{slog.Path()}
+		}
+		rep, err := ts.Backfill(opts)
+		if err != nil {
+			logger.Printf("memory: typed backfill failed (%v); typed recall continues with existing memories", err)
+		} else {
+			logger.Printf("memory: typed backfill created=%d skipped=%d duplicate=%d redacted=%d malformed=%d",
+				rep.Created, rep.Skipped, rep.Duplicate, rep.Redacted, rep.Malformed)
+		}
+	}
 	driftRoot := findDriftRoot(logger)
-	applyMemoryV2WiringTo(agent, typedAdapter, slog, driftRoot)
-	return ts, slog, typedAdapter, driftRoot
+	recorder := wireMistakeLedger(logger, dataDir, reviewEnabled)
+	applyMemoryV2WiringTo(agent, typedAdapter, slog, driftRoot, recorder)
+	return ts, slog, typedAdapter, driftRoot, recorder
 }
 
 // applyMemoryV2WiringTo is the single shared wiring step: the
-// typed-memory source, the session-memory appender and the drift
-// root, applied to agent. wireMemoryV2 uses it for the first agent;
-// App.applyMemoryV2Wiring uses it for every replacement agent built
-// by SwitchProvider. A nil layer is skipped — wiring is
-// best-effort, never fatal.
-func applyMemoryV2WiringTo(agent *core.Agent, typedAdapter *typedStoreAdapter, slog *memory.SessionLog, driftRoot string) {
+// typed-memory source, the session-memory appender, the drift
+// root and the mistake-ledger recorder, applied to agent.
+// wireMemoryV2 uses it for the first agent; App.applyMemoryV2Wiring
+// uses it for every replacement agent built by SwitchProvider, and
+// the per-chat agent builders use it with the chat's own session
+// log. A nil layer is skipped — wiring is best-effort, never fatal.
+func applyMemoryV2WiringTo(agent *core.Agent, typedAdapter *typedStoreAdapter, slog *memory.SessionLog, driftRoot string, recorder *mistakeLedgerAdapter) {
 	if agent == nil {
 		return
 	}
@@ -154,6 +227,9 @@ func applyMemoryV2WiringTo(agent *core.Agent, typedAdapter *typedStoreAdapter, s
 	}
 	if driftRoot != "" {
 		agent.SetDriftRoot(driftRoot)
+	}
+	if recorder != nil {
+		agent.SetMistakeRecorder(recorder)
 	}
 }
 
@@ -168,7 +244,7 @@ func (a *App) applyMemoryV2Wiring(agent *core.Agent) {
 	if a == nil {
 		return
 	}
-	applyMemoryV2WiringTo(agent, a.typedAdapter, a.sessionLog, a.driftRoot)
+	applyMemoryV2WiringTo(agent, a.typedAdapter, a.sessionLog, a.driftRoot, a.mistakeRecorder)
 }
 
 // findDriftRoot locates the repo root for drift verification: the
@@ -199,6 +275,21 @@ func findDriftRoot(logger *log.Logger) string {
 		}
 		dir = parent
 	}
+}
+
+// withGlobalMistakeSource marks ctx with the CLI/global session
+// identity for mistake-ledger attribution (M-D4): findings from
+// this turn count toward that session, distinct from every other
+// session/chat. No live session id leaves ctx unmarked and core
+// falls back to its per-agent source.
+func (a *App) withGlobalMistakeSource(ctx context.Context) context.Context {
+	if a == nil || a.mistakeRecorder == nil {
+		return ctx
+	}
+	if id := a.CurrentSessionID(); id != "" {
+		return core.WithMistakeSource(ctx, "session:"+id)
+	}
+	return ctx
 }
 
 // TypedMemories lists the typed memories (nil store degrades to an
@@ -255,4 +346,37 @@ func (a *App) SessionMemoryText(ctx context.Context) (string, error) {
 		return "", nil
 	}
 	return a.sessionLog.Read()
+}
+
+// BackfillMemory runs one typed-memory backfill against the
+// configured data dir, for `orion memory backfill`. It opens the v1
+// store read-only in effect: the store is never Saved or Closed, so
+// memory.json stays byte-identical. The global session log is
+// always a source; per-chat session logs are included only when
+// includeChatSessions is set, because session memory is per-chat by
+// design and promoting it into the shared typed store is an
+// explicit owner choice (see chats.go).
+func BackfillMemory(dryRun, includeChatSessions bool) (memory.BackfillReport, error) {
+	cfg, err := config.Load("")
+	if err != nil {
+		return memory.BackfillReport{}, fmt.Errorf("app: %w", err)
+	}
+	mem, err := memory.NewFileStore(cfg.DataDir)
+	if err != nil {
+		return memory.BackfillReport{}, fmt.Errorf("app: memory: %w", err)
+	}
+	ts, err := memory.NewTypedStore(cfg.DataDir)
+	if err != nil {
+		return memory.BackfillReport{}, fmt.Errorf("app: typed memory: %w", err)
+	}
+	paths := []string{filepath.Join(cfg.DataDir, "session-memory.md")}
+	if includeChatSessions {
+		matches, _ := filepath.Glob(filepath.Join(cfg.DataDir, "chats", "*", "session-memory.md"))
+		paths = append(paths, matches...)
+	}
+	return ts.Backfill(memory.BackfillOptions{
+		Facts:        mem,
+		SessionPaths: paths,
+		DryRun:       dryRun,
+	})
 }

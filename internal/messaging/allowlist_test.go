@@ -17,7 +17,7 @@ import (
 // explicit opt-in must refuse startup, and the error must tell the
 // operator how to find their chat ID and how to fix the config.
 func TestCheckTelegramAllowlistEmptyRefuses(t *testing.T) {
-	err := CheckTelegramAllowlist(nil, false)
+	err := CheckTelegramAllowlist(nil, 0, false)
 	if err == nil {
 		t.Fatal("empty allowlist without allow-all: got nil, want an error")
 	}
@@ -30,7 +30,7 @@ func TestCheckTelegramAllowlistEmptyRefuses(t *testing.T) {
 			t.Errorf("refusal error %q does not mention %q", err.Error(), want)
 		}
 	}
-	if err := CheckTelegramAllowlist([]int64{}, false); err == nil {
+	if err := CheckTelegramAllowlist([]int64{}, 0, false); err == nil {
 		t.Fatal("empty (non-nil) allowlist without allow-all: got nil, want an error")
 	}
 }
@@ -38,7 +38,7 @@ func TestCheckTelegramAllowlistEmptyRefuses(t *testing.T) {
 // TestCheckTelegramAllowlistAllowAllPermits: the explicit opt-in lets
 // startup proceed with an empty allowlist.
 func TestCheckTelegramAllowlistAllowAllPermits(t *testing.T) {
-	if err := CheckTelegramAllowlist(nil, true); err != nil {
+	if err := CheckTelegramAllowlist(nil, 0, true); err != nil {
 		t.Errorf("empty allowlist with allow-all: %v, want nil", err)
 	}
 }
@@ -46,10 +46,10 @@ func TestCheckTelegramAllowlistAllowAllPermits(t *testing.T) {
 // TestCheckTelegramAllowlistNonEmptyPermits: a non-empty allowlist
 // passes with or without the opt-in.
 func TestCheckTelegramAllowlistNonEmptyPermits(t *testing.T) {
-	if err := CheckTelegramAllowlist([]int64{42}, false); err != nil {
+	if err := CheckTelegramAllowlist([]int64{42}, 0, false); err != nil {
 		t.Errorf("allowlist [42]: %v, want nil", err)
 	}
-	if err := CheckTelegramAllowlist([]int64{42, -7}, true); err != nil {
+	if err := CheckTelegramAllowlist([]int64{42, -7}, 0, true); err != nil {
 		t.Errorf("allowlist [42 -7] with allow-all: %v, want nil", err)
 	}
 }
@@ -133,16 +133,17 @@ func TestP2IsChatAllowedAllowlistBeatsAllowAll(t *testing.T) {
 	}
 }
 
-// TestP2IsChatAllowedNoOptInUnchanged: a gateway with no allowlist
-// and no opt-in keeps the old behaviour (all chats pass) — the
-// time-box only applies to the explicit opt-in.
-func TestP2IsChatAllowedNoOptInUnchanged(t *testing.T) {
+// TestP2IsChatAllowedNoOptInFailsClosed: a gateway with no
+// allowlist, no owner and no opt-in refuses every chat (P0 #9).
+// The old fail-open behaviour (all chats pass) is gone: enforcement
+// must not depend on callers remembering the startup guard.
+func TestP2IsChatAllowedNoOptInFailsClosed(t *testing.T) {
 	g, err := NewTelegramGateway(testToken)
 	if err != nil {
 		t.Fatalf("NewTelegramGateway: %v", err)
 	}
-	if !g.IsChatAllowed(12345) {
-		t.Error("IsChatAllowed with no allowlist and no opt-in = false, want true (unchanged behaviour)")
+	if g.IsChatAllowed(12345) {
+		t.Error("IsChatAllowed with no allowlist and no opt-in = true, want false (fail closed)")
 	}
 }
 

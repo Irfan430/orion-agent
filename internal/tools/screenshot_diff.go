@@ -91,7 +91,6 @@ import (
 	"fmt"
 	"image"
 	"image/color"
-	"image/png"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -201,8 +200,8 @@ func (t *screenshotTool) captureScreen(ctx context.Context) (image.Image, error)
 	if err != nil || spectaclePath == "" {
 		return nil, fmt.Errorf("spectacle is not installed (no screenshot backend on this machine)")
 	}
-	if _, err := t.execCmd(ctx, "spectacle", "--version"); err != nil {
-		return nil, fmt.Errorf("spectacle is installed but does not run (--version failed: %v)", err)
+	if _, err := t.runBounded(ctx, t.probeTimeout, "spectacle", "--version"); err != nil {
+		return nil, fmt.Errorf("spectacle is installed but does not run (--version failed: %s)", truncateForError(err.Error()))
 	}
 	dir, err := t.screenshotDir()
 	if err != nil {
@@ -214,17 +213,19 @@ func (t *screenshotTool) captureScreen(ctx context.Context) (image.Image, error)
 	t.pruneOld(dir)
 	stamp := t.now().UTC().Format("20060102-150405")
 	rawPath := filepath.Join(dir, fmt.Sprintf("capture-%s-%d.png", stamp, rand.Intn(100000)))
-	out, err := t.execCmd(ctx, "spectacle", "-b", "-n", "-o", rawPath)
-	if err != nil {
-		return nil, fmt.Errorf("spectacle failed: %v (output: %s)", err, out)
-	}
 	defer os.Remove(rawPath)
-	f, err := os.Open(rawPath)
+	out, err := t.runBounded(ctx, t.captureTimeout, "spectacle", "-b", "-n", "-o", rawPath)
 	if err != nil {
-		return nil, fmt.Errorf("spectacle produced no image file at %s", rawPath)
+		return nil, fmt.Errorf("spectacle failed: %s (output: %s)", truncateForError(err.Error()), truncateForError(out))
 	}
-	defer f.Close()
-	img, err := png.Decode(f)
+	// Same bounded read + pixel-capped decode as the screenshot
+	// chain (M-F6 review P2-2): the diff capture must not be the
+	// unbounded back door around those bounds.
+	raw, err := readRawCapture(rawPath)
+	if err != nil {
+		return nil, fmt.Errorf("spectacle produced no readable image file at %s: %v", rawPath, err)
+	}
+	img, err := decodeCaptureImage(raw)
 	if err != nil {
 		return nil, fmt.Errorf("cannot decode the captured image: %v", err)
 	}

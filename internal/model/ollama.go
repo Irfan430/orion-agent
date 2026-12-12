@@ -58,6 +58,7 @@ type ollamaChatRequest struct {
 }
 
 type ollamaChatResponse struct {
+	Model   string `json:"model"`
 	Message struct {
 		Role    string `json:"role"`
 		Content string `json:"content"`
@@ -236,7 +237,7 @@ func (p *ollamaProvider) Chat(ctx context.Context, req ChatRequest) (*ChatRespon
 		CompletionTokens: resp.EvalCount,
 		TotalTokens:      resp.PromptEvalCount + resp.EvalCount,
 	})
-	return &ChatResponse{Message: msg, FinishReason: finish, Usage: usage}, nil
+	return &ChatResponse{Message: msg, FinishReason: finish, Usage: usage, ServingModel: strings.TrimSpace(resp.Model)}, nil
 }
 
 // Stream performs a streaming Ollama completion, parsing the
@@ -283,6 +284,7 @@ func (p *ollamaProvider) Stream(ctx context.Context, req ChatRequest, fn func(ch
 		var content strings.Builder
 		var toolCalls []ToolCall
 		role := ""
+		servingModel := ""
 		doneReason := ""
 		promptEval, evalCount := 0, 0
 		emitted := 0
@@ -304,6 +306,9 @@ func (p *ollamaProvider) Stream(ctx context.Context, req ChatRequest, fn func(ch
 			if chunk.Error != "" {
 				resp.Body.Close()
 				return nil, fmt.Errorf("ollama: API error: %s", chunk.Error)
+			}
+			if chunk.Model != "" {
+				servingModel = strings.TrimSpace(chunk.Model)
 			}
 			if chunk.Message.Role != "" {
 				role = chunk.Message.Role
@@ -402,7 +407,7 @@ func (p *ollamaProvider) Stream(ctx context.Context, req ChatRequest, fn func(ch
 			CompletionTokens: evalCount,
 			TotalTokens:      promptEval + evalCount,
 		})
-		return &ChatResponse{Message: msg, FinishReason: finish, Usage: usage}, nil
+		return &ChatResponse{Message: msg, FinishReason: finish, Usage: usage, ServingModel: servingModel}, nil
 	}
 	return nil, fmt.Errorf("ollama: stream failed after %d attempts", maxAttempts)
 }

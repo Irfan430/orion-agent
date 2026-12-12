@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Orion control</title>
+<link rel="stylesheet" href="/static/style.css">
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to status</a>
+<main id="main">
+<h1>Orion control</h1>
+<p class="note">Localhost only. Read-only status; restart needs the per-boot owner token from the daemon log.</p>
+<h2>Status</h2>
+<table>
+<tr><th scope="row">Bot</th><td>{{.Bot}}</td></tr>
+<tr><th scope="row">Provider / model</th><td>{{.Provider}} / {{.Model}}</td></tr>
+<tr><th scope="row">Version</th><td>{{.Version}}</td></tr>
+<tr><th scope="row">Uptime</th><td>{{.Uptime}}</td></tr>
+<tr><th scope="row">Polling health</th><td>{{.PollHealth}}</td></tr>
+<tr><th scope="row">Budget today</th><td>{{.BudgetToday}}</td></tr>
+<tr><th scope="row">Skills</th><td>{{.SkillsCount}}</td></tr>
+</table>
+<h2>Recent turn usage</h2>
+{{if .RecentUsage}}<pre aria-label="Recent turn usage lines">{{range .RecentUsage}}{{.}}
+{{end}}</pre>{{else}}<p>No turns yet this boot.</p>{{end}}
+<p><a href="/logs">Log tail (redacted)</a></p>
+{{if .CanRestart}}
+<h2>Restart</h2>
+<form method="post" action="/restart" id="restart-form">
+<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+<label for="owner-token">Owner token (per boot, from the daemon log)</label>
+<input id="owner-token" name="owner_token" type="password" autocomplete="off" required>
+<button type="submit">Restart daemon</button>
+</form>
+{{end}}
+</main>
+</body>
+</html>

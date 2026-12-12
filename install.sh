@@ -37,7 +37,7 @@ Options:
   --prefix DIR   install binaries to DIR/bin (default: /usr/local/bin
                  when writable, otherwise ~/.local/bin)
   --systemd      install the oriond systemd user unit
-                 (~/.config/systemd/user/oriond.service) and enable
+                 (~/.config/systemd/user/orion.service) and enable
                  + start it, plus enable linger (see below)
   --help, -h     show this help
 
@@ -344,22 +344,22 @@ fi
 # Optional systemd user unit for the oriond daemon.
 if [ "$WITH_SYSTEMD" -eq 1 ]; then
 	[ "$HAS_ORIOND" -eq 1 ] || die "--systemd needs oriond, but cmd/oriond is not present in this repo"
-	[ -f "$REPO_ROOT/oriond.service" ] || die "oriond.service not found in $REPO_ROOT"
+	[ -f "$REPO_ROOT/deploy/systemd/orion.service" ] || die "deploy/systemd/orion.service not found in $REPO_ROOT"
 	UNIT_DIR="$HOME/.config/systemd/user"
 	mkdir -p "$UNIT_DIR"
-	rm -f "$UNIT_DIR"/.install-oriond.*
+	rm -f "$UNIT_DIR"/.install-orion.*
 	# Point ExecStart at the binary we actually installed (the unit
-	# file defaults to ~/.local/bin/oriond). Escape sed-special
+	# file defaults to /home/irfan/.orion/bin/oriond). Escape sed-special
 	# characters in the path first (|, & and backslash). Written via
 	# temp+rename like everything else in this script.
 	ESCAPED_BIN_DIR="$(printf '%s' "$BIN_DIR" | sed -e 's/[|&\\]/\\&/g')"
-	UNIT_TMP="$(mktemp "$UNIT_DIR/.install-oriond.XXXXXX")" || die "cannot create temp unit in $UNIT_DIR"
+	UNIT_TMP="$(mktemp "$UNIT_DIR/.install-orion.XXXXXX")" || die "cannot create temp unit in $UNIT_DIR"
 	STAGE_TMP="$STAGE_TMP $UNIT_TMP"
-	sed "s|^ExecStart=.*|ExecStart=$ESCAPED_BIN_DIR/oriond|" "$REPO_ROOT/oriond.service" >"$UNIT_TMP" || die "cannot render oriond.service"
+	sed "s|^ExecStart=.*|ExecStart=$ESCAPED_BIN_DIR/oriond|" "$REPO_ROOT/deploy/systemd/orion.service" >"$UNIT_TMP" || die "cannot render orion.service"
 	chmod 0644 "$UNIT_TMP" || die "cannot chmod temp unit"
-	mv -f "$UNIT_TMP" "$UNIT_DIR/oriond.service" || die "cannot install $UNIT_DIR/oriond.service"
+	mv -f "$UNIT_TMP" "$UNIT_DIR/orion.service" || die "cannot install $UNIT_DIR/orion.service"
 	STAGE_TMP="${STAGE_TMP% $UNIT_TMP}"
-	echo "installed systemd user unit to $UNIT_DIR/oriond.service"
+	echo "installed systemd user unit to $UNIT_DIR/orion.service"
 	if command -v systemctl >/dev/null 2>&1; then
 		# F-A16-6: enable --now, not just enable — an enabled-but-
 		# never-started unit leaves the operator believing the
@@ -378,10 +378,10 @@ if [ "$WITH_SYSTEMD" -eq 1 ]; then
 		# 2>/dev/null) so the reason is not hidden. The
 		# "systemctl not found" branch below stays a warning:
 		# a non-systemd host genuinely has nothing to enable.
-		if systemctl --user daemon-reload && systemctl --user enable --now oriond.service; then
-			echo "oriond.service enabled and started"
+		if systemctl --user daemon-reload && systemctl --user enable --now orion.service; then
+			echo "orion.service enabled and started"
 		else
-			die "could not reload/enable/start the user systemd instance (systemctl --user daemon-reload && systemctl --user enable --now oriond.service failed) — oriond.service was installed to $UNIT_DIR/oriond.service but is NOT enabled or running; fix systemd and run the command above once logged in, or re-run install.sh --systemd"
+			die "could not reload/enable/start the user systemd instance (systemctl --user daemon-reload && systemctl --user enable --now orion.service failed) — orion.service was installed to $UNIT_DIR/orion.service but is NOT enabled or running; fix systemd and run the command above once logged in, or re-run install.sh --systemd"
 		fi
 	else
 		echo "warning: systemctl not found — unit installed but not enabled; enable it on a systemd host" >&2

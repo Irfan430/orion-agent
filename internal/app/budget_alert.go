@@ -8,7 +8,7 @@
 // never re-alerts for the same day); this file owns the Telegram
 // side. The App itself has no gateway — the daemon entrypoints
 // (oriond, `orion daemon`, `orion telegram poll`) install a
-// notifier that sends to the owner (the first allowlisted chat)
+// notifier that sends to the owner (ResolveOwnerID)
 // through their gateway. The injection follows the permission
 // gate's Prompter pattern (app.NewPermissionGate): a function
 // installed at startup, nil when unwired (hand-built Apps, the

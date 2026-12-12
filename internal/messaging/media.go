@@ -556,7 +556,41 @@ func (g *TelegramGateway) SendVoice(ctx context.Context, chatID int64, filePath 
 // aborts the upload through the derived context.
 const mediaUploadTimeout = 10 * time.Minute
 
-// callMultipart POSTs a multipart/form-data body to a Bot API
+// callMultipart uploads one file, retrying flood control (429)
+// after Telegram's retry_after like call() does (P0 #4): a 429 means
+// the upload was not processed, so re-sending cannot duplicate the
+// media. Each attempt re-opens and re-streams the file through
+// callMultipartOnce (the verified-open checks run again per
+// attempt). The 10-minute mediaUploadTimeout bounds the whole
+// sequence, waits included.
+func (g *TelegramGateway) callMultipart(ctx context.Context, method, fieldName, filePath string, chatID int64) (json.RawMessage, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, mediaUploadTimeout)
+	defer cancel()
+	var lastErr error
+	for attempt := 0; attempt < telegramMaxRateLimitAttempts; attempt++ {
+		result, err := g.callMultipartOnce(ctx, method, fieldName, filePath, chatID)
+		if err == nil {
+			return result, nil
+		}
+		lastErr = err
+		var apiErr *apiError
+		if !errors.As(err, &apiErr) || !apiErr.isRateLimited() ||
+			attempt == telegramMaxRateLimitAttempts-1 {
+			return nil, err
+		}
+		wait := apiErr.rateLimitWait(telegramRateLimitMaxWait)
+		g.logf("telegram %s: rate limited (429), retrying in %s (attempt %d/%d)", method, wait, attempt+2, telegramMaxRateLimitAttempts)
+		if err := g.sleepRateLimit(ctx, wait); err != nil {
+			return nil, fmt.Errorf("messaging: telegram %s: waiting out rate limit: %w", method, err)
+		}
+	}
+	return nil, lastErr
+}
+
+// callMultipartOnce POSTs a multipart/form-data body to a Bot API
 // method. The file is streamed from disk through an io.Pipe into
 // the multipart writer: the whole file is never held in memory,
 // and the pipe bounds the in-flight chunk. It reuses the endpoint
@@ -571,13 +605,7 @@ const mediaUploadTimeout = 10 * time.Minute
 // verification + denylist/size/hard-link re-checks on the opened
 // descriptor, so a file swapped between validation and open is
 // refused before a byte is read.
-func (g *TelegramGateway) callMultipart(ctx context.Context, method, fieldName, filePath string, chatID int64) (json.RawMessage, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	ctx, cancel := context.WithTimeout(ctx, mediaUploadTimeout)
-	defer cancel()
-
+func (g *TelegramGateway) callMultipartOnce(ctx context.Context, method, fieldName, filePath string, chatID int64) (json.RawMessage, error) {
 	f, err := openVerifiedMediaFile(filePath, g.mediaCfg.MaxBytes)
 	if err != nil {
 		return nil, fmt.Errorf("messaging: telegram %s: open file: %w", method, err)
@@ -658,38 +686,27 @@ func (g *TelegramGateway) callMultipart(ctx context.Context, method, fieldName, 
 		return nil, g.redact(fmt.Errorf("messaging: telegram %s: request: %w", method, err))
 	}
 	defer resp.Body.Close()
-	if werr != nil {
-		return nil, fmt.Errorf("messaging: telegram %s: upload file: %w", method, werr)
-	}
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
 	if err != nil {
 		return nil, fmt.Errorf("messaging: telegram %s: read response: %w", method, err)
 	}
 
-	var env apiResponse
-	if err := json.Unmarshal(data, &env); err != nil {
-		return nil, fmt.Errorf("messaging: telegram %s: decode response (HTTP %d): %w", method, resp.StatusCode, err)
+	// The response decides first: a server that rejects early
+	// (e.g. 429 flood control without draining a large upload)
+	// closes the request body while the writer is still
+	// streaming, so werr is a closed-pipe error caused BY the
+	// rejection. Returning it would mask the apiError and lose
+	// the media with no 429 retry. The writer error surfaces
+	// only on an otherwise-OK response (e.g. the file grew past
+	// the cap mid-upload but the server accepted a truncated
+	// part — that must not be reported as success).
+	result, err := parseAPIResponse(method, resp, data)
+	if err != nil {
+		return nil, g.redact(err)
 	}
-	if resp.StatusCode != http.StatusOK || !env.OK {
-		desc := env.Description
-		if desc == "" {
-			desc = strings.TrimSpace(string(data))
-			if desc == "" {
-				desc = http.StatusText(resp.StatusCode)
-			}
-		}
-		// Cap the description: the raw-body fallback above can be up
-		// to the 10 MiB read cap, and an uncapped body would land in
-		// the returned error (and from there in stderr, logs, or a
-		// reply sent back to the chat).
-		apiErr := &apiError{
-			Method:      method,
-			StatusCode:  resp.StatusCode,
-			Code:        env.ErrorCode,
-			Description: truncateErrorDescription(desc),
-		}
-		return nil, g.redact(fmt.Errorf("messaging: telegram %s: %w", method, apiErr))
+	if werr != nil {
+		return nil, fmt.Errorf("messaging: telegram %s: upload file: %w", method, werr)
 	}
-	return env.Result, nil
+	return result, nil
 }

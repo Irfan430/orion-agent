@@ -31,6 +31,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // blockedBinaries are commands that are never allowed, by basename.
@@ -126,16 +128,1052 @@ func isSystemPath(p string) bool {
 	return false
 }
 
+// checkCtx is the statically-known execution context of the
+// command being checked: the set of possible working directories
+// (the daemon cwd, plus every statically-known `cd` target seen so
+// far — a union, because a failed `cd` leaves the shell in the
+// previous directory, so a relative operand must be safe under
+// every possible cwd; "" marks an unknown cwd, e.g. `popd` or
+// `cd $X` with $X unassigned) and the symlinks created earlier in
+// the same command by a statically-known `ln -s` (they do not
+// exist on disk yet at check time, so EvalSymlinks cannot see
+// them). Relative operands are resolved against every known cwd.
+type checkCtx struct {
+	cwds []string
+	// oldPwds is the set of possible $OLDPWD values ("" = unset,
+	// plus any inherited value, plus every cwd a `cd` may have
+	// left). $PWD resolves against cwds, $OLDPWD against these:
+	// both are shell-maintained, not unassigned user variables,
+	// so `cd /tmp/work; cat $PWD/l/config.json` is checked where
+	// it will actually run (review fix round 2).
+	oldPwds []string
+	// cwdOverflow records that a possible cwd (or $OLDPWD value)
+	// did not fit the bounded union. The union must never
+	// silently drop a later `cd` target — that fails open — so
+	// once it overflows, relative operands are refused outright
+	// (fail-closed, like an over-bound glob expansion) while
+	// absolute operands are still checked normally.
+	cwdOverflow bool
+	// links maps an in-command symlink path to its possible
+	// targets (several when the ln target was an operator-form
+	// expansion with more than one branch).
+	links map[string][]string
+	// evalDepth bounds recursive checking of eval'd code
+	// (a self-referential eval variable must not loop).
+	evalDepth int
+	// substDepth bounds command/process substitution nesting
+	// in recursive checking (round 11 P2, perf): past
+	// maxSubstDepth the command is refused fail-closed.
+	substDepth int
+	// funcs is the statically-known function registry, synced
+	// from the capture state so a call inside eval'd code or a
+	// substitution re-checks the body with call-time state.
+	funcs map[string][]functionBody
+	// funcStack holds the (function, state) signatures being
+	// re-checked, so recursion terminates; funcMemo caches
+	// passed re-checks and their outcome variables; funcDepth
+	// bounds distinct-state recursion fail-closed.
+	funcStack map[string]bool
+	funcMemo  map[string]map[string][]string
+	funcDepth int
+	// trapDepth bounds recursive checking of trap actions.
+	trapDepth int
+}
+
+func newCheckCtx() *checkCtx {
+	cwd, err := os.Getwd()
+	if err != nil {
+		cwd = ""
+	}
+	oldPwds := []string{""}
+	if v := os.Getenv("OLDPWD"); v != "" {
+		oldPwds = append(oldPwds, v)
+	}
+	return &checkCtx{cwds: []string{cwd}, oldPwds: oldPwds, links: map[string][]string{}}
+}
+
+func (c *checkCtx) clone() *checkCtx {
+	if c == nil {
+		return newCheckCtx()
+	}
+	out := &checkCtx{
+		cwds:        append([]string(nil), c.cwds...),
+		oldPwds:     append([]string(nil), c.oldPwds...),
+		cwdOverflow: c.cwdOverflow,
+		links:       map[string][]string{},
+		evalDepth:   c.evalDepth,
+		substDepth:  c.substDepth,
+		funcs:       copyFuncs(c.funcs),
+		funcStack:   map[string]bool{},
+		funcMemo:    c.funcMemo,
+		funcDepth:   c.funcDepth,
+		trapDepth:   c.trapDepth,
+	}
+	for k, v := range c.links {
+		out.links[k] = append([]string(nil), v...)
+	}
+	for k := range c.funcStack {
+		out.funcStack[k] = true
+	}
+	return out
+}
+
+// addCwd records another possible working directory (deduplicated,
+// bounded; the union only ever makes relative checks stricter).
+// A directory that does not fit sets cwdOverflow instead of being
+// silently dropped.
+func (c *checkCtx) addCwd(dir string) {
+	for _, d := range c.cwds {
+		if d == dir {
+			return
+		}
+	}
+	if len(c.cwds) < 16 {
+		c.cwds = append(c.cwds, dir)
+		return
+	}
+	c.cwdOverflow = true
+}
+
+// addOldPwd records another possible $OLDPWD value, with the same
+// bounded, fail-closed-on-overflow rule as addCwd.
+func (c *checkCtx) addOldPwd(dir string) {
+	for _, d := range c.oldPwds {
+		if d == dir {
+			return
+		}
+	}
+	if len(c.oldPwds) < 16 {
+		c.oldPwds = append(c.oldPwds, dir)
+		return
+	}
+	c.cwdOverflow = true
+}
+
+// oldPwdValues returns the possible $OLDPWD values to check
+// against (at least the unset value).
+func (c *checkCtx) oldPwdValues() []string {
+	if c == nil || len(c.oldPwds) == 0 {
+		return []string{""}
+	}
+	return c.oldPwds
+}
+
+// pwdValues returns the possible $PWD values for a shell in cwd:
+// cwd itself, plus a command assignment of PWD if there is one.
+// Both must be checked: `PWD=/x; cat $PWD/...` expands to /x,
+// but `PWD=/x cat $PWD/...` expands to the shell-maintained cwd
+// (the assignment prefix applies to the command's environment,
+// not to expansions in the same command).
+func (c *checkCtx) pwdValues(vars map[string][]string, cwd string) []string {
+	values := []string{cwd}
+	for _, v := range assignedAltTexts(vars, "PWD", cwd, "") {
+		if v != cwd {
+			values = append(values, v)
+		}
+	}
+	return values
+}
+
+// oldPwdValuesFor is pwdValues for $OLDPWD.
+func (c *checkCtx) oldPwdValuesFor(vars map[string][]string) []string {
+	values := append([]string(nil), c.oldPwdValues()...)
+	for _, v := range assignedAltTexts(vars, "OLDPWD", "", "") {
+		found := false
+		for _, existing := range values {
+			if existing == v {
+				found = true
+			}
+		}
+		if !found {
+			values = append(values, v)
+		}
+	}
+	return values
+}
+
+// assignedAltTexts expands every recorded alternative of name
+// (a plain assignment, or a union from a conditional reassignment
+// / loop capture) to literal texts. An unresolvable alternative
+// becomes "" (the unknown-directory marker); expansions inside an
+// alternative (`PWD=$HOME`) are resolved, not left as text.
+func assignedAltTexts(vars map[string][]string, name, pwd, oldpwd string) []string {
+	alts, ok := rawAlternatives(vars, name)
+	if !ok {
+		return nil
+	}
+	var out []string
+	for _, alt := range alts {
+		if alt == overflowAlt || alt == unknownAlt {
+			out = append(out, "")
+			continue
+		}
+		res := expandParamVariants(alt, vars, pwd, oldpwd)
+		if res.unknown() || res.failClosed {
+			out = append(out, "")
+		}
+		for _, v := range res.variants {
+			out = append(out, v.text)
+		}
+	}
+	return out
+}
+
+// uncertainRelativeOperand reports whether p's resolution depends
+// on the working directory in a way the bounded cwd union may no
+// longer cover: a relative path, a $PWD/$OLDPWD reference, or a
+// variable that expands to one (or cannot be expanded at all).
+// Absolute, ~- and $HOME-anchored operands are certain. With
+// pathLikeOnly, a bare word with no path punctuation (a command
+// name, an echo argument) is not counted — the segment-level
+// check in readsSensitivePath covers operand position; with
+// assignmentExempt, a VAR=value token is not counted (its value
+// is checked as its own candidate). Used only when the cwd union
+// has overflowed: such operands are refused, fail-closed.
+func uncertainRelativeOperand(p string, vars map[string][]string, pathLikeOnly, assignmentExempt bool) bool {
+	if p == "" {
+		return false
+	}
+	if assignmentExempt && isAssignment(p) {
+		return false
+	}
+	if strings.HasPrefix(p, "-") && assignmentExempt {
+		return false // a flag; a --flag=<path> value is its own candidate
+	}
+	if strings.HasPrefix(p, "/") || p == "~" || strings.HasPrefix(p, "~/") {
+		return false
+	}
+	if strings.HasPrefix(p, "~") && !strings.HasPrefix(p, "~+") && !strings.HasPrefix(p, "~-") {
+		return false // ~user/... is home-anchored
+	}
+	if p == "$HOME" || p == "${HOME}" || strings.HasPrefix(p, "$HOME/") || strings.HasPrefix(p, "${HOME}/") {
+		return false
+	}
+	if hasShellCwdVar(p) {
+		return true
+	}
+	if strings.Contains(p, "$") || strings.Contains(p, "`") {
+		res := expandParamVariants(p, vars, "", "")
+		if res.failClosed || res.unknown() || len(res.variants) == 0 {
+			return true
+		}
+		for _, v := range res.variants {
+			if uncertainRelativeOperand(v.text, nil, pathLikeOnly, assignmentExempt) {
+				return true
+			}
+		}
+		return false
+	}
+	if pathLikeOnly {
+		return strings.ContainsAny(p, "/.*?[{")
+	}
+	return true
+}
+
+// hasGlobMeta reports whether s contains shell glob metacharacters.
+func hasGlobMeta(s string) bool {
+	if strings.ContainsAny(s, "*?") {
+		return true
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] == '[' {
+			if _, ok := parseBracket(s, i); ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// braceGroup finds the first top-level {...} brace-expansion group
+// in s (not a ${var} expansion): it must contain a top-level comma
+// or a ".." range and no whitespace or shell separators. It
+// returns the group's start/end indexes and its alternatives, or
+// ok=false when there is none. A range alternative list is
+// expanded here ({1..3}, {a..c}, optional step); an over-large
+// range reports ok with alts=nil so the caller can over-approximate
+// it as a glob instead of enumerating it.
+func braceGroup(s string) (start, end int, alts []string, ok bool) {
+	for i := 0; i < len(s); i++ {
+		if s[i] != '{' || (i > 0 && s[i-1] == '$') {
+			continue
+		}
+		depth := 0
+		for j := i; j < len(s); j++ {
+			switch s[j] {
+			case '{':
+				depth++
+			case '}':
+				depth--
+				if depth == 0 {
+					inner := s[i+1 : j]
+					if strings.ContainsAny(inner, " \t\n\r;|&()") {
+						return 0, 0, nil, false
+					}
+					parts := splitBraceAlts(inner)
+					if len(parts) > 1 {
+						return i, j, parts, true
+					}
+					if strings.Contains(inner, "..") {
+						return i, j, expandBraceRange(inner), true
+					}
+					// Not an expansion ({a} is literal): keep scanning.
+					i = j
+				}
+			}
+		}
+		return 0, 0, nil, false
+	}
+	return 0, 0, nil, false
+}
+
+// splitBraceAlts splits a brace group body on top-level commas.
+func splitBraceAlts(inner string) []string {
+	var parts []string
+	depth := 0
+	last := 0
+	for i := 0; i < len(inner); i++ {
+		switch inner[i] {
+		case '{':
+			depth++
+		case '}':
+			depth--
+		case ',':
+			if depth == 0 {
+				parts = append(parts, inner[last:i])
+				last = i + 1
+			}
+		}
+	}
+	if len(parts) == 0 {
+		return nil
+	}
+	return append(parts, inner[last:])
+}
+
+// expandBraceRange expands {1..9}, {01..09}, {a..z} with an
+// optional step. It returns nil for a malformed or over-large
+// range (the caller over-approximates with a glob).
+func expandBraceRange(inner string) []string {
+	fields := strings.Split(inner, "..")
+	if len(fields) < 2 || len(fields) > 3 {
+		return nil
+	}
+	step := 1
+	if len(fields) == 3 {
+		n, err := strconv.Atoi(fields[2])
+		if err != nil || n == 0 {
+			return nil
+		}
+		step = n
+		if step < 0 {
+			step = -step
+		}
+	}
+	lo, hi := fields[0], fields[1]
+	if loNum, err1 := strconv.Atoi(lo); err1 == nil {
+		hiNum, err2 := strconv.Atoi(hi)
+		if err2 != nil {
+			return nil
+		}
+		width := 0
+		if (len(lo) > 1 && lo[0] == '0') || (len(hi) > 1 && hi[0] == '0') {
+			width = len(lo)
+			if len(hi) > width {
+				width = len(hi)
+			}
+		}
+		var out []string
+		if loNum <= hiNum {
+			for n := loNum; n <= hiNum; n += step {
+				out = append(out, padNum(n, width))
+				if len(out) > 256 {
+					return nil
+				}
+			}
+		} else {
+			for n := loNum; n >= hiNum; n -= step {
+				out = append(out, padNum(n, width))
+				if len(out) > 256 {
+					return nil
+				}
+			}
+		}
+		return out
+	}
+	if len(lo) == 1 && len(hi) == 1 {
+		var out []string
+		if lo[0] <= hi[0] {
+			for c := lo[0]; c <= hi[0]; c += byte(step) {
+				out = append(out, string(c))
+				if len(out) > 256 {
+					return nil
+				}
+			}
+		} else {
+			for c := lo[0]; c >= hi[0]; c -= byte(step) {
+				out = append(out, string(c))
+				if len(out) > 256 {
+					return nil
+				}
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func padNum(n, width int) string {
+	s := strconv.Itoa(n)
+	for len(s) < width {
+		s = "0" + s
+	}
+	return s
+}
+
+// expandBraces expands shell brace expansions in s ({l,x}/config,
+// {sub,other}/plain). It returns nil when the expansion would
+// exceed the variant bound; the caller then over-approximates the
+// brace group as a glob (braceToGlob) rather than enumerating it.
+func expandBraces(s string) []string {
+	start, end, alts, ok := braceGroup(s)
+	if !ok {
+		return []string{s}
+	}
+	if alts == nil || len(alts) > 64 {
+		return nil
+	}
+	var out []string
+	for _, alt := range alts {
+		for _, rest := range expandBraces(s[:start] + alt + s[end+1:]) {
+			out = append(out, rest)
+			if len(out) > 64 {
+				return nil
+			}
+		}
+	}
+	return out
+}
+
+// braceToGlobs over-approximates every brace group in s as a
+// glob, for a brace expansion past the variant bound. A group at
+// the start of a path component with a dotfile alternative
+// ({.orion,a0,...}) also yields a ".*" variant: a plain "*"
+// would lose the dotfile alternative to the glob dotfile rule
+// and wave the operand through (review fix round 2, P3). An
+// alternative with a dotfile component deeper down (x/.orion)
+// likewise yields a "*/.*" variant. It returns nil when the
+// variant count itself would exceed the bound; callers then
+// refuse the operand (fail-closed).
+func braceToGlobs(s string) []string {
+	variants := []string{s}
+	for iter := 0; iter < 32; iter++ {
+		var next []string
+		changed := false
+		for _, v := range variants {
+			start, end, alts, ok := braceGroup(v)
+			if !ok {
+				next = append(next, v)
+				continue
+			}
+			changed = true
+			options := []string{"*"}
+			atComponentStart := start == 0 || v[start-1] == '/'
+			dotAlt, deepDotAlt := false, false
+			if alts == nil {
+				// Over-large range: only its spelling is known.
+				dotAlt = strings.HasPrefix(v[start+1:end], ".")
+			}
+			for _, alt := range alts {
+				if altDotLeading(alt) {
+					dotAlt = true
+				}
+				if strings.Contains(alt, "/.") {
+					deepDotAlt = true
+				}
+			}
+			if atComponentStart && dotAlt {
+				options = append(options, ".*")
+			}
+			if deepDotAlt {
+				options = append(options, "*/.*")
+			}
+			for _, opt := range options {
+				next = append(next, v[:start]+opt+v[end+1:])
+				if len(next) > 16 {
+					return nil
+				}
+			}
+		}
+		variants = next
+		if !changed {
+			return variants
+		}
+	}
+	return nil
+}
+
+// altDotLeading reports whether a brace alternative can expand
+// to a dotfile name: it starts with "." or with a bracket
+// expression containing a literal "." ([.]orion, [o.]orion).
+func altDotLeading(alt string) bool {
+	return strings.HasPrefix(alt, ".") || explicitDotComponent(alt)
+}
+
+// explicitDotComponent reports whether a glob pattern component
+// can match a leading-dot name under the shell dotfile rule: it
+// starts with ".", or with a non-negated bracket expression
+// containing a literal "." member or a range covering "."
+// ([.]orion, [.o]orion and [o.]orion all match .orion in dash;
+// a negated bracket or a POSIX class does not count as explicit).
+func explicitDotComponent(comp string) bool {
+	if strings.HasPrefix(comp, ".") {
+		return true
+	}
+	if !strings.HasPrefix(comp, "[") {
+		return false
+	}
+	br, ok := parseBracket(comp, 0)
+	return ok && !br.neg && br.hasDot
+}
+
+// bracketExpr is a parsed shell bracket expression ([...],
+// [!...], [[:alpha:]], [a-z], []a], [!]a]): Go's filepath.Match
+// cannot represent shell negation ([!...] — Go's is [^...]) or
+// POSIX classes, so glob matching is done here, the way dash
+// expands it (review fix round 2). An unrecognised POSIX class
+// or collating form matches any single character: an
+// over-approximation, the safe direction for a denylist.
+type bracketExpr struct {
+	neg    bool
+	hasDot bool // a literal "." member or a range covering "."
+	end    int  // index just past the closing "]"
+	match  func(rune) bool
+}
+
+// parseBracket parses the bracket expression starting at s[i]
+// (s[i] == '['), reporting false when there is no closing "]"
+// (the "[" is then a literal).
+func parseBracket(s string, i int) (bracketExpr, bool) {
+	j := i + 1
+	neg := false
+	if j < len(s) && (s[j] == '!' || s[j] == '^') {
+		// [!...] is shell negation; [^...] is literal in dash
+		// but negation in Go — treating it as negation
+		// over-approximates, which is the safe direction.
+		neg = true
+		j++
+	}
+	var literals []rune
+	var ranges [][2]rune
+	var classes []string
+	matchAny := false
+	hasDot := false
+	first := true
+	for j < len(s) {
+		if s[j] == ']' && !first {
+			br := bracketExpr{neg: neg, hasDot: hasDot, end: j + 1}
+			br.match = func(r rune) bool {
+				matched := matchAny
+				for _, lit := range literals {
+					if r == lit {
+						matched = true
+					}
+				}
+				for _, rg := range ranges {
+					if r >= rg[0] && r <= rg[1] {
+						matched = true
+					}
+				}
+				for _, class := range classes {
+					if posixClassMatch(class, r) {
+						matched = true
+					}
+				}
+				if neg {
+					return !matched
+				}
+				return matched
+			}
+			return br, true
+		}
+		first = false
+		// POSIX class [:alpha:], collating [.x.] and equivalence
+		// [=x=] forms inside the bracket.
+		if s[j] == '[' && j+1 < len(s) && (s[j+1] == ':' || s[j+1] == '.' || s[j+1] == '=') {
+			closer := string([]byte{s[j+1], ']'})
+			if k := strings.Index(s[j+2:], closer); k >= 0 {
+				inner := s[j+2 : j+2+k]
+				if s[j+1] == ':' {
+					if _, known := posixClasses[inner]; known {
+						classes = append(classes, inner)
+					} else {
+						matchAny = true
+					}
+				} else if r, size := utf8.DecodeRuneInString(inner); size == len(inner) && inner != "" {
+					literals = append(literals, r)
+					if r == '.' {
+						hasDot = true
+					}
+				} else {
+					matchAny = true
+				}
+				j += 2 + k + 2
+				continue
+			}
+		}
+		lo, size := utf8.DecodeRuneInString(s[j:])
+		if lo == '\\' && j+size < len(s) {
+			j += size
+			lo, size = utf8.DecodeRuneInString(s[j:])
+		}
+		// A range lo-hi ('-' first or last is a literal).
+		if j+size+1 < len(s) && s[j+size] == '-' && s[j+size+1] != ']' {
+			hi, hiSize := utf8.DecodeRuneInString(s[j+size+1:])
+			if hi == '\\' && j+size+1+hiSize < len(s) {
+				hi, hiSize = utf8.DecodeRuneInString(s[j+size+1+hiSize:])
+				hiSize += 1
+			}
+			if lo > hi {
+				lo, hi = hi, lo // invalid range: over-approximate
+			}
+			ranges = append(ranges, [2]rune{lo, hi})
+			if lo <= '.' && '.' <= hi {
+				hasDot = true
+			}
+			j += size + 1 + hiSize
+			continue
+		}
+		literals = append(literals, lo)
+		if lo == '.' {
+			hasDot = true
+		}
+		j += size
+	}
+	return bracketExpr{}, false
+}
+
+// posixClasses are the [[:name:]] character classes dash/fnmatch
+// expand inside a bracket expression.
+var posixClasses = map[string]func(rune) bool{
+	"alpha":  unicode.IsLetter,
+	"alnum":  func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) },
+	"digit":  func(r rune) bool { return r >= '0' && r <= '9' },
+	"lower":  unicode.IsLower,
+	"upper":  unicode.IsUpper,
+	"xdigit": func(r rune) bool { return unicode.IsDigit(r) || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F') },
+	"blank":  func(r rune) bool { return r == ' ' || r == '\t' },
+	"space":  unicode.IsSpace,
+	"cntrl":  unicode.IsControl,
+	"graph":  func(r rune) bool { return unicode.IsPrint(r) && !unicode.IsSpace(r) },
+	"print":  func(r rune) bool { return unicode.IsPrint(r) || r == ' ' },
+	"punct":  func(r rune) bool { return unicode.IsPunct(r) || unicode.IsSymbol(r) },
+	"word":   func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' },
+	"ascii":  func(r rune) bool { return r < 128 },
+}
+
+func posixClassMatch(name string, r rune) bool {
+	fn, ok := posixClasses[name]
+	return ok && fn(r)
+}
+
+// shellGlobMatch reports whether name matches the shell glob
+// pattern component pattern (*, ?, [...] with [!...] negation
+// and [[:class:]] forms, backslash quoting), the way dash
+// expands it. A component never contains "/", and names here
+// never do either, so "*" needs no separator rule.
+type globToken struct {
+	kind    byte // '*', '?', '[', or 'r' for a literal rune
+	r       rune
+	bracket bracketExpr
+}
+
+func shellGlobMatch(pattern, name string) bool {
+	return matchGlobTokens(parseGlobTokens(pattern), name)
+}
+
+// parseGlobTokens tokenizes a glob pattern component once, so
+// globMatches can match it against every directory entry without
+// re-parsing (notably the bracket expressions) per entry.
+func parseGlobTokens(pattern string) []globToken {
+	var toks []globToken
+	for i := 0; i < len(pattern); {
+		switch pattern[i] {
+		case '*':
+			toks = append(toks, globToken{kind: '*'})
+			i++
+		case '?':
+			toks = append(toks, globToken{kind: '?'})
+			i++
+		case '[':
+			if br, ok := parseBracket(pattern, i); ok {
+				toks = append(toks, globToken{kind: '[', bracket: br})
+				i = br.end
+			} else {
+				toks = append(toks, globToken{kind: 'r', r: '['})
+				i++
+			}
+		case '\\':
+			if i+1 < len(pattern) {
+				r, size := utf8.DecodeRuneInString(pattern[i+1:])
+				toks = append(toks, globToken{kind: 'r', r: r})
+				i += 1 + size
+			} else {
+				toks = append(toks, globToken{kind: 'r', r: '\\'})
+				i++
+			}
+		default:
+			r, size := utf8.DecodeRuneInString(pattern[i:])
+			toks = append(toks, globToken{kind: 'r', r: r})
+			i += size
+		}
+	}
+	return toks
+}
+
+func matchGlobTokens(toks []globToken, name string) bool {
+	runes := []rune(name)
+	memo := map[[2]int]bool{}
+	var match func(ti, ni int) bool
+	match = func(ti, ni int) bool {
+		key := [2]int{ti, ni}
+		if v, ok := memo[key]; ok {
+			return v
+		}
+		var out bool
+		defer func() { memo[key] = out }()
+		if ti == len(toks) {
+			out = ni == len(runes)
+			return out
+		}
+		tok := toks[ti]
+		switch tok.kind {
+		case '*':
+			out = match(ti+1, ni) || (ni < len(runes) && match(ti, ni+1))
+		case '?':
+			out = ni < len(runes) && match(ti+1, ni+1)
+		case '[':
+			out = ni < len(runes) && tok.bracket.match(runes[ni]) && match(ti+1, ni+1)
+		default:
+			out = ni < len(runes) && runes[ni] == tok.r && match(ti+1, ni+1)
+		}
+		return out
+	}
+	return match(0, 0)
+}
+
+// globMatches expands an absolute glob pattern against the
+// filesystem, component by component, so a metacharacter in an
+// intermediate component (cat /tmp/work/*/config.json with
+// /tmp/work/l -> ~/.orion) is checked on every match the shell
+// would produce. A literal tail after the last metacharacter is
+// appended whether or not it exists yet (a write target). The
+// shell dotfile rule applies: a pattern component that does not
+// explicitly name the dot ("." prefix, or a bracket containing a
+// literal "." such as [.]orion/[o.]orion) does not match a
+// leading-dot name, so ls ~/* does not expand to ~/.orion.
+// Bracket expressions expand as dash expands them — [!...]
+// negation and [[:alpha:]] POSIX classes included
+// (shellGlobMatch; Go's filepath.Match represents neither).
+// Expansion is bounded
+// (entries visited and frontier size); overflow reports true and
+// callers refuse the operand rather than guess (fail-closed).
+func globMatches(pattern string) (matches []string, overflow bool) {
+	frontier := []string{string(filepath.Separator)}
+	visited := 0
+	for _, comp := range strings.Split(pattern, string(filepath.Separator)) {
+		if comp == "" || comp == "." {
+			continue
+		}
+		if comp == ".." {
+			for i, d := range frontier {
+				frontier[i] = filepath.Dir(d)
+			}
+			continue
+		}
+		if !hasGlobMeta(comp) {
+			for i, d := range frontier {
+				frontier[i] = filepath.Join(d, comp)
+			}
+			continue
+		}
+		toks := parseGlobTokens(comp)
+		var next []string
+		for _, dir := range frontier {
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				continue
+			}
+			visited += len(entries)
+			if visited > 32768 {
+				return nil, true
+			}
+			for _, e := range entries {
+				name := e.Name()
+				if strings.HasPrefix(name, ".") && !explicitDotComponent(comp) {
+					continue
+				}
+				if matchGlobTokens(toks, name) {
+					next = append(next, filepath.Join(dir, name))
+					if len(next) > 4096 {
+						return nil, true
+					}
+				}
+			}
+		}
+		frontier = next
+		if len(frontier) == 0 {
+			return nil, false
+		}
+	}
+	return frontier, false
+}
+
 // isDestructiveTarget reports whether writing to / re-permissioning p
 // would damage the system. The harmless pseudo-devices are excluded:
 // writing to /dev/null or /dev/stdout destroys nothing.
-func isDestructiveTarget(p string) bool {
+//
+// M-F3 + review fix round 1: the target is brace/glob-expanded and
+// resolved (symlinks, in-command links) before the check, for
+// absolute AND relative targets — a bare relative target resolves
+// against every statically-known cwd (daemon cwd plus `cd`
+// targets), so `cd /tmp/work; echo x > e/passwd` with e -> /etc
+// and a bare `echo x > e/passwd` in that cwd are both refused.
+// An ordinary relative write in the workspace (echo x > out.txt
+// under /home) stays allowed: the /home tree only counts for a
+// literal absolute/~ target (existing meaning) or when a symlink
+// hop below the cwd lands there.
+func isDestructiveTarget(p string, ctx *checkCtx) bool {
+	return isDestructiveTargetMode(p, ctx, false)
+}
+
+// isDestructiveTargetMode is isDestructiveTarget with a
+// cwd-anchored spelling ($PWD/$OLDPWD already substituted): the
+// /home tree alone does not make it destructive, exactly as for
+// the equivalent relative target (echo x > out.txt in the
+// workspace) — sensitive dirs and non-/home system trees still
+// count, via destructiveAbs.
+func isDestructiveTargetMode(p string, ctx *checkCtx, cwdAnchored bool) bool {
 	switch p {
 	case "/dev/null", "/dev/stdout", "/dev/stderr", "/dev/stdin",
 		"/dev/tty", "/dev/zero", "/dev/full":
 		return false
 	}
-	return isSystemPath(p)
+	if isSystemPath(p) && !(cwdAnchored && (p == "/home" || strings.HasPrefix(p, "/home/"))) &&
+		p != "~" && !strings.HasPrefix(p, "~/") {
+		return true
+	}
+	if ctx == nil {
+		ctx = newCheckCtx()
+	}
+	if ctx.cwdOverflow && uncertainRelativeOperand(p, nil, false, false) {
+		return true // cwd union overflowed: relative target refused
+	}
+	variants := expandBraces(p)
+	if variants == nil {
+		variants = braceToGlobs(p)
+		if variants == nil {
+			return true
+		}
+	}
+	for _, v := range variants {
+		if isSystemPath(v) && !(cwdAnchored && (v == "/home" || strings.HasPrefix(v, "/home/"))) &&
+			v != "~" && !strings.HasPrefix(v, "~/") {
+			return true
+		}
+		seen := map[string]bool{}
+		for _, cwd := range ctx.cwds {
+			for _, pwd := range ctx.pwdValues(nil, cwd) {
+				for _, oldpwd := range ctx.oldPwdValuesFor(nil) {
+					paths, _, failClosed := expandReadPaths(v, nil, cwd, pwd, oldpwd)
+					if failClosed {
+						return true
+					}
+					for _, abs := range paths {
+						if seen[abs] {
+							continue
+						}
+						seen[abs] = true
+						if hasGlobMeta(abs) {
+							matches, overflow := globMatches(abs)
+							if overflow {
+								return true
+							}
+							for _, m := range matches {
+								if destructiveAbs(m, cwd, ctx) {
+									return true
+								}
+							}
+							continue
+						}
+						if destructiveAbs(abs, cwd, ctx) {
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// destructiveAbs reports whether the absolute path abs is a
+// destructive write target: inside a sensitive dir, inside a
+// non-/home system tree, or reaching a system tree through a
+// symlink hop below cwd (a hop at or above cwd — the workspace
+// itself reached through a link — is not counted).
+func destructiveAbs(abs, cwd string, ctx *checkCtx) bool {
+	if isSensitiveAbs(abs, ctx) {
+		return true
+	}
+	if isSystemPath(abs) && abs != "/home" && !strings.HasPrefix(abs, "/home/") {
+		return true
+	}
+	expected := abs
+	if cwd != "" && strings.HasPrefix(abs, cwd+string(filepath.Separator)) {
+		expected = filepath.Join(resolveSymlinks(cwd, ctx), abs[len(cwd)+1:])
+	}
+	for _, resolved := range resolveSymlinksAll(abs, ctx) {
+		if resolved != abs && isSystemPath(resolved) && resolved != expected {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveSymlinks returns abs with every symlink component
+// resolved: in-command `ln -s` links recorded in ctx first (they
+// do not exist on disk yet), then on-disk links
+// (filepath.EvalSymlinks on the longest existing prefix, tail
+// re-appended, dangling links followed through Readlink — see
+// resolveDiskSymlinks). Bounded at 40 hops; on failure the input
+// is returned unchanged. Check-time resolution only — it does not
+// close the TOCTOU race where a symlink is swapped between the
+// denylist check and exec; the sandbox remains that backstop.
+// When an in-command link has several possible targets (an
+// operator-form ln target), resolveSymlinksAll returns every
+// resolution and resolveSymlinks the first.
+func resolveSymlinks(abs string, ctx *checkCtx) string {
+	all := resolveSymlinksAll(abs, ctx)
+	if len(all) == 0 {
+		return abs
+	}
+	return all[0]
+}
+
+func resolveSymlinksAll(abs string, ctx *checkCtx) []string {
+	frontier := []string{abs}
+	for hop := 0; hop < 40; hop++ {
+		var next []string
+		changed := false
+		for _, cur := range frontier {
+			substituted := []string{cur}
+			if ctx != nil {
+				if subs := applyVirtualLinks(cur, ctx.links); len(subs) > 0 {
+					substituted = subs
+					changed = true
+				}
+			}
+			for _, sub := range substituted {
+				resolved := resolveDiskSymlinks(sub)
+				if resolved != sub {
+					changed = true
+				}
+				next = append(next, resolved)
+			}
+		}
+		// Deduplicate the frontier, bounded.
+		uniq := next[:0]
+		inFrontier := map[string]bool{}
+		for _, n := range next {
+			if !inFrontier[n] {
+				inFrontier[n] = true
+				uniq = append(uniq, n)
+			}
+		}
+		frontier = uniq
+		if len(frontier) > 64 {
+			frontier = frontier[:64]
+		}
+		if !changed {
+			break
+		}
+	}
+	if len(frontier) == 0 {
+		return []string{abs}
+	}
+	return frontier
+}
+
+// applyVirtualLinks substitutes the longest in-command link
+// prefix of abs with each of its possible targets, or returns
+// nil when no in-command link prefixes abs.
+func applyVirtualLinks(abs string, links map[string][]string) []string {
+	best := ""
+	for link := range links {
+		if (abs == link || strings.HasPrefix(abs, link+string(filepath.Separator))) && len(link) > len(best) {
+			best = link
+		}
+	}
+	if best == "" {
+		return nil
+	}
+	var out []string
+	for _, target := range links[best] {
+		out = append(out, target+abs[len(best):])
+	}
+	return out
+}
+
+// resolveDiskSymlinks resolves on-disk symlink components of abs,
+// including chained, relative and parent-directory links and links
+// in intermediate components. A non-existent tail is preserved:
+// the longest existing prefix is resolved and the tail re-appended,
+// so /tmp/l/nope/x with /tmp/l -> ~/.orion resolves under ~/.orion
+// even though nope/x does not exist yet (a write target). A
+// dangling symlink component is followed manually through its
+// Readlink target. Resolution is bounded (40 hops, like the
+// kernel's ELOOP limit); on any failure the input is returned
+// unchanged.
+func resolveDiskSymlinks(abs string) string {
+	for hop := 0; hop < 40; hop++ {
+		if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+			return resolved
+		}
+		// Find the longest existing prefix; tail is the rest.
+		dir := abs
+		var tail []string
+		for {
+			if _, err := os.Lstat(dir); err == nil {
+				break
+			}
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				return abs
+			}
+			tail = append([]string{filepath.Base(dir)}, tail...)
+			dir = parent
+		}
+		if fi, err := os.Lstat(dir); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			// Dangling link (EvalSymlinks failed on it): follow
+			// its target manually and retry.
+			target, err := os.Readlink(dir)
+			if err != nil {
+				return abs
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(dir), target)
+			}
+			abs = filepath.Clean(filepath.Join(append([]string{target}, tail...)...))
+			continue
+		}
+		resolved, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			return abs
+		}
+		return filepath.Join(append([]string{resolved}, tail...)...)
+	}
+	return abs
 }
 
 // shellAssignmentRe matches a leading VAR=value assignment token.
@@ -377,7 +1415,7 @@ var envLongTakesArg = map[string]bool{
 // it is refused unless -i / --ignore-environment was given, in which
 // case the environment is empty and there is nothing to leak. Unknown
 // flags are refused rather than guessed at.
-func resolveEnv(seg []string, vars map[string][]string) (rest []string, blocked bool) {
+func resolveEnv(seg []string, vars map[string][]string, ctx *checkCtx) (rest []string, blocked bool) {
 	toks := seg[1:]
 	ignoreEnv := false
 	for len(toks) > 0 {
@@ -391,7 +1429,7 @@ func resolveEnv(seg []string, vars map[string][]string) (rest []string, blocked 
 			if eq := strings.IndexByte(name, '='); eq >= 0 {
 				// --split-string=<value>: the value is a command
 				// line env splits and runs, so it is checked.
-				if name[:eq] == "split-string" && isBlockedCommand(name[eq+1:], vars) {
+				if name[:eq] == "split-string" && isBlockedCommand(name[eq+1:], vars, ctx) {
 					return nil, true
 				}
 				toks = toks[1:]
@@ -405,7 +1443,7 @@ func resolveEnv(seg []string, vars map[string][]string) (rest []string, blocked 
 					return nil, true // flag without its argument: refuse
 				}
 				// --split-string <value>: check the value.
-				if name == "split-string" && isBlockedCommand(toks[1], vars) {
+				if name == "split-string" && isBlockedCommand(toks[1], vars, ctx) {
 					return nil, true
 				}
 				toks = toks[2:]
@@ -452,7 +1490,7 @@ func resolveEnv(seg []string, vars map[string][]string) (rest []string, blocked 
 			if unknown {
 				return nil, true
 			}
-			if isSplit && splitValue != "" && isBlockedCommand(splitValue, vars) {
+			if isSplit && splitValue != "" && isBlockedCommand(splitValue, vars, ctx) {
 				return nil, true
 			}
 			toks = toks[1:]
@@ -460,7 +1498,7 @@ func resolveEnv(seg []string, vars map[string][]string) (rest []string, blocked 
 				if len(toks) == 0 {
 					return nil, true
 				}
-				if isSplit && splitValue == "" && isBlockedCommand(toks[0], vars) {
+				if isSplit && splitValue == "" && isBlockedCommand(toks[0], vars, ctx) {
 					return nil, true
 				}
 				toks = toks[1:]
@@ -483,16 +1521,16 @@ func resolveEnv(seg []string, vars map[string][]string) (rest []string, blocked 
 // interactive (root) shell and is refused outright. With -c, only the
 // single command string after -c is checked (extra arguments become
 // positional parameters of that shell, not part of the command).
-func blockedSu(seg []string, vars map[string][]string) bool {
+func blockedSu(seg []string, vars map[string][]string, ctx *checkCtx) bool {
 	for i := 1; i < len(seg); i++ {
 		if seg[i] == "-c" || seg[i] == "--command" {
 			if i+1 >= len(seg) {
 				return true
 			}
-			return isBlockedCommand(seg[i+1], vars)
+			return isBlockedCommand(seg[i+1], vars, ctx)
 		}
 		if strings.HasPrefix(seg[i], "--command=") {
-			return isBlockedCommand(strings.TrimPrefix(seg[i], "--command="), vars)
+			return isBlockedCommand(strings.TrimPrefix(seg[i], "--command="), vars, ctx)
 		}
 	}
 	return true
@@ -501,18 +1539,18 @@ func blockedSu(seg []string, vars map[string][]string) bool {
 // blockedRunuser handles runuser(1): -c/--command/--session-command take
 // a command string (checked recursively); otherwise flags are skipped
 // and the remaining tokens are the command to run.
-func blockedRunuser(seg []string, vars map[string][]string) bool {
+func blockedRunuser(seg []string, vars map[string][]string, ctx *checkCtx) bool {
 	for i := 1; i < len(seg); i++ {
 		switch {
 		case seg[i] == "-c" || seg[i] == "--command" || seg[i] == "--session-command":
 			if i+1 >= len(seg) {
 				return true
 			}
-			return isBlockedCommand(seg[i+1], vars)
+			return isBlockedCommand(seg[i+1], vars, ctx)
 		case strings.HasPrefix(seg[i], "--command="):
-			return isBlockedCommand(strings.TrimPrefix(seg[i], "--command="), vars)
+			return isBlockedCommand(strings.TrimPrefix(seg[i], "--command="), vars, ctx)
 		case strings.HasPrefix(seg[i], "--session-command="):
-			return isBlockedCommand(strings.TrimPrefix(seg[i], "--session-command="), vars)
+			return isBlockedCommand(strings.TrimPrefix(seg[i], "--session-command="), vars, ctx)
 		}
 	}
 	rest := skipFlags(seg[1:], runuserSpec)
@@ -520,7 +1558,7 @@ func blockedRunuser(seg []string, vars map[string][]string) bool {
 	if len(rest) == 0 {
 		return false
 	}
-	return isBlockedCommand(strings.Join(rest, " "), vars)
+	return isBlockedCommand(strings.Join(rest, " "), vars, ctx)
 }
 
 // blockedExec handles the exec builtin: `exec [-a name] [-c] [-l]
@@ -528,19 +1566,19 @@ func blockedRunuser(seg []string, vars map[string][]string) bool {
 // command is checked recursively. With no command, exec only applies
 // redirections to the current shell (checked separately by
 // blockedRedirect) or is a no-op, so it is allowed.
-func blockedExec(seg []string, vars map[string][]string) bool {
+func blockedExec(seg []string, vars map[string][]string, ctx *checkCtx) bool {
 	rest := skipFlags(seg[1:], execSpec)
 	rest = skipAssignments(rest)
 	if len(rest) == 0 {
 		return false
 	}
-	return isBlockedCommand(strings.Join(rest, " "), vars)
+	return isBlockedCommand(strings.Join(rest, " "), vars, ctx)
 }
 
 // blockedChroot handles `chroot [OPTION] NEWROOT [COMMAND [ARG]...]`.
 // The command after NEWROOT is checked recursively; with no command
 // chroot runs a shell ($SHELL or /bin/sh) and is refused outright.
-func blockedChroot(seg []string, vars map[string][]string) bool {
+func blockedChroot(seg []string, vars map[string][]string, ctx *checkCtx) bool {
 	rest := skipFlags(seg[1:], chrootSpec)
 	if len(rest) == 0 {
 		return true // no NEWROOT at all: refuse
@@ -548,26 +1586,26 @@ func blockedChroot(seg []string, vars map[string][]string) bool {
 	if len(rest) == 1 {
 		return true // no command: runs a shell
 	}
-	return isBlockedCommand(strings.Join(rest[1:], " "), vars)
+	return isBlockedCommand(strings.Join(rest[1:], " "), vars, ctx)
 }
 
 // blockedWatch handles `watch [OPTION] COMMAND`: watch runs its
 // arguments as a command (repeating it), so the command is checked
 // recursively. With no command, watch is an error and harmless.
-func blockedWatch(seg []string, vars map[string][]string) bool {
+func blockedWatch(seg []string, vars map[string][]string, ctx *checkCtx) bool {
 	rest := skipFlags(seg[1:], watchSpec)
 	rest = skipAssignments(rest)
 	if len(rest) == 0 {
 		return false
 	}
-	return isBlockedCommand(strings.Join(rest, " "), vars)
+	return isBlockedCommand(strings.Join(rest, " "), vars, ctx)
 }
 
 // blockedScript handles script(1): `script -c 'command' [file]`
 // runs the command (via a shell); without -c it opens an interactive
 // shell and is refused outright. The -c argument is checked
 // recursively; a glued -c'command' is handled too.
-func blockedScript(seg []string, vars map[string][]string) bool {
+func blockedScript(seg []string, vars map[string][]string, ctx *checkCtx) bool {
 	args := seg[1:]
 	for i, a := range args {
 		if a == "--" {
@@ -577,7 +1615,7 @@ func blockedScript(seg []string, vars map[string][]string) bool {
 			if i+1 >= len(args) {
 				return true
 			}
-			return isBlockedCommand(args[i+1], vars)
+			return isBlockedCommand(args[i+1], vars, ctx)
 		}
 		if strings.HasPrefix(a, "-") && len(a) > 1 && !strings.HasPrefix(a, "--") {
 			// Short-flag cluster: look for 'c'; a glued value
@@ -585,12 +1623,12 @@ func blockedScript(seg []string, vars map[string][]string) bool {
 			for j := 1; j < len(a); j++ {
 				if a[j] == 'c' {
 					if j+1 < len(a) {
-						return isBlockedCommand(a[j+1:], vars)
+						return isBlockedCommand(a[j+1:], vars, ctx)
 					}
 					if i+1 >= len(args) {
 						return true
 					}
-					return isBlockedCommand(args[i+1], vars)
+					return isBlockedCommand(args[i+1], vars, ctx)
 				}
 			}
 			continue
@@ -684,100 +1722,62 @@ func blockedKill(seg []string) bool {
 	return false
 }
 
-// expandTarget expands $var and ${var} in a redirect target or
-// file-operation operand using the assignments recorded for this
-// command (vars). It reports ok=false when the target contains an
-// expansion that cannot be resolved statically — an unknown
-// variable, a command substitution $(...) or a backquote — because
-// the target cannot then be proven safe: callers must refuse it.
-// A resolved value is the recorded words joined with a space (an
-// assignment's value is tokenized when recorded, so a multi-word
-// value can only come from an explicit multi-word assignment).
-func expandTarget(target string, vars map[string][]string) (string, bool) {
-	if !strings.Contains(target, "$") && !strings.Contains(target, "`") {
-		return target, true
-	}
-	var b strings.Builder
-	for i := 0; i < len(target); {
-		c := target[i]
-		if c == '`' {
-			return "", false // command substitution: unresolvable
-		}
-		if c != '$' {
-			b.WriteByte(c)
-			i++
-			continue
-		}
-		// '$': must be followed by a variable name, ${name}, or
-		// '(' (command substitution, refused).
-		if i+1 >= len(target) {
-			return "", false
-		}
-		switch {
-		case target[i+1] == '(':
-			return "", false
-		case target[i+1] == '{':
-			end := strings.IndexByte(target[i+2:], '}')
-			if end < 0 {
-				return "", false
-			}
-			name := target[i+2 : i+2+end]
-			if name == "" {
-				return "", false
-			}
-			for j := 0; j < len(name); j++ {
-				if !isVarNameChar(name[j]) {
-					return "", false
-				}
-			}
-			val, ok := vars[name]
-			if !ok || len(val) == 0 {
-				return "", false
-			}
-			b.WriteString(strings.Join(val, " "))
-			i += 2 + end + 1
-		case isVarNameChar(target[i+1]):
-			j := i + 1
-			for j < len(target) && isVarNameChar(target[j]) {
-				j++
-			}
-			val, ok := vars[target[i+1:j]]
-			if !ok || len(val) == 0 {
-				return "", false
-			}
-			b.WriteString(strings.Join(val, " "))
-			i = j
-		default:
-			// $$, $?, $#, $1, ... — not a resolvable variable
-			// reference; refuse rather than guess.
-			return "", false
-		}
-	}
-	return b.String(), true
-}
-
 // destructiveTarget reports whether target, after variable
-// expansion, must be refused as a write destination. An
-// unresolvable expansion is refused outright (see expandTarget).
-func destructiveTarget(target string, vars map[string][]string) bool {
-	expanded, ok := expandTarget(target, vars)
-	if !ok {
+// expansion, must be refused as a write destination. Every
+// branch of a parameter expansion is checked (review fix round
+// 3: ${PWD:-/tmp}/e/passwd, ${HOME:-/tmp}/.orion/...,
+// ${x:-/tmp}/... with x assigned); an unresolvable branch is
+// refused outright, because the destination cannot be proven
+// safe — except a branch that is unknown only because the
+// working directory behind $PWD is unknown (`cd $X; echo x >
+// $PWD/out.txt`), which stays in the documented
+// unresolvable-variable class like a bare relative operand
+// after an unresolvable cd. $PWD/$OLDPWD resolve against every
+// statically-known cwd/$OLDPWD value (review fix round 2), and
+// a variant derived from a shell-maintained value is judged
+// cwd-anchored, like the equivalent relative target.
+func destructiveTarget(target string, vars map[string][]string, ctx *checkCtx) bool {
+	if ctx == nil {
+		ctx = newCheckCtx()
+	}
+	if ctx.cwdOverflow && uncertainRelativeOperand(target, vars, false, false) {
 		return true
 	}
-	return isDestructiveTarget(expanded)
+	seen := map[paramVariant]bool{}
+	for _, cwd := range ctx.cwds {
+		for _, pwd := range ctx.pwdValues(vars, cwd) {
+			for _, oldpwd := range ctx.oldPwdValuesFor(vars) {
+				res := expandParamVariantsFields(target, vars, pwd, oldpwd)
+				if res.failClosed || res.unknownOther {
+					return true
+				}
+				if len(res.variants) == 0 && !res.unknownPwd {
+					// An expansion with no known branch
+					// at all (command substitution,
+					// unassigned variable).
+					if strings.ContainsAny(target, "$`") {
+						return true
+					}
+				}
+				for _, v := range res.variants {
+					if seen[v] {
+						continue
+					}
+					seen[v] = true
+					if isDestructiveTargetMode(v.text, ctx, v.anchored) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
 }
 
-// blockedFileOp reports whether a file operation must be refused:
-// cp/mv/ln writing to a system path, chown/chgrp/mkdir/rmdir
-// touching a system path. kind selects which operands count:
-// "cp" checks the destination (last operand / -t value), "mv"
-// checks every operand (moving a system file away destroys it
-// too), "ln" checks the link path (last operand / -t value), and
-// "chown"/"chgrp"/"mkdir"/"rmdir" check every operand.
-// Operands are expanded through vars first: a destination reached
-// through a variable (cp /tmp/x $f with f=/etc/passwd) is checked
-// after expansion, and an unresolvable expansion is refused.
-func blockedFileOp(args []string, kind string, vars map[string][]string) bool {
+// parseFileOp splits cp/mv/ln/chown/chgrp/mkdir/rmdir arguments
+// into operands and the -t/--target-directory value, and reports
+// whether ln's -s/--symbolic was given.
+func parseFileOp(args []string, kind string) (operands []string, targetDir string, symbolic bool) {
 	var spec flagSpec
 	switch kind {
 	case "cp", "mv", "ln":
@@ -788,8 +1788,6 @@ func blockedFileOp(args []string, kind string, vars map[string][]string) bool {
 		spec = mkdirSpec
 	default: // rmdir: no flag takes an argument
 	}
-	var operands []string
-	var targetDir string
 	i := 0
 	for i < len(args) {
 		a := args[i]
@@ -805,6 +1803,9 @@ func blockedFileOp(args []string, kind string, vars map[string][]string) bool {
 				}
 				i++
 				continue
+			}
+			if name == "symbolic" {
+				symbolic = true
 			}
 			if spec.longTakesArg[name] {
 				if name == "target-directory" {
@@ -826,6 +1827,9 @@ func blockedFileOp(args []string, kind string, vars map[string][]string) bool {
 			// Short-flag cluster.
 			consumedNext := false
 			for j := 1; j < len(a); j++ {
+				if kind == "ln" && a[j] == 's' {
+					symbolic = true
+				}
 				if spec.shortTakesArg[a[j]] {
 					if a[j] == 't' {
 						if j+1 < len(a) {
@@ -849,34 +1853,115 @@ func blockedFileOp(args []string, kind string, vars map[string][]string) bool {
 		operands = append(operands, a)
 		i++
 	}
+	return operands, targetDir, symbolic
+}
+
+// blockedFileOp reports whether a file operation must be refused:
+// cp/mv/ln writing to a system path, chown/chgrp/mkdir/rmdir
+// touching a system path. kind selects which operands count:
+// "cp" checks the destination (last operand / -t value), "mv"
+// checks every operand (moving a system file away destroys it
+// too), "ln" checks the link path (last operand / -t value) and
+// a symlink target that resolves into a sensitive dir, and
+// "chown"/"chgrp"/"mkdir"/"rmdir" check every operand.
+// Operands are expanded through vars first: a destination reached
+// through a variable (cp /tmp/x $f with f=/etc/passwd) is checked
+// after expansion, and an unresolvable expansion is refused.
+// Relative destinations resolve against the known cwds in ctx.
+func blockedFileOp(args []string, kind string, vars map[string][]string, ctx *checkCtx) bool {
+	operands, targetDir, symbolic := parseFileOp(args, kind)
 	switch kind {
 	case "cp":
-		if targetDir != "" && destructiveTarget(targetDir, vars) {
+		if targetDir != "" && destructiveTarget(targetDir, vars, ctx) {
 			return true
 		}
-		if len(operands) > 0 && destructiveTarget(operands[len(operands)-1], vars) {
+		if len(operands) > 0 && destructiveTarget(operands[len(operands)-1], vars, ctx) {
 			return true
 		}
 	case "mv":
-		if targetDir != "" && destructiveTarget(targetDir, vars) {
+		if targetDir != "" && destructiveTarget(targetDir, vars, ctx) {
 			return true
 		}
 		for _, op := range operands {
-			if destructiveTarget(op, vars) {
+			if destructiveTarget(op, vars, ctx) {
 				return true
 			}
 		}
 	case "ln":
-		if targetDir != "" && destructiveTarget(targetDir, vars) {
+		if targetDir != "" && destructiveTarget(targetDir, vars, ctx) {
 			return true
 		}
-		if len(operands) > 0 && destructiveTarget(operands[len(operands)-1], vars) {
+		if len(operands) > 0 && destructiveTarget(operands[len(operands)-1], vars, ctx) {
+			return true
+		}
+		if symbolic && lnTargetSensitive(operands, targetDir, vars, ctx) {
 			return true
 		}
 	default: // chown, chgrp, mkdir, rmdir
 		for _, op := range operands {
-			if destructiveTarget(op, vars) {
+			if destructiveTarget(op, vars, ctx) {
 				return true
+			}
+		}
+	}
+	return false
+}
+
+// lnTargetSensitive reports whether an `ln -s` target resolves
+// into a sensitive dir. A relative target resolves against the
+// link's directory (ln -s ../home/.orion /tmp/work/l), not the
+// cwd — the form that previously slipped past because the target
+// was checked relative to the daemon cwd and the link did not
+// exist yet. Naming ~/.orion literally is already refused by
+// readsSensitivePath; this closes the relative spelling. Every
+// branch of an operator-form target/destination is checked
+// (ln -s ${y:-~/.orion} /tmp/work/l).
+func lnTargetSensitive(operands []string, targetDir string, vars map[string][]string, ctx *checkCtx) bool {
+	var targets []string
+	destOperand := targetDir
+	if targetDir != "" {
+		targets = operands
+	} else {
+		if len(operands) < 2 {
+			return false
+		}
+		targets = operands[:len(operands)-1]
+		destOperand = operands[len(operands)-1]
+	}
+	if ctx == nil {
+		ctx = newCheckCtx()
+	}
+	for _, target := range targets {
+		// The target as written, every expansion branch.
+		if isSensitivePath(target, vars, ctx) {
+			return true
+		}
+		// Resolve each branch against the link's directory
+		// under every known cwd (a relative target is
+		// interpreted there, not in the cwd).
+		for _, cwd := range ctx.cwds {
+			for _, pwd := range ctx.pwdValues(vars, cwd) {
+				for _, oldpwd := range ctx.oldPwdValuesFor(vars) {
+					destPaths, _, destFail := expandReadPaths(destOperand, vars, cwd, pwd, oldpwd)
+					if destFail {
+						return true
+					}
+					for _, destAbs := range destPaths {
+						linkDir := destAbs
+						if targetDir == "" && !isExistingDir(destAbs) {
+							linkDir = filepath.Dir(destAbs)
+						}
+						targetPaths, _, targetFail := expandReadPaths(target, vars, linkDir, pwd, oldpwd)
+						if targetFail {
+							return true
+						}
+						for _, targetAbs := range targetPaths {
+							if isSensitivePath(targetAbs, vars, ctx) {
+								return true
+							}
+						}
+					}
+				}
 			}
 		}
 	}
@@ -887,7 +1972,7 @@ func blockedFileOp(args []string, kind string, vars map[string][]string) bool {
 // outright; -exec/-execdir/-ok/-okdir running a blocked binary (rm, dd,
 // chmod, a shell, ...) is refused, and the exec'd command is also
 // checked recursively so wrappers (sudo, ...) cannot smuggle it through.
-func blockedFind(args []string, vars map[string][]string) bool {
+func blockedFind(args []string, vars map[string][]string, ctx *checkCtx) bool {
 	for i, a := range args {
 		switch a {
 		case "-delete":
@@ -908,10 +1993,10 @@ func blockedFind(args []string, vars map[string][]string) bool {
 			// nice rm, timeout 5 rm, ...) must also be refused:
 			// the recursive check below allows a plain rm of one
 			// file, but in -exec it runs once per file found.
-			if bin := resolveExecBinary(args[i+1:end], vars); bin != "" && (blockedBinaries[bin] || strings.HasPrefix(bin, "mkfs")) {
+			if bin := resolveExecBinary(args[i+1:end], vars, ctx); bin != "" && (blockedBinaries[bin] || strings.HasPrefix(bin, "mkfs")) {
 				return true
 			}
-			if isBlockedCommand(strings.Join(args[i+1:end], " "), vars) {
+			if isBlockedCommand(strings.Join(args[i+1:end], " "), vars, ctx) {
 				return true
 			}
 		}
@@ -927,8 +2012,9 @@ func blockedFind(args []string, vars map[string][]string) bool {
 // by blockedFind, where a wrapped rm is just as destructive as a
 // bare one. A variable expansion as the command ($x) cannot be
 // resolved here; the recursive check in blockedFind covers it.
-func resolveExecBinary(toks []string, vars map[string][]string) string {
+func resolveExecBinary(toks []string, vars map[string][]string, ctx *checkCtx) string {
 	seg := toks
+	resolved := 0
 	for len(seg) > 0 {
 		seg = skipAssignments(seg)
 		if len(seg) == 0 {
@@ -936,8 +2022,45 @@ func resolveExecBinary(toks []string, vars map[string][]string) string {
 		}
 		if name, ok := varRef(seg[0]); ok {
 			if val, ok := vars[name]; ok && len(val) > 0 {
+				resolved++
+				if resolved > 8 {
+					return ""
+				}
+				if isUnionValue(val) {
+					for _, alt := range val[1:] {
+						if alt == overflowAlt {
+							return "rm" // over the alternative bound: fail closed
+						}
+						if alt == unknownAlt {
+							continue
+						}
+						candidate := append(tokenize(alt), seg[1:]...)
+						if bin := resolveExecBinary(candidate, vars, ctx); bin != "" &&
+							(blockedBinaries[bin] || strings.HasPrefix(bin, "mkfs")) {
+							return bin
+						}
+					}
+					return ""
+				}
 				seg = append(append([]string{}, val...), seg[1:]...)
 				continue
+			}
+		}
+		if strings.Contains(seg[0], "$") {
+			// Operator-form command (${y:-rm}): a blocked
+			// branch makes the whole exec blocked.
+			if lists, _ := commandVariants(seg[0], vars, ctx); len(lists) > 0 {
+				for _, fields := range lists {
+					if len(fields) == 1 && fields[0] == seg[0] {
+						continue
+					}
+					candidate := append(append([]string{}, fields...), seg[1:]...)
+					if bin := resolveExecBinary(candidate, vars, ctx); bin != "" &&
+						(blockedBinaries[bin] || strings.HasPrefix(bin, "mkfs")) {
+						return bin
+					}
+				}
+				return ""
 			}
 		}
 		base := filepath.Base(seg[0])
@@ -959,7 +2082,7 @@ func resolveExecBinary(toks []string, vars map[string][]string) string {
 			}
 			seg = rest
 		case "env":
-			rest, blocked := resolveEnv(seg, vars)
+			rest, blocked := resolveEnv(seg, vars, ctx)
 			if blocked || len(rest) == 0 {
 				return ""
 			}
@@ -999,40 +2122,13 @@ func resolveExecBinary(toks []string, vars map[string][]string) string {
 // varAssignmentRe matches a VAR=value token. The value is the raw
 // text after the first '='; tokenize splits it into words when the
 // variable is later expanded as a command.
-var varAssignmentRe = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)=(.*)$`)
+var varAssignmentRe = regexp.MustCompile(`(?s)^([A-Za-z_][A-Za-z0-9_]*)=(.*)$`)
 
 // assignmentKeywords introduce assignments: export/declare/local/
 // readonly/typeset (and "let", which takes VAR=value too).
 var assignmentKeywords = map[string]bool{
 	"export": true, "declare": true, "local": true,
 	"readonly": true, "typeset": true, "let": true,
-}
-
-// collectSegmentAssignments records the leading VAR=value
-// assignments of seg into vars (including ones after an assignment
-// keyword like export/declare/local). It is called on each segment
-// in order, before that segment is checked, so an assignment only
-// affects the segment it precedes (and later ones), matching shell
-// semantics.
-func collectSegmentAssignments(seg []string, vars map[string][]string) {
-	toks := seg
-	if len(toks) > 0 && assignmentKeywords[filepath.Base(toks[0])] {
-		toks = toks[1:]
-		for len(toks) > 0 && strings.HasPrefix(toks[0], "-") && toks[0] != "--" {
-			toks = toks[1:]
-		}
-		if len(toks) > 0 && toks[0] == "--" {
-			toks = toks[1:]
-		}
-	}
-	for len(toks) > 0 {
-		m := varAssignmentRe.FindStringSubmatch(toks[0])
-		if m == nil {
-			break
-		}
-		vars[m[1]] = tokenize(m[2])
-		toks = toks[1:]
-	}
 }
 
 // isVarNameChar reports whether c can appear in a shell variable
@@ -1072,6 +2168,39 @@ func varRef(tok string) (string, bool) {
 	return tok[1:i], true
 }
 
+// commandVariants expands a command-position word containing a
+// $ expansion into its possible texts, over every statically-
+// known cwd/$OLDPWD value: ${y:-rm}, ${x:+rm}, $PWD/rm and the
+// like must be checked as the command they can become, not as
+// the literal expansion text. An empty branch is included: the
+// word disappears and the next word becomes the command
+// (`x=; $x rm -rf /`). failClosed reports a malformed or
+// over-bound expansion of a known variable.
+func commandVariants(word string, vars map[string][]string, ctx *checkCtx) (lists [][]string, failClosed bool) {
+	if ctx == nil {
+		ctx = newCheckCtx()
+	}
+	seen := map[string]bool{}
+	for _, cwd := range ctx.cwds {
+		for _, pwd := range ctx.pwdValues(vars, cwd) {
+			for _, oldpwd := range ctx.oldPwdValuesFor(vars) {
+				fieldLists, fc := expandWordFieldLists(word, vars, pwd, oldpwd)
+				if fc {
+					failClosed = true
+				}
+				for _, fields := range fieldLists {
+					key := strings.Join(fields, "\x00")
+					if !seen[key] {
+						seen[key] = true
+						lists = append(lists, fields)
+					}
+				}
+			}
+		}
+	}
+	return lists, failClosed
+}
+
 // blockedChmod handles chmod(1): 777/7777 (and the symbolic equivalents)
 // are refused on any target, and ANY chmod of a system-path operand
 // is refused whatever the mode — chmod 644 /etc/shadow, chmod 4755
@@ -1081,7 +2210,7 @@ func varRef(tok string) (string, bool) {
 // non-flag operand; everything after it is a target. Targets are
 // expanded through vars first, and an unresolvable expansion is
 // refused. Ordinary chmod of ordinary files is allowed.
-func blockedChmod(args []string, vars map[string][]string) bool {
+func blockedChmod(args []string, vars map[string][]string, ctx *checkCtx) bool {
 	for _, a := range args {
 		switch strings.TrimLeft(a, "0") {
 		case "777", "7777", "a+rwx", "a=rwx", "ugo+rwx", "u=rwx,g=rwx,o=rwx":
@@ -1127,7 +2256,7 @@ func blockedChmod(args []string, vars map[string][]string) bool {
 		i++
 	}
 	for _, t := range targets {
-		if destructiveTarget(t, vars) {
+		if destructiveTarget(t, vars, ctx) {
 			return true
 		}
 	}
@@ -1210,7 +2339,94 @@ func captureParen(r []rune, start int) (string, int, bool) {
 // quotes they still execute, so they are still checked. (Unquoted
 // substitutions are also caught by the segment check, because ( and )
 // are segment separators; this check exists for the quoted cases.)
-func blockedSubstitution(cmd string) bool {
+// vars carries the statically-known assignments captured from the
+// enclosing command, so `for x in $HOME; do echo "$(cat
+// $x/.orion/config.json)"; done` resolves inside the substitution.
+
+// substNestingDepth returns the deepest command/process
+// substitution (or backtick) nesting in cmd, quote-aware: a
+// substitution inside single quotes is literal text, and each
+// substitution level starts a fresh quoting context
+// (`echo "$(echo "$(...)")"`)`. It is an approximation for the
+// fail-closed bound above; the capture layer's own depth cap
+// is the backstop where the scan miscounts (case patterns).
+func substNestingDepth(cmd string) int {
+	type frame struct {
+		subst    bool
+		backtick bool
+		single   bool
+		double   bool
+	}
+	stack := []frame{{}}
+	depth, maxDepth := 0, 0
+	push := func(subst, backtick bool) {
+		stack = append(stack, frame{subst: subst, backtick: backtick})
+		if subst {
+			depth++
+			if depth > maxDepth {
+				maxDepth = depth
+			}
+		}
+	}
+	pop := func() {
+		if len(stack) <= 1 {
+			return
+		}
+		if stack[len(stack)-1].subst {
+			depth--
+		}
+		stack = stack[:len(stack)-1]
+	}
+	for i := 0; i < len(cmd); i++ {
+		top := &stack[len(stack)-1]
+		c := cmd[i]
+		if top.single {
+			if c == '\'' {
+				top.single = false
+			}
+			continue
+		}
+		if c == '\\' {
+			i++ // escaped character is literal
+			continue
+		}
+		switch {
+		case c == '\'' && !top.double:
+			top.single = true
+		case c == '"':
+			top.double = !top.double
+		case c == '`':
+			if top.backtick {
+				pop()
+			} else {
+				push(true, true)
+			}
+		case c == '$' && i+1 < len(cmd) && cmd[i+1] == '(':
+			push(true, false)
+			i++
+		case (c == '<' || c == '>') && i+1 < len(cmd) && cmd[i+1] == '(' && !top.double:
+			push(true, false)
+			i++
+		case c == '(' && !top.double:
+			push(false, false)
+		case c == ')' && !top.double && !top.backtick:
+			pop()
+		}
+	}
+	return maxDepth
+}
+
+// substCtx is ctx one substitution level deeper.
+func substCtx(ctx *checkCtx) *checkCtx {
+	if ctx == nil {
+		ctx = newCheckCtx()
+	}
+	out := ctx.clone()
+	out.substDepth++
+	return out
+}
+
+func blockedSubstitution(cmd string, vars map[string][]string, ctx *checkCtx) bool {
 	r := []rune(cmd)
 	var inSingle, inDouble bool
 	for i := 0; i < len(r); i++ {
@@ -1239,7 +2455,7 @@ func blockedSubstitution(cmd string) bool {
 				end++
 			}
 			if end < len(r) {
-				if IsBlockedCommand(string(r[i+1 : end])) {
+				if isBlockedCommand(string(r[i+1:end]), vars, substCtx(ctx)) {
 					return true
 				}
 				i = end
@@ -1247,7 +2463,7 @@ func blockedSubstitution(cmd string) bool {
 		case c == '$' && i+1 < len(r) && r[i+1] == '(':
 			content, end, ok := captureParen(r, i+2)
 			if ok {
-				if IsBlockedCommand(content) {
+				if isBlockedCommand(content, vars, substCtx(ctx)) {
 					return true
 				}
 				i = end
@@ -1255,7 +2471,7 @@ func blockedSubstitution(cmd string) bool {
 		case c == '<' && i+1 < len(r) && r[i+1] == '(':
 			content, end, ok := captureParen(r, i+2)
 			if ok {
-				if IsBlockedCommand(content) {
+				if isBlockedCommand(content, vars, substCtx(ctx)) {
 					return true
 				}
 				i = end
@@ -1291,24 +2507,101 @@ func redirectTarget(tok string) (string, bool) {
 	return tok[j:], true
 }
 
+// outputRedirectTargets extracts output-redirection targets
+// glued into tok after a word (echo x>/etc/passwd, echo x>>file),
+// which redirectTarget (operator at token start) misses. A target
+// of the form &N / &- is fd duplication, not a file. A token
+// ending in the operator (echo x> file) reports bare=true: the
+// target is the next token.
+func outputRedirectTargets(tok string) (targets []string, bare bool) {
+	for i := 0; i < len(tok); i++ {
+		if tok[i] != '>' {
+			continue
+		}
+		// Skip a <> read-write operator: its target is handled
+		// as an input target with rw=true.
+		if i > 0 && tok[i-1] == '<' {
+			continue
+		}
+		j := i
+		for j < len(tok) && tok[j] == '>' {
+			j++
+		}
+		if j < len(tok) && tok[j] == '|' { // >| noclobber override
+			j++
+		}
+		rest := tok[j:]
+		if rest == "" {
+			bare = true
+		} else if strings.HasPrefix(rest, "&") && len(rest) > 1 && (rest[1] == '-' || (rest[1] >= '0' && rest[1] <= '9')) {
+			// >&2, 2>&1: fd duplication, not a file.
+		} else {
+			targets = append(targets, rest)
+		}
+		i = j - 1
+	}
+	return targets, bare
+}
+
 // blockedRedirect reports whether any output redirection in seg writes
 // to a destructive target (a system path or device). Redirection to
 // ordinary files, /dev/null and the standard streams is allowed.
-// Targets are expanded through vars first: a target reached through
-// a variable (f=/etc/passwd; echo x > $f, > ${f}, > $d/passwd) is
-// checked after expansion, and an unresolvable $ expansion or a
+// Glued forms are all covered: >path, 2>path, echo x>path,
+// echo x> path, and the read-write form <>path. Targets are
+// expanded through vars first: a target reached through a variable
+// (f=/etc/passwd; echo x > $f, > ${f}, > $d/passwd) is checked
+// after expansion, and an unresolvable $ expansion or a
 // command-substitution target (echo x > $(echo /etc/passwd), where
-// tokenize splits the substitution into its own tokens) is refused
-// outright, because the destination cannot be proven safe.
-func blockedRedirect(seg []string, vars map[string][]string) bool {
+// braceExpansionAt reports whether the '{' at r[i] opens a brace
+// expansion ({a,b}, {1..3}) rather than a command group: a
+// matching '}' exists, the body has no whitespace or separators,
+// and it contains a top-level comma or a ".." range.
+func braceExpansionAt(r []rune, i int) bool {
+	depth := 0
+	for j := i; j < len(r); j++ {
+		switch r[j] {
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				body := string(r[i+1 : j])
+				if strings.ContainsAny(body, " \t\n\r;|&()") {
+					return false
+				}
+				return len(splitBraceAlts(body)) > 1 || strings.Contains(body, "..")
+			}
+		case ' ', '\t', '\n', '\r', ';', '|', '&', '(', ')':
+			return false
+		}
+	}
+	return false
+}
+
+// blockedRedirect reports whether any output redirection in seg
+// writes to a destructive target (see outputRedirectTargets for
+// the glued forms). Targets are expanded through vars first, and
+// an unresolvable $ expansion or a command-substitution target
+// (echo x > $(echo /etc/passwd), where tokenize splits the
+// substitution into its own tokens) is refused outright, because
+// the destination cannot be proven safe.
+func blockedRedirect(seg []string, vars map[string][]string, ctx *checkCtx) bool {
 	for i, t := range seg {
-		if target, ok := redirectTarget(t); ok && target != "" {
-			if destructiveTarget(target, vars) {
+		// Read-write redirection (<>path) writes too.
+		if targets, rw := inputRedirectTargets(t); len(targets) > 0 {
+			for k, target := range targets {
+				if rw[k] && destructiveTarget(target, vars, ctx) {
+					return true
+				}
+			}
+		}
+		targets, bare := outputRedirectTargets(t)
+		for _, target := range targets {
+			if destructiveTarget(target, vars, ctx) {
 				return true
 			}
-			continue
 		}
-		if target, ok := redirectTarget(t); ok && target == "" {
+		if bare {
 			if i+1 >= len(seg) {
 				continue
 			}
@@ -1319,7 +2612,7 @@ func blockedRedirect(seg []string, vars map[string][]string) bool {
 			if next == "(" || next == "$" || strings.HasPrefix(next, "$(") || strings.HasPrefix(next, "`") {
 				return true
 			}
-			if destructiveTarget(next, vars) {
+			if destructiveTarget(next, vars, ctx) {
 				return true
 			}
 		}
@@ -1331,51 +2624,189 @@ func blockedRedirect(seg []string, vars map[string][]string) bool {
 // double quotes and backslash escapes. It is a tokenizer only — it never
 // executes anything. Command separators (;, |, &, newline, parentheses
 // and braces) are emitted as their own tokens so each command they
-// delimit is checked as its own segment.
+// delimit is checked as its own segment. A double-quoted span that
+// contains an expansion keeps its quote characters in the token
+// (review fix round 5): the expansion engine needs them to know
+// the result does not word-split (`cat "$x/..."` vs `cat $x/...`).
 func tokenize(cmd string) []string {
 	var tokens []string
 	var cur strings.Builder
 	var quote rune
 	escaped := false
+	started := false    // a word has begun (an empty quoted word '' is a word)
 	ansiSingle := false // the current single quote came from $'...',
 	// where backslash is an escape (unlike plain '...')
-	flush := func() {
-		if cur.Len() > 0 {
-			tokens = append(tokens, cur.String())
-			cur.Reset()
-		}
+	retainedQuote := false // current double quote is kept in the token
+	// A command substitution inside double quotes is a fresh
+	// quoting context (`x+="$(echo " $HOME")"` — the inner
+	// quotes are the producer's, not the outer word's):
+	// entering $( or a backtick inside double quotes pushes
+	// the outer quote state, and the matching close restores
+	// it, so the producer segments tokenize as they do
+	// unquoted (round 10 P2).
+	type quoteState struct {
+		quote    rune
+		ansi     bool
+		retained bool
+		depth    int // paren depth of a $( substitution
+		backtick bool
 	}
+	var quoteStack []quoteState
 	r := []rune(cmd)
+	// quoteHasExpansion reports whether the double-quoted span
+	// opening at r[i] contains a $ or backtick expansion, or a
+	// backslash escape of $, backtick, backslash or quote: the
+	// quotes are retained in the token either way, so eval
+	// capture can tell double-quoted code (`eval "x=\$t"`, the
+	// code x=$t) from single-quoted literal text (`eval
+	// 'x=\$HOME'`, the code x=\$HOME) — round 9.
+	quoteHasExpansion := func(i int) bool {
+		for j := i + 1; j < len(r); j++ {
+			if r[j] == '\\' {
+				if j+1 < len(r) &&
+					(r[j+1] == '$' || r[j+1] == '`' ||
+						r[j+1] == '\\' || r[j+1] == '"') {
+					return true
+				}
+				j++
+				continue
+			}
+			if r[j] == '"' {
+				return false
+			}
+			if r[j] == '$' || r[j] == '`' {
+				return true
+			}
+		}
+		return false
+	}
+	flush := func() {
+		if started {
+			tokens = append(tokens, cur.String())
+		}
+		cur.Reset()
+		started = false
+	}
 	for i := 0; i < len(r); i++ {
 		c := r[i]
 		switch {
 		case escaped:
+			if c == '\n' {
+				// Line continuation: bash removes the
+				// backslash-newline entirely (outside
+				// single quotes, where escaped is never
+				// set), so it neither joins nor starts a
+				// word (`((\<newline>(i-=1)<9))` is the
+				// arithmetic command, round 23 P2).
+				escaped = false
+				continue
+			}
+			if quote == '"' && c != '"' {
+				// Preserve the backslash: "\$HOME" is a
+				// literal, not an expansion, and "\t"
+				// stays backslash-t for echo -e/printf.
+				cur.WriteRune('\\')
+			}
 			cur.WriteRune(c)
+			started = true
 			escaped = false
-		case c == '\\' && (quote != '\'' || ansiSingle):
+		case c == '\\' && ansiSingle:
+			// ANSI-C quoting decodes escapes ($'\t' is a
+			// tab, round 8 P2: IFS=$'\t' must split on
+			// tab). A decoded $, `, \, " or ' is written
+			// escaped so it stays literal downstream.
+			decoded, consumed := decodeAnsiEscape(r, i)
+			if decoded == '$' || decoded == '`' || decoded == '\\' ||
+				decoded == '"' || decoded == '\'' {
+				cur.WriteRune('\\')
+			}
+			cur.WriteRune(decoded)
+			started = true
+			i += consumed - 1
+		case c == '\\' && quote != '\'':
 			escaped = true
+		case quote == '"' && c == '$' && i+1 < len(r) && r[i+1] == '(':
+			quoteStack = append(quoteStack, quoteState{
+				quote: quote, ansi: ansiSingle, retained: retainedQuote})
+			quote, ansiSingle, retainedQuote = 0, false, false
+			cur.WriteRune(c)
+			started = true
+		case quote == '"' && c == '`':
+			quoteStack = append(quoteStack, quoteState{
+				quote: quote, ansi: ansiSingle, retained: retainedQuote, backtick: true})
+			quote, ansiSingle, retainedQuote = 0, false, false
+			cur.WriteRune(c)
+			started = true
+		case quote == 0 && c == '`' && len(quoteStack) > 0 &&
+			quoteStack[len(quoteStack)-1].backtick:
+			state := quoteStack[len(quoteStack)-1]
+			quoteStack = quoteStack[:len(quoteStack)-1]
+			quote, ansiSingle, retainedQuote = state.quote, state.ansi, state.retained
+			cur.WriteRune(c)
+			started = true
 		case quote != 0 && c == quote:
+			if retainedQuote {
+				cur.WriteRune(c)
+			}
 			quote = 0
 			ansiSingle = false
+			retainedQuote = false
 		case quote == 0 && (c == '\'' || c == '"'):
 			quote = c
+			started = true
+			if c == '"' && quoteHasExpansion(i) {
+				retainedQuote = true
+				cur.WriteRune(c)
+			}
 		case quote == 0 && c == '$' && i+1 < len(r) && r[i+1] == '{':
 			// ${var} expansion: keep it as one word so the
 			// denylist sees the expansion (and can resolve it
 			// through vars) instead of '{' / '}' splitting it
 			// into segment separators. Consume through the
-			// closing '}' (an unterminated ${ is left as-is and
-			// refused downstream as unresolvable).
+			// matching '}', nesting on nested ${...} so an
+			// operator word containing another expansion
+			// (${y:-${HOME}}) stays one word; quotes and
+			// escapes inside are honoured. An unterminated ${
+			// is left as-is and refused downstream.
 			cur.WriteRune(c)
 			cur.WriteRune(r[i+1])
+			started = true
 			i += 2
-			for i < len(r) && r[i] != '}' {
-				cur.WriteRune(r[i])
+			depth := 1
+			var innerQuote rune
+			for i < len(r) && depth > 0 {
+				c := r[i]
+				cur.WriteRune(c)
 				i++
+				if innerQuote == '\'' {
+					if c == '\'' {
+						innerQuote = 0
+					}
+					continue
+				}
+				if c == '\\' && i < len(r) {
+					cur.WriteRune(r[i])
+					i++
+					continue
+				}
+				if innerQuote == '"' {
+					if c == '"' {
+						innerQuote = 0
+					}
+					continue
+				}
+				switch {
+				case c == '\'' || c == '"':
+					innerQuote = c
+				case c == '$' && i < len(r) && r[i] == '{':
+					depth++
+					cur.WriteRune(r[i])
+					i++
+				case c == '}':
+					depth--
+				}
 			}
-			if i < len(r) {
-				cur.WriteRune(r[i]) // the '}'
-			}
+			i-- // the outer loop advances past the last consumed rune
 		case quote == 0 && c == '$' && i+1 < len(r) && (r[i+1] == '\'' || r[i+1] == '"'):
 			// ANSI-C ($'...') and locale ($"...") quoting: the $
 			// is quoting syntax, not part of the word, so it is
@@ -1383,7 +2814,35 @@ func tokenize(cmd string) []string {
 			// tokenizes as "$rm" and evades the binary check.
 			quote = r[i+1]
 			ansiSingle = quote == '\''
+			started = true
+			if quote == '"' && quoteHasExpansion(i+1) {
+				retainedQuote = true
+				cur.WriteRune(quote)
+			}
 			i++
+		case quote == 0 && c == '{' && braceExpansionAt(r, i):
+			// Brace expansion glued into a word
+			// (/tmp/work/{l,x}/config.json): keep the whole
+			// group in the token so the operand checks can
+			// expand it, instead of '{' / '}' splitting it
+			// into segment separators. A brace group with
+			// spaces or separators ({ rm -rf /; }) is command
+			// grouping and still splits below.
+			depth := 0
+			started = true
+			for i < len(r) {
+				cur.WriteRune(r[i])
+				if r[i] == '{' {
+					depth++
+				}
+				if r[i] == '}' {
+					depth--
+					if depth == 0 {
+						break
+					}
+				}
+				i++
+			}
 		case quote == 0 && (c == ' ' || c == '\t'):
 			flush()
 		case quote == 0 && c == '|' && strings.HasSuffix(cur.String(), ">"):
@@ -1391,38 +2850,102 @@ func tokenize(cmd string) []string {
 			// not a pipe: keep it glued to the ">" so the redirect check
 			// sees the operator and its target together.
 			cur.WriteRune(c)
+			started = true
 		case quote == 0 && (c == ';' || c == '|' || c == '&' || c == '\n' || c == '\r' || c == '(' || c == ')' || c == '{' || c == '}'):
 			// Command separator: start a new segment.
 			flush()
 			tokens = append(tokens, string(c))
+			if len(quoteStack) > 0 && !quoteStack[len(quoteStack)-1].backtick {
+				top := &quoteStack[len(quoteStack)-1]
+				switch c {
+				case '(':
+					top.depth++
+				case ')':
+					top.depth--
+					if top.depth <= 0 {
+						state := *top
+						quoteStack = quoteStack[:len(quoteStack)-1]
+						quote, ansiSingle, retainedQuote =
+							state.quote, state.ansi, state.retained
+					}
+				}
+			}
 		default:
 			cur.WriteRune(c)
+			started = true
 		}
 	}
 	flush()
 	return tokens
 }
 
-// splitSegments splits tokens on separators so each segment's leading
-// binary is checked.
-func splitSegments(tokens []string) [][]string {
-	var segs [][]string
-	var cur []string
-	for _, t := range tokens {
-		switch t {
-		case ";", "|", "&", "\n", "\r", "(", ")", "{", "}":
-			if len(cur) > 0 {
-				segs = append(segs, cur)
-				cur = nil
+// decodeAnsiEscape decodes one ANSI-C quoting escape at r[i]
+// (a backslash) and returns the decoded rune and the number of
+// runes consumed. An unrecognised escape keeps the escaped
+// character (bash keeps both characters; the backslash is
+// dropped here, which only loses a literal backslash).
+func decodeAnsiEscape(r []rune, i int) (rune, int) {
+	if i+1 >= len(r) {
+		return '\\', 1
+	}
+	switch r[i+1] {
+	case 'a':
+		return '\a', 2
+	case 'b':
+		return '\b', 2
+	case 'e', 'E':
+		return 0x1b, 2
+	case 'f':
+		return '\f', 2
+	case 'n':
+		return '\n', 2
+	case 'r':
+		return '\r', 2
+	case 't':
+		return '\t', 2
+	case 'v':
+		return '\v', 2
+	case '\\', '\'', '"', '?':
+		return r[i+1], 2
+	case 'x', 'u', 'U':
+		max := map[rune]int{'x': 2, 'u': 4, 'U': 8}[r[i+1]]
+		value, n := 0, 0
+		for n < max && i+2+n < len(r) {
+			d := r[i+2+n]
+			var digit int
+			switch {
+			case d >= '0' && d <= '9':
+				digit = int(d - '0')
+			case d >= 'a' && d <= 'f':
+				digit = int(d-'a') + 10
+			case d >= 'A' && d <= 'F':
+				digit = int(d-'A') + 10
+			default:
+				return rune(value), 2 + n
 			}
-		default:
-			cur = append(cur, t)
+			value = value*16 + digit
+			n++
 		}
+		if n == 0 {
+			return r[i+1], 2
+		}
+		return rune(value), 2 + n
+	case 'c':
+		if i+2 < len(r) {
+			return r[i+2] & 0x1f, 3
+		}
+		return 'c', 2
+	default:
+		if r[i+1] >= '0' && r[i+1] <= '7' {
+			value, n := 0, 0
+			for n < 3 && i+1+n < len(r) && r[i+1+n] >= '0' && r[i+1+n] <= '7' {
+				value = value*8 + int(r[i+1+n]-'0')
+				n++
+			}
+			return rune(value), 1 + n
+		}
+		return r[i+1], 2
 	}
-	if len(cur) > 0 {
-		segs = append(segs, cur)
-	}
-	return segs
 }
 
 // blockedSegment reports whether one ;- / |- / newline-delimited segment
@@ -1430,7 +2953,7 @@ func splitSegments(tokens []string) [][]string {
 // stripped first so the real command is what gets checked; some
 // constructs (su -c, eval, xargs, busybox, find -exec) carry a nested
 // command string, which is checked recursively.
-func blockedSegment(seg []string, vars map[string][]string) bool {
+func blockedSegment(seg []string, vars map[string][]string, ctx *checkCtx) bool {
 	resolved := 0 // guard against cyclic indirection (x=$x)
 	for len(seg) > 0 {
 		seg = skipAssignments(seg)
@@ -1449,8 +2972,54 @@ func blockedSegment(seg []string, vars map[string][]string) bool {
 				if resolved > 8 {
 					return false // self-referential / cyclic
 				}
+				if isUnionValue(val) {
+					// A union value (loop list, conditional
+					// reassignment, positional parameters):
+					// every alternative is checked as the
+					// command it can become.
+					for _, alt := range val[1:] {
+						if alt == overflowAlt {
+							return true // over the alternative bound: fail closed
+						}
+						if alt == unknownAlt {
+							continue // unresolvable branch
+						}
+						candidate := append(tokenize(alt), seg[1:]...)
+						if len(candidate) > 0 && blockedSegment(candidate, vars, ctx) {
+							return true
+						}
+					}
+					return false
+				}
 				seg = append(append([]string{}, val...), seg[1:]...)
 				continue
+			}
+		}
+		if strings.Contains(seg[0], "$") {
+			// Operator-form (or otherwise expanded) command:
+			// ${y:-rm} -rf /, ${x:+chmod} 777 f, $PWD/rm.
+			// Every branch is checked as the command it can
+			// become; an unresolvable command stays in the
+			// documented unresolvable-variable class.
+			lists, failClosed := commandVariants(seg[0], vars, ctx)
+			if failClosed {
+				return true
+			}
+			if len(lists) > 0 {
+				resolved++
+				if resolved > 8 {
+					return false
+				}
+				for _, fields := range lists {
+					if len(fields) == 1 && fields[0] == seg[0] {
+						continue // literal $ word: not an expansion
+					}
+					candidate := append(append([]string{}, fields...), seg[1:]...)
+					if len(candidate) > 0 && blockedSegment(candidate, vars, ctx) {
+						return true
+					}
+				}
+				return false
 			}
 		}
 		base := filepath.Base(seg[0])
@@ -1482,9 +3051,9 @@ func blockedSegment(seg []string, vars map[string][]string) bool {
 				continue
 			}
 		case "su":
-			return blockedSu(seg, vars)
+			return blockedSu(seg, vars, ctx)
 		case "env":
-			rest, blocked := resolveEnv(seg, vars)
+			rest, blocked := resolveEnv(seg, vars, ctx)
 			if blocked {
 				return true
 			}
@@ -1523,13 +3092,13 @@ func blockedSegment(seg []string, vars map[string][]string) bool {
 			seg = seg[1:]
 			continue
 		case "exec":
-			return blockedExec(seg, vars)
+			return blockedExec(seg, vars, ctx)
 		case "chroot":
-			return blockedChroot(seg, vars)
+			return blockedChroot(seg, vars, ctx)
 		case "watch":
-			return blockedWatch(seg, vars)
+			return blockedWatch(seg, vars, ctx)
 		case "script":
-			return blockedScript(seg, vars)
+			return blockedScript(seg, vars, ctx)
 		case "kill":
 			return blockedKill(seg)
 		case "mount", "losetup":
@@ -1538,28 +3107,51 @@ func blockedSegment(seg []string, vars map[string][]string) bool {
 			// or configure loop devices: host administration.
 			return len(seg) > 1
 		case "cp", "mv", "ln", "chown", "chgrp", "mkdir", "rmdir":
-			return blockedFileOp(seg[1:], base, vars)
+			return blockedFileOp(seg[1:], base, vars, ctx)
 		case "xargs":
 			rest := skipFlags(seg[1:], xargsSpec)
 			rest = skipAssignments(rest)
 			if len(rest) == 0 {
 				return false
 			}
-			return isBlockedCommand(strings.Join(rest, " "), vars)
+			return isBlockedCommand(strings.Join(rest, " "), vars, ctx)
 		case "eval":
 			if len(seg) == 1 {
 				return false
 			}
-			return isBlockedCommand(strings.Join(seg[1:], " "), vars)
+			if ctx != nil && ctx.evalDepth >= 8 {
+				return true // eval nesting past the bound: fail closed
+			}
+			// Check every statically-known code string the
+			// arguments can join to (`eval "$y"` with y
+			// holding the code), plus the literal joined
+			// form for unknown arguments.
+			codes, unknown, overflow := evalCodeAlternatives(seg[1:], vars, ctx)
+			if overflow {
+				return true
+			}
+			if ctx != nil {
+				ctx.evalDepth++
+				defer func() { ctx.evalDepth-- }()
+			}
+			for _, code := range codes {
+				if code != "" && isBlockedCommand(code, vars, ctx) {
+					return true
+				}
+			}
+			if unknown || len(codes) == 0 {
+				return isBlockedCommand(strings.Join(seg[1:], " "), vars, ctx)
+			}
+			return false
 		case "busybox", "toybox":
 			if len(seg) == 1 {
 				return false
 			}
-			return isBlockedCommand(strings.Join(seg[1:], " "), vars)
+			return isBlockedCommand(strings.Join(seg[1:], " "), vars, ctx)
 		case "runuser":
-			return blockedRunuser(seg, vars)
+			return blockedRunuser(seg, vars, ctx)
 		case "find":
-			return blockedFind(seg[1:], vars)
+			return blockedFind(seg[1:], vars, ctx)
 		case "tee":
 			for _, a := range seg[1:] {
 				// Flags (-a) and "-" (stdout) expand to
@@ -1569,7 +3161,7 @@ func blockedSegment(seg []string, vars map[string][]string) bool {
 				if strings.HasPrefix(a, "-") || a == "-" {
 					continue
 				}
-				if destructiveTarget(a, vars) {
+				if destructiveTarget(a, vars, ctx) {
 					return true
 				}
 			}
@@ -1585,7 +3177,7 @@ func blockedSegment(seg []string, vars map[string][]string) bool {
 		// operations. A bare interpreter or a script file is not
 		// inline code and is left to the sandboxing layer.
 		if kind, ok := interpreterKind(base); ok {
-			return blockedInterpreter(seg[1:], kind)
+			return blockedInterpreter(seg[1:], kind, ctx)
 		}
 		// Not a wrapper: check the binary itself.
 		if strings.HasPrefix(base, "mkfs") {
@@ -1602,7 +3194,7 @@ func blockedSegment(seg []string, vars map[string][]string) bool {
 			// a disk, and there is no safe general case worth allowing.
 			return true
 		case "chmod":
-			return blockedChmod(seg[1:], vars)
+			return blockedChmod(seg[1:], vars, ctx)
 		default:
 			// mkfs, shred, reboot, shutdown, shells, etc: always blocked.
 			return true
@@ -1727,6 +3319,16 @@ func containsString(list []string, s string) bool {
 // -e 'b'). Flags that take other arguments are skipped, and scanning
 // stops at "--" or at the first non-flag token (the script file: any
 // -c after it is a script argument, not a code flag).
+// stripOuterQuotes removes one pair of retained double quotes
+// around a token (see tokenize): interpreter code arguments are
+// analysed as code, not as a quoted shell word.
+func stripOuterQuotes(s string) string {
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		return s[1 : len(s)-1]
+	}
+	return s
+}
+
 func extractCodeArgs(args []string, spec interpreterSpec) []string {
 	var payloads []string
 	i := 0
@@ -1813,13 +3415,16 @@ func extractCodeArgs(args []string, spec interpreterSpec) []string {
 		// arguments, not inline code.
 		break
 	}
+	for i := range payloads {
+		payloads[i] = stripOuterQuotes(payloads[i])
+	}
 	return payloads
 }
 
 // blockedAwk analyses an awk program: the first non-flag argument
 // (skipping -F / -v arguments). A program read from a file (-f) is
 // not inline code and is allowed.
-func blockedAwk(args []string) bool {
+func blockedAwk(args []string, ctx *checkCtx) bool {
 	i := 0
 	for i < len(args) {
 		t := args[i]
@@ -1871,14 +3476,14 @@ func blockedAwk(args []string) bool {
 	if i >= len(args) {
 		return false
 	}
-	return blockedInterpreterPayload(args[i], "awk")
+	return blockedInterpreterPayload(stripOuterQuotes(args[i]), "awk", ctx)
 }
 
 // blockedInterpreter reports whether an interpreter invocation with
 // inline code must be refused.
-func blockedInterpreter(args []string, kind string) bool {
+func blockedInterpreter(args []string, kind string, ctx *checkCtx) bool {
 	if kind == "awk" {
-		return blockedAwk(args)
+		return blockedAwk(args, ctx)
 	}
 	if kind == "deno" {
 		// `deno eval <code>`: deno takes no -e/-c flag; the code
@@ -1891,7 +3496,7 @@ func blockedInterpreter(args []string, kind string) bool {
 					if strings.HasPrefix(code, "-") {
 						continue // a flag of eval, not the code
 					}
-					return blockedInterpreterPayload(code, "node")
+					return blockedInterpreterPayload(stripOuterQuotes(code), "node", ctx)
 				}
 				return false
 			}
@@ -1903,7 +3508,7 @@ func blockedInterpreter(args []string, kind string) bool {
 		return false
 	}
 	for _, code := range extractCodeArgs(args, spec) {
-		if blockedInterpreterPayload(code, kind) {
+		if blockedInterpreterPayload(code, kind, ctx) {
 			return true
 		}
 	}
@@ -2217,10 +3822,10 @@ var interpreterTruncate = regexp.MustCompile(`(?:\bos\s*\.\s*truncate\b|\btrunca
 // call, or — awk only — an output redirection (print > "/etc/...").
 // Reading a system path (open("/etc/hostname"), file_get_contents)
 // has no write evidence and stays allowed.
-func writesSystemPath(skeleton string, strs []string, kind string) bool {
+func writesSystemPath(skeleton string, strs []string, kind string, ctx *checkCtx) bool {
 	hasSystem := false
 	for _, s := range strs {
-		if isDestructiveTarget(strings.TrimSpace(s)) {
+		if isDestructiveTarget(strings.TrimSpace(s), ctx) {
 			hasSystem = true
 			break
 		}
@@ -2253,10 +3858,10 @@ var interpreterChmodRe = regexp.MustCompile(`\b(?:chmod|chown|lchmod|lchown|chmo
 // ordinary file, stays allowed.) Like writesSystemPath this is a
 // heuristic: a system path mentioned anywhere in the one-liner plus
 // a chmod/chown call anywhere in it is refused.
-func chmodsSystemPath(skeleton string, strs []string) bool {
+func chmodsSystemPath(skeleton string, strs []string, ctx *checkCtx) bool {
 	hasSystem := false
 	for _, s := range strs {
-		if isDestructiveTarget(strings.TrimSpace(s)) {
+		if isDestructiveTarget(strings.TrimSpace(s), ctx) {
 			hasSystem = true
 			break
 		}
@@ -2266,7 +3871,7 @@ func chmodsSystemPath(skeleton string, strs []string) bool {
 
 // blockedInterpreterPayload reports whether one interpreter code
 // argument must be refused.
-func blockedInterpreterPayload(code, kind string) bool {
+func blockedInterpreterPayload(code, kind string, ctx *checkCtx) bool {
 	a := analyzePayload(code, kind)
 	// Reads of sensitive paths from inline code
 	// (F-A16-9): open('/home/hatch/.orion/config.json') in a
@@ -2276,7 +3881,7 @@ func blockedInterpreterPayload(code, kind string) bool {
 	// not visible here — the same known limit as the other
 	// interpreter checks — and is left to the sandbox.
 	for _, s := range a.strings {
-		if isSensitivePath(s, nil) {
+		if isSensitivePath(s, nil, ctx) {
 			return true
 		}
 	}
@@ -2291,11 +3896,11 @@ func blockedInterpreterPayload(code, kind string) bool {
 		return true
 	}
 	// Writes / truncation of system paths.
-	if writesSystemPath(a.skeleton, a.strings, kind) {
+	if writesSystemPath(a.skeleton, a.strings, kind, ctx) {
 		return true
 	}
 	// chmod / chown of system paths.
-	if chmodsSystemPath(a.skeleton, a.strings) {
+	if chmodsSystemPath(a.skeleton, a.strings, ctx) {
 		return true
 	}
 	// Backtick execution (Perl/Ruby/PHP): the backtick string IS a
@@ -2354,15 +3959,125 @@ func blockedInterpreterPayload(code, kind string) bool {
 //   - `~/.orion/...`, `~/.ssh/...`, `~/.gnupg/...` and `~user/...`
 //     tilde forms, `$HOME/...` and `${HOME}/...` forms, absolute
 //     paths (the current user's home and any /home/<user> or
-//     /root home), relative paths resolved against the working
-//     directory, `cat` with several operands (any one sensitive
-//     operand blocks the whole command), pipes (each segment is
-//     checked), input redirection (`grep x < ~/.orion/...`), and
-//     --flag=<path> forms. A path reached through a variable
+//     /root home), relative paths resolved against every
+//     statically-known working directory (the daemon cwd plus
+//     in-command `cd` targets and wrapper --chdir/-C dirs, so
+//     `cd /tmp/work; cat l/config.json` is checked where it will
+//     actually run), `cat` with several operands (any one
+//     sensitive operand blocks the whole command), pipes (each
+//     segment is checked), input redirection in every spelling
+//     (`grep x < ~/.orion/...`, glued `cat <~/.orion/...`,
+//     `cat 0<...`, `cat<...`, read-write `<>...`), glob and brace
+//     expansion in any component (`cat /tmp/work/*/config.json`,
+//     `cat /tmp/work/{l,x}/config.json`,
+//     `cat /tmp/work/[!x]/config.json`,
+//     `cat /tmp/work/[[:alpha:]]/config.json` — checked on every
+//     match the shell would produce), $PWD/$OLDPWD forms after a
+//     `cd` (including ~+/~- and parameter-expansion operator
+//     forms — ${PWD:-/tmp}/..., ${HOME:-/tmp}/...,
+//     ${x:+...}, ${x%pat}, nested and bash forms — checked on
+//     both branches, in read, write, cd, ln, /proc and command
+//     positions), and --flag=<path> forms. A path
+//     reached through a variable
 //     (`f=$HOME/.orion/config.json; cat $f`) is checked after
 //     expansion, and a HOME assignment in the command itself
 //     (`HOME=/tmp; cat $HOME/.orion/...`) is honoured the way the
-//     shell would honour it.
+//     shell would honour it. Statically-known assignment capture
+//     is resolved the same way (review fix rounds 4-5): for-loop
+//     list values (`for x in $HOME; do cat $x/.orion/...; done`),
+//     `set --`/`shift`/function-call positional parameters
+//     (`set -- $HOME; cat $1/.orion/...`), conditional and
+//     subshell reassignment as a union of the possible values
+//     (`x=$HOME; false && x=/tmp; cat $x/.orion/...` and the
+//     `(x=/tmp)` form), branch alternatives unioned rather than
+//     replaced (`if a; then x=$HOME; else x=/tmp; fi` and the
+//     `case` arm form, with the pre-value kept only where a
+//     branch may not assign), `getopts` OPTARG capture from
+//     known positionals, an assignment prefix on a function
+//     call (`x=$HOME f`, visible in the body), word-splitting
+//     at the use site (`x="/tmp $HOME"; cat $x/.orion/...`
+//     splits, `cat "$x/.orion/..."` does not), assignments and
+//     positionals set by a statically-known `eval` string
+//     (nested included, eval code held in a variable,
+//     positional parameter or array element with quoted
+//     whitespace in the code preserved through every capture
+//     channel, and `eval --`),
+//     heredoc/herestring `read` capture
+//     (including `while read x; do ...; done <<EOF` and the
+//     process-substitution producer form), `printf -v` with a
+//     format suffix, array assignment (`a=($HOME /tmp)`,
+//     `${a[0]}`/`${a[@]}`), and a command substitution with a
+//     static echo/printf/`pwd`/`eval` producer
+//     (`x=$(echo $HOME)`, `x=$(pwd)` after a tracked `cd`;
+//     producer whitespace, leading space included, preserved
+//     in plain, append and concatenated assignments
+//     (glued backtick/quoted/literal producer concatenation,
+//     multi-argument `printf -v` including its `--`
+//     terminator, the glued `printf -vx` and array-element
+//     `printf -v x[1]` targets and multi-argument eval-code
+//     building, and other arguments after a producer, a
+//     single unquoted backtick producer element splitting
+//     into successive array elements, whole-array copy
+//     (`b=("${a[@]}")`) preserving elements and indices,
+//     whole-array slice/substitution (`${a[@]:1}`,
+//     `${a[@]/tmp/etc}`) preserving the element sequence,
+//     scalar whole-array join (`b="${a[*]}"`) captured at
+//     assignment time, eval code copied through another
+//     variable, array element, positional parameter or
+//     for-loop variable, whole-array join through
+//     `read`/`mapfile`/a producer (`read b <<< "${a[*]}"`,
+//     `b=$(echo "${a[*]}")`), an `IFS=/` join separator
+//     preserved through trim/substring and `##*` trim
+//     uses, eval code through an operator-word/indirect/
+//     substring-length copy (`e="${u:-$c}"`,
+//     `n=c; e="${!n}"`, positional/special left-hand side,
+//     indirect-through-element/positional,
+//     subscript-expression element and indirect-assign
+//     forms included: `e="${1:-$c}"`, `e="${@:-$c}"`,
+//     `d=(c); e="${!d[0]}"`,
+//     `f(){ echo "${!1}"; }; e=$(f c)`, `d=(x c); i=1;
+//     e="${!d[i]}"`, `n=u; e="${!n:=$c}"` assigns through
+//     the indirect name, substring-length tail
+//     `${!d[0]:0:${#c}}`, empty-array keys default
+//     `d=(); e="${!d[@]:-$c}"`, nameref-to-array/
+//     element `declare -n r=d; e="${r[0]}"`,
+//     prefix/postfix subscript inc/dec and
+//     compound-assign (`+=`, `&=`, `|=`, ...) side
+//     effects recorded for later uses in a subscript,
+//     slice, `$((...))`, `((...))` or `let`
+//     (`d=(x c); i=0; e="${!d[++i]}"`,
+//     `e="${d[i++]}"; f="${!d[i]}"`,
+//     `((i+=1)); f="${!d[i]}"`, including a trap-action
+//     copy `trap 'f="${!d[++i]}"' DEBUG; eval "$f"`, a
+//     parenthesized compound assign `if (( (i-=1)<9 ))`, a
+//     plain-element copy with a side-effect subscript
+//     `e="${d[++i]}"; eval "${!e}"`, a slice side effect
+//     in an array element `a=("${v:i++:1}")`, a trap action
+//     held in a variable, array element,
+//     printf -v/read/mapfile value or positional, or copying
+//     in two steps, old-style `$[i&=1]`, a newline (or
+//     CRLF/line continuation) inside ((...))/$((...))/$[...]
+//     treated as whitespace, an empty-init for-header
+//     `for ((; i<2; i+=1))` with empty clauses in any
+//     position, space/tab before `]` in old-style
+//     `$[i+=1 ]`, and trap code-string shapes beyond the
+//     quoted assignment — unquoted `f=${!d[++i]}`,
+//     leading-space, `:; f=...`, `declare`/`export f=...`,
+//     `eval "${!d[++i]}"`, printf format-built
+//     `printf -v t 'f="%s"' '${!d[++i]}'` and explicit-index
+//     element `a=([0]='f=...')` — through those channels)
+//     and
+//     the nameref assign-operator side effect, through a
+//     subscript too (`declare -n r=u; e="${r:=$c}";
+//     eval "$u"`, `e="${r[0]:=$c}"`) included), an
+//     `IFS=`-prefixed read and a
+//     function producer (`f(){ echo "$c"; }; e=$(f)`),
+//     leading-whitespace glued code,
+//     direct-`eval` quoted-first glued code
+//     and backtick-append eval-code building with the quote
+//     split across appends, herestring `read`
+//     and array-append split included) and in backtick form,
+//     trailing newlines stripped as the shell strips them).
 //
 // Deliberate limits (documented, not oversights):
 //
@@ -2371,14 +4086,112 @@ func blockedInterpreterPayload(code, kind string) bool {
 //     to the sandbox: the denylist cannot prove where it points.
 //     $HOME is the exception — it is resolved from the process
 //     environment, so the canonical `cat $HOME/.orion/...` is
-//     caught.
-//   - Symlinks are not resolved: `ln -s ~/.orion /tmp/l; cat
-//     /tmp/l/config.json` names no sensitive path literally, so
-//     the denylist cannot see it; the sandbox (when on) and the
-//     file tool remain the backstop. The same holds for paths
-//     built by string concatenation inside an interpreter, and
-//     for a shell that reads the file without naming it
-//     (e.g. `cat <&3` after an earlier open).
+//     caught. $PWD/${PWD} and $OLDPWD/${OLDPWD} are likewise
+//     shell-maintained, not unassigned variables: they resolve
+//     against the statically-known cwds/$OLDPWD values, so
+//     `cd /tmp/work; cat $PWD/l/config.json` and
+//     `cd /tmp/work; cd /tmp; cat $OLDPWD/l/config.json` are
+//     checked where they will run, and `cd -` resolves against
+//     the possible $OLDPWD values. Operator forms of a known
+//     variable (${PWD:-word}, ${HOME-word}, ${x:+word},
+//     ${x%pat}, ...) are likewise resolved and both branches
+//     checked, so only the value of a genuinely unassigned
+//     variable stays in this class (its default/alternate word
+//     is still checked); a malformed or over-bound expansion of
+//     a known variable is refused, not waved through. A value
+//     captured from a file or the terminal (`read x < file`,
+//     a positional parameter with no statically-known `set --`
+//     or function call, `getopts` with no known positionals, an
+//     `eval` whose argument cannot be resolved statically) is
+//     likewise genuinely unassigned for this purpose, and
+//     overwrites any previous known value. Read capture
+//     analyses at most 512 distinct heredoc lines; past that
+//     bound the captured value fails closed (the operand is
+//     refused) instead of expanding every line. Checker cost
+//     is bounded by the 64 KiB command cap (heredoc body
+//     lines are checked as segments; a pathological command
+//     with very many branch definitions can still take
+//     seconds within the bound, superlinear in the number
+//     of definitions), command/process substitution nesting
+//     past 16 levels is refused fail-closed up front (nested
+//     producer substitution otherwise re-derives every deeper
+//     level at every ancestor — a depth-100 nest took minutes
+//     before this bound, round 11), and a command past 64 KiB
+//     is refused fail-closed instead of being checked for tens
+//     of seconds. Statically-known
+//     assignment capture covers assignment prefixes before
+//     POSIX special builtins (they persist in dash), word-
+//     splitting into positional parameters (`set -- $x` and
+//     function calls assign one positional per split field,
+//     empty fields from non-whitespace IFS delimiters
+//     included, so indices do not shift; an explicit
+//     tab/newline IFS, including IFS=$'\t' and an
+//     eval-assigned one, and a literal tab/newline in a
+//     quoted value split the same way; several possible IFS
+//     values split per alternative),
+//     "$*"/"$@" join capture (the IFS-first-character
+//     separator, space when IFS is unset, none when empty,
+//     empty fields preserved, so a later re-split indexes
+//     the joined fields), explicit-index array assignment,
+//     bash namerefs (`declare -n ref=x` aliases both ways,
+//     chains resolved past the nesting bound or failing
+//     closed), and deferred code: a function body (normally
+//     or eval-defined, including definitions inside
+//     if/elif/for/while/until bodies and bash `time f()`
+//     definitions, unioned with any prior definition; a
+//     conditional `unset -f` likewise keeps the prior body
+//     possible, and `unset` carrying both -f and -v keeps
+//     the function and the variable) is re-checked at each
+//     call site
+//     with call-time state, and trap actions, background
+//     compounds and coproc commands are checked with the
+//     final state; a non-EXIT trap action's
+//     assignments/eval effects also propagate into
+//     subsequent segments (`trap 'x=$HOME' DEBUG;
+//     cat $x/...`, `trap 'eval "$c"' ERR`), while an EXIT
+//     trap fires after them and does not propagate.
+//     The possible-values union for a captured variable is
+//     bounded, and overflowing it refuses the operand
+//     (fail-closed) rather than dropping a possible value. The
+//     same class covers an
+//     unknown working directory: after `cd $X` (unassigned) or
+//     `popd`, a bare relative operand cannot be resolved and is
+//     left to the sandbox (known cwds in the union are still
+//     checked).
+//   - Symlinks ARE resolved (M-F3): operands are passed through
+//     filepath.EvalSymlinks (longest existing prefix, so a
+//     non-existent write tail under a linked sensitive dir is
+//     caught too) before the sensitive check, for reads and for
+//     write targets (redirect/cp/tee/... via isDestructiveTarget).
+//     `ln -s ~/.orion /tmp/l; cat /tmp/l/config.json` is refused
+//     both for naming ~/.orion and, once the link exists, for
+//     resolving /tmp/l into it; a statically-known in-command
+//     `ln -s` (including a relative target, resolved against the
+//     link's directory) is tracked and resolved the same way
+//     before the link exists on disk. What resolution cannot
+//     close is the TOCTOU race: a symlink swapped between this
+//     check and exec, or a link created inside the same command
+//     through a path the check cannot resolve statically
+//     (unresolvable variable, interpreter-created), is still only
+//     contained by the sandbox (when on). No stronger claim is
+//     made. The same holds for paths built by string
+//     concatenation inside an interpreter, and for a shell that
+//     reads the file without naming it (e.g. `cat <&3` after an
+//     earlier open). Glob expansion is bounded; an operand whose
+//     expansion exceeds the bound is refused, not waved through
+//     (fail-closed), and a quoted glob is treated as an expansion
+//     (the tokenizer strips quotes) — also fail-closed. Bracket
+//     expressions expand as dash expands them ([!...] negation,
+//     [[:alpha:]] POSIX classes, a dot anywhere in the bracket
+//     matching a leading dot), and a brace expansion past the
+//     variant bound over-approximates without losing a dotfile
+//     alternative to the glob dotfile rule. The possible-cwd
+//     union can likewise refuse a relative operand that would be
+//     benign in the directory the shell finally lands in; that
+//     is the safe direction. The union is bounded, and
+//     overflowing it refuses relative operands outright
+//     (fail-closed) rather than silently dropping a later `cd`
+//     target; absolute operands are still checked normally.
 //   - Merely mentioning a sensitive path is also refused
 //     (e.g. `echo ~/.orion/config.json` prints the path string,
 //     it does not read the file). The denylist cannot prove an
@@ -2426,18 +4239,19 @@ func sensitiveHomeDirs() []string {
 	return dirs
 }
 
-// homeDirForRead resolves the home directory for a read-path
-// check: a HOME assignment in the command wins (the shell would
-// use it for $HOME and ~), else the process home.
-func homeDirForRead(vars map[string][]string) string {
-	if v, ok := vars["HOME"]; ok && len(v) > 0 {
-		return strings.Join(v, " ")
+// homeDirsForRead resolves the possible home directories for a
+// read-path check: HOME assignments in the command win (the shell
+// would use them for $HOME and ~; a conditional reassignment
+// unions, so there can be several), else the process home.
+func homeDirsForRead(vars map[string][]string, pwd, oldpwd string) []string {
+	if _, ok := vars["HOME"]; ok {
+		return assignedAltTexts(vars, "HOME", pwd, oldpwd)
 	}
 	home, err := os.UserHomeDir()
-	if err != nil {
-		return ""
+	if err != nil || home == "" {
+		return nil
 	}
-	return home
+	return []string{home}
 }
 
 // homePrefixedSensitive reports whether s names a sensitive
@@ -2460,137 +4274,296 @@ func homePrefixedSensitive(s string) bool {
 	return isSensitiveDirName(first)
 }
 
-// expandReadPath resolves s to a cleaned absolute path, or
-// reports false when it cannot be resolved statically. Tilde,
-// $HOME and ${HOME} prefixes are expanded; other $ variables
-// are resolved through the command's assignments (expandTarget);
-// an unresolvable expansion (unknown variable, command
-// substitution) returns false.
-func expandReadPath(s string, vars map[string][]string) (string, bool) {
+// expandReadPaths resolves s to every cleaned absolute path it
+// can name: tilde forms (~/..., ~user/..., ~+ = $PWD, ~- =
+// $OLDPWD), $HOME/$PWD/$OLDPWD and assigned variables in exact
+// and operator forms (${HOME:-/tmp}/..., ${PWD%/*}/... — every
+// branch, review fix round 3), resolved through the command's
+// assignments. unknown reports a branch that cannot be resolved
+// statically (unassigned variable, command substitution,
+// unknown cwd); failClosed a malformed or over-bound expansion
+// of a known variable, which path operands must refuse.
+func expandReadPaths(s string, vars map[string][]string, cwd, pwd, oldpwd string) (paths []string, unknown, failClosed bool) {
 	if s == "" {
-		return "", false
+		return nil, false, false
 	}
-	home := homeDirForRead(vars)
-	// Loop so a $HOME that only appears after variable
-	// expansion (f=$HOME/.orion/config.json; cat $f) is
-	// expanded too. Bounded: each pass must change s.
-	for i := 0; i < 4; i++ {
-		changed := false
-		// Tilde: ~/... is the current home; ~user/... is that
-		// user's home, which lives under /home on this system.
-		if s == "~" {
-			if home == "" {
-				return "", false
-			}
-			return home, true
-		}
-		if strings.HasPrefix(s, "~/") {
-			if home == "" {
-				return "", false
-			}
-			s = home + s[1:]
-			changed = true
-		} else if strings.HasPrefix(s, "~") {
-			if j := strings.IndexByte(s, '/'); j > 1 {
-				s = filepath.Join("/home", s[1:j], s[j+1:])
-			} else if len(s) > 1 {
-				s = filepath.Join("/home", s[1:])
-			}
-			changed = true
-		}
-		// $HOME / ${HOME} on its own, or as a prefix:
-		// expandTarget cannot resolve $HOME (it is not a
-		// command assignment), so handle it here first.
-		if s == "$HOME" || s == "${HOME}" {
-			if home == "" {
-				return "", false
-			}
-			return home, true
-		}
-		for _, prefix := range []string{"$HOME/", "${HOME}/"} {
-			if strings.HasPrefix(s, prefix) {
+	res := expandParamVariantsFields(s, vars, pwd, oldpwd)
+	unknown = res.unknown()
+	failClosed = res.failClosed
+	homes := homeDirsForRead(vars, pwd, oldpwd)
+	seen := map[string]bool{}
+	for _, v := range res.variants {
+		// Tilde at the start of the (expanded) word: ~/... is
+		// the current home (every possible HOME value, when a
+		// conditional reassignment unioned it), ~+ is $PWD,
+		// ~- is $OLDPWD, ~user/... is that user's home under
+		// /home. A tilde branch can also come from an operator
+		// word (${y:-~/.orion/config.json}) or an assigned
+		// value (f=~/.orion/config.json; cat $f).
+		texts := []string{v.text}
+		switch {
+		case v.text == "~" || strings.HasPrefix(v.text, "~/"):
+			texts = nil
+			for _, home := range homes {
 				if home == "" {
-					return "", false
+					unknown = true
+					continue
 				}
-				s = home + s[len(prefix)-1:] // keep the "/"
-				changed = true
-				break
+				texts = append(texts, home+v.text[1:])
+			}
+			if len(homes) == 0 {
+				unknown = true
+			}
+		case v.text == "~+" || strings.HasPrefix(v.text, "~+/"):
+			if pwd == "" {
+				unknown = true
+				continue
+			}
+			texts = []string{pwd + v.text[2:]}
+		case v.text == "~-" || strings.HasPrefix(v.text, "~-/"):
+			if oldpwd != "" {
+				// Unset $OLDPWD: the shell leaves ~-
+				// literal; it resolves relative below.
+				texts = []string{oldpwd + v.text[2:]}
+			}
+		case strings.HasPrefix(v.text, "~"):
+			if j := strings.IndexByte(v.text, '/'); j > 1 {
+				texts = []string{filepath.Join("/home", v.text[1:j], v.text[j+1:])}
+			} else if len(v.text) > 1 {
+				texts = []string{filepath.Join("/home", v.text[1:])}
 			}
 		}
-		if strings.Contains(s, "$") || strings.Contains(s, "`") {
-			expanded, ok := expandTarget(s, vars)
-			if !ok {
-				return "", false
+		for _, t := range texts {
+			if t == "" {
+				continue
 			}
-			if expanded != s {
-				s = expanded
-				changed = true
+			var abs string
+			if filepath.IsAbs(t) {
+				abs = t
+			} else {
+				if cwd == "" {
+					// Unknown working directory (popd /
+					// cd $X): a relative operand cannot
+					// be resolved statically.
+					unknown = true
+					continue
+				}
+				abs = cwd + string(filepath.Separator) + t
+			}
+			if !hasGlobMeta(abs) {
+				abs = filepath.Clean(abs)
+			}
+			if !seen[abs] {
+				seen[abs] = true
+				paths = append(paths, abs)
 			}
 		}
-		if !changed {
-			break
-		}
 	}
-	if filepath.IsAbs(s) {
-		return filepath.Clean(s), true
-	}
-	abs, err := filepath.Abs(s)
-	if err != nil {
-		return "", false
-	}
-	return abs, true
+	return paths, unknown, failClosed
 }
 
-// isSensitivePath reports whether p, after ~/ $HOME / variable
-// expansion and cleaning, is inside a sensitive directory: the
-// current user's $HOME/.orion, $HOME/.ssh or $HOME/.gnupg, or
-// any other user's /home/<user>/.orion|... or /root/.orion|... .
-// A directory merely named .orion/.ssh/.gnupg elsewhere (for
-// example ~/workspace/.orion) is not sensitive.
-func isSensitivePath(p string, vars map[string][]string) bool {
+// isSensitivePath reports whether p, after ~/ $HOME / variable /
+// brace / glob expansion and symlink resolution, is inside a
+// sensitive directory: the current user's $HOME/.orion,
+// $HOME/.ssh or $HOME/.gnupg, or any other user's
+// /home/<user>/.orion|... or /root/.orion|... . A directory
+// merely named .orion/.ssh/.gnupg elsewhere (for example
+// ~/workspace/.orion) is not sensitive. Relative operands resolve
+// against every statically-known cwd in ctx (daemon cwd plus
+// `cd` targets); a glob operand is checked on every match the
+// shell would produce, and an expansion past the bound is refused
+// (fail-closed, see globMatches).
+func isSensitivePath(p string, vars map[string][]string, ctx *checkCtx) bool {
 	if p == "" {
 		return false
 	}
 	if homePrefixedSensitive(p) {
 		return true
 	}
-	abs, ok := expandReadPath(p, vars)
-	if !ok {
-		return false
+	if ctx == nil {
+		ctx = newCheckCtx()
 	}
-	for _, d := range sensitiveHomeDirs() {
-		if abs == d || strings.HasPrefix(abs, d+string(filepath.Separator)) {
+	if ctx.cwdOverflow && uncertainRelativeOperand(p, vars, true, true) {
+		return true // cwd union overflowed: relative operand refused
+	}
+	variants := expandBraces(p)
+	if variants == nil {
+		variants = braceToGlobs(p)
+		if variants == nil {
 			return true
 		}
 	}
-	// Other users' homes and root's home. abs is absolute, so
-	// parts[0] is "".
-	parts := strings.Split(abs, string(filepath.Separator))
-	if len(parts) >= 4 && parts[1] == "home" && isSensitiveDirName(parts[3]) {
-		return true
-	}
-	if len(parts) >= 3 && parts[1] == "root" && isSensitiveDirName(parts[2]) {
-		return true
-	}
-	return false
-}
-
-// readsSensitivePath reports whether any operand of seg names a
-// sensitive path (F-A16-9). Every token is checked, whatever the
-// binary, and --flag=<path> values are checked too; see the
-// section comment above for the deliberate limits.
-func readsSensitivePath(seg []string, vars map[string][]string) bool {
-	for _, tok := range seg {
-		if isSensitivePath(tok, vars) {
+	for _, v := range variants {
+		if homePrefixedSensitive(v) {
 			return true
 		}
-		if i := strings.IndexByte(tok, '='); i >= 0 {
-			if isSensitivePath(tok[i+1:], vars) {
-				return true
+		seen := map[string]bool{}
+		for _, cwd := range ctx.cwds {
+			for _, pwd := range ctx.pwdValues(vars, cwd) {
+				for _, oldpwd := range ctx.oldPwdValuesFor(vars) {
+					paths, _, failClosed := expandReadPaths(v, vars, cwd, pwd, oldpwd)
+					if failClosed {
+						return true
+					}
+					for _, abs := range paths {
+						if seen[abs] {
+							continue
+						}
+						seen[abs] = true
+						if hasGlobMeta(abs) {
+							// The pattern itself (a literal sensitive
+							// component with a glob tail, ~/.orion/*.json)
+							// and every match.
+							if isSensitiveAbs(abs, ctx) {
+								return true
+							}
+							matches, overflow := globMatches(abs)
+							if overflow {
+								return true
+							}
+							for _, m := range matches {
+								if isSensitiveAbs(m, ctx) {
+									return true
+								}
+							}
+							continue
+						}
+						if isSensitiveAbs(abs, ctx) {
+							return true
+						}
+					}
+				}
 			}
 		}
 	}
 	return false
+}
+
+// isSensitiveAbs reports whether the absolute path abs — literal
+// or symlink-resolved (on-disk and in-command links) — is a
+// sensitive directory or inside one. The sensitive dirs
+// themselves are also compared resolved, so a home that is itself
+// reached through a symlink still matches.
+func isSensitiveAbs(abs string, ctx *checkCtx) bool {
+	candidates := append([]string{abs}, resolveSymlinksAll(abs, ctx)...)
+	for _, cand := range candidates {
+		for _, d := range sensitiveHomeDirs() {
+			for _, dir := range []string{d, resolveSymlinks(d, ctx)} {
+				if cand == dir || strings.HasPrefix(cand, dir+string(filepath.Separator)) {
+					return true
+				}
+			}
+		}
+		// Other users' homes and root's home. cand is absolute,
+		// so parts[0] is "".
+		parts := strings.Split(cand, string(filepath.Separator))
+		if len(parts) >= 4 && parts[1] == "home" && isSensitiveDirName(parts[3]) {
+			return true
+		}
+		if len(parts) >= 3 && parts[1] == "root" && isSensitiveDirName(parts[2]) {
+			return true
+		}
+	}
+	return false
+}
+
+// inputRedirectTargets extracts the file targets of input
+// redirections glued into tok: <path, 0<path, cat<path and the
+// read-write form <>path (reported with rw=true). Heredoc and
+// herestring (<<EOF, <<<word — not files), fd duplication (<&3)
+// and process substitution (<(...) — checked as a nested command)
+// are not file targets and are skipped.
+func inputRedirectTargets(tok string) (targets []string, rw []bool) {
+	for i := 0; i < len(tok); i++ {
+		if tok[i] != '<' {
+			continue
+		}
+		rest := tok[i+1:]
+		if strings.HasPrefix(rest, "<") || strings.HasPrefix(rest, "&") || strings.HasPrefix(rest, "(") {
+			// <<, <<<, <&, <(: skip the operator characters so
+			// a later real redirection in the token is found.
+			for i+1 < len(tok) && tok[i+1] == '<' {
+				i++
+			}
+			continue
+		}
+		isRW := strings.HasPrefix(rest, ">")
+		if isRW {
+			rest = rest[1:]
+		}
+		if rest != "" {
+			targets = append(targets, rest)
+			rw = append(rw, isRW)
+		}
+	}
+	return targets, rw
+}
+
+// operandCandidates returns every path-bearing form of a token
+// the sensitive checks must see: the token itself, a --flag=<path>
+// value, and glued input-redirection targets (cat <path, 0<path,
+// cat<path — review fix round 1, P1).
+func operandCandidates(tok string) []string {
+	out := []string{tok}
+	if i := strings.IndexByte(tok, '='); i >= 0 && i+1 < len(tok) {
+		out = append(out, tok[i+1:])
+	}
+	targets, _ := inputRedirectTargets(tok)
+	return append(out, targets...)
+}
+
+// readsSensitivePath reports whether any operand of seg names a
+// sensitive path (F-A16-9). Every token is checked, whatever the
+// binary, including --flag=<path> values and glued input
+// redirection targets; see the section comment above for the
+// deliberate limits.
+func readsSensitivePath(seg []string, vars map[string][]string, ctx *checkCtx) bool {
+	// Command position (after assignments/keywords/builtin): the
+	// binary name itself is not a relative operand.
+	cmdIdx := 0
+	for cmdIdx < len(seg) && isAssignment(seg[cmdIdx]) {
+		cmdIdx++
+	}
+	for cmdIdx < len(seg) && shellKeywords[filepath.Base(seg[cmdIdx])] {
+		cmdIdx++
+	}
+	if cmdIdx < len(seg) && filepath.Base(seg[cmdIdx]) == "builtin" {
+		cmdIdx++
+		for cmdIdx < len(seg) && isAssignment(seg[cmdIdx]) {
+			cmdIdx++
+		}
+	}
+	for i, tok := range seg {
+		for _, cand := range operandCandidates(tok) {
+			if isSensitivePath(cand, vars, ctx) {
+				return true
+			}
+		}
+		// Cwd-union overflow (review fix round 2): a relative
+		// operand in operand position is refused outright, even
+		// a bare name with no path punctuation (cat config after
+		// a dropped `cd ~/.orion`); flags, assignments, operators,
+		// heredoc delimiters and the command name are not operands.
+		if ctx != nil && ctx.cwdOverflow && i != cmdIdx &&
+			!isAssignment(tok) && !strings.HasPrefix(tok, "-") &&
+			!isAllDigits(tok) && !shellOperatorToken(tok) &&
+			!(i > 0 && (seg[i-1] == "<<" || seg[i-1] == "<<<")) &&
+			uncertainRelativeOperand(tok, vars, false, true) {
+			return true
+		}
+	}
+	return false
+}
+
+// shellOperatorToken reports whether tok is pure shell punctuation
+// (a redirection/operator token, not an operand).
+func shellOperatorToken(tok string) bool {
+	switch tok {
+	case ">", ">>", "<", "<<", "<<<", "<>", ">|", "|", "||", "&&", ";", "&",
+		"(", ")", "{", "}", "[", "]", "[[", "]]", "!":
+		return true
+	}
+	return tok != "" && strings.Trim(tok, "0123456789<>&") == ""
 }
 
 // procSensitiveComponents are the /proc/<pid>/ entries whose
@@ -2657,34 +4630,339 @@ func isAllDigits(s string) bool {
 
 // readsProcSensitivePath reports whether any operand of seg names
 // a sensitive /proc entry (F-A17-5). Every token is checked,
-// whatever the binary, and --flag=<path> values are checked too.
-// A token is checked both literally (filepath.Clean, so
-// //proc/self/environ is caught) and after variable expansion
-// (f=/proc/self/environ; cat $f), mirroring readsSensitivePath.
-func readsProcSensitivePath(seg []string, vars map[string][]string) bool {
+// whatever the binary, including --flag=<path> values and glued
+// input-redirection targets (cat </proc/self/environ). A token is
+// checked literally (filepath.Clean, so //proc/self/environ is
+// caught), after variable expansion (f=/proc/self/environ;
+// cat $f), against every known cwd, and on every glob/brace match
+// (cat /proc/*/environ), mirroring readsSensitivePath.
+func readsProcSensitivePath(seg []string, vars map[string][]string, ctx *checkCtx) bool {
+	if ctx == nil {
+		ctx = newCheckCtx()
+	}
 	check := func(tok string) bool {
 		if tok == "" {
 			return false
 		}
-		if strings.HasPrefix(tok, "/") && isProcSensitivePath(filepath.Clean(tok)) {
+		if ctx.cwdOverflow && uncertainRelativeOperand(tok, vars, true, true) {
 			return true
 		}
-		if abs, ok := expandReadPath(tok, vars); ok && isProcSensitivePath(abs) {
-			return true
+		variants := expandBraces(tok)
+		if variants == nil {
+			variants = braceToGlobs(tok)
+			if variants == nil {
+				return true
+			}
+		}
+		for _, v := range variants {
+			if strings.HasPrefix(v, "/") && isProcSensitivePath(filepath.Clean(v)) {
+				return true
+			}
+			seen := map[string]bool{}
+			for _, cwd := range ctx.cwds {
+				for _, pwd := range ctx.pwdValues(vars, cwd) {
+					for _, oldpwd := range ctx.oldPwdValuesFor(vars) {
+						paths, _, failClosed := expandReadPaths(v, vars, cwd, pwd, oldpwd)
+						if failClosed {
+							return true
+						}
+						for _, abs := range paths {
+							if seen[abs] {
+								continue
+							}
+							seen[abs] = true
+							if hasGlobMeta(abs) {
+								if isProcSensitivePath(abs) {
+									return true
+								}
+								matches, overflow := globMatches(abs)
+								if overflow {
+									// Only a /proc-rooted pattern can reach a
+									// sensitive /proc entry; other overflows
+									// are the sensitive check's call.
+									if strings.HasPrefix(abs, "/proc/") {
+										return true
+									}
+									continue
+								}
+								for _, m := range matches {
+									if isProcSensitivePath(m) {
+										return true
+									}
+								}
+								continue
+							}
+							if isProcSensitivePath(abs) {
+								return true
+							}
+						}
+					}
+				}
+			}
 		}
 		return false
 	}
 	for _, tok := range seg {
-		if check(tok) {
-			return true
-		}
-		if i := strings.IndexByte(tok, '='); i >= 0 {
-			if check(tok[i+1:]) {
+		for _, cand := range operandCandidates(tok) {
+			if check(cand) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// segmentCommand returns seg with leading assignments, shell
+// keywords and a leading `builtin` stripped — the tokens whose
+// first element is the command the segment runs directly (no
+// wrapper resolution: `sudo cd` does not change the shell's cwd).
+func segmentCommand(seg []string) []string {
+	toks := skipAssignments(seg)
+	for len(toks) > 0 && shellKeywords[filepath.Base(toks[0])] {
+		toks = toks[1:]
+	}
+	if len(toks) > 0 && filepath.Base(toks[0]) == "builtin" {
+		toks = skipAssignments(toks[1:])
+	}
+	return toks
+}
+
+// trackCd updates ctx's possible-cwd union for a cd/pushd/popd
+// segment. The previous cwds stay in the union (a failed cd
+// leaves the shell where it was) and become possible $OLDPWD
+// values (a successful cd sets $OLDPWD to where it came from);
+// an unresolvable target (`cd $X` unassigned, popd) adds the
+// unknown marker "". `cd -` resolves against the possible
+// $OLDPWD values (and fails in place when $OLDPWD is unset), and
+// a bare `cd` goes home. $PWD/$OLDPWD in the target itself
+// resolve from the union (review fix round 2).
+func trackCd(seg []string, vars map[string][]string, ctx *checkCtx) {
+	toks := segmentCommand(seg)
+	if len(toks) == 0 {
+		return
+	}
+	base := filepath.Base(toks[0])
+	switch base {
+	case "cd", "pushd":
+	case "popd":
+		for _, cwd := range ctx.cwds {
+			if cwd != "" {
+				ctx.addOldPwd(cwd)
+			}
+		}
+		ctx.addCwd("")
+		return
+	default:
+		return
+	}
+	prev := append([]string(nil), ctx.cwds...)
+	rememberOld := func() {
+		for _, cwd := range prev {
+			if cwd != "" {
+				ctx.addOldPwd(cwd)
+			}
+		}
+	}
+	target := ""
+	for _, a := range toks[1:] {
+		if a == "--" {
+			continue
+		}
+		if strings.HasPrefix(a, "-") && a != "-" && len(a) > 1 {
+			continue // -L, -P, -e, --help, ...
+		}
+		target = a
+		break
+	}
+	if target == "" && base == "pushd" {
+		rememberOld()
+		ctx.addCwd("") // bare pushd swaps the stack top: unknown
+		return
+	}
+	if target == "" {
+		rememberOld()
+		homes := homeDirsForRead(vars, "", "")
+		added := false
+		for _, home := range homes {
+			if home != "" {
+				ctx.addCwd(filepath.Clean(home))
+				added = true
+			}
+		}
+		if !added {
+			ctx.addCwd("")
+		}
+		return
+	}
+	if target == "-" {
+		// Both the assigned value (`OLDPWD=/x; cd -`) and the
+		// shell-maintained values (`OLDPWD=/x cd -` expands the
+		// old $OLDPWD) are possible destinations.
+		moved := false
+		for _, oldpwd := range ctx.oldPwdValuesFor(vars) {
+			if oldpwd == "" {
+				continue
+			}
+			for _, cwd := range prev {
+				paths, _, _ := expandReadPaths(oldpwd, vars, cwd, cwd, "")
+				for _, abs := range paths {
+					ctx.addCwd(abs)
+					moved = true
+				}
+			}
+		}
+		if moved {
+			rememberOld()
+		}
+		return
+	}
+	added := false
+	unknown := false
+	for _, cwd := range prev {
+		for _, pwd := range ctx.pwdValues(vars, cwd) {
+			for _, oldpwd := range ctx.oldPwdValuesFor(vars) {
+				paths, unk, failClosed := expandReadPaths(target, vars, cwd, pwd, oldpwd)
+				if unk || failClosed {
+					unknown = true
+				}
+				for _, abs := range paths {
+					ctx.addCwd(abs)
+					added = true
+				}
+			}
+		}
+	}
+	rememberOld()
+	if !added || unknown {
+		// An unresolvable branch (cd ${y:-/tmp}, cd $X) can
+		// land in an unknown directory too.
+		ctx.addCwd("")
+	}
+}
+
+// trackLn records a statically-known `ln -s target linkpath`
+// segment in ctx.links, so a later segment using the link
+// (ln -s /etc /tmp/e; echo x > /tmp/e/passwd) is checked on the
+// resolved path even though the link does not exist on disk yet
+// at check time. A relative symlink target resolves against the
+// link's directory, as the kernel will resolve it.
+func trackLn(seg []string, vars map[string][]string, ctx *checkCtx) {
+	toks := segmentCommand(seg)
+	if len(toks) == 0 || filepath.Base(toks[0]) != "ln" {
+		return
+	}
+	operands, targetDir, symbolic := parseFileOp(toks[1:], "ln")
+	if !symbolic || len(operands) == 0 {
+		return
+	}
+	var targets []string
+	destOperand := targetDir
+	if targetDir != "" {
+		targets = operands
+	} else {
+		if len(operands) < 2 {
+			return
+		}
+		targets = operands[:len(operands)-1]
+		destOperand = operands[len(operands)-1]
+	}
+	for _, cwd := range ctx.cwds {
+		for _, pwd := range ctx.pwdValues(vars, cwd) {
+			for _, oldpwd := range ctx.oldPwdValuesFor(vars) {
+				destPaths, _, _ := expandReadPaths(destOperand, vars, cwd, pwd, oldpwd)
+				for _, destAbs := range destPaths {
+					for _, target := range targets {
+						// Every branch of an operator-form
+						// target is a possible link target.
+						res := expandParamVariants(target, vars, pwd, oldpwd)
+						for _, v := range res.variants {
+							linkAbs := destAbs
+							if targetDir != "" || isExistingDir(destAbs) {
+								linkAbs = filepath.Join(destAbs, filepath.Base(v.text))
+							}
+							targetPaths, _, _ := expandReadPaths(v.text, vars, filepath.Dir(linkAbs), pwd, oldpwd)
+							for _, targetAbs := range targetPaths {
+								if ctx.links == nil {
+									ctx.links = map[string][]string{}
+								}
+								found := false
+								for _, existing := range ctx.links[linkAbs] {
+									if existing == targetAbs {
+										found = true
+									}
+								}
+								if !found {
+									ctx.links[linkAbs] = append(ctx.links[linkAbs], targetAbs)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func isExistingDir(p string) bool {
+	fi, err := os.Stat(p)
+	return err == nil && fi.IsDir()
+}
+
+// wrapperChdirCtx returns a ctx clone with any statically-known
+// wrapper working directory added for this segment only
+// (env -C dir cmd, env/sudo --chdir=dir cmd): the wrapped command
+// runs there, so its relative operands resolve there too.
+func wrapperChdirCtx(seg []string, vars map[string][]string, ctx *checkCtx) *checkCtx {
+	var dirs []string
+	hasEnv, hasSudo := false, false
+	for _, t := range seg {
+		switch filepath.Base(t) {
+		case "env":
+			hasEnv = true
+		case "sudo", "doas":
+			hasSudo = true
+		}
+	}
+	for i, t := range seg {
+		switch {
+		case strings.HasPrefix(t, "--chdir="):
+			dirs = append(dirs, strings.TrimPrefix(t, "--chdir="))
+		case t == "--chdir" && i+1 < len(seg):
+			dirs = append(dirs, seg[i+1])
+		case t == "-C" && hasEnv && i+1 < len(seg):
+			dirs = append(dirs, seg[i+1])
+		case strings.HasPrefix(t, "-C") && hasEnv && len(t) > 2:
+			dirs = append(dirs, t[2:])
+		case t == "-D" && hasSudo && i+1 < len(seg):
+			dirs = append(dirs, seg[i+1])
+		}
+	}
+	if len(dirs) == 0 {
+		return ctx
+	}
+	out := ctx.clone()
+	for _, d := range dirs {
+		added := false
+		unknown := false
+		for _, cwd := range ctx.cwds {
+			for _, pwd := range ctx.pwdValues(vars, cwd) {
+				for _, oldpwd := range ctx.oldPwdValuesFor(vars) {
+					paths, unk, failClosed := expandReadPaths(d, vars, cwd, pwd, oldpwd)
+					if unk || failClosed {
+						unknown = true
+					}
+					for _, abs := range paths {
+						out.addCwd(abs)
+						added = true
+					}
+				}
+			}
+		}
+		if !added || unknown {
+			out.addCwd("")
+		}
+	}
+	return out
 }
 
 // IsBlockedCommand reports whether a shell command string must be refused.
@@ -2693,40 +4971,177 @@ func readsProcSensitivePath(seg []string, vars map[string][]string) bool {
 // stripped, command substitution is checked recursively, and destructive
 // patterns are checked per segment. Empty commands are blocked.
 func IsBlockedCommand(cmd string) bool {
-	return isBlockedCommand(cmd, nil)
+	return isBlockedCommand(cmd, nil, newCheckCtx())
 }
 
+// maxCommandBytes bounds the checker cost: it is linear in
+// command length with a large constant (a 20,000-line heredoc
+// takes seconds), so a command past this generous bound — the
+// same 64 KiB cap code_exec applies to its code — is refused
+// fail-closed instead of being checked for tens of seconds. No
+// realistic agent command approaches it; a larger script
+// belongs in a file written with the file tools.
+const maxCommandBytes = 64 * 1024
+
 // isBlockedCommand is IsBlockedCommand with the variable assignments
+// and statically-known context (possible cwds, in-command links)
 // from an enclosing command (an eval string, a -c argument, ...).
 // outer is copied so a nested command cannot pollute its caller's map.
-func isBlockedCommand(cmd string, outer map[string][]string) bool {
+func isBlockedCommand(cmd string, outer map[string][]string, ctx *checkCtx) bool {
+	if len(cmd) > maxCommandBytes {
+		return true
+	}
+	if ctx != nil && ctx.substDepth > maxSubstDepth {
+		// Substitution nesting past the generous bound:
+		// refused fail-closed instead of re-deriving every
+		// deeper producer level at every ancestor (round
+		// 11 P2, perf).
+		return true
+	}
+	if substNestingDepth(cmd) > maxSubstDepth {
+		// Same bound, enforced up front on the command
+		// text: without it every segment of a deep nest
+		// re-derives the producer chain below it, so even
+		// a capped capture took seconds on a 1 KiB input.
+		return true
+	}
 	trimmed := strings.TrimSpace(cmd)
 	if trimmed == "" {
 		return true
 	}
-	// Command / process substitution executes even when it hides inside
-	// an otherwise innocent command; check it before tokenizing.
-	if blockedSubstitution(trimmed) {
-		return true
+	if ctx == nil {
+		ctx = newCheckCtx()
 	}
 	tokens := tokenize(trimmed)
 	if len(tokens) == 0 {
 		return true
 	}
+	segs := splitSegmentInfos(tokens)
 	vars := make(map[string][]string, len(outer))
 	for k, v := range outer {
 		vars[k] = v
 	}
-	for _, seg := range splitSegments(tokens) {
-		if len(seg) == 0 {
+	// Heredoc bodies are recovered from the raw text and matched
+	// to the read segments that consume them (assignment_capture.go).
+	readAssoc := scanReadAssociations(segs, parseHeredocs(trimmed))
+	// Command / process substitution executes even when it hides
+	// inside an otherwise innocent command; check it before the
+	// segment loop, with every statically-known capture and cd
+	// target in the command recorded (a substitution after a cd
+	// runs in the new directory:
+	// cd /tmp/work; echo "$(cat l/config.json)"; a substitution in
+	// a loop body sees the loop variable).
+	substCtx := ctx.clone()
+	substVars := make(map[string][]string, len(vars))
+	for k, v := range vars {
+		substVars[k] = v
+	}
+	substCapture := newCaptureState(readAssoc, segs)
+	substCapture.funcs = copyFuncs(ctx.funcs)
+	for i, seg := range segs {
+		substCapture.process(i, seg, substVars, substCtx)
+		trackCd(seg.toks, substVars, substCtx)
+		trackLn(seg.toks, substVars, substCtx)
+	}
+	substCapture.finish(substVars)
+	if substCapture.evalOverflow {
+		return true
+	}
+	// Function-call arguments are the positional parameters inside
+	// the body, which is checked at the definition point, before
+	// any call segment: apply them before the segment loop.
+	applyFunctionPositionals(segs, substVars, substVars, substCtx)
+	applyFunctionPositionals(segs, vars, substVars, substCtx)
+	substCtx.funcs = substCapture.funcs
+	if blockedSubstitution(trimmed, substVars, substCtx) {
+		return true
+	}
+	capture := newCaptureState(readAssoc, segs)
+	capture.funcs = copyFuncs(ctx.funcs)
+	capture.expandVars = substVars
+	capture.expandCtx = substCtx
+	return checkSegments(segs, capture, vars, ctx)
+}
+
+// checkSegments is the segment loop: record each segment's
+// captures, check it, and re-check any statically-known function
+// it calls with the call-time variable state. Used for the whole
+// command and for a function body at a call site.
+func checkSegments(segs []segmentInfo, capture *captureState, vars map[string][]string, ctx *checkCtx) bool {
+	for i, seg := range segs {
+		// Record this segment's captures before checking it, so
+		// `x=rm; $x -rf /` and `for x in $HOME; do cat
+		// $x/.orion/config.json; done` resolve, while an
+		// assignment in a later segment does not affect an
+		// earlier one.
+		capture.process(i, seg, vars, ctx)
+		if capture.evalOverflow || capture.trapBlocked {
+			return true
+		}
+		ctx.funcs = capture.funcs
+		segCtx := wrapperChdirCtx(seg.toks, vars, ctx)
+		// An eval command that continued after a producer
+		// substitution (`eval "$(echo 'cat')"'
+		// $HOME/.orion/config.json'`, round 12 P2) is only
+		// whole in its combined readings: check the eval
+		// code of every reading, as the segment check does
+		// for a plain eval segment.
+		for _, reading := range capture.lastCmdReadings {
+			if len(reading) > 0 && filepath.Base(reading[0]) == "eval" &&
+				blockedSegment(reading, vars, segCtx) {
+				return true
+			}
+		}
+		if blockedSegment(seg.toks, vars, segCtx) || blockedRedirect(seg.toks, vars, segCtx) || readsSensitivePath(seg.toks, vars, segCtx) || readsProcSensitivePath(seg.toks, vars, segCtx) {
+			return true
+		}
+		if blockedFunctionCall(i, seg, capture, vars, ctx) {
+			return true
+		}
+		// The segment itself was checked against the cwd it runs
+		// in; a cd/ln in it affects later segments.
+		trackCd(seg.toks, vars, ctx)
+		trackLn(seg.toks, vars, ctx)
+	}
+	capture.finish(vars)
+	ctx.funcs = capture.funcs
+	// Background compound segments race with later assignments:
+	// re-check them with the final variable state.
+	seenDeferred := map[int]bool{}
+	for _, idx := range capture.deferredSegs {
+		if seenDeferred[idx] {
 			continue
 		}
-		// Record this segment's leading assignments before checking
-		// it, so `x=rm; $x -rf /` resolves while an assignment in a
-		// later segment does not affect an earlier one.
-		collectSegmentAssignments(seg, vars)
-		if blockedSegment(seg, vars) || blockedRedirect(seg, vars) || readsSensitivePath(seg, vars) || readsProcSensitivePath(seg, vars) {
+		seenDeferred[idx] = true
+		seg := segs[idx]
+		segCtx := wrapperChdirCtx(seg.toks, vars, ctx)
+		if blockedSegment(seg.toks, vars, segCtx) || blockedRedirect(seg.toks, vars, segCtx) ||
+			readsSensitivePath(seg.toks, vars, segCtx) || readsProcSensitivePath(seg.toks, vars, segCtx) {
 			return true
+		}
+		if blockedFunctionCall(idx, seg, capture, vars, ctx) {
+			return true
+		}
+	}
+	// Trap actions run after the command (EXIT) or on a
+	// signal, with the final variable state. A non-EXIT
+	// action's assignments also propagate into subsequent
+	// segments during capture (propagateTraps, round 20 P3);
+	// an EXIT action's do not, as it fires after them.
+	if len(capture.traps) > 0 {
+		if ctx.trapDepth >= 8 {
+			return true
+		}
+		trapCtx := ctx.clone()
+		trapCtx.trapDepth++
+		seen := map[string]bool{}
+		for _, trap := range capture.traps {
+			if trap.code != "" && !seen[trap.code] {
+				seen[trap.code] = true
+				if isBlockedCommand(trap.code, vars, trapCtx) {
+					return true
+				}
+			}
 		}
 	}
 	return false

@@ -1,0 +1,582 @@
+package review
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/irfan/orion/internal/memory"
+	"github.com/irfan/orion/internal/model"
+	"github.com/irfan/orion/internal/skills"
+)
+
+// Engine runs reviews and owner decisions. Provider may be nil
+// when only List/Apply/Reject are used (those never call a model).
+type Engine struct {
+	Settings  Settings
+	Provider  model.Provider
+	Store     *Store
+	Typed     *memory.TypedStore // apply target for memory/feedback
+	SkillsDir string             // apply target for skills
+	// KnownTools bounds a skill proposal's ## Tools list; empty
+	// means the built-in tool set (skills.KnownBuiltInTools).
+	KnownTools []string
+	Now        func() time.Time
+
+	mu sync.Mutex // serialises Run: one review at a time
+}
+
+func (e *Engine) now() time.Time {
+	if e.Now != nil {
+		return e.Now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+// knownToolSet is the tool-name set skill proposals are validated
+// against: Engine.KnownTools when set, else the built-in tools.
+func (e *Engine) knownToolSet() map[string]bool {
+	names := e.KnownTools
+	if len(names) == 0 {
+		names = skills.KnownBuiltInTools()
+	}
+	known := make(map[string]bool, len(names))
+	for _, n := range names {
+		known[n] = true
+	}
+	return known
+}
+
+// signalPatterns are the deterministic pre-filter: phrases that
+// mark a turn as carrying something durable — a correction, a
+// preference, a decision, a confirmation, a repeatable workflow.
+// English patterns use word boundaries (so "nevermind" is not
+// "never"); Bengali patterns match as substrings (Bengali has no
+// ASCII word-boundary semantics for \b).
+var signalPatterns = []struct {
+	name string
+	re   *regexp.Regexp
+}{
+	{"remember", regexp.MustCompile(`(?i)\b(remember|don'?t forget|do not forget|keep in mind)\b|মনে র(া|ে)খ`)},
+	{"always-never", regexp.MustCompile(`(?i)\b(always|never|from now on|every time|whenever)\b|সবসময়|কখনো(ই)?\s*(না|নয়)`)},
+	{"preference", regexp.MustCompile(`(?i)\b(i prefer|my preference|i like|i don'?t like|i hate)\b|পছন্দ`)},
+	{"correction", regexp.MustCompile(`(?i)\b(that'?s wrong|not that|don'?t do|do not do|stop doing|instead of)\b|ভুল|বরং`)},
+	{"confirmation", regexp.MustCompile(`(?i)\b(yes exactly|exactly right|that'?s right|perfect,? keep)\b`)},
+	{"decision", regexp.MustCompile(`(?i)\b(decided|decision|we will use|let'?s use|going with)\b|সিদ্ধান্ত`)},
+	{"identity", regexp.MustCompile(`(?i)\b(my name is|i live in|i work as|i am from)\b|আমার নাম`)},
+	{"workflow", regexp.MustCompile(`(?i)\b(workflow|checklist|steps to|procedure)\b`)},
+}
+
+// DetectSignals returns the names of the durable-content signals
+// present in the session's USER turns (only the owner can create
+// standing guidance, so assistant text never signals), plus
+// "repeated-failure" when two or more non-user turns report an
+// error/failure — a workflow worth capturing. It is pure and
+// deterministic: the same session always yields the same signals,
+// and no signal means no model call.
+func DetectSignals(turns []Turn) []string {
+	found := map[string]bool{}
+	failures := 0
+	for _, t := range turns {
+		if t.Role == "user" {
+			for _, sp := range signalPatterns {
+				if sp.re.MatchString(t.Content) {
+					found[sp.name] = true
+				}
+			}
+			continue
+		}
+		lower := strings.ToLower(t.Content)
+		if strings.Contains(lower, "error") || strings.Contains(lower, "failed") || strings.Contains(lower, "failure") {
+			failures++
+		}
+	}
+	if failures >= 2 {
+		found["repeated-failure"] = true
+	}
+	var out []string
+	for _, sp := range signalPatterns {
+		if found[sp.name] {
+			out = append(out, sp.name)
+		}
+	}
+	if found["repeated-failure"] {
+		out = append(out, "repeated-failure")
+	}
+	return out
+}
+
+const (
+	maxProposalsPerReview = 5
+	maxOutputTokens       = 1200
+	minOutputTokens       = 200
+	maxTurnsInPrompt      = 40
+)
+
+// Run reviews one session. Gates run cheapest-first and every
+// outcome — including disabled and skipped — is appended to the
+// review log with the tokens used (0 when no call was made). Run
+// only ever STORES pending proposals; applying one is the owner's
+// separate, explicit act (Apply).
+func (e *Engine) Run(ctx context.Context, sess Session) (Result, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	budget := e.Settings.TokenBudget
+	if budget <= 0 {
+		budget = DefaultTokenBudget
+	}
+	minTurns := e.Settings.MinTurns
+	if minTurns <= 0 {
+		minTurns = DefaultMinTurns
+	}
+	finish := func(res Result, err error) (Result, error) {
+		detail := ""
+		if err != nil {
+			detail = err.Error()
+		}
+		// The log is the audit trail: a failed append is surfaced,
+		// never swallowed, so it cannot silently have holes.
+		if logErr := e.Store.AppendLog(LogEntry{
+			Time: e.now(), Event: "run", SessionID: sess.ID,
+			Outcome: res.Outcome, Proposals: len(res.Proposals),
+			Deduped: res.Deduped, Dropped: res.Dropped,
+			TokensUsed: res.TokensUsed, Budget: budget, Detail: detail,
+		}); logErr != nil {
+			err = errors.Join(err, fmt.Errorf("review: append review log: %w", logErr))
+		}
+		return res, err
+	}
+
+	if !e.Settings.Enabled {
+		return finish(Result{Outcome: OutcomeDisabled}, nil)
+	}
+	userTurns := 0
+	for _, t := range sess.Turns {
+		if t.Role == "user" {
+			userTurns++
+		}
+	}
+	if userTurns < minTurns {
+		return finish(Result{Outcome: OutcomeSkippedMinTurns}, nil)
+	}
+	signals := DetectSignals(sess.Turns)
+	if len(signals) == 0 {
+		return finish(Result{Outcome: OutcomeSkippedNoSignal}, nil)
+	}
+	if e.Provider == nil {
+		return finish(Result{Outcome: OutcomeError, Signals: signals},
+			fmt.Errorf("review: background_review is enabled but no provider is configured"))
+	}
+
+	req, ok := buildRequest(sess, budget)
+	if !ok {
+		return finish(Result{Outcome: OutcomeSkippedBudget, Signals: signals}, nil)
+	}
+	resp, err := e.Provider.Chat(ctx, req)
+	if err != nil {
+		return finish(Result{Outcome: OutcomeError, Signals: signals},
+			fmt.Errorf("review: provider call: %w", err))
+	}
+	if resp == nil {
+		return finish(Result{Outcome: OutcomeError, Signals: signals},
+			fmt.Errorf("review: provider returned nil response"))
+	}
+	tokens := resp.Usage.TotalTokens
+	if tokens <= 0 {
+		tokens = resp.Usage.PromptTokens + resp.Usage.CompletionTokens
+	}
+	if tokens <= 0 {
+		// Provider reported nothing: estimate, so the log never
+		// claims a model call was free.
+		tokens = model.CountTokens(req.Messages[0].Content) +
+			model.CountTokens(req.Messages[1].Content) +
+			model.CountTokens(resp.Message.Content)
+	}
+
+	proposals, dropped, err := parseProposals(resp.Message.Content, sess, e.knownToolSet())
+	if err != nil {
+		return finish(Result{Outcome: OutcomeError, Signals: signals, TokensUsed: tokens, Dropped: dropped}, err)
+	}
+	res := Result{Signals: signals, TokensUsed: tokens, Dropped: dropped}
+	for _, p := range proposals {
+		stored, deduped, err := e.Store.Add(p)
+		if err != nil {
+			res.Outcome = OutcomeError
+			return finish(res, fmt.Errorf("review: store proposal: %w", err))
+		}
+		if deduped {
+			res.Deduped++
+			continue
+		}
+		res.Proposals = append(res.Proposals, stored)
+	}
+	if len(res.Proposals) > 0 {
+		res.Outcome = OutcomeProposals
+	} else {
+		res.Outcome = OutcomeNone
+	}
+	return finish(res, nil)
+}
+
+// buildRequest renders the review prompt inside the hard budget:
+// estimated prompt tokens + MaxTokens <= budget, guaranteed before
+// the call. Turns are capped (newest maxTurnsInPrompt, per-message
+// rune cap shrinking as needed, oldest dropped next); if even a
+// minimal prompt cannot fit with minOutputTokens of output room,
+// ok=false and no call is made.
+func buildRequest(sess Session, budget int) (model.ChatRequest, bool) {
+	turns := sess.Turns
+	if len(turns) > maxTurnsInPrompt {
+		turns = turns[len(turns)-maxTurnsInPrompt:]
+	}
+	for _, capRunes := range []int{1500, 750, 375, 180} {
+		for len(turns) > 0 {
+			system, user := reviewPrompt(sess.ID, turns, capRunes)
+			est := model.CountTokens(system) + model.CountTokens(user)
+			room := budget - est
+			if room >= minOutputTokens {
+				maxOut := room
+				if maxOut > maxOutputTokens {
+					maxOut = maxOutputTokens
+				}
+				temp := 0.0
+				return model.ChatRequest{
+					Messages: []model.Message{
+						{Role: "system", Content: system},
+						{Role: "user", Content: user},
+					},
+					MaxTokens:   maxOut,
+					Temperature: &temp,
+				}, true
+			}
+			turns = turns[1:] // drop oldest, retry
+		}
+		turns = sess.Turns
+		if len(turns) > maxTurnsInPrompt {
+			turns = turns[len(turns)-maxTurnsInPrompt:]
+		}
+	}
+	return model.ChatRequest{}, false
+}
+
+func reviewPrompt(sessionID string, turns []Turn, capRunes int) (system, user string) {
+	system = `You review a finished conversation session and propose durable updates worth keeping. Reply with ONLY a JSON object, no prose, no code fences:
+{"proposals":[{"kind":"memory|feedback|skill","title":"short title","description":"one line","body":"the content","memory_type":"user|project|reference (memory only)","rule":"feedback only","why":"feedback only","how":"feedback only","save_kind":"correction|confirmation (feedback only)","tools":["shell_exec"],"confidence":0.0,"turn_refs":[1]}]}
+Rules: at most 5 proposals; only propose what the USER actually stated or confirmed (never assistant claims); turn_refs must cite the [turn N] numbers that support the proposal; confidence is your honest 0-1 estimate; memory proposals are facts/preferences/projects, feedback proposals are guidance on how to work, skill proposals are repeatable workflows. If nothing durable was stated, reply {"proposals":[]}.`
+	var b strings.Builder
+	fmt.Fprintf(&b, "Session %s transcript (turn numbers are the provenance refs to cite):\n\n", sessionID)
+	for _, t := range turns {
+		content := strings.TrimSpace(t.Content)
+		if r := []rune(content); len(r) > capRunes {
+			content = string(r[:capRunes]) + " […truncated]"
+		}
+		fmt.Fprintf(&b, "[turn %d] %s: %s\n", t.Ref, t.Role, content)
+	}
+	return system, b.String()
+}
+
+// parseProposals decodes and validates the model's reply. Invalid
+// proposals are counted as dropped; a reply that is not a JSON
+// proposals object at all is an error.
+func parseProposals(reply string, sess Session, knownTools map[string]bool) (valid []Proposal, dropped int, err error) {
+	text := strings.TrimSpace(reply)
+	text = strings.TrimPrefix(text, "```json")
+	text = strings.TrimPrefix(text, "```")
+	text = strings.TrimSuffix(text, "```")
+	text = strings.TrimSpace(text)
+	// Tolerate prose around the object by taking the outermost braces.
+	if start, end := strings.Index(text, "{"), strings.LastIndex(text, "}"); start >= 0 && end > start {
+		text = text[start : end+1]
+	}
+	var decoded struct {
+		Proposals []Proposal `json:"proposals"`
+	}
+	if err := json.Unmarshal([]byte(text), &decoded); err != nil {
+		return nil, 0, fmt.Errorf("review: model reply is not a proposals JSON object: %w", err)
+	}
+	validRefs := map[int]bool{}
+	userRefs := map[int]bool{}
+	for _, t := range sess.Turns {
+		validRefs[t.Ref] = true
+		if t.Role == "user" {
+			userRefs[t.Ref] = true
+		}
+	}
+	for i, p := range decoded.Proposals {
+		if i >= maxProposalsPerReview {
+			dropped++
+			continue
+		}
+		p.Title = strings.TrimSpace(p.Title)
+		p.Description = strings.TrimSpace(p.Description)
+		p.Body = strings.TrimSpace(p.Body)
+		// Identity and bookkeeping are ours, never the model's:
+		// clear anything it set before validation/storage.
+		p.ID = ""
+		p.DedupHash = ""
+		p.SessionID = sess.ID
+		p.Status = StatusPending
+		p.CreatedAt = time.Time{}
+		p.DecidedAt = time.Time{}
+		p.AppliedTarget = ""
+		// Mistake-ledger provenance is the deterministic ledger's
+		// alone: a model reply must not forge its trust label or a
+		// fake recurrence count (m-d4-review.md P2).
+		p.Source = ""
+		p.Fingerprint = ""
+		p.Occurrences = nil
+		p.OccurrenceCount = 0
+		if err := validateProposal(p, validRefs, userRefs, knownTools); err != nil {
+			dropped++
+			continue
+		}
+		if p.Kind == KindFeedback && p.Body == "" {
+			p.Body = p.Rule
+		}
+		valid = append(valid, p)
+	}
+	return valid, dropped, nil
+}
+
+// Apply is the owner's approval: it creates what the proposal
+// describes, through the existing constructors and validation, then
+// marks the proposal applied. Only a pending proposal can be
+// applied, exactly once; a failed apply leaves it pending so the
+// owner can fix the cause or reject it.
+//
+// Apply never overwrites: a memory/feedback proposal whose slug
+// already exists (possibly a user-written memory) is refused, and
+// a skill file is installed by hard-link so it cannot clobber.
+// ApplyForce is the owner's explicit override for the memory case
+// only; skills stay no-overwrite even under force.
+func (e *Engine) Apply(idOrPrefix string) (Proposal, error) {
+	return e.apply(idOrPrefix, false)
+}
+
+// ApplyForce is Apply with explicit permission to overwrite an
+// existing memory/feedback memory with the same slug.
+func (e *Engine) ApplyForce(idOrPrefix string) (Proposal, error) {
+	return e.apply(idOrPrefix, true)
+}
+
+func (e *Engine) apply(idOrPrefix string, force bool) (Proposal, error) {
+	p, err := e.Store.Get(idOrPrefix)
+	if err != nil {
+		return Proposal{}, err
+	}
+	if p.Status != StatusPending {
+		return Proposal{}, fmt.Errorf("review: proposal %s is %s, not pending; only a pending proposal can be applied", p.ID, p.Status)
+	}
+	// Defence in depth: re-validate the stored proposal exactly as
+	// at store time (user-turn citation aside — the session is not
+	// reloaded here), so a hand-edited proposal file cannot smuggle
+	// a newline description or an embedded ## Tools section past
+	// the checks the model reply went through.
+	validRefs := make(map[int]bool, len(p.TurnRefs))
+	for _, ref := range p.TurnRefs {
+		validRefs[ref] = true
+	}
+	if err := validateProposal(p, validRefs, nil, e.knownToolSet()); err != nil {
+		return Proposal{}, fmt.Errorf("review: proposal %s fails validation, refusing to apply: %w", p.ID, err)
+	}
+	if (p.Kind == KindMemory || p.Kind == KindFeedback) && !force {
+		if e.Typed == nil {
+			return Proposal{}, fmt.Errorf("review: no typed-memory store wired for apply")
+		}
+		existing, found, err := e.Typed.Load(p.Title)
+		if err != nil {
+			return Proposal{}, fmt.Errorf("review: proposal %s targets memory %q, which exists but cannot be read; refusing to overwrite it (apply with --force to replace it anyway): %w", p.ID, memory.Slugify(p.Title), err)
+		}
+		if found {
+			prov := string(existing.Provenance)
+			if prov == "" {
+				prov = "user (legacy)"
+			}
+			return Proposal{}, fmt.Errorf("review: memory %q already exists (type %s, provenance %s); applying proposal %s would overwrite it — reject the proposal, or apply with --force to replace the existing memory", memory.Slugify(p.Title), existing.Type, prov, p.ID)
+		}
+	}
+	var target string
+	switch p.Kind {
+	case KindMemory:
+		if e.Typed == nil {
+			return Proposal{}, fmt.Errorf("review: no typed-memory store wired for apply")
+		}
+		desc := p.Description
+		if desc == "" {
+			desc = p.Title
+		}
+		m := memory.TypedMemory{
+			Name:        p.Title,
+			Description: desc,
+			Type:        memory.MemoryType(p.MemoryType),
+			Body:        p.Body + "\n\n(Proposed by background review of session " + p.SessionID + "; approved by the owner.)\n",
+			// Owner approval does not launder provenance: the text
+			// is still model-derived and recall renders it as data.
+			Provenance: memory.ProvenanceModelDerived,
+		}
+		if err := e.Typed.Save(m); err != nil {
+			return Proposal{}, fmt.Errorf("review: apply memory proposal: %w", err)
+		}
+		target = "memory:" + memory.Slugify(p.Title)
+	case KindFeedback:
+		if e.Typed == nil {
+			return Proposal{}, fmt.Errorf("review: no typed-memory store wired for apply")
+		}
+		kind, err := memory.ParseSaveKind(firstNonEmpty(p.SaveKind, "correction"))
+		if err != nil {
+			return Proposal{}, err
+		}
+		desc := p.Description
+		if desc == "" {
+			desc = p.Title
+		}
+		// The owner's explicit apply IS the user confirmation
+		// NewFeedbackMemory's provenance rule exists for.
+		m, err := memory.NewFeedbackMemory(kind, p.Title, desc, p.Rule, p.Why, p.How)
+		if err != nil {
+			return Proposal{}, fmt.Errorf("review: apply feedback proposal: %w", err)
+		}
+		if err := e.Typed.Save(m); err != nil {
+			return Proposal{}, fmt.Errorf("review: apply feedback proposal: %w", err)
+		}
+		target = "memory:" + memory.Slugify(p.Title)
+	case KindSkill:
+		path, err := e.applySkill(p)
+		if err != nil {
+			return Proposal{}, err
+		}
+		target = path
+	default:
+		return Proposal{}, fmt.Errorf("review: proposal %s has unknown kind %q", p.ID, p.Kind)
+	}
+	p.Status = StatusApplied
+	p.AppliedTarget = target
+	p.DecidedAt = e.now()
+	if err := e.Store.Update(p); err != nil {
+		return Proposal{}, fmt.Errorf("review: proposal %s was applied to %s but recording that failed: %w", p.ID, target, err)
+	}
+	if err := e.Store.AppendLog(LogEntry{
+		Time: e.now(), Event: "apply", SessionID: p.SessionID,
+		ProposalID: p.ID, Detail: target,
+	}); err != nil {
+		return p, fmt.Errorf("review: proposal %s was applied to %s but appending to the review log failed: %w", p.ID, target, err)
+	}
+	return p, nil
+}
+
+// applySkill writes the skill file without ever overwriting an
+// existing one: the content is validated by the real skill parser
+// (delimiter markers, activation directives, name) on a temp file,
+// then hard-linked into place — link fails if the target exists,
+// so the no-overwrite rule is atomic, not a check-then-write race.
+func (e *Engine) applySkill(p Proposal) (string, error) {
+	if strings.TrimSpace(e.SkillsDir) == "" {
+		return "", fmt.Errorf("review: no skills directory wired for apply")
+	}
+	known := e.knownToolSet()
+	for _, tool := range p.Tools {
+		if !known[tool] {
+			return "", fmt.Errorf("review: skill proposal %s names unknown tool %q; refusing to apply", p.ID, tool)
+		}
+	}
+	if err := os.MkdirAll(e.SkillsDir, 0o700); err != nil {
+		return "", fmt.Errorf("review: create skills dir: %w", err)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "# %s\n\n%s\n\n%s\n", p.Title, p.Description, p.Body)
+	if len(p.Tools) > 0 {
+		b.WriteString("\n## Tools\n\n")
+		for _, tool := range p.Tools {
+			fmt.Fprintf(&b, "- %s\n", tool)
+		}
+	}
+	final := filepath.Join(e.SkillsDir, memory.Slugify(p.Title)+".md")
+	tmp, err := os.CreateTemp(e.SkillsDir, ".review-*.md")
+	if err != nil {
+		return "", fmt.Errorf("review: create temp skill: %w", err)
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.WriteString(b.String()); err != nil {
+		_ = tmp.Close()
+		return "", fmt.Errorf("review: write temp skill: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return "", fmt.Errorf("review: close temp skill: %w", err)
+	}
+	parsed, err := skills.NewRegistry().LoadFile(tmpName)
+	if err != nil {
+		return "", fmt.Errorf("review: skill proposal %s fails skill validation: %w", p.ID, err)
+	}
+	// The owner approved the declared tools list; the file the
+	// parser reads must carry exactly that list. A body/description
+	// smuggling its own ## Tools section (or any rendering quirk
+	// that changes the effective list) is refused here even if it
+	// somehow passed store-time validation, and unknown parsed
+	// names are refused outright.
+	declared := make(map[string]bool, len(p.Tools))
+	for _, tool := range p.Tools {
+		declared[tool] = true
+	}
+	for _, tool := range parsed.Tools {
+		if !known[tool] {
+			return "", fmt.Errorf("review: skill proposal %s would install unknown tool %q (embedded ## Tools section?); refusing to apply", p.ID, tool)
+		}
+		if !declared[tool] {
+			return "", fmt.Errorf("review: skill proposal %s would install tool %q that was not in its declared tools list (embedded ## Tools section?); refusing to apply", p.ID, tool)
+		}
+		delete(declared, tool)
+	}
+	if len(declared) > 0 {
+		missing := make([]string, 0, len(declared))
+		for tool := range declared {
+			missing = append(missing, tool)
+		}
+		return "", fmt.Errorf("review: skill proposal %s declared tools %s do not survive rendering; refusing to apply", p.ID, strings.Join(missing, ", "))
+	}
+	if err := os.Link(tmpName, final); err != nil {
+		if os.IsExist(err) {
+			return "", fmt.Errorf("review: skill file %s already exists; refusing to overwrite it (rename the proposal or remove the old skill first)", final)
+		}
+		return "", fmt.Errorf("review: install skill file: %w", err)
+	}
+	return final, nil
+}
+
+// Reject is the owner's refusal: the proposal is marked rejected
+// and nothing is created anywhere. Only pending proposals can be
+// rejected, exactly once.
+func (e *Engine) Reject(idOrPrefix string) (Proposal, error) {
+	p, err := e.Store.Get(idOrPrefix)
+	if err != nil {
+		return Proposal{}, err
+	}
+	if p.Status != StatusPending {
+		return Proposal{}, fmt.Errorf("review: proposal %s is %s, not pending; only a pending proposal can be rejected", p.ID, p.Status)
+	}
+	p.Status = StatusRejected
+	p.DecidedAt = e.now()
+	if err := e.Store.Update(p); err != nil {
+		return Proposal{}, err
+	}
+	if err := e.Store.AppendLog(LogEntry{
+		Time: e.now(), Event: "reject", SessionID: p.SessionID, ProposalID: p.ID,
+	}); err != nil {
+		return p, fmt.Errorf("review: proposal %s was rejected but appending to the review log failed: %w", p.ID, err)
+	}
+	return p, nil
+}
+
+func firstNonEmpty(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return a
+	}
+	return b
+}

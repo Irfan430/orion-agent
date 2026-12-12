@@ -1,0 +1,427 @@
+package skills
+
+// Curated builtin default skills (M-D2, P2-11).
+//
+// Orion ships a small, curated set of default skills embedded in
+// the binary (defaults/*.md) and seeds them into <dataDir>/skills
+// on startup (app.loadSkills), so a fresh install has useful
+// workflows instead of an empty catalogue. The set is deliberately
+// small and its catalogue cost is pinned by a test: breadth dumped
+// into every system prompt is the failure mode this avoids.
+//
+// Seeding is conservative — the user's data dir always wins:
+//
+//   - A manifest (.orion-builtin-manifest.json in the skills dir)
+//     records each default's file name, version, content hash and
+//     state. It is the tombstone store: once a default is known,
+//     deleting its file keeps it deleted across restarts.
+//   - A user file with the same file name, or a user skill with
+//     the same name in another file, wins: the default is not
+//     seeded over it, ever.
+//   - A seeded file the user edited (hash differs from the
+//     manifest) is never overwritten. A seeded file left untouched
+//     is upgraded in place when a newer binary ships a new
+//     version — the hash proves it is still our copy.
+//   - A corrupt, newer-version, or versionless (null / version < 1)
+//     manifest fails closed: nothing
+//     is seeded or overwritten, and the caller logs the error.
+//     Deleting the manifest resets seeding (existing files are
+//     then treated as the user's own and still never overwritten;
+//     a previously deleted default would seed again).
+//
+// Each default carries a provenance marker comment
+// (<!-- orion-builtin: version=N -->) under its description, per
+// the existing skill format (first "# name" heading, first
+// paragraph is the description, optional "## Tools").
+
+import (
+	"crypto/sha256"
+	"embed"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+//go:embed defaults/*.md
+var builtinFS embed.FS
+
+// BuiltinManifestName is the seeding manifest file inside the
+// skills directory. It is not a .md file, so LoadDir never tries
+// to load it as a skill.
+const BuiltinManifestName = ".orion-builtin-manifest.json"
+
+// builtinManifestVersion is the manifest schema version this
+// binary writes. A manifest with a higher version was written by
+// a newer Orion; seeding refuses to touch it (fail closed).
+const builtinManifestVersion = 1
+
+// Manifest entry states.
+const (
+	builtinStateSeeded   = "seeded"   // we wrote it; hash is our copy's hash
+	builtinStateUser     = "user"     // a user file occupied the file name
+	builtinStateShadowed = "shadowed" // a user skill occupied the name
+	builtinStateDeleted  = "deleted"  // tombstone: stays deleted
+)
+
+// BuiltinSkill is one embedded default skill.
+type BuiltinSkill struct {
+	// Name is the skill name (its "# name" heading).
+	Name string
+	// FileName is the file it seeds as, e.g. "web-research.md".
+	FileName string
+	// Version is the provenance-marker version.
+	Version int
+	// Content is the full skill file text.
+	Content string
+}
+
+// SeedResult counts what one SeedDefaults run did.
+type SeedResult struct {
+	Seeded     int // defaults written for the first time
+	Updated    int // untouched seeded copies upgraded to a new version
+	Skipped    int // defaults left alone (user file/name wins, edited, deleted)
+	Tombstoned int // defaults newly recorded as deleted this run
+}
+
+var builtinMarker = regexp.MustCompile(`<!--\s*orion-builtin:\s*version=(\d+)\s*-->`)
+
+// BuiltinDefaults returns the embedded default skills, sorted by
+// name. Every embedded file must parse and carry a provenance
+// marker; a malformed embedded file is a build-time bug and is
+// reported as an error rather than seeded.
+func BuiltinDefaults() ([]BuiltinSkill, error) {
+	entries, err := builtinFS.ReadDir("defaults")
+	if err != nil {
+		return nil, fmt.Errorf("skills: read embedded defaults: %w", err)
+	}
+	var out []BuiltinSkill
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.EqualFold(filepath.Ext(entry.Name()), ".md") {
+			continue
+		}
+		data, err := builtinFS.ReadFile("defaults/" + entry.Name())
+		if err != nil {
+			return nil, fmt.Errorf("skills: read embedded default %q: %w", entry.Name(), err)
+		}
+		content := string(data)
+		m := builtinMarker.FindStringSubmatch(content)
+		if m == nil {
+			return nil, fmt.Errorf("skills: embedded default %q has no orion-builtin version marker", entry.Name())
+		}
+		version, err := strconv.Atoi(m[1])
+		if err != nil || version < 1 {
+			return nil, fmt.Errorf("skills: embedded default %q has bad version %q", entry.Name(), m[1])
+		}
+		parsed, _ := parseSkill(entry.Name(), content)
+		if strings.TrimSpace(parsed.Name) == "" {
+			return nil, fmt.Errorf("skills: embedded default %q has no skill name", entry.Name())
+		}
+		out = append(out, BuiltinSkill{
+			Name: parsed.Name, FileName: entry.Name(), Version: version, Content: content,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
+// SeedDefaults seeds the embedded defaults into skillDir (created
+// 0700 when missing) following the conservative rules in the file
+// doc. It is idempotent: a second run over an unchanged directory
+// seeds and updates nothing and leaves the manifest byte-identical.
+// Per-file failures are collected and returned joined; the other
+// defaults still seed.
+func SeedDefaults(skillDir string) (SeedResult, error) {
+	defaults, err := BuiltinDefaults()
+	if err != nil {
+		return SeedResult{}, err
+	}
+	return seedDefaultsFrom(skillDir, defaults)
+}
+
+// builtinManifest is the on-disk seeding record.
+type builtinManifest struct {
+	Version int                     `json:"version"`
+	Skills  map[string]builtinEntry `json:"skills"`
+}
+
+type builtinEntry struct {
+	Name    string `json:"name"`
+	Version int    `json:"version"`
+	SHA256  string `json:"sha256"`
+	State   string `json:"state"`
+}
+
+func contentHash(content string) string {
+	sum := sha256.Sum256([]byte(content))
+	return hex.EncodeToString(sum[:])
+}
+
+// readBuiltinManifest loads the manifest in skillDir. A missing
+// manifest is an empty one (first run); a corrupt, newer-version,
+// or versionless (null / version < 1) manifest is an error, so
+// seeding fails closed instead of guessing what the user deleted
+// or edited.
+func readBuiltinManifest(skillDir string) (*builtinManifest, error) {
+	data, err := os.ReadFile(filepath.Join(skillDir, BuiltinManifestName))
+	if errors.Is(err, os.ErrNotExist) {
+		return &builtinManifest{Version: builtinManifestVersion, Skills: map[string]builtinEntry{}}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("skills: read builtin manifest: %w", err)
+	}
+	var man builtinManifest
+	if err := json.Unmarshal(data, &man); err != nil {
+		return nil, fmt.Errorf("skills: builtin manifest %s is corrupt (%v); refusing to seed — fix or delete it to reset", BuiltinManifestName, err)
+	}
+	if man.Version > builtinManifestVersion {
+		return nil, fmt.Errorf("skills: builtin manifest version %d is newer than this binary supports (%d); refusing to seed", man.Version, builtinManifestVersion)
+	}
+	if man.Version < 1 {
+		// JSON null, a missing version, or version 0/negative
+		// unmarshals without error but is not a manifest this
+		// binary wrote. Fail closed like the corrupt/newer
+		// cases: accepting it as a first run would lose the
+		// tombstones and re-seed deleted defaults.
+		return nil, fmt.Errorf("skills: builtin manifest %s has no usable version (%d); refusing to seed — fix or delete it to reset", BuiltinManifestName, man.Version)
+	}
+	if man.Skills == nil {
+		man.Skills = map[string]builtinEntry{}
+	}
+	man.Version = builtinManifestVersion
+	return &man, nil
+}
+
+// writeBuiltinManifest replaces the manifest atomically (temp file
+// + rename, 0600), so a crash mid-write cannot leave a corrupt
+// manifest behind.
+func writeBuiltinManifest(skillDir string, man *builtinManifest) error {
+	data, err := json.MarshalIndent(man, "", "  ")
+	if err != nil {
+		return fmt.Errorf("skills: encode builtin manifest: %w", err)
+	}
+	data = append(data, '\n')
+	return writeFileAtomic(filepath.Join(skillDir, BuiltinManifestName), data)
+}
+
+// writeFileAtomic writes data to path via a temp file in the same
+// directory and a rename, with 0600 permissions.
+func writeFileAtomic(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".orion-tmp-*")
+	if err != nil {
+		return fmt.Errorf("skills: create temp file for %q: %w", path, err)
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName) // no-op after a successful rename
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return fmt.Errorf("skills: chmod temp file for %q: %w", path, err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return fmt.Errorf("skills: write %q: %w", path, err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("skills: write %q: %w", path, err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return fmt.Errorf("skills: replace %q: %w", path, err)
+	}
+	return nil
+}
+
+// existingSkillNames maps skill name -> file name for the regular
+// .md files already in skillDir, so a user skill with a default's
+// name (in any file) can shadow that default. Symlinks and
+// unreadable files are skipped: LoadDir refuses them anyway, and
+// seeding must not follow a symlink to decide ownership.
+func existingSkillNames(skillDir string) map[string]string {
+	names := map[string]string{}
+	entries, err := os.ReadDir(skillDir)
+	if err != nil {
+		return names
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.EqualFold(filepath.Ext(entry.Name()), ".md") {
+			continue
+		}
+		path := filepath.Join(skillDir, entry.Name())
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		data, err := os.ReadFile(path)
+		if err != nil || len(data) > maxFileSize {
+			continue
+		}
+		parsed, _ := parseSkill(entry.Name(), string(data))
+		if parsed.Name != "" {
+			if _, taken := names[parsed.Name]; !taken {
+				names[parsed.Name] = entry.Name()
+			}
+		}
+	}
+	return names
+}
+
+func seedDefaultsFrom(skillDir string, defaults []BuiltinSkill) (SeedResult, error) {
+	var res SeedResult
+	if strings.TrimSpace(skillDir) == "" {
+		return res, errors.New("skills: SeedDefaults called with empty directory path")
+	}
+	if err := os.MkdirAll(skillDir, 0o700); err != nil {
+		return res, fmt.Errorf("skills: create skills dir %q: %w", skillDir, err)
+	}
+	man, err := readBuiltinManifest(skillDir)
+	if err != nil {
+		return res, err
+	}
+	before, _ := json.Marshal(man)
+	existing := existingSkillNames(skillDir)
+
+	var errs []error
+	for _, d := range defaults {
+		path := filepath.Join(skillDir, d.FileName)
+		entry, known := man.Skills[d.FileName]
+		info, statErr := os.Lstat(path)
+		fileExists := statErr == nil
+		if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("skills: stat %q: %w", path, statErr))
+			continue
+		}
+
+		if !known {
+			switch {
+			case fileExists:
+				// The user's own file (or a symlink) occupies
+				// the name: it wins, untouched.
+				man.Skills[d.FileName] = builtinEntry{Name: d.Name, Version: d.Version, State: builtinStateUser}
+				res.Skipped++
+			case existing[d.Name] != "":
+				man.Skills[d.FileName] = builtinEntry{Name: d.Name, Version: d.Version, State: builtinStateShadowed}
+				res.Skipped++
+			default:
+				if err := writeNewSkillFile(path, d.Content); err != nil {
+					errs = append(errs, err)
+					continue
+				}
+				man.Skills[d.FileName] = builtinEntry{
+					Name: d.Name, Version: d.Version,
+					SHA256: contentHash(d.Content), State: builtinStateSeeded,
+				}
+				res.Seeded++
+			}
+			continue
+		}
+
+		switch entry.State {
+		case builtinStateSeeded:
+			if !fileExists {
+				entry.State = builtinStateDeleted
+				man.Skills[d.FileName] = entry
+				res.Tombstoned++
+				res.Skipped++
+				continue
+			}
+			if !info.Mode().IsRegular() {
+				// Replaced by a symlink/dir: the user's move,
+				// never write through it.
+				res.Skipped++
+				continue
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("skills: read %q: %w", path, err))
+				continue
+			}
+			hash := contentHash(string(data))
+			switch {
+			case hash == contentHash(d.Content):
+				if entry.Version != d.Version || entry.SHA256 != hash {
+					entry.Version, entry.SHA256 = d.Version, hash
+					man.Skills[d.FileName] = entry
+				}
+				res.Skipped++
+			case hash == entry.SHA256:
+				// Untouched seeded copy, older version: upgrade.
+				if err := writeFileAtomic(path, []byte(d.Content)); err != nil {
+					errs = append(errs, err)
+					continue
+				}
+				entry.Version, entry.SHA256 = d.Version, contentHash(d.Content)
+				man.Skills[d.FileName] = entry
+				res.Updated++
+			default:
+				// User-edited: never overwritten.
+				res.Skipped++
+			}
+		case builtinStateUser:
+			if !fileExists {
+				entry.State = builtinStateDeleted
+				man.Skills[d.FileName] = entry
+				res.Tombstoned++
+			}
+			res.Skipped++
+		case builtinStateShadowed:
+			if !fileExists && existing[d.Name] == "" {
+				entry.State = builtinStateDeleted
+				man.Skills[d.FileName] = entry
+				res.Tombstoned++
+			}
+			res.Skipped++
+		default: // deleted (tombstone) or an unknown state: leave it.
+			res.Skipped++
+		}
+	}
+
+	after, _ := json.Marshal(man)
+	if string(before) != string(after) {
+		if err := writeBuiltinManifest(skillDir, man); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return res, errors.Join(errs...)
+}
+
+// writeNewSkillFile creates a seeded skill file exclusively
+// (O_EXCL, so a file that appeared since the check is never
+// clobbered) with 0600 permissions.
+func writeNewSkillFile(path, content string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return fmt.Errorf("skills: create seeded skill %q: %w", path, err)
+	}
+	if _, err := f.WriteString(content); err != nil {
+		f.Close()
+		os.Remove(path)
+		return fmt.Errorf("skills: write seeded skill %q: %w", path, err)
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(path)
+		return fmt.Errorf("skills: write seeded skill %q: %w", path, err)
+	}
+	return nil
+}
+
+// builtinSource reports whether the skill loaded from fileName
+// with the given content is an untouched seeded default
+// ("builtin") or the user's own ("user"): the manifest must record
+// it as seeded and the content hash must still match. A missing or
+// corrupt manifest means everything reads as user — LoadDir must
+// not fail over seeding bookkeeping.
+func builtinSource(fileName, content string, man *builtinManifest) string {
+	if man == nil {
+		return "user"
+	}
+	entry, ok := man.Skills[fileName]
+	if ok && entry.State == builtinStateSeeded && entry.SHA256 == contentHash(content) {
+		return "builtin"
+	}
+	return "user"
+}

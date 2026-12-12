@@ -8,9 +8,9 @@
 //
 // Classes (Hermes' error_classifier.py maps the same failures, but
 // Orion classifies from its own typed APIError instead of string
-// matching, and benches per provider rather than per credential
-// pool — Orion has one key per provider, so the pool distinction
-// does not exist here):
+// matching, and benches per provider: credential rotation within
+// a provider (P2-4, credential_pool.go) runs first, and only an
+// error that survives every key reaches this classifier):
 //
 //   - Auth (401/403): the key is wrong or revoked. The next
 //     provider has its own key, so fail over; bench 5 minutes.

@@ -36,6 +36,25 @@ func rc21FreePort(t *testing.T) int {
 	return port
 }
 
+// rc21SkipIfDefaultPprofPortOwned skips a disabled-endpoint test
+// when something already listens on the default pprof port
+// (127.0.0.1:6060) before the process under test starts. On the
+// deploy host the live daemon's pprof endpoint owns that port, so
+// the test's "dial must be refused" assertion cannot distinguish
+// the live daemon from the process under test; skipping there
+// keeps the laptop suite green without weakening the assertion
+// where the port is free (e.g. the VM), where the test still runs
+// in full. (Duplicated from cmd/orion's rc21 tests, like the other
+// rc21 helpers in this package.)
+func rc21SkipIfDefaultPprofPortOwned(t *testing.T) {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", "127.0.0.1:6060", 2*time.Second)
+	if err == nil {
+		_ = conn.Close()
+		t.Skip("127.0.0.1:6060 already listening before test start (live daemon pprof on the deploy host); disabled-endpoint assertion cannot distinguish owners")
+	}
+}
+
 // rc21WriteDaemonDebugConfig writes a fake-but-well-formed daemon
 // config like TestDaemonStartStopRestart's, with the debug
 // section set: enabled + port when enabled is true, omitted
@@ -139,6 +158,7 @@ func TestDaemonDebugEndpointEnabled(t *testing.T) {
 }
 
 func TestDaemonDebugEndpointDisabled(t *testing.T) {
+	rc21SkipIfDefaultPprofPortOwned(t)
 	scratchHome(t)
 	home := os.Getenv("HOME")
 	// No debug section at all: the off-by-default path.

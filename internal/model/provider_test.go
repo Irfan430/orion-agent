@@ -100,6 +100,30 @@ func TestNewProviderDefaults(t *testing.T) {
 		t.Fatalf("defaultOpenRouterModel = %q, want deepseek/deepseek-chat", defaultOpenRouterModel)
 	}
 
+	// or-free is the local aggregator (127.0.0.1:8791): the virtual
+	// "or-free" model cascades across all live free models, so it
+	// needs no API key of its own — the aggregator holds the
+	// OpenRouter key. It builds without a key, on the aggregator
+	// endpoint, with the virtual model id.
+	p, err = NewProvider(ProviderConfig{Name: "or-free"})
+	if err != nil {
+		t.Fatalf("or-free NewProvider without key: %v", err)
+	}
+	if p.Name() != "or-free" {
+		t.Fatalf("Name() = %q, want or-free", p.Name())
+	}
+	if got := p.(*openAIProvider).cfg.BaseURL; got != defaultORFreeBaseURL {
+		t.Fatalf("or-free BaseURL = %q, want %q", got, defaultORFreeBaseURL)
+	}
+	if got := p.(*openAIProvider).cfg.Model; got != defaultORFreeModel {
+		t.Fatalf("or-free Model = %q, want %q", got, defaultORFreeModel)
+	}
+	// The or-free default must be the virtual cascade id "or-free"
+	// — never a single real model, or the cascade is lost.
+	if defaultORFreeModel != "or-free" {
+		t.Fatalf("defaultORFreeModel = %q, want or-free", defaultORFreeModel)
+	}
+
 	// Ollama needs no API key and gets a local default.
 	p, err = NewProvider(ProviderConfig{Name: "ollama"})
 	if err != nil {

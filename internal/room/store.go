@@ -1,0 +1,339 @@
+package room
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+)
+
+// Store is the durable room store: one metadata file (<id>.json)
+// and one transcript file (<id>.jsonl) per room, both 0600 in a
+// 0700 directory. Every write is atomic — temp file in the same
+// directory, fsync, rename, dir fsync — including transcript
+// appends, which rewrite the whole JSONL (rooms are small and
+// budget-bounded, so the rewrite is bounded too; in exchange a
+// crash can never leave a torn final line).
+type Store struct {
+	dir string
+	mu  sync.Mutex
+}
+
+// NewStore returns a store rooted at dir (created lazily, 0700, on
+// first write; reads of a missing directory report no rooms).
+func NewStore(dir string) *Store { return &Store{dir: dir} }
+
+// Dir returns the store directory.
+func (s *Store) Dir() string { return s.dir }
+
+func (s *Store) metaPath(id string) string { return filepath.Join(s.dir, id+".json") }
+func (s *Store) logPath(id string) string  { return filepath.Join(s.dir, id+".jsonl") }
+func (s *Store) lockPath(id string) string { return filepath.Join(s.dir, id+".lock") }
+
+// Create persists a new room with an empty transcript. It fails if
+// the id already exists — rooms are never silently overwritten.
+func (s *Store) Create(r Room) error {
+	// Validate inside the store: a caller-supplied ID must never
+	// reach a filesystem path unchecked (path traversal).
+	if err := r.validate(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureDir(); err != nil {
+		return err
+	}
+	if _, err := os.Stat(s.metaPath(r.ID)); err == nil {
+		return fmt.Errorf("room: %q already exists", r.ID)
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("room: stat %s: %w", r.ID, err)
+	}
+	if err := s.writeTranscript(r.ID, nil); err != nil {
+		return err
+	}
+	return s.writeMeta(r)
+}
+
+// Get loads a room and its full transcript. The metadata is
+// re-validated on read: a hand-edited file cannot smuggle in a
+// second lead, a model-backed router or a deeper depth.
+func (s *Store) Get(id string) (Room, []Message, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.getLocked(id)
+}
+
+func (s *Store) getLocked(id string) (Room, []Message, error) {
+	r, err := s.readMeta(id)
+	if err != nil {
+		return Room{}, nil, err
+	}
+	msgs, err := s.readTranscript(id)
+	if err != nil {
+		return Room{}, nil, err
+	}
+	// Crash-consistent accounting: transcript and metadata are two
+	// atomic renames (transcript first), so a crash between them
+	// leaves metadata behind the transcript. Reconcile from the
+	// transcript sum — spent budget is never re-spendable — and
+	// derive exhausted status when the reconciled total reaches
+	// the budget. (Status stays exhausted if already recorded:
+	// an estimate-refusal stop is terminal below budget.)
+	sum := 0
+	for _, m := range msgs {
+		if m.TotalTokens > 0 {
+			sum += m.TotalTokens
+		}
+	}
+	if sum > r.TokensUsed {
+		r.TokensUsed = sum
+	}
+	if r.TokensUsed >= r.TokenBudget {
+		r.Status = StatusBudgetExhausted
+	}
+	return r, msgs, nil
+}
+
+// readMeta loads and re-validates one room's metadata only.
+func (s *Store) readMeta(id string) (Room, error) {
+	if !nameRe.MatchString(id) {
+		return Room{}, fmt.Errorf("room: id %q must match %s", id, nameRe)
+	}
+	data, err := os.ReadFile(s.metaPath(id))
+	if os.IsNotExist(err) {
+		return Room{}, fmt.Errorf("%w: %q", ErrNotFound, id)
+	}
+	if err != nil {
+		return Room{}, fmt.Errorf("room: read %s metadata: %w", id, err)
+	}
+	var r Room
+	if err := json.Unmarshal(data, &r); err != nil {
+		return Room{}, fmt.Errorf("room: parse %s metadata: %w", id, err)
+	}
+	if r.ID != id {
+		return Room{}, fmt.Errorf("room: metadata id %q does not match file %q", r.ID, id)
+	}
+	if err := r.validate(); err != nil {
+		return Room{}, err
+	}
+	return r, nil
+}
+
+// ListEntry is one room in a listing: either its metadata, or the
+// error that makes it unreadable (Err != nil, Room zero). One
+// corrupt room never breaks the whole list.
+type ListEntry struct {
+	ID   string
+	Room Room
+	Err  error
+}
+
+// ListEntries returns every room sorted by id, reading metadata
+// only (no transcript scan). Corrupt rooms are reported inline as
+// entries with Err set. A missing store directory is an empty
+// list, not an error. Note TokensUsed here is the metadata value;
+// Get reconciles it against the transcript.
+func (s *Store) ListEntries() ([]ListEntry, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entries, err := os.ReadDir(s.dir)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("room: list %s: %w", s.dir, err)
+	}
+	var out []ListEntry
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		id := strings.TrimSuffix(name, ".json")
+		r, err := s.readMeta(id)
+		out = append(out, ListEntry{ID: id, Room: r, Err: err})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+// List returns the readable rooms' metadata, sorted by id,
+// skipping corrupt rooms (see ListEntries to see them).
+func (s *Store) List() ([]Room, error) {
+	entries, err := s.ListEntries()
+	if err != nil {
+		return nil, err
+	}
+	var rooms []Room
+	for _, e := range entries {
+		if e.Err == nil {
+			rooms = append(rooms, e.Room)
+		}
+	}
+	return rooms, nil
+}
+
+// Save persists updated metadata + transcript atomically. The
+// engine calls it after every step, so the durable transcript is
+// never behind the conversation.
+func (s *Store) Save(r Room, msgs []Message) error {
+	// Validate inside the store (ID traversal, negative
+	// TokensUsed, role smuggling) — never trust the caller.
+	if err := r.validate(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureDir(); err != nil {
+		return err
+	}
+	if err := s.writeTranscript(r.ID, msgs); err != nil {
+		return err
+	}
+	return s.writeMeta(r)
+}
+
+// Lock takes the room's cross-process lock (non-blocking flock) so
+// two CLI invocations cannot interleave rounds in one room. The
+// returned func releases it. A busy room is a clear error, never a
+// queue: the operator retries when the other round finishes.
+func (s *Store) Lock(id string) (func(), error) {
+	if !nameRe.MatchString(id) {
+		return nil, fmt.Errorf("room: id %q must match %s", id, nameRe)
+	}
+	s.mu.Lock()
+	err := s.ensureDir()
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(s.lockPath(id), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("room: open lock for %q: %w", id, err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("room: %q is busy (another round is running)", id)
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, nil
+}
+
+func (s *Store) ensureDir() error {
+	if err := os.MkdirAll(s.dir, 0o700); err != nil {
+		return fmt.Errorf("room: create store dir: %w", err)
+	}
+	// MkdirAll does not tighten an existing directory; the store
+	// holds transcripts, so enforce 0700 like the memory store.
+	if err := os.Chmod(s.dir, 0o700); err != nil {
+		return fmt.Errorf("room: chmod store dir: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) writeMeta(r Room) error {
+	data, err := json.MarshalIndent(r, "", "  ")
+	if err != nil {
+		return fmt.Errorf("room: encode metadata: %w", err)
+	}
+	return writeAtomic(s.metaPath(r.ID), append(data, '\n'))
+}
+
+func (s *Store) writeTranscript(id string, msgs []Message) error {
+	var buf bytes.Buffer
+	for _, m := range msgs {
+		if m.PromptTokens < 0 || m.CompletionTokens < 0 || m.TotalTokens < 0 {
+			return fmt.Errorf("room: transcript seq %d has negative token counts", m.Seq)
+		}
+		line, err := json.Marshal(m)
+		if err != nil {
+			return fmt.Errorf("room: encode transcript: %w", err)
+		}
+		// Cap line size on save (well under the reader's scanner
+		// cap) so one huge message can never brick the room:
+		// reject before writing anything, prior transcript intact.
+		if len(line)+1 > MaxTranscriptLineBytes {
+			return fmt.Errorf("room: transcript seq %d line is %d bytes, max %d", m.Seq, len(line)+1, MaxTranscriptLineBytes)
+		}
+		buf.Write(line)
+		buf.WriteByte('\n')
+	}
+	return writeAtomic(s.logPath(id), buf.Bytes())
+}
+
+func (s *Store) readTranscript(id string) ([]Message, error) {
+	f, err := os.Open(s.logPath(id))
+	if os.IsNotExist(err) {
+		// Create writes transcript before metadata, so meta
+		// without transcript means deletion/tamper — an error,
+		// never silently empty history with seq restarting at 1.
+		return nil, fmt.Errorf("room: %q transcript is missing (metadata present, history gone)", id)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("room: read %s transcript: %w", id, err)
+	}
+	defer f.Close()
+	var msgs []Message
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 4<<20)
+	line := 0
+	for sc.Scan() {
+		line++
+		if strings.TrimSpace(sc.Text()) == "" {
+			continue
+		}
+		var m Message
+		if err := json.Unmarshal(sc.Bytes(), &m); err != nil {
+			return nil, fmt.Errorf("room: parse %s transcript line %d: %w", id, line, err)
+		}
+		msgs = append(msgs, m)
+	}
+	if err := sc.Err(); err != nil {
+		return nil, fmt.Errorf("room: read %s transcript: %w", id, err)
+	}
+	return msgs, nil
+}
+
+// writeAtomic writes data to path via a 0600 temp file in the same
+// directory + fsync + rename + dir fsync (the subagent/memory
+// store pattern).
+func writeAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".room-*.tmp")
+	if err != nil {
+		return fmt.Errorf("room: create temp file: %w", err)
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return fmt.Errorf("room: chmod temp file: %w", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return fmt.Errorf("room: write temp file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return fmt.Errorf("room: sync temp file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("room: close temp file: %w", err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return fmt.Errorf("room: rename temp file: %w", err)
+	}
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
+}

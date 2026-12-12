@@ -85,8 +85,9 @@ func installTestStubWithExit(t *testing.T, dir, name string, code int) {
 // "key=value" in a systemd unit file's text, or "" when absent.
 // Comment lines (#, ;) are skipped, so a value mentioned only in
 // the header comment never counts: the shipped unit's header
-// discusses Restart=always by name, while the real directive is
-// Restart=on-failure. (Same rule as rc22UnitValue in
+// discusses the retired Restart=on-failure policy by name, while
+// the real directive is Restart=always + SuccessExitStatus=42.
+// (Same rule as rc22UnitValue in
 // cmd/oriond/rc22_teama_test.go, which this package cannot import:
 // oriond is package main.)
 func installUnitValue(unit, key string) string {
@@ -133,8 +134,8 @@ func TestInstallSystemdInstallsAndEnablesUnit(t *testing.T) {
 	if _, err := os.Stat(script); err != nil {
 		t.Fatalf("install.sh not found at %s: %v", script, err)
 	}
-	if _, err := os.Stat(filepath.Join(repoRoot, "oriond.service")); err != nil {
-		t.Fatalf("shipped oriond.service not found in %s: %v", repoRoot, err)
+	if _, err := os.Stat(filepath.Join(repoRoot, "deploy", "systemd", "orion.service")); err != nil {
+		t.Fatalf("shipped deploy/systemd/orion.service not found in %s: %v", repoRoot, err)
 	}
 
 	// Scratch HOME + prefix: everything install.sh writes must
@@ -171,7 +172,7 @@ func TestInstallSystemdInstallsAndEnablesUnit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UserHomeDir: %v", err)
 	}
-	realUnit := filepath.Join(realHome, ".config", "systemd", "user", "oriond.service")
+	realUnit := filepath.Join(realHome, ".config", "systemd", "user", "orion.service")
 	realExists, realContent := installTestSnapshot(t, realUnit)
 
 	// Child environment: scratch HOME, stubs first on PATH, Go
@@ -229,7 +230,7 @@ func TestInstallSystemdInstallsAndEnablesUnit(t *testing.T) {
 
 	// 2. The shipped USER unit is installed under the scratch
 	// HOME with ExecStart rewritten to the binary we installed.
-	unitPath := filepath.Join(home, ".config", "systemd", "user", "oriond.service")
+	unitPath := filepath.Join(home, ".config", "systemd", "user", "orion.service")
 	raw, err := os.ReadFile(unitPath)
 	if err != nil {
 		t.Fatalf("installed unit missing at %s: %v", unitPath, err)
@@ -246,17 +247,27 @@ func TestInstallSystemdInstallsAndEnablesUnit(t *testing.T) {
 	}
 	// F-A18-1 (rc24): parse the Restart directives, do not
 	// substring-match them. The old assertion
-	// strings.Contains(unit, "Restart=always") was hollow: it
-	// matched the COMMENT at oriond.service:32,37 while the real
-	// directive is Restart=on-failure + RestartForceExitStatus=42
-	// (F-A17-2, rc23 — /restart exits 42, a clean exit 0 no longer
-	// restarts). installUnitValue skips comment lines, so only the
-	// real directives count.
-	if got := installUnitValue(unit, "Restart"); got != "on-failure" {
-		t.Errorf("installed unit Restart = %q, want %q (only faults and /restart exit 42 restart):\n%s", got, "on-failure", unit)
+	// strings.Contains(unit, "Restart=always") was hollow when the
+	// legacy unit's header discussed "always" while the real
+	// directive was Restart=on-failure +
+	// RestartForceExitStatus=42 (F-A17-2, rc23 — /restart exits
+	// 42, a clean exit 0 no longer restarted). M-B2b retired that
+	// policy: the winning policy is Restart=always +
+	// SuccessExitStatus=42 + RestartSec=5s, which restarts on
+	// /restart exit 42 AND on a clean-signal kill (SIGTERM).
+	// installUnitValue skips comment lines, so only the real
+	// directives count.
+	if got := installUnitValue(unit, "Restart"); got != "always" {
+		t.Errorf("installed unit Restart = %q, want %q (restarts on /restart exit 42 and on a clean-signal kill):\n%s", got, "always", unit)
 	}
-	if got := installUnitValue(unit, "RestartForceExitStatus"); got != "42" {
-		t.Errorf("installed unit RestartForceExitStatus = %q, want %q (/restart exit code):\n%s", got, "42", unit)
+	if got := installUnitValue(unit, "SuccessExitStatus"); got != "42" {
+		t.Errorf("installed unit SuccessExitStatus = %q, want %q (/restart exit code):\n%s", got, "42", unit)
+	}
+	if got := installUnitValue(unit, "RestartSec"); got != "5s" {
+		t.Errorf("installed unit RestartSec = %q, want %q:\n%s", got, "5s", unit)
+	}
+	if got := installUnitValue(unit, "RestartForceExitStatus"); got != "" {
+		t.Errorf("installed unit RestartForceExitStatus = %q, want unset — the legacy on-failure policy was retired in M-B2b:\n%s", got, unit)
 	}
 	if strings.Contains(unit, "hatch-egress-proxy") {
 		t.Errorf("installed unit is the live VM unit, not the shipped user unit (contains the VM proxy hostname):\n%s", unit)
@@ -275,7 +286,7 @@ func TestInstallSystemdInstallsAndEnablesUnit(t *testing.T) {
 	if !strings.Contains(stub, "systemctl --user daemon-reload") {
 		t.Errorf("systemctl was not asked to daemon-reload; stub log:\n%s", stub)
 	}
-	if !strings.Contains(stub, "systemctl --user enable --now oriond.service") {
+	if !strings.Contains(stub, "systemctl --user enable --now orion.service") {
 		t.Errorf("systemctl was not asked to enable --now (bare enable leaves the bot not running); stub log:\n%s", stub)
 	}
 	if !strings.Contains(stub, "loginctl enable-linger testuser") {
@@ -354,7 +365,7 @@ func TestInstallSystemdFailsWhenSystemctlFails(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UserHomeDir: %v", err)
 	}
-	realUnit := filepath.Join(realHome, ".config", "systemd", "user", "oriond.service")
+	realUnit := filepath.Join(realHome, ".config", "systemd", "user", "orion.service")
 	realExists, realContent := installTestSnapshot(t, realUnit)
 
 	gotmp := filepath.Join(scratch, "gotmp")
@@ -412,17 +423,23 @@ func TestInstallSystemdFailsWhenSystemctlFails(t *testing.T) {
 	// systemctl failed, so the operator can recover by running the
 	// printed command by hand; the unit carries the real restart
 	// policy (directive-parsed, F-A18-1).
-	unitPath := filepath.Join(home, ".config", "systemd", "user", "oriond.service")
+	unitPath := filepath.Join(home, ".config", "systemd", "user", "orion.service")
 	raw, err := os.ReadFile(unitPath)
 	if err != nil {
 		t.Fatalf("installed unit missing at %s after failed enable (the unit must still be installed for a manual retry): %v", unitPath, err)
 	}
 	unit := string(raw)
-	if got := installUnitValue(unit, "Restart"); got != "on-failure" {
-		t.Errorf("installed unit Restart = %q, want %q:\n%s", got, "on-failure", unit)
+	if got := installUnitValue(unit, "Restart"); got != "always" {
+		t.Errorf("installed unit Restart = %q, want %q:\n%s", got, "always", unit)
 	}
-	if got := installUnitValue(unit, "RestartForceExitStatus"); got != "42" {
-		t.Errorf("installed unit RestartForceExitStatus = %q, want %q:\n%s", got, "42", unit)
+	if got := installUnitValue(unit, "SuccessExitStatus"); got != "42" {
+		t.Errorf("installed unit SuccessExitStatus = %q, want %q:\n%s", got, "42", unit)
+	}
+	if got := installUnitValue(unit, "RestartSec"); got != "5s" {
+		t.Errorf("installed unit RestartSec = %q, want %q:\n%s", got, "5s", unit)
+	}
+	if got := installUnitValue(unit, "RestartForceExitStatus"); got != "" {
+		t.Errorf("installed unit RestartForceExitStatus = %q, want unset — the legacy on-failure policy was retired in M-B2b:\n%s", got, unit)
 	}
 	for _, name := range []string{"orion", "oriond", "orion-seccomp"} {
 		if _, err := os.Stat(filepath.Join(prefix, "bin", name)); err != nil {

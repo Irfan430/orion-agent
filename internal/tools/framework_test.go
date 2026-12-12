@@ -371,6 +371,16 @@ func fullBuiltInToolNames(t *testing.T) []string {
 	if err := reg.Register(skill); err != nil {
 		t.Fatalf("Register skill tool: %v", err)
 	}
+	// tool_search is late-registered by app.Build like the skill
+	// tool: it belongs in the built-in set the gate maps must
+	// match, or KnownTools() gains a name the factory set lacks.
+	search, err := NewToolSearchTool(reg)
+	if err != nil {
+		t.Fatalf("NewToolSearchTool: %v", err)
+	}
+	if err := reg.Register(search); err != nil {
+		t.Fatalf("Register tool_search tool: %v", err)
+	}
 	names := make([]string, 0, len(reg.List()))
 	for _, tool := range reg.List() {
 		names = append(names, tool.Name())
@@ -414,20 +424,23 @@ func TestKnownBuiltInToolsMatchesFactorySet(t *testing.T) {
 // (permissions.Classify) to the factory set, in both directions:
 // over every built-in tool name, the Destructive set must be
 // exactly {shell_exec, file_write, file_edit, subagent_spawn,
-// input} and
-// the Network set exactly {web_fetch, web_search, cron_schedule,
-// ground, screenshot}
+// input, text_to_speech} and
+// the Network set exactly {web_fetch, web_search, cron_schedule, cron_once,
+// ground, screenshot, image_generate}
 // (cron_schedule: Audit 23 F-A23W2-15 — a persistent recurring
 // job needs approval; ground/screenshot: F-M2R-6 — the image
-// leaves the machine to the provider); every built-in
+// leaves the machine to the provider; image_generate: P2-8a —
+// the prompt leaves the machine and the call spends balance;
+// text_to_speech: P2-8b — execs a local synthesizer and writes
+// the audio file, the shell_exec/file_write class); every built-in
 // name must be EXPLICITLY classified (ClassifyKnown), so a Safe
 // tool is Safe because it is listed in the safe map, never because
 // Classify defaulted it; and the classified-name set
 // (KnownTools) must equal the factory set exactly, so a map entry
 // for a tool that no longer exists fails loudly here too.
 func TestClassifyMapsMatchFactorySet(t *testing.T) {
-	wantDestructive := map[string]bool{"shell_exec": true, "file_write": true, "file_edit": true, "subagent_spawn": true, "input": true}
-	wantNetwork := map[string]bool{"cron_schedule": true, "web_fetch": true, "web_search": true, "ground": true, "screenshot": true}
+	wantDestructive := map[string]bool{"shell_exec": true, "file_write": true, "file_edit": true, "subagent_spawn": true, "input": true, "text_to_speech": true, "browser": true, "code_exec": true}
+	wantNetwork := map[string]bool{"cron_schedule": true, "cron_once": true, "web_fetch": true, "web_search": true, "ground": true, "screenshot": true, "image_generate": true}
 	gotDestructive := map[string]bool{}
 	gotNetwork := map[string]bool{}
 	for _, name := range fullBuiltInToolNames(t) {

@@ -38,6 +38,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/irfan/orion/internal/permissions"
+	"github.com/irfan/orion/internal/security"
 	"github.com/irfan/orion/internal/tools"
 )
 
@@ -88,6 +90,10 @@ type pendingQuestion struct {
 	// settled is set once, under the registry mutex, by whichever
 	// of Resolve / timeout / cancellation wins first.
 	settled bool
+	// restored/expiresAt (M-F9): a card restored after restart;
+	// resolving it records the answer (the asker is gone).
+	restored  bool
+	expiresAt time.Time
 }
 
 // QuestionRegistry tracks pending ask_user_question questions by
@@ -107,21 +113,62 @@ type QuestionRegistry struct {
 	// installed; nil until then (CancelForChat still settles,
 	// it just has nowhere to send the edit).
 	gw *TelegramGateway
+	// store persists pending question cards across restart (M-F9).
+	store *permissions.PendingCardStore
+}
+
+// SetPendingCardStore installs the shared pending-card store and
+// restores question cards left pending by a previous process:
+// each is re-registered (restored, original expiry, timer armed)
+// so a tap or typed reply still answers it exactly once.
+func (r *QuestionRegistry) SetPendingCardStore(store *permissions.PendingCardStore) {
+	if r == nil || store == nil {
+		return
+	}
+	r.mu.Lock()
+	r.store = store
+	r.mu.Unlock()
+	for _, c := range store.List("question") {
+		p := &pendingQuestion{id: c.ID, chatID: c.ChatID, senderID: c.SenderID,
+			question: c.Question, options: append([]string(nil), c.Options...),
+			msgID: c.MsgID, ch: make(chan questionResult, 1),
+			restored: true, expiresAt: c.ExpiresAt}
+		r.mu.Lock()
+		if _, exists := r.m[c.ID]; exists {
+			r.mu.Unlock()
+			continue
+		}
+		if r.m == nil {
+			r.m = map[string]*pendingQuestion{}
+		}
+		r.m[c.ID] = p
+		r.mu.Unlock()
+		timer := time.AfterFunc(time.Until(c.ExpiresAt), func() {
+			if r.settle(p, nil) {
+				store.Audit("pending_card_expire", "question "+c.ID)
+			}
+		})
+		r.mu.Lock()
+		p.timer = timer
+		r.mu.Unlock()
+		store.Audit("pending_card_restore", "question "+c.ID)
+	}
 }
 
 // NewQuestionRegistry returns an empty question registry. ownerID
-// is the owner (first allowlisted chat): the owner may answer any
+// is the owner (resolved owner): the owner may answer any
 // question, like approvals.
 func NewQuestionRegistry(ownerID int64) *QuestionRegistry {
 	return &QuestionRegistry{m: map[string]*pendingQuestion{}, ownerID: ownerID}
 }
 
-// newQuestionID returns a random question ID (16 hex chars of
-// randomness, never sequential — the same shape as the gate's
-// request IDs, so a question ID can never be guessed or collide
-// with an approval ID by construction of the prefix).
+// newQuestionID returns a random question ID (32 hex chars /
+// 128 bits of randomness, never sequential — the same shape as
+// the gate's request IDs, M-F9, so a question ID can never be
+// guessed or collide with an approval ID by construction of the
+// prefix).
 func newQuestionID() string {
-	var b [8]byte
+	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		// crypto/rand failing is catastrophic and unrecoverable:
 		// an ID made of predictable bytes would let anyone
@@ -311,8 +358,8 @@ func (r *QuestionRegistry) settle(p *pendingQuestion, res *questionResult) bool 
 		return false
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if p.settled {
+		r.mu.Unlock()
 		return false
 	}
 	p.settled = true
@@ -322,6 +369,21 @@ func (r *QuestionRegistry) settle(p *pendingQuestion, res *questionResult) bool 
 	delete(r.m, p.id)
 	if res != nil {
 		p.resolved = res
+	}
+	store := r.store
+	r.mu.Unlock()
+	if store != nil {
+		if err := store.Remove(p.id); err != nil {
+			// Surfaced, not swallowed: the question is settled
+			// in memory and the store flushes the deletion on
+			// its next successful save, but until then a
+			// restart could resurrect the answered card
+			// (review fix round 1, M-F9 P3).
+			fmt.Fprintf(os.Stderr, "question: %s remove pending card failed (will retry on next save): %v\n", p.id, err)
+		}
+		if res != nil {
+			store.Audit("pending_card_resolve", "question "+p.id)
+		}
 	}
 	return true
 }
@@ -355,6 +417,10 @@ func (r *QuestionRegistry) Resolve(id string, res questionResult) bool {
 	p, ok := r.m[id]
 	r.mu.Unlock()
 	if !ok {
+		return false
+	}
+	if p.restored && !p.expiresAt.IsZero() && time.Now().After(p.expiresAt) {
+		r.settle(p, nil)
 		return false
 	}
 	if !r.settle(p, &res) {
@@ -463,7 +529,23 @@ func (a *TelegramQuestionAsker) Ask(ctx context.Context, chatID, senderID int64,
 		options:  append([]string(nil), options...),
 		ch:       make(chan questionResult, 1),
 	}
+	p.expiresAt = time.Now().Add(timeout)
 	a.questions.register(p)
+	a.questions.mu.Lock()
+	store := a.questions.store
+	a.questions.mu.Unlock()
+	if store != nil {
+		opts := make([]string, len(options))
+		for i, o := range options {
+			opts[i] = security.RedactSecrets(o)
+		}
+		card := permissions.PendingCard{Kind: "question", ID: id, ChatID: chatID, SenderID: senderID,
+			Question: security.RedactSecrets(question), Options: opts,
+			CreatedAt: time.Now(), ExpiresAt: p.expiresAt}
+		if err := store.Put(card); err != nil {
+			fmt.Fprintf(os.Stderr, "%s: question %s persist pending card failed: %v\n", a.logPrefix, id, err)
+		}
+	}
 
 	// Send first, time second (the gate's order): the window is
 	// the time to answer after the question was delivered, not
@@ -492,6 +574,14 @@ func (a *TelegramQuestionAsker) Ask(ctx context.Context, chatID, senderID int64,
 	a.questions.mu.Lock()
 	p.msgID = msgID
 	a.questions.mu.Unlock()
+	if store != nil {
+		if c, ok := store.Get(id); ok {
+			c.MsgID = msgID
+			if err := store.Put(c); err != nil {
+				fmt.Fprintf(os.Stderr, "%s: question %s persist card message id failed: %v\n", a.logPrefix, id, err)
+			}
+		}
+	}
 	fmt.Fprintf(os.Stderr, "%s: question %s chat %d card %d (timeout %s)\n", a.logPrefix, id, chatID, msgID, timeout)
 
 	timer := time.NewTimer(timeout)
@@ -549,6 +639,19 @@ func (a *TelegramQuestionAsker) expireEdit(p *pendingQuestion) {
 	if err := a.gw.EditMessageTextMarkup(ctx, p.chatID, msgID, "❓ Question: ⏰ Expired — no answer within the time limit.", InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{}}); err != nil {
 		fmt.Fprintf(os.Stderr, "%s: question %s card %d expiry edit failed: %v\n", a.logPrefix, p.id, msgID, err)
 	}
+}
+
+// questionAnswerEditText renders the card edit after an answer.
+// A restored question (the bot restarted since it was asked) is
+// disclosed as recorded-not-delivered, mirroring the restored
+// approval outcome text: the asker is gone, so the answer was
+// recorded only and the request must be sent again (review fix
+// round 1, M-F9 P3). answer must already be HTML-escaped.
+func questionAnswerEditText(answer string, restored bool) string {
+	if restored {
+		return "❓ Question: ✅ " + answer + " — recorded. The bot restarted since this was asked, so the answer was not delivered; send the request again."
+	}
+	return "❓ Question: ✅ " + answer
 }
 
 // HandleQuestionCallback resolves one question option tap: the
@@ -617,12 +720,16 @@ func HandleQuestionCallback(ctx context.Context, gw tools.CallbackGateway, quest
 	// the markup (the same reason the approval outcome edit
 	// never echoes the request summary).
 	if q.HasMessage() {
-		text := "❓ Question: ✅ " + escapeHTML(answer)
+		text := questionAnswerEditText(escapeHTML(answer), p.restored)
 		if err := gw.EditTextRemoveKeyboard(ctx, q.MessageChatID(), q.MessageID(), text); err != nil {
 			fmt.Fprintf(stderr, "%s: question tap: question %s outcome edit failed: %v\n", logPrefix, id, err)
 		}
 	}
-	return gw.AnswerCallback(ctx, q.CallbackID(), truncateRunes(answer, 200))
+	toast := truncateRunes(answer, 200)
+	if p.restored {
+		toast = truncateRunes(answer+" — recorded (bot restarted; not delivered, send the request again)", 200)
+	}
+	return gw.AnswerCallback(ctx, q.CallbackID(), toast)
 }
 
 // questionCallbackHandler is the tools.CallbackHandler adapter for
@@ -728,8 +835,10 @@ func (in *questionReplyInterceptor) TryAnswer(upd tools.ReplyUpdate) bool {
 	if msgID != 0 {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		text := "❓ Question: ✅ " + escapeHTML(truncateRunes(text, 200))
-		_ = in.gw.EditTextRemoveKeyboard(ctx, p.chatID, msgID, text)
+		text := questionAnswerEditText(escapeHTML(truncateRunes(text, 200)), p.restored)
+		if err := in.gw.EditTextRemoveKeyboard(ctx, p.chatID, msgID, text); err != nil {
+			fmt.Fprintf(os.Stderr, "question: chat %d question %s answered-edit failed: %v\n", p.chatID, p.id, err)
+		}
 	}
 	return true
 }

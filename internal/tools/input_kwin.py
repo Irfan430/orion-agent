@@ -6,9 +6,9 @@ position plus the virtual screen geometry and every window's true
 geometry, and prints one JSON document:
 {"cursor": {"x": ..., "y": ...},
  "screen": {"x": ..., "y": ..., "w": ..., "h": ...} | null,
- "kwin_windows": [{"caption": ..., "cls": ..., "active": ...,
-                   "minimized": ..., "fg": [x, y, w, h],
-                   "cg": [x, y, w, h]}]}.
+ "kwin_windows": [{"cls": ..., "active": ..., "minimized": ...,
+                   "fg": [x, y, w, h], "cg": [x, y, w, h],
+                   "sens": "<matched sensitive pattern or ''>"}]}.
 
 Why KWin, not xdotool: the XWayland pointer is DIVERGED from the
 Wayland cursor on this system (live M3 probe: xdotool stuck at
@@ -48,11 +48,27 @@ as closed-loop truth. A stale line can no longer match: the
 marker is unique per call, and even a line that contained it
 would fail the payload-nonce check.
 
+Titles NEVER leave KWin (F-M2R-15, the input helper's half):
+the script's print() output lands in the systemd journal, and
+window titles can carry sensitive text (document names,
+account numbers, message subjects) — so the JSON carries NO
+caption at all. The sensitive-window check runs INSIDE the
+script instead, exactly as in ground_kwin.py: the caller
+passes the sensitive substrings as argv, the script matches
+each window's caption against them (case-insensitive
+substring, same rule as the Go side) and reports only the
+matched pattern ("sens"), never the title. A journal reader
+sees geometries and a pattern word, never a title. (Before
+this fix the script printed every caption into the journal
+and never set sens, so the Go focus/sensitive guards that
+read the flag from this helper saw it always empty.)
+
 Reads ONLY cursor position, screen geometry and window
-geometries (captions are window titles, already visible on
-screen). On ANY failure this helper exits non-zero with the
-error on stderr and NO JSON on stdout, so the Go caller fails
-the move instead of moving on partial or faked geometry.
+geometries (captions are compared inside the script for the
+sensitive flag and never printed). On ANY failure this helper
+exits non-zero with the error on stderr and NO JSON on stdout,
+so the Go caller fails the move instead of moving on partial
+or faked geometry.
 """
 import json
 import os
@@ -66,7 +82,15 @@ import gi
 gi.require_version('Gio', '2.0')
 from gi.repository import Gio, GLib
 
-JS_TEMPLATE = """var cp = workspace.cursorPos;
+# Sensitive substrings, passed by the Go caller as argv[1:]
+# (same list as sensitiveWindowTitles in internal/tools/
+# computeruse.go — the Go side is authoritative; the helper takes
+# them as input so the two can never drift). The script matches
+# each caption against them and reports only the matched pattern.
+SENSITIVE_PATTERNS = sys.argv[1:]
+
+JS_TEMPLATE = """var pats = %s;
+var cp = workspace.cursorPos;
 var g = null;
 try {
     var vg = workspace.virtualScreenGeometry;
@@ -78,7 +102,12 @@ for (var i = 0; i < wins.length; i++) {
     var w = wins[i];
     var fg = w.frameGeometry;
     var cg = w.clientGeometry;
-    out.push({caption: w.caption, cls: w.resourceClass, active: w.active, minimized: w.minimized, fg: [fg.x, fg.y, fg.width, fg.height], cg: [cg.x, cg.y, cg.width, cg.height]});
+    var sens = "";
+    var cap = (w.caption || "").toLowerCase();
+    for (var k = 0; k < pats.length; k++) {
+        if (cap.indexOf(pats[k]) >= 0) { sens = pats[k]; break; }
+    }
+    out.push({cls: w.resourceClass, active: w.active, minimized: w.minimized, fg: [fg.x, fg.y, fg.width, fg.height], cg: [cg.x, cg.y, cg.width, cg.height], sens: sens});
 }
 print("%s" + JSON.stringify({nonce: "%s", cursor: {x: cp.x, y: cp.y}, screen: g, kwin_windows: out}));
 """
@@ -137,7 +166,7 @@ def kwin_script_dir():
 
 def main():
     marker, nonce = new_marker("ORION-INPUT-CURSOR")
-    js = JS_TEMPLATE % (marker, nonce)
+    js = JS_TEMPLATE % (json.dumps(SENSITIVE_PATTERNS), marker, nonce)
     try:
         script_dir = kwin_script_dir()
     except Exception as e:

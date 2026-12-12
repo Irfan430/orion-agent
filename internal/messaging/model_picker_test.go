@@ -229,12 +229,13 @@ func TestModelPickerChoices(t *testing.T) {
 	if len(choices) != 1 || choices[0].label != "deepseek/deepseek-chat" || choices[0].route != "openrouter" {
 		t.Fatalf("openrouter choices = %+v, want one {deepseek/deepseek-chat, openrouter}", choices)
 	}
-	// A slashed model that is NOT the configured model is not
-	// offered: the picker must never build a route ResolveRoute
-	// would reject.
+	// A slashed priced model that is NOT the configured model is
+	// not offered (the picker must never build a route
+	// ResolveRoute would reject) — but the configured model
+	// itself always is, as the bare provider route.
 	choices = modelPickerChoices("openrouter", []string{"deepseek/deepseek-chat"}, "other/model", true)
-	if len(choices) != 0 {
-		t.Errorf("unconfigured slashed model offered: %+v", choices)
+	if len(choices) != 1 || choices[0].label != "other/model" || choices[0].route != "openrouter" {
+		t.Errorf("choices = %+v, want only the configured {other/model, openrouter}", choices)
 	}
 	choices = modelPickerChoices("deepseek", []string{"deepseek-chat", "deepseek-flash"}, "deepseek-flash", true)
 	if len(choices) != 2 || choices[0].route != "deepseek/deepseek-chat" || choices[1].route != "deepseek/deepseek-flash" {
@@ -591,5 +592,127 @@ func TestModelNoArgsShowsPickerWhenWired(t *testing.T) {
 	}
 	if !strings.HasSuffix(gw.sent[0].keyboard.Rows[0][0].CallbackData, ":7429947930") {
 		t.Errorf("picker buttons carry the wrong requester: %+v", gw.sent[0].keyboard.Rows[0])
+	}
+}
+
+// --- configured-only: stale cards and the empty state ---------------
+
+// A card sent before this change (or before a provider was
+// removed from config) still carries buttons for providers that
+// are no longer configured. Tapping one must be refused honestly
+// — no model list, no switch — never acted on.
+func TestModelPickerStaleProviderTapRefused(t *testing.T) {
+	stub := testPickerStub()
+	stub.providers = []string{"deepseek"} // only deepseek is configured now
+	picker := newTestPicker(stub, 77)
+	gw := &recordingPickerGateway{}
+	q := testPickerQuery("q1", "mdl:p:anthropic:7429947930", 7429947930, 111, 1)
+	if err := picker.HandleCallback(context.Background(), gw, q); err != nil {
+		t.Fatalf("stale provider tap: %v", err)
+	}
+	if !strings.Contains(gw.answers["q1"], "anthropic") || !strings.Contains(gw.answers["q1"], "not configured") {
+		t.Errorf("toast = %q, want a not-configured refusal naming anthropic", gw.answers["q1"])
+	}
+	if len(gw.sent) != 0 || len(stub.switches) != 0 {
+		t.Errorf("stale tap sent %d messages and switched %v, want neither", len(gw.sent), stub.switches)
+	}
+}
+
+func TestModelPickerStaleModelTapRefused(t *testing.T) {
+	stub := testPickerStub()
+	stub.providers = []string{"deepseek"}
+	picker := newTestPicker(stub, 77)
+	gw := &recordingPickerGateway{}
+	ctx := context.Background()
+	// Model step and confirm step alike: a route naming an
+	// unconfigured provider never reaches the cost gate or Switch.
+	for _, data := range []string{
+		"mdl:m:anthropic/claude-sonnet-4-5:7429947930",
+		"mdl:y:anthropic/claude-sonnet-4-5:7429947930",
+		"mdl:m:openrouter:7429947930",
+	} {
+		q := testPickerQuery("q-"+data, data, 7429947930, 111, 2)
+		if err := picker.HandleCallback(ctx, gw, q); err != nil {
+			t.Fatalf("stale model tap %q: %v", data, err)
+		}
+		if !strings.Contains(gw.answers["q-"+data], "not configured") {
+			t.Errorf("tap %q toast = %q, want a not-configured refusal", data, gw.answers["q-"+data])
+		}
+	}
+	if len(gw.sent) != 0 || len(stub.switches) != 0 {
+		t.Errorf("stale taps sent %d messages and switched %v, want neither", len(gw.sent), stub.switches)
+	}
+}
+
+// With nothing configured the picker still answers: an honest
+// empty state (current route, how to add a provider) with only
+// Reset/Cancel, not an error.
+func TestModelPickerShowNoConfiguredProviders(t *testing.T) {
+	stub := testPickerStub()
+	stub.providers = nil
+	picker := newTestPicker(stub, 77)
+	gw := &recordingPickerGateway{}
+	if err := picker.Show(context.Background(), gw, 111, 7429947930); err != nil {
+		t.Fatalf("Show with no configured providers: %v", err)
+	}
+	if len(gw.sent) != 1 {
+		t.Fatalf("sent %d messages, want the empty-state message", len(gw.sent))
+	}
+	sent := gw.sent[0]
+	if !strings.Contains(sent.text, "Current: deepseek / deepseek-flash") {
+		t.Errorf("empty-state text missing current route:\n%s", sent.text)
+	}
+	if !strings.Contains(strings.ToLower(sent.text), "no providers are configured") {
+		t.Errorf("empty-state text does not say nothing is configured:\n%s", sent.text)
+	}
+	if len(sent.keyboard.Rows) != 1 || len(sent.keyboard.Rows[0]) != 2 {
+		t.Fatalf("empty-state keyboard = %+v, want only the Reset/Cancel row", sent.keyboard.Rows)
+	}
+}
+
+// A configured provider whose model the cost table does not price
+// (custom endpoints have no priced models at all) must still offer
+// its configured model — otherwise its button dead-ends.
+func TestModelPickerConfiguredModelOfferedWhenUnpriced(t *testing.T) {
+	stub := testPickerStub()
+	stub.providers = []string{"custom", "deepseek"}
+	stub.models["custom"] = nil
+	stub.configured["custom"] = "my-local-model"
+	stub.configured["deepseek"] = "deepseek-custom-tune"
+	picker := newTestPicker(stub, 77)
+	gw := &recordingPickerGateway{}
+	ctx := context.Background()
+
+	q := testPickerQuery("q1", "mdl:p:custom:7429947930", 7429947930, 111, 1)
+	if err := picker.HandleCallback(ctx, gw, q); err != nil {
+		t.Fatalf("custom provider tap: %v", err)
+	}
+	if len(gw.sent) != 1 {
+		t.Fatalf("sent %d messages, want the custom model list (toast %q)", len(gw.sent), gw.answers["q1"])
+	}
+	rows := gw.sent[0].keyboard.Rows
+	if len(rows) != 2 || rows[0][0].Text != "my-local-model" || rows[0][0].CallbackData != "mdl:m:custom/my-local-model:7429947930" {
+		t.Fatalf("custom model rows = %+v, want one my-local-model button", rows)
+	}
+
+	// Alongside priced models, an unpriced configured model is
+	// added (not duplicated when it is already priced).
+	q = testPickerQuery("q2", "mdl:p:deepseek:7429947930", 7429947930, 111, 2)
+	if err := picker.HandleCallback(ctx, gw, q); err != nil {
+		t.Fatalf("deepseek provider tap: %v", err)
+	}
+	rows = gw.sent[len(gw.sent)-1].keyboard.Rows
+	var labels []string
+	for _, row := range rows[:len(rows)-1] {
+		labels = append(labels, row[0].Text)
+	}
+	found := false
+	for _, l := range labels {
+		if l == "deepseek-custom-tune" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("deepseek model buttons = %v, want the configured deepseek-custom-tune among them", labels)
 	}
 }

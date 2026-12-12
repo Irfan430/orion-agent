@@ -57,7 +57,20 @@ func FormatFooter(stats *core.TurnStats) string {
 	if name == "" {
 		name = stats.Provider
 	}
+	// P2-3: a multi-step turn served by several concrete models
+	// (auto/or-free cascade) lists them all, in step order —
+	// naming only the last step's model would misattribute the
+	// earlier steps. A single serving model renders as before.
+	if len(stats.ServingModels) > 1 {
+		name = strings.Join(stats.ServingModels, ", ")
+	}
 	tokens := formatThousands(stats.Tokens) + " tokens"
+	// M-F10: an estimated count (provider reported no usage) is
+	// marked as estimated; provider-reported counts render
+	// exactly as before.
+	if stats.UsageSource == model.UsageSourceEstimated || stats.UsageSource == model.UsageSourceMixed {
+		tokens += " (est.)"
+	}
 	if stats.SubagentTokens > 0 {
 		tokens += fmt.Sprintf(" (incl. %s subagent)", formatThousands(stats.SubagentTokens))
 	}

@@ -1,0 +1,326 @@
+package messaging
+
+// Progressive reply streaming for Telegram turns (M-C4, P2-3).
+//
+// A turn's provider text arrives as core.EventTextDelta events on
+// PollStream's emit channel. replyStreamer turns that feed into one
+// plain-text message that is edited in place as text grows, so a
+// long reply is readable while the turn still runs instead of
+// arriving whole at the end. The terminal card (tool progress) is
+// a separate HTML message and is untouched by this.
+//
+// Safety shape — every failure degrades to today's behaviour:
+//   - The final content is exactly what the whole-message path
+//     sends (reply + usage footer + delivery report, split at
+//     4096 runes by splitMessage): chunk 1 lands as the final edit
+//     of the streamed message, later chunks as new messages.
+//   - A short/fast reply never creates a streamed message: the
+//     first flush waits for streamFirstFlushRunes of text or
+//     streamFirstFlushDelay of age, so a turn that completes
+//     before either sends one whole message, no edit spam.
+//   - Edits are throttled to at most one per streamEditThrottle
+//     (Telegram flood limits; the terminal card already uses 1s)
+//     and coalesce: only the latest text is ever sent. A ticker
+//     flushes a slow trickle that stops arriving inside the
+//     throttle window, so shown text never lags a full window
+//     behind a paused stream.
+//   - Any send/edit failure marks the streamer broken and stops
+//     streaming; the caller then sends the final reply as a new
+//     whole message. A streaming failure never fails the turn.
+//   - Text is per provider step: EventStepStarted resets the
+//     buffer, so a tool-call preamble (or a discarded premature
+//     answer) is replaced by the next step's text instead of
+//     being concatenated into the reply. The last non-empty step
+//     text is kept as the partial for error finalisation.
+//   - Intermediate display is capped at MaxMessageLength runes
+//     (first chunk, with a trailing ellipsis line when truncated)
+//     so an edit can never fail for length; the final split is
+//     the whole-path split, identical chunks.
+
+import (
+	"context"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/irfan/orion/internal/core"
+)
+
+const (
+	// streamEditThrottle is the minimum interval between edits of
+	// the streamed reply message. Telegram rate-limits edits per
+	// chat; 1s matches the terminal card's cardEditThrottle, and
+	// the two together stay within a sustained ~2 API calls/s/chat
+	// worst case while a turn runs.
+	streamEditThrottle = time.Second
+	// streamFirstFlushRunes is the buffered-text threshold for
+	// creating the streamed message immediately: below it, a
+	// reply is short enough that whole-message arrival is better
+	// than a send plus edits.
+	streamFirstFlushRunes = 48
+	// streamFirstFlushDelay creates the streamed message anyway
+	// once the first text is this old, so a slow-starting long
+	// reply (small first chunks, then a pause) still appears
+	// promptly instead of waiting for 48 runes.
+	streamFirstFlushDelay = 700 * time.Millisecond
+	// streamTickInterval is how often the flush ticker checks for
+	// text held back by the throttle or the first-flush delay.
+	streamTickInterval = 250 * time.Millisecond
+)
+
+// replyStreamer is one turn's progressive-reply state. All methods
+// are safe for concurrent use: deltas arrive on the turn goroutine,
+// the ticker flushes from its own, and finalisation runs on the
+// handler goroutine after the turn returns.
+type replyStreamer struct {
+	g      *TelegramGateway
+	ctx    context.Context
+	chatID int64
+
+	// Tunables, defaulted from the consts above; tests shrink them.
+	throttle   time.Duration
+	firstRunes int
+	firstDelay time.Duration
+	tick       time.Duration
+
+	mu         sync.Mutex
+	buf        strings.Builder // current step's text
+	partial    string          // last non-empty step text (error finalisation)
+	firstAt    time.Time       // first delta of the current step
+	msgID      int64           // 0 until the streamed message exists
+	shown      string          // text last successfully shown
+	lastFlush  time.Time       // last successful send/edit
+	broken     bool            // a send/edit failed: stop streaming
+	done       bool            // finalised: no more flushes
+	tickerStop chan struct{}
+	tickerDone chan struct{}
+}
+
+func newReplyStreamer(g *TelegramGateway, ctx context.Context, chatID int64) *replyStreamer {
+	return &replyStreamer{
+		g:          g,
+		ctx:        ctx,
+		chatID:     chatID,
+		throttle:   streamEditThrottle,
+		firstRunes: streamFirstFlushRunes,
+		firstDelay: streamFirstFlushDelay,
+		tick:       streamTickInterval,
+	}
+}
+
+// onEvent feeds one progress event. Only text deltas and step
+// boundaries matter here; everything else is the card's business.
+func (s *replyStreamer) onEvent(ev core.ProgressEvent) {
+	switch ev.Kind {
+	case core.EventStepStarted:
+		s.mu.Lock()
+		if s.buf.Len() > 0 {
+			s.partial = s.buf.String()
+			s.buf.Reset()
+		}
+		s.firstAt = time.Time{}
+		s.mu.Unlock()
+	case core.EventTextDelta:
+		if ev.Text == "" {
+			return
+		}
+		s.mu.Lock()
+		if s.done || s.broken {
+			s.mu.Unlock()
+			return
+		}
+		if s.buf.Len() == 0 {
+			s.firstAt = time.Now()
+		}
+		s.buf.WriteString(ev.Text)
+		s.startTickerLocked()
+		s.mu.Unlock()
+		s.flush(false)
+	}
+}
+
+// startTickerLocked launches the flush ticker on first use. The
+// ticker exists only while a turn streams and is stopped by
+// finish; it never outlives the turn.
+func (s *replyStreamer) startTickerLocked() {
+	if s.tickerStop != nil {
+		return
+	}
+	s.tickerStop = make(chan struct{})
+	s.tickerDone = make(chan struct{})
+	stop, done, tick := s.tickerStop, s.tickerDone, s.tick
+	go func() {
+		defer close(done)
+		t := time.NewTicker(tick)
+		defer t.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-t.C:
+				s.flush(false)
+			}
+		}
+	}()
+}
+
+// displayLocked renders the intermediate text: the current step's
+// buffer capped at MaxMessageLength runes, with an ellipsis line
+// when truncated. "" means nothing worth showing yet.
+func (s *replyStreamer) displayLocked() string {
+	text := s.buf.String()
+	if strings.TrimSpace(text) == "" {
+		return ""
+	}
+	runes := []rune(text)
+	if len(runes) > MaxMessageLength {
+		return string(runes[:MaxMessageLength-2]) + "\n…"
+	}
+	return text
+}
+
+// flush pushes the current display text to Telegram when the
+// first-flush gate and the edit throttle allow. force (final
+// catch-up before finish decides) is not used by the ticker path;
+// finish does its own final edit. Best-effort: any failure marks
+// the streamer broken and the final reply goes out whole.
+func (s *replyStreamer) flush(force bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.done || s.broken {
+		return
+	}
+	display := s.displayLocked()
+	if display == "" || display == s.shown {
+		return
+	}
+	now := time.Now()
+	if s.msgID == 0 {
+		// First flush gate: enough text, or old enough text.
+		if !force && len([]rune(s.buf.String())) < s.firstRunes && now.Sub(s.firstAt) < s.firstDelay {
+			return
+		}
+		id, err := s.g.SendMessageReturningID(s.ctx, s.chatID, display)
+		if err != nil {
+			s.broken = true
+			return
+		}
+		s.msgID = id
+	} else {
+		if !force && now.Sub(s.lastFlush) < s.throttle {
+			return // coalesce; the ticker or a later delta catches up
+		}
+		if err := s.g.EditMessageTextPlain(s.ctx, s.chatID, s.msgID, display); err != nil {
+			s.broken = true
+			return
+		}
+	}
+	s.shown = display
+	s.lastFlush = now
+}
+
+// started reports whether the streamed message exists (the user can
+// already see partial text).
+func (s *replyStreamer) started() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.msgID != 0
+}
+
+// partialText returns the best partial reply text: the current
+// step's buffer, or the last completed step's text.
+func (s *replyStreamer) partialText() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.buf.Len() > 0 {
+		return s.buf.String()
+	}
+	return s.partial
+}
+
+// stopLocked ends streaming: no ticker, no further flushes.
+func (s *replyStreamer) stopLocked() {
+	s.done = true
+	if s.tickerStop != nil {
+		close(s.tickerStop)
+		s.tickerStop = nil
+	}
+}
+
+// finish delivers finalText as the streamed message's final state:
+// chunk 1 as an edit, any further splitMessage chunks as new
+// messages — the same chunks, in the same order, as the
+// whole-message SendMessage path. It returns false when nothing
+// was streamed (or streaming broke, or the final edit failed), in
+// which case the caller sends finalText whole as a new message;
+// the partial message, if any, stays above it. A follow-up chunk
+// failure after chunk 1 landed still returns true: re-sending the
+// whole reply would duplicate chunk 1.
+func (s *replyStreamer) finish(finalText string) bool {
+	s.mu.Lock()
+	s.stopLocked()
+	msgID, broken, shown := s.msgID, s.broken, s.shown
+	s.mu.Unlock()
+	if msgID == 0 || broken || finalText == "" {
+		return false
+	}
+	chunks := splitMessage(finalText)
+	if chunks[0] != shown {
+		if err := s.g.EditMessageTextPlain(s.ctx, s.chatID, msgID, chunks[0]); err != nil {
+			return false
+		}
+	}
+	for _, chunk := range chunks[1:] {
+		if err := s.g.sendMessageOnce(s.ctx, s.chatID, chunk); err != nil {
+			s.g.logf("telegram stream: follow-up chunk send to chat %d failed: %v", s.chatID, err)
+			break
+		}
+	}
+	return true
+}
+
+// finishError finalises a failed turn. When text already streamed
+// (shown or merely buffered), the final state is the partial text
+// plus the error note — never a dangling half message — delivered
+// by edit when the streamed message exists, or as one whole
+// message when it does not. With no partial text it returns false
+// and the caller sends the plain apology, exactly as before
+// streaming existed.
+func (s *replyStreamer) finishError(note string) bool {
+	partial := s.partialText()
+	if strings.TrimSpace(partial) == "" {
+		s.mu.Lock()
+		s.stopLocked()
+		s.mu.Unlock()
+		return false
+	}
+	text := partial + "\n\n⚠️ " + note
+	if s.finish(text) {
+		return true
+	}
+	// Not streamed (below the first-flush gate) or the final edit
+	// failed: one whole message carrying partial + note.
+	s.g.sendFinalReply(s.ctx, s.chatID, "error reply", text)
+	return true
+}
+
+// finishStopped finalises a turn whose reply was suppressed (owner
+// cancel / interrupt): if partial text is already visible, mark it
+// stopped instead of leaving it dangling; if nothing was shown,
+// send nothing, exactly as before streaming existed.
+func (s *replyStreamer) finishStopped() {
+	if !s.started() {
+		s.mu.Lock()
+		s.stopLocked()
+		s.mu.Unlock()
+		return
+	}
+	partial := s.partialText()
+	text := "⏹ (stopped)"
+	if strings.TrimSpace(partial) != "" {
+		text = partial + "\n\n" + text
+	}
+	if !s.finish(text) {
+		s.g.sendFinalReply(s.ctx, s.chatID, "stopped reply", text)
+	}
+}

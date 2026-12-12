@@ -92,29 +92,29 @@ func TestSelectOrderingFallsBackOnExit126(t *testing.T) {
 	}
 }
 
-// TestSelectOrderingBothFailNamesBoth proves fail-closed with
-// diagnostics: when neither ordering works the error names both
-// failures, so the operator can see which ordering died where.
-// The first failure is EPERM (ordering-dependent), so the
-// fallback IS attempted — a non-ordering first failure would
-// skip it (see
-// TestSelectOrderingSkipsFallbackOnOrderingIndependentFailure)
-// and only the first failure would be named.
-func TestSelectOrderingBothFailNamesBoth(t *testing.T) {
+// TestSelectOrderingAllBackendsFailNamesAll proves fail-closed with
+// diagnostics when no backend works: both unshare orderings fail
+// with ordering-dependent errors, so bwrap is attempted too — and
+// when it also fails the error names all three backends, so the
+// operator can see which mechanism died where. (This used to pin
+// the two unshare orderings only as
+// TestSelectOrderingBothFailNamesBoth; the bwrap backend is the
+// third attempt now.)
+func TestSelectOrderingAllBackendsFailNamesAll(t *testing.T) {
 	probed := []sandboxOrdering{}
 	_, err := selectOrdering(func(ord sandboxOrdering) error {
 		probed = append(probed, ord)
 		return fmt.Errorf("ordering %s failed: %w", ord, syscall.EPERM)
 	})
 	if err == nil {
-		t.Fatal("selectOrdering with both orderings failing: want error, got nil")
+		t.Fatal("selectOrdering with all backends failing: want error, got nil")
 	}
-	if len(probed) != 2 {
-		t.Fatalf("probed orderings = %v, want both (an EPERM first failure must attempt the fallback)", probed)
+	if len(probed) != 3 {
+		t.Fatalf("probed orderings = %v, want all three backends (both unshare orderings, then bwrap)", probed)
 	}
-	for _, want := range []string{"userns-after-clone", "userns-at-clone"} {
+	for _, want := range []string{"userns-after-clone", "userns-at-clone", "bwrap"} {
 		if !strings.Contains(err.Error(), want) {
-			t.Errorf("both-fail error %q does not name %q", err, want)
+			t.Errorf("all-fail error %q does not name %q", err, want)
 		}
 	}
 }
@@ -237,9 +237,9 @@ func TestWrapperScriptForAfterCloneIsOriginal(t *testing.T) {
 }
 
 // TestProbeOrderingIsKnown is the live half of the probe: on a host
-// where the sandbox works, Ordering() names one of the two
-// orderings (which one is host-dependent — this VM selects
-// userns-after-clone, the laptop should select userns-at-clone),
+// where the sandbox works, Ordering() names one of the three
+// backends (which one is host-dependent — this VM selects
+// userns-after-clone, the laptop selects bwrap),
 // and Available() agrees with it. On a host without a sandbox it
 // skips instead of asserting a mechanism that cannot exist there.
 func TestProbeOrderingIsKnown(t *testing.T) {
@@ -248,7 +248,7 @@ func TestProbeOrderingIsKnown(t *testing.T) {
 	}
 	o := Ordering()
 	t.Logf("sandbox available, probe selected ordering %q (uid=%d)", o, os.Getuid())
-	if o != "userns-after-clone" && o != "userns-at-clone" {
-		t.Errorf("Ordering() = %q, want userns-after-clone or userns-at-clone", o)
+	if o != "userns-after-clone" && o != "userns-at-clone" && o != "bwrap" {
+		t.Errorf("Ordering() = %q, want userns-after-clone, userns-at-clone or bwrap", o)
 	}
 }

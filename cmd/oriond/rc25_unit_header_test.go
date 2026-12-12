@@ -2,8 +2,10 @@
 // real CapabilityBoundingSet gate (CAP_SYS_ADMIN + CAP_SETFCAP),
 // not CAP_SETUID. The drift-guard test pins directives, not
 // comments, so the wrong claim survived in the header unnoticed;
-// this test pins the comment itself, in both unit files, so the
-// two copies cannot drift again.
+// this test pins the comment itself. M-B2b: there is exactly one
+// shipped unit (deploy/systemd/orion.service) — the legacy
+// oriond.service files are retired, so only the winning unit is
+// read here.
 package main
 
 import (
@@ -13,7 +15,7 @@ import (
 )
 
 func TestUnitHeaderNamesRealCapabilityGate(t *testing.T) {
-	for _, path := range []string{"../../oriond.service", "../../systemd/oriond.service"} {
+	for _, path := range []string{"../../deploy/systemd/orion.service"} {
 		raw, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatalf("read %s: %v", path, err)

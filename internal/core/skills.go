@@ -1,9 +1,11 @@
 // Package core — skill wiring: discovery, lazy invocation, and
 // allowed-tool enforcement.
 //
-// Skills are discovered, not shipped: the agent lists the skills in
-// its registry — name, one-line description, allowed tools — in the
-// system prompt (skillSection), but never their bodies. A body is
+// Skills are discovered from the data dir (where the curated
+// builtin defaults are seeded on startup, M-D2): the agent lists
+// the skills in its registry — name, one-line description, allowed
+// tools — in the system prompt (skillSection), but never their
+// bodies. A body is
 // loaded lazily, only when the model invokes that skill through the
 // "skill" tool (see internal/tools/skill.go), whose result is the
 // full skill text, delimited as skill content.
@@ -184,13 +186,21 @@ func truncateSkillDesc(s string) string {
 }
 
 // toolDefinitions returns the tool definitions for the next provider
-// call: all registered tools, or — while a skill with a tool
-// restriction is active — only the tools the skill allows, plus the
-// "skill" tool itself (so the model can switch skills or end the
-// active one). Filtering is per step, so a skill invoked mid-turn
-// takes effect on the very next provider call.
+// call: the core tools, plus the deferred tools tool_search
+// revealed this session — or, while a skill with a tool restriction
+// is active, only the tools the skill allows (plus "skill" itself,
+// so the model can switch skills or end the active one). Filtering
+// is per step, so a tool revealed mid-turn takes effect on the very
+// next provider call, and a skill invoked mid-turn takes effect
+// the same way. Deferred tools stay registered and callable; they
+// are simply not offered until revealed (see deferral.go).
 func (a *Agent) toolDefinitions() []model.ToolDefinition {
-	defs := a.tools.Definitions()
+	defs := a.tools.CoreDefinitions()
+	for _, name := range a.revealedToolNames() {
+		if t, ok := a.tools.Get(name); ok {
+			defs = append(defs, t.Definition())
+		}
+	}
 	active, ok := a.activeSkillState()
 	if !ok || active.allowed == nil {
 		return defs

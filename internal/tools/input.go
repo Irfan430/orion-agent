@@ -16,7 +16,31 @@
 //     integration: the agent clicks a grounded element number,
 //     never a guessed coordinate.
 //   - type {text}: type printable text into the focused window.
-//   - key {key}: press one key from an explicit allowlist.
+//   - key {key}: press one key from an explicit allowlist, or
+//     one allowlisted chord (M-E3, input_chord.go): up to 3
+//     modifiers (ctrl/alt/shift/super) plus one base key, with
+//     a documented deny list for session-level chords.
+//   - scroll {delta_x, delta_y} + target (M-E2): move to the
+//     target (snapshot element or bounded coordinates, same
+//     gating as click) then emit a bounded wheel delta
+//     (ydotool mousemove --wheel). Positive delta_y scrolls
+//     down, positive delta_x right; the live sign convention
+//     is M-E4 owner-present proof, still pending.
+//   - drag {from, to, button, steps, duration_ms} (M-E2):
+//     press at from, interpolated relative moves to to, a
+//     closed-loop correction while still held, then release.
+//     Both endpoints are snapshot elements or bounded
+//     coordinates (fresh grounding required for coordinates),
+//     steps/duration are bounded, and the button is ALWAYS
+//     released — on success, on failure, and on cancellation
+//     (the release runs on a cancellation-detached context, so
+//     a cancelled step cannot leave the button held). A failed
+//     or cancelled drag is CANCELLED before release — cursor
+//     returned to the drag start and Escape sent while held —
+//     because releasing mid-drag is a drop; when the cancel
+//     cannot be carried out the error warns a drop may have
+//     occurred at the release point. A snapshot drop target is
+//     re-validated at the cursor while held, before release.
 //
 // Closed-loop moves (the acceleration answer): the ydotool
 // device is RELATIVE-only (EV_REL, no EV_ABS — live M3 probe),
@@ -91,6 +115,10 @@
 //     ground's AT-SPI tree — the M2 safety layer that sees native
 //     Wayland windows xdotool cannot — with the screenshot
 //     tool's xdotool titles as fallback when there is no tree;
+//   - scroll/drag refuse like click (same precise-box rule at
+//     the target / both endpoints); a drag additionally
+//     refuses when the straight path crosses a precisely-known
+//     sensitive window's box, even with both endpoints outside;
 //   - click refuses when a sensitive window is present, EXCEPT
 //     when every sensitive window's box is known precisely
 //     (AT-SPI box corrected by the KWin geometry, the M2 F2
@@ -180,6 +208,17 @@ const (
 	// size is treated as unknown and the post-oracle check in
 	// doMove is the enforcement point.
 	inputScreenCacheTTL = 60 * time.Second
+	// M-E2 bounds: one scroll call emits at most this many
+	// wheel notches per axis; one drag interpolates at most
+	// this many steps over at most this long. Bounded so a
+	// single approved call cannot fling a page or hold the
+	// button indefinitely.
+	inputMaxScrollNotches = 20
+	inputDragDefaultSteps = 10
+	inputDragMaxSteps     = 50
+	inputDragDefaultMs    = 500
+	inputDragMaxMs        = 5000
+	inputDragReleaseWait  = 5 * time.Second
 )
 
 // inputClickCodes maps button names to the ydotool click hex
@@ -204,11 +243,11 @@ var inputClickCodes = map[string]int{
 // `ydotool key` takes numeric KEYCODE:PRESSED pairs only
 // (28:1 28:0 is Enter) — a non-numeric value is silently
 // treated as a delay, so the tool translates names to codes
-// itself and never passes a name through. The allowlist is
-// single keys only: NO modifiers, NO combinations (no Ctrl/Alt/
-// Super chords — those need multi-key sequences and their own
-// safety review; a future op can add them). "return" and
-// "enter" are the same key; "esc" is an alias for "escape".
+// itself and never passes a name through. This map is the
+// single-key allowlist; M-E3 chords (input_chord.go) build on
+// it with an explicit modifier allowlist and deny list.
+// "return" and "enter" are the same key; "esc" is an alias for
+// "escape".
 var inputKeyCodes = map[string]int{
 	"return": 28, "enter": 28,
 	"escape": 1, "esc": 1,
@@ -227,15 +266,25 @@ var inputKeyCodes = map[string]int{
 
 // inputArgs is the tool's JSON arguments.
 type inputArgs struct {
-	Op         string `json:"op"`          // move | click | type | key
-	X          *int   `json:"x"`           // move / click by coordinates
-	Y          *int   `json:"y"`           // move / click by coordinates
-	Button     string `json:"button"`      // click: left | right | middle
-	Clicks     *int   `json:"clicks"`      // click: 1 | 2
-	SnapshotID string `json:"snapshot_id"` // click by element
-	ElementID  *int   `json:"element_id"`  // click by element
-	Text       string `json:"text"`        // type
-	Key        string `json:"key"`         // key
+	Op         string `json:"op"`             // move | click | type | key | scroll | drag
+	X          *int   `json:"x"`              // move / click / scroll by coordinates
+	Y          *int   `json:"y"`              // move / click / scroll by coordinates
+	Button     string `json:"button"`         // click / drag: left | right | middle
+	Clicks     *int   `json:"clicks"`         // click: 1 | 2
+	SnapshotID string `json:"snapshot_id"`    // click / scroll / drag-from by element
+	ElementID  *int   `json:"element_id"`     // click / scroll / drag-from by element
+	Text       string `json:"text"`           // type
+	Key        string `json:"key"`            // key
+	DeltaX     *int   `json:"delta_x"`        // scroll: wheel notches, + right
+	DeltaY     *int   `json:"delta_y"`        // scroll: wheel notches, + down
+	FromX      *int   `json:"from_x"`         // drag start by coordinates
+	FromY      *int   `json:"from_y"`         // drag start by coordinates
+	ToX        *int   `json:"to_x"`           // drag end by coordinates
+	ToY        *int   `json:"to_y"`           // drag end by coordinates
+	ToSnapshot string `json:"to_snapshot_id"` // drag end by element
+	ToElement  *int   `json:"to_element_id"`  // drag end by element
+	Steps      *int   `json:"steps"`          // drag: interpolated moves
+	DurationMs *int   `json:"duration_ms"`    // drag: total move time
 }
 
 // inputSummary is the JSON text returned on success.
@@ -250,6 +299,11 @@ type inputSummary struct {
 	Element    *inputElement `json:"element,omitempty"`     // click by snapshot
 	CharsTyped int           `json:"chars_typed,omitempty"` // type: count only, never the text
 	Key        string        `json:"key,omitempty"`
+	DeltaX     int           `json:"delta_x,omitempty"` // scroll: notches emitted
+	DeltaY     int           `json:"delta_y,omitempty"` // scroll: notches emitted
+	From       *cursorPos    `json:"from,omitempty"`    // drag start
+	To         *cursorPos    `json:"to,omitempty"`      // drag end
+	Steps      int           `json:"steps,omitempty"`   // drag: interpolated moves
 	// Click verification (F-A23W2-9): the oracle re-read after
 	// the click. PostClickCursor is the cursor right after the
 	// click (nil when the re-read failed); ClickVerified is true
@@ -368,7 +422,7 @@ type inputTool struct {
 	lookPath        func(name string) (string, error)
 	homeDir         func() (string, error)
 	now             func() time.Time
-	sleep           func(time.Duration)
+	sleep           func(ctx context.Context, d time.Duration) error
 	runKWinHelper   func(ctx context.Context, helperPath string) ([]byte, error)
 	writeKWinHelper func() (string, error)
 	socketPath      func() (string, error)
@@ -403,7 +457,7 @@ func newInputToolWithBudget(budget *CaptureBudget, owner bool) *inputTool {
 		lookPath:    exec.LookPath,
 		homeDir:     os.UserHomeDir,
 		now:         time.Now,
-		sleep:       time.Sleep,
+		sleep:       sleepCtx,
 	}
 	t.ydotool = t.defaultYdotool
 	t.runKWinHelper = t.defaultRunKWinHelper
@@ -412,10 +466,29 @@ func newInputToolWithBudget(budget *CaptureBudget, owner bool) *inputTool {
 	return t
 }
 
+// sleepCtx sleeps for d or until ctx is done, whichever comes
+// first, returning ctx.Err() on interruption. Every input sleep
+// goes through it: a drag step can wait 2.5 s (steps=2,
+// duration_ms=5000) and a cancel during it must reach the
+// cancel-and-release path at once, not after the step timer.
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (t *inputTool) Name() string { return "input" }
 
 func (t *inputTool) Description() string {
-	return "Act on the desktop: move the cursor, click, type text or press a single key (ydotool). move takes absolute {x, y} and corrects itself against the compositor's cursor position until it lands within a few pixels or gives up honestly; click takes {button, clicks} plus either {x, y} or {snapshot_id, element_id} from a ground call (the snapshot form is preferred — it clicks a grounded element, never a guessed coordinate; a coordinate click needs a grounding from the last 60 s, or it is refused — ground first); type takes printable {text} (no control characters — Tab/Return only via key); key takes one key from the allowlist (Return, Escape, Tab, BackSpace, Delete, Home, End, PageUp, PageDown, arrows, Space, F1–F12 — no modifiers or combinations). Gated (destructive): click/type/key can activate, close or submit things. Refuses on sensitive windows (password manager / bank / payment / one-time-code) and in unattended (cron) turns, and when the ydotool daemon is not running."
+	return "Act on the desktop: move the cursor, click, scroll, drag, type text or press a single key (ydotool). move takes absolute {x, y} and corrects itself against the compositor's cursor position until it lands within a few pixels or gives up honestly; click takes {button, clicks} plus either {x, y} or {snapshot_id, element_id} from a ground call (the snapshot form is preferred — it clicks a grounded element, never a guessed coordinate; a coordinate click needs a grounding from the last 60 s, or it is refused — ground first); type takes printable {text} (no control characters — Tab/Return only via key); scroll takes {delta_x, delta_y} wheel notches (positive delta_y = down, at most 20 per axis) plus a target like click ({x, y} with a fresh grounding, or {snapshot_id, element_id}); drag takes a from and a to (each {from_x, from_y}/{to_x, to_y} with a fresh grounding, or snapshot element ids), optional {button, steps (1–50), duration_ms (0–5000)}; a failed drag is cancelled (return + Escape) before release; key takes one allowlisted key (Return, Escape, Tab, BackSpace, Delete, Home, End, PageUp, PageDown, arrows, Space, F1–F12) or one chord of up to 3 modifiers (ctrl/alt/shift/super) plus such a key, a letter, or a digit (e.g. ctrl+c, ctrl+shift+t, alt+tab); session/lock/close/terminal/launcher/move-resize chords (ctrl+alt+delete, super+l, alt+f4, alt+f2, super+digit) are denied. Gated (destructive): click/scroll/drag/type/key can activate, close or submit things. Refuses on sensitive windows (password manager / bank / payment / one-time-code) and in unattended (cron) turns, and when the ydotool daemon is not running."
 }
 
 func (t *inputTool) Definition() model.ToolDefinition {
@@ -425,15 +498,25 @@ func (t *inputTool) Definition() model.ToolDefinition {
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"op":          map[string]any{"type": "string", "enum": []string{"move", "click", "type", "key"}, "description": "Which input action to perform."},
-				"x":           map[string]any{"type": "integer", "description": "Target x in screen pixels (move, or click by coordinates — a coordinate click needs a grounding from the last 60 s)."},
-				"y":           map[string]any{"type": "integer", "description": "Target y in screen pixels (move, or click by coordinates — a coordinate click needs a grounding from the last 60 s)."},
-				"button":      map[string]any{"type": "string", "enum": []string{"left", "right", "middle"}, "description": "Click button (default left)."},
-				"clicks":      map[string]any{"type": "integer", "minimum": 1, "maximum": 2, "description": "Number of clicks: 1 (default) or 2 for a double-click."},
-				"snapshot_id": map[string]any{"type": "string", "description": "Click by element: the snapshot_id from a ground call (with element_id). The snapshot must be the newest grounding and under 60 s old, or the click is refused — ground again."},
-				"element_id":  map[string]any{"type": "integer", "description": "Click by element: the element id from that grounding's element list."},
-				"text":        map[string]any{"type": "string", "description": "Text to type (type only): printable characters, at most 1000 runes, no control characters — a newline or tab in the text is refused; use key Return / Tab instead. The typed text is never echoed back in the result."},
-				"key":         map[string]any{"type": "string", "description": "Single key to press (key only): Return, Escape, Tab, BackSpace, Delete, Home, End, PageUp, PageDown, Up, Down, Left, Right, Space, F1–F12. No modifiers or combinations."},
+				"op":             map[string]any{"type": "string", "enum": []string{"move", "click", "type", "key", "scroll", "drag"}, "description": "Which input action to perform."},
+				"x":              map[string]any{"type": "integer", "description": "Target x in screen pixels (move, or click by coordinates — a coordinate click needs a grounding from the last 60 s)."},
+				"y":              map[string]any{"type": "integer", "description": "Target y in screen pixels (move, or click by coordinates — a coordinate click needs a grounding from the last 60 s)."},
+				"button":         map[string]any{"type": "string", "enum": []string{"left", "right", "middle"}, "description": "Click button (default left)."},
+				"clicks":         map[string]any{"type": "integer", "minimum": 1, "maximum": 2, "description": "Number of clicks: 1 (default) or 2 for a double-click."},
+				"snapshot_id":    map[string]any{"type": "string", "description": "Click by element: the snapshot_id from a ground call (with element_id). The snapshot must be the newest grounding and under 60 s old, or the click is refused — ground again."},
+				"element_id":     map[string]any{"type": "integer", "description": "Click by element: the element id from that grounding's element list."},
+				"text":           map[string]any{"type": "string", "description": "Text to type (type only): printable characters, at most 1000 runes, no control characters — a newline or tab in the text is refused; use key Return / Tab instead. The typed text is never echoed back in the result."},
+				"key":            map[string]any{"type": "string", "description": "Key to press (key only): one allowlisted key (Return, Escape, Tab, BackSpace, Delete, Home, End, PageUp, PageDown, Up, Down, Left, Right, Space, F1–F12) or a chord of up to 3 modifiers (ctrl/alt/shift/super) + such a key, a letter, or a digit, e.g. ctrl+c. Denied: session/lock/close/terminal/launcher/move-resize chords (ctrl+alt+delete, super+l, alt+f4, alt+f2, super+digit). No raw keycodes."},
+				"delta_x":        map[string]any{"type": "integer", "minimum": -20, "maximum": 20, "description": "Scroll only: horizontal wheel notches (positive = right). At least one of delta_x/delta_y must be non-zero."},
+				"delta_y":        map[string]any{"type": "integer", "minimum": -20, "maximum": 20, "description": "Scroll only: vertical wheel notches (positive = down, negative = up)."},
+				"from_x":         map[string]any{"type": "integer", "description": "Drag start x by coordinates (needs a grounding from the last 60 s); or use snapshot_id + element_id for the start."},
+				"from_y":         map[string]any{"type": "integer", "description": "Drag start y by coordinates."},
+				"to_x":           map[string]any{"type": "integer", "description": "Drag end x by coordinates (needs a grounding from the last 60 s); or use to_snapshot_id + to_element_id for the end."},
+				"to_y":           map[string]any{"type": "integer", "description": "Drag end y by coordinates."},
+				"to_snapshot_id": map[string]any{"type": "string", "description": "Drag end by element: snapshot_id from a ground call (with to_element_id), newest grounding under 60 s old."},
+				"to_element_id":  map[string]any{"type": "integer", "description": "Drag end by element: the element id from that grounding."},
+				"steps":          map[string]any{"type": "integer", "minimum": 1, "maximum": 50, "description": "Drag only: interpolated moves between from and to (default 10)."},
+				"duration_ms":    map[string]any{"type": "integer", "minimum": 0, "maximum": 5000, "description": "Drag only: total move time in milliseconds (default 500)."},
 			},
 			"required": []string{"op"},
 		},
@@ -448,6 +531,9 @@ func (t *inputTool) Definition() model.ToolDefinition {
 //     for exactly that reason;
 //   - click can activate, close or submit whatever is under the
 //     target — a destructive effect on the machine;
+//   - scroll/drag act on whatever is under the target: a drag
+//     can move files, select text or drop onto a control, and a
+//     scroll can change what a later click lands on;
 //   - type/key send keystrokes to whatever window is focused,
 //     which can enter text into the wrong field or submit a form.
 //
@@ -543,7 +629,10 @@ func (t *inputTool) ExecuteResult(ctx context.Context, args json.RawMessage) (re
 	// target (coordinates or snapshot element centre) is
 	// resolved here, so an unknown/stale snapshot fails fast.
 	var target *cursorPos
-	var keyCode int
+	var dragFrom, dragTo *cursorPos
+	dragSteps, dragMs := inputDragDefaultSteps, inputDragDefaultMs
+	deltaX, deltaY := 0, 0
+	var chord keyChord
 	button := a.Button
 	clicks := 1
 	switch strings.ToLower(strings.TrimSpace(a.Op)) {
@@ -603,6 +692,58 @@ func (t *inputTool) ExecuteResult(ctx context.Context, args json.RawMessage) (re
 			}
 			target = &cursorPos{X: *a.X, Y: *a.Y}
 		}
+	case "scroll":
+		if a.DeltaX != nil {
+			deltaX = *a.DeltaX
+		}
+		if a.DeltaY != nil {
+			deltaY = *a.DeltaY
+		}
+		if deltaX == 0 && deltaY == 0 {
+			return invalid("scroll needs a non-zero delta_x and/or delta_y (wheel notches, positive delta_y scrolls down)")
+		}
+		if deltaX > inputMaxScrollNotches || deltaX < -inputMaxScrollNotches || deltaY > inputMaxScrollNotches || deltaY < -inputMaxScrollNotches {
+			return invalid("scroll delta (%d, %d) is over the bound: at most %d notches per axis per call — split it across calls", deltaX, deltaY, inputMaxScrollNotches)
+		}
+		pt, err := t.resolvePoint(ctx, "scroll", "", a.SnapshotID, a.ElementID, a.X, a.Y)
+		if err != nil {
+			return invalid("%v", err)
+		}
+		target = pt
+	case "drag":
+		if button == "" {
+			button = "left"
+		}
+		if _, ok := inputClickCodes[button]; !ok {
+			return invalid("button must be left, right or middle, got %q", a.Button)
+		}
+		if a.Steps != nil {
+			dragSteps = *a.Steps
+		}
+		if dragSteps < 1 || dragSteps > inputDragMaxSteps {
+			return invalid("steps must be between 1 and %d, got %d", inputDragMaxSteps, dragSteps)
+		}
+		if a.DurationMs != nil {
+			dragMs = *a.DurationMs
+		}
+		if dragMs < 0 || dragMs > inputDragMaxMs {
+			return invalid("duration_ms must be between 0 and %d, got %d", inputDragMaxMs, dragMs)
+		}
+		if err := checkPointShape("drag", "from", a.SnapshotID, a.ElementID, a.FromX, a.FromY); err != nil {
+			return invalid("%v", err)
+		}
+		if err := checkPointShape("drag", "to", a.ToSnapshot, a.ToElement, a.ToX, a.ToY); err != nil {
+			return invalid("%v", err)
+		}
+		from, err := t.resolvePoint(ctx, "drag", "from", a.SnapshotID, a.ElementID, a.FromX, a.FromY)
+		if err != nil {
+			return invalid("%v", err)
+		}
+		to, err := t.resolvePoint(ctx, "drag", "to", a.ToSnapshot, a.ToElement, a.ToX, a.ToY)
+		if err != nil {
+			return invalid("%v", err)
+		}
+		dragFrom, dragTo = from, to
 	case "type":
 		if a.Text == "" {
 			return invalid("type needs non-empty text")
@@ -616,13 +757,13 @@ func (t *inputTool) ExecuteResult(ctx context.Context, args json.RawMessage) (re
 			}
 		}
 	case "key":
-		code, ok := inputKeyCodes[strings.ToLower(strings.TrimSpace(a.Key))]
-		if !ok {
-			return invalid("key %q is not in the allowlist (Return, Escape, Tab, BackSpace, Delete, Home, End, PageUp, PageDown, Up, Down, Left, Right, Space, F1–F12): no modifiers or combinations", a.Key)
+		parsed, err := parseKeyChord(a.Key)
+		if err != nil {
+			return invalid("%v", err)
 		}
-		keyCode = code
+		chord = parsed
 	default:
-		return invalid("op must be move, click, type or key, got %q", a.Op)
+		return invalid("op must be move, click, type, key, scroll or drag, got %q", a.Op)
 	}
 	op := strings.ToLower(strings.TrimSpace(a.Op))
 
@@ -715,6 +856,41 @@ func (t *inputTool) ExecuteResult(ctx context.Context, args json.RawMessage) (re
 		if a.SnapshotID != "" {
 			summary.Element = &inputElement{SnapshotID: a.SnapshotID, ElementID: *a.ElementID}
 		}
+	case "scroll":
+		if _, err := t.checkPointSensitive(ctx, target.X, target.Y, a.SnapshotID, a.ElementID, "scroll"); err != nil {
+			return denied("%v", err)
+		}
+		final, iters, err := t.doScroll(ctx, a.SnapshotID, a.ElementID, *target, deltaX, deltaY)
+		if err != nil {
+			return failed("%v", err)
+		}
+		summary.Target = target
+		summary.Final = &final
+		summary.Iterations = iters
+		summary.Reached = true
+		summary.DeltaX = deltaX
+		summary.DeltaY = deltaY
+		if a.SnapshotID != "" {
+			summary.Element = &inputElement{SnapshotID: a.SnapshotID, ElementID: *a.ElementID}
+		}
+	case "drag":
+		if err := t.checkDragSensitive(ctx, a, *dragFrom, *dragTo); err != nil {
+			return denied("%v", err)
+		}
+		final, iters, err := t.doDrag(ctx, a, button, dragSteps, dragMs, *dragFrom, *dragTo)
+		if err != nil {
+			return failed("%v", err)
+		}
+		summary.From = dragFrom
+		summary.To = dragTo
+		summary.Final = &final
+		summary.Iterations = iters
+		summary.Reached = withinTolerance(final, dragTo.X, dragTo.Y)
+		summary.Button = button
+		summary.Steps = dragSteps
+		if !summary.Reached {
+			summary.Warning = "the drag was released but the cursor is not on the drop target — verify on screen before retrying."
+		}
 	case "type":
 		info, err := t.checkTypeSensitive(ctx)
 		if err != nil {
@@ -740,11 +916,21 @@ func (t *inputTool) ExecuteResult(ctx context.Context, args json.RawMessage) (re
 		if err := t.recheckFocus(ctx, info.focus); err != nil {
 			return denied("%v", err)
 		}
-		code := strconv.Itoa(keyCode)
-		if _, err := t.ydotool(ctx, "", "key", code+":1", code+":0"); err != nil {
-			return failed("ydotool key failed: %v", err)
+		if _, err := t.ydotool(ctx, "", append([]string{"key"}, chord.press...)...); err != nil {
+			// A chord that failed mid-sequence may leave a
+			// modifier held — every later keystroke would
+			// become a chord. Release all keys on a
+			// cancellation-detached context, like the drag
+			// button release, and say whether it worked.
+			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), inputDragReleaseWait)
+			_, rerr := t.ydotool(rctx, "", append([]string{"key"}, chord.release...)...)
+			cancel()
+			if rerr != nil {
+				return failed("ydotool key failed (%v) and the key release also failed (%v): a modifier may still be held", err, rerr)
+			}
+			return failed("ydotool key failed: %v (keys released)", err)
 		}
-		summary.Key = strings.ToLower(strings.TrimSpace(a.Key))
+		summary.Key = chord.name
 	}
 
 	text, err := json.Marshal(summary)
@@ -848,11 +1034,18 @@ func (t *inputTool) defaultWriteKWinHelper() (string, error) {
 // defaultRunKWinHelper runs the KWin cursor helper with the KWin
 // timeout and returns its stdout. Any failure (exit code,
 // timeout, empty output) is an error — the caller fails the
-// move instead of moving on a missing oracle.
+// move instead of moving on a missing oracle. The sensitive
+// substrings travel as argv so the helper's KWin script can run
+// the sensitive check itself (F-M2R-15: titles never leave KWin
+// — the script's print() output lands in the systemd journal —
+// and only the matched pattern comes back as sens). Without
+// them the script has no patterns to match and the focus/
+// sensitive guards reading sens from this helper see it always
+// empty.
 func (t *inputTool) defaultRunKWinHelper(ctx context.Context, helperPath string) ([]byte, error) {
 	hctx, cancel := context.WithTimeout(ctx, inputKWinTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(hctx, "python3", helperPath)
+	cmd := exec.CommandContext(hctx, "python3", append([]string{helperPath}, sensitiveWindowTitles...)...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -996,7 +1189,9 @@ func (t *inputTool) correctTo(ctx context.Context, tx, ty int, cur cursorPos) (c
 		// Let the compositor apply the motion before the
 		// oracle re-reads, or the loop corrects a stale
 		// position and oscillates.
-		t.sleep(inputMoveSettle)
+		if err := t.sleep(ctx, inputMoveSettle); err != nil {
+			return cursorPos{}, i, err
+		}
 		out, err := t.readCursor(ctx)
 		if err != nil {
 			return cursorPos{}, i, err
@@ -1231,13 +1426,12 @@ func (t *inputTool) doClick(ctx context.Context, button string, clicks int, snap
 			if clickSettle := time.Until(clickAt.Add(diffSettle)); clickSettle > wait {
 				wait = clickSettle
 			}
-			if wait > 0 {
-				t.sleep(wait)
-			}
-			if afterImg := t.tryDiffCapture(ctx); afterImg != nil {
-				if visible, _, err := diffVisibleChange(beforeImg, afterImg, target); err == nil && !visible {
-					out.verified = false
-					out.noVisibleEffect = true
+			if wait <= 0 || t.sleep(ctx, wait) == nil {
+				if afterImg := t.tryDiffCapture(ctx); afterImg != nil {
+					if visible, _, err := diffVisibleChange(beforeImg, afterImg, target); err == nil && !visible {
+						out.verified = false
+						out.noVisibleEffect = true
+					}
 				}
 			}
 		}
@@ -1298,11 +1492,307 @@ func focusProvesMiss(before *focusIdentity, beforeWindows []kwinWindow, afterWin
 // coordinate — but coordinates stay available for targets the
 // grounding could not list (the W4 live click was one), as long
 // as the screen they came from is still fresh.
-func requireFreshGrounding() error {
+func requireFreshGrounding() error { return requireFreshGroundingFor("click") }
+
+// requireFreshGroundingFor is requireFreshGrounding for the
+// other coordinate-target ops (scroll, drag): the same gate,
+// the op named in the refusal.
+func requireFreshGroundingFor(op string) error {
 	if !groundSnapshots.latestFresh(time.Now()) {
-		return fmt.Errorf("coordinate click needs a grounding from the last %v: ground first, then click — or click by snapshot_id + element_id", groundSnapshotTTL)
+		return fmt.Errorf("coordinate %s needs a grounding from the last %v: ground first, then %s — or %s by snapshot_id + element_id", op, groundSnapshotTTL, op, op)
 	}
 	return nil
+}
+
+// resolvePoint resolves one scroll/drag target (M-E2) with the
+// click gating: either a snapshot element (newest grounding,
+// under the TTL, same chat — GroundSnapshotElementCentre
+// enforces all three) or bounded coordinates, which require a
+// fresh grounding so the numbers name the current screen, never
+// a remembered one. label is "" for scroll's single target and
+// "from"/"to" for a drag's endpoints; it prefixes the field
+// names in refusals.
+// checkPointShape validates one target's form (exactly one of
+// snapshot/coords, both halves present) without resolving it, so
+// a drag can reject a malformed endpoint before the other
+// endpoint's grounding check masks the real error.
+func checkPointShape(op, label, snapshotID string, elementID, x, y *int) error {
+	snapField, elemField, xField, yField := "snapshot_id", "element_id", "x", "y"
+	if label != "" {
+		snapField, elemField = label+"_snapshot_id", label+"_element_id"
+		xField, yField = label+"_x", label+"_y"
+		if label == "from" {
+			// The drag start reuses click's field names.
+			snapField, elemField = "snapshot_id", "element_id"
+		}
+	}
+	bySnapshot := snapshotID != "" || elementID != nil
+	byCoords := x != nil || y != nil
+	if bySnapshot && byCoords {
+		return fmt.Errorf("%s %s takes either %s + %s or %s + %s, not both", op, label, snapField, elemField, xField, yField)
+	}
+	if !bySnapshot && !byCoords {
+		return fmt.Errorf("%s needs a %s target: either %s + %s or %s + %s", op, label, snapField, elemField, xField, yField)
+	}
+	if bySnapshot && (snapshotID == "" || elementID == nil) {
+		return fmt.Errorf("%s %s by element needs both %s and %s", op, label, snapField, elemField)
+	}
+	if byCoords && (x == nil || y == nil) {
+		return fmt.Errorf("%s %s by coordinates needs both %s and %s", op, label, xField, yField)
+	}
+	return nil
+}
+
+func (t *inputTool) resolvePoint(ctx context.Context, op, label, snapshotID string, elementID, x, y *int) (*cursorPos, error) {
+	if err := checkPointShape(op, label, snapshotID, elementID, x, y); err != nil {
+		return nil, err
+	}
+	if snapshotID != "" {
+		centre, err := GroundSnapshotElementCentre(ctx, snapshotID, *elementID)
+		if err != nil {
+			return nil, fmt.Errorf("cannot %s %s element %d in snapshot %s: %v", op, label, *elementID, snapshotID, err)
+		}
+		return &cursorPos{X: centre.X, Y: centre.Y}, nil
+	}
+	if err := t.validatePoint(*x, *y); err != nil {
+		return nil, err
+	}
+	if err := requireFreshGroundingFor(op); err != nil {
+		return nil, err
+	}
+	return &cursorPos{X: *x, Y: *y}, nil
+}
+
+// doScroll moves to the target (closed-loop — a failed move
+// aborts before any wheel event, so the scroll never lands on
+// the wrong window), re-validates the target the way doClick
+// does, then emits one bounded wheel event.
+func (t *inputTool) doScroll(ctx context.Context, snapshotID string, elementID *int, target cursorPos, deltaX, deltaY int) (cursorPos, int, error) {
+	final, iters, err := t.doMove(ctx, target.X, target.Y)
+	if err != nil {
+		return cursorPos{}, iters, err
+	}
+	if snapshotID != "" && elementID != nil {
+		if _, err := t.revalidateSnapshotElement(ctx, snapshotID, *elementID, final); err != nil {
+			return cursorPos{}, iters, err
+		}
+	} else if err := requireFreshGroundingFor("scroll"); err != nil {
+		return cursorPos{}, iters, err
+	}
+	if _, err := t.ydotool(ctx, "", "mousemove", "--wheel", "-x", strconv.Itoa(deltaX), "-y", strconv.Itoa(deltaY)); err != nil {
+		return cursorPos{}, iters, fmt.Errorf("ydotool wheel scroll failed: %v", err)
+	}
+	return final, iters, nil
+}
+
+// doDrag presses the button at from, moves to to in bounded
+// interpolated steps, corrects onto to closed-loop while still
+// held (acceleration distorts the relative steps; the drop
+// point is what matters), re-validates a snapshot drop target
+// at the cursor while still held, then releases. The release
+// is unconditional once the press has been attempted: every
+// error path after the press releases first, on a
+// cancellation-detached context, and the returned error says
+// whether the release succeeded — a held button the model does
+// not know about would corrupt every later input.
+//
+// A failed/cancelled drag is cancelled before release, not
+// merely released: releasing mid-drag IS a drop (file moved,
+// selection committed) at whatever point the failure left the
+// cursor. The cancel returns the cursor to the drag start
+// (closed-loop, still held — the reverse of the path already
+// traversed and sensitive-checked) and then sends Escape
+// while held (the standard drag-cancel keystroke), both on
+// the detached context; only then does it release. When part
+// of the cancel cannot be carried out, the error says so and
+// warns a drop may have occurred at the release point.
+func (t *inputTool) doDrag(ctx context.Context, a inputArgs, button string, steps, durationMs int, from, to cursorPos) (cursorPos, int, error) {
+	final, iters, err := t.doMove(ctx, from.X, from.Y)
+	if err != nil {
+		return cursorPos{}, iters, err
+	}
+	// Re-validate before the press, like doClick: a snapshot
+	// start must still be at the cursor; coordinate endpoints
+	// need the grounding still fresh. The to-element is
+	// re-validated at the cursor after the held correction,
+	// before release (below).
+	if a.SnapshotID != "" && a.ElementID != nil {
+		if _, err := t.revalidateSnapshotElement(ctx, a.SnapshotID, *a.ElementID, final); err != nil {
+			return cursorPos{}, iters, err
+		}
+	}
+	if a.FromX != nil || a.ToX != nil {
+		if err := requireFreshGroundingFor("drag"); err != nil {
+			return cursorPos{}, iters, err
+		}
+	}
+	down := fmt.Sprintf("0x%02X", 0x40|(inputClickCodes[button]&0x0F))
+	up := fmt.Sprintf("0x%02X", 0x80|(inputClickCodes[button]&0x0F))
+	release := func() error {
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), inputDragReleaseWait)
+		defer cancel()
+		_, err := t.ydotool(rctx, "", "click", up)
+		return err
+	}
+	if _, err := t.ydotool(ctx, "", "click", down); err != nil {
+		// The press may have landed (timeout) or not; release
+		// either way — releasing an unpressed button is a
+		// no-op, leaving a pressed one held is not. No Escape
+		// cancel here: with no drag known to exist, a stray
+		// Escape could close a dialog, and the cursor is
+		// still at the drag start, so the worst case is a
+		// click there — which the error names.
+		if rerr := release(); rerr != nil {
+			return cursorPos{}, iters, fmt.Errorf("ydotool drag press failed (%v) and the button release also failed (%v): the %s button may still be held", err, rerr, button)
+		}
+		return cursorPos{}, iters, fmt.Errorf("ydotool drag press failed: %v (button released at the drag start; if the press had landed, that release may have acted as a click there — verify on screen)", err)
+	}
+	// From here the button is held: every exit cancels the
+	// drag (return to origin, then Escape, still held) and
+	// releases, on detached contexts so a cancelled ctx
+	// cannot strand the button or force a drop.
+	fail := func(err error) (cursorPos, int, error) {
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), inputDragReleaseWait)
+		_, _, returnErr := t.doMove(cctx, from.X, from.Y)
+		esc := strconv.Itoa(inputKeyCodes["escape"])
+		_, escErr := t.ydotool(cctx, "", "key", esc+":1", esc+":0")
+		cancel()
+		if rerr := release(); rerr != nil {
+			return cursorPos{}, iters, fmt.Errorf("%v; the button release also failed (%v): the %s button may still be held, and a drop may occur wherever it is finally released", err, rerr, button)
+		}
+		switch {
+		case returnErr == nil && escErr == nil:
+			return cursorPos{}, iters, fmt.Errorf("%v (drag cancelled: cursor returned to the drag start and Escape sent while held, button released — no drop should have occurred; verify on screen)", err)
+		case escErr == nil:
+			return cursorPos{}, iters, fmt.Errorf("%v (Escape cancel sent while held and button released at the failure point, but the cursor could not be returned to the drag start (%v): most apps cancel on Escape, yet a drop may have occurred at the release point — verify on screen)", err, returnErr)
+		case returnErr == nil:
+			return cursorPos{}, iters, fmt.Errorf("%v (button released back at the drag start, but the Escape cancel failed (%v): dropping at the origin is normally a no-op, yet a drop may have occurred there — verify on screen)", err, escErr)
+		default:
+			return cursorPos{}, iters, fmt.Errorf("%v (button released at the failure point; returning to the drag start failed (%v) and the Escape cancel failed (%v): a drop may have occurred at the release point — verify on screen)", err, returnErr, escErr)
+		}
+	}
+	prev := from
+	for i := 1; i <= steps; i++ {
+		wx := int(math.Round(float64(from.X) + float64(to.X-from.X)*float64(i)/float64(steps)))
+		wy := int(math.Round(float64(from.Y) + float64(to.Y-from.Y)*float64(i)/float64(steps)))
+		if dx, dy := wx-prev.X, wy-prev.Y; dx != 0 || dy != 0 {
+			if _, err := t.ydotool(ctx, "", "mousemove", "-x", strconv.Itoa(dx), "-y", strconv.Itoa(dy)); err != nil {
+				return fail(fmt.Errorf("ydotool drag move failed at step %d of %d: %v", i, steps, err))
+			}
+			iters++
+		}
+		prev = cursorPos{X: wx, Y: wy}
+		if durationMs > 0 && i < steps {
+			// Ctx-interruptible: steps=2/duration_ms=5000
+			// sleeps 2.5 s per step, and a cancel must reach
+			// the cancel-and-release path at once.
+			if err := t.sleep(ctx, time.Duration(durationMs)*time.Millisecond/time.Duration(steps)); err != nil {
+				return fail(fmt.Errorf("drag cancelled at step %d of %d: %v", i, steps, err))
+			}
+		}
+	}
+	// Closed-loop correction onto the drop point, button held.
+	cur, err := t.readCursor(ctx)
+	if err != nil {
+		return fail(fmt.Errorf("cannot read the cursor during the drag: %v", err))
+	}
+	pos, corr, err := t.correctTo(ctx, to.X, to.Y, cur.Cursor)
+	iters += corr
+	if err != nil {
+		return fail(err)
+	}
+	// Re-validate the drop target at the cursor while still
+	// held: a to-element that moved (or a grounding that went
+	// stale) during the drag must not receive the drop at
+	// stale coordinates — cancel instead. Cost, stated: one
+	// AT-SPI walk with the button held for a snapshot target,
+	// the same price a snapshot click pays before pressing.
+	if a.ToSnapshot != "" && a.ToElement != nil {
+		if _, err := t.revalidateSnapshotElement(ctx, a.ToSnapshot, *a.ToElement, pos); err != nil {
+			return fail(fmt.Errorf("the drop target failed re-validation while the button was held, so the drag was not dropped there: %v", err))
+		}
+	} else if a.ToX != nil {
+		if err := requireFreshGroundingFor("drag"); err != nil {
+			return fail(fmt.Errorf("the grounding went stale during the drag, so the drag was not dropped at the coordinate target: %v", err))
+		}
+	}
+	if err := release(); err != nil {
+		return cursorPos{}, iters, fmt.Errorf("the drag reached (%d, %d) but the button release failed (%v): the %s button may still be held", to.X, to.Y, err, button)
+	}
+	// Best-effort final oracle read; the corrected position
+	// stands when it fails.
+	if post, err := t.readCursor(ctx); err == nil {
+		pos = post.Cursor
+	}
+	return pos, iters, nil
+}
+
+// checkDragSensitive applies the click precise-box rule to both
+// drag endpoints and, when a sensitive window's box is precisely
+// known, refuses a drag whose straight path crosses it — a held
+// button dragged across a password manager can select or drop
+// into it even with both endpoints outside. The path is tested
+// against BOTH endpoint enumerations: each check pays its own
+// AT-SPI walk, and a sensitive window appearing (or moving)
+// between the two walks must not slip past the path test just
+// because the first walk did not see it.
+func (t *inputTool) checkDragSensitive(ctx context.Context, a inputArgs, from, to cursorPos) error {
+	fromInfo, err := t.checkPointSensitive(ctx, from.X, from.Y, a.SnapshotID, a.ElementID, "drag")
+	if err != nil {
+		return err
+	}
+	toInfo, err := t.checkPointSensitive(ctx, to.X, to.Y, a.ToSnapshot, a.ToElement, "drag")
+	if err != nil {
+		return err
+	}
+	for _, info := range []inputWindowInfo{fromInfo, toInfo} {
+		for _, w := range info.windows {
+			if TitleLooksSensitive(w.Title) && segmentIntersectsRect(from, to, w.X, w.Y, w.W, w.H) {
+				return fmt.Errorf("the drag path crosses a %s: I will not drag across it", SensitiveTitleCategory(w.Title))
+			}
+		}
+		for i := range info.contentWindows {
+			w := info.windows[i]
+			if segmentIntersectsRect(from, to, w.X, w.Y, w.W, w.H) {
+				return fmt.Errorf("the drag path crosses a %s: I will not drag across it", info.contentHit)
+			}
+		}
+	}
+	return nil
+}
+
+// segmentIntersectsRect reports whether the segment a-b touches
+// the rectangle (x, y, w, h) — slab method; endpoints inside
+// count (the point checks already refused those, this is the
+// crossing case).
+func segmentIntersectsRect(a, b cursorPos, x, y, w, h int) bool {
+	dx, dy := float64(b.X-a.X), float64(b.Y-a.Y)
+	tmin, tmax := 0.0, 1.0
+	for _, slab := range []struct{ p, d, lo, hi float64 }{
+		{float64(a.X), dx, float64(x), float64(x + w)},
+		{float64(a.Y), dy, float64(y), float64(y + h)},
+	} {
+		if slab.d == 0 {
+			if slab.p < slab.lo || slab.p > slab.hi {
+				return false
+			}
+			continue
+		}
+		t1, t2 := (slab.lo-slab.p)/slab.d, (slab.hi-slab.p)/slab.d
+		if t1 > t2 {
+			t1, t2 = t2, t1
+		}
+		if t1 > tmin {
+			tmin = t1
+		}
+		if t2 < tmax {
+			tmax = t2
+		}
+		if tmin > tmax {
+			return false
+		}
+	}
+	return true
 }
 
 // revalidateSnapshotElement re-reads the live accessibility tree
@@ -2048,13 +2538,22 @@ func (t *inputTool) checkTypeSensitive(ctx context.Context) (inputWindowInfo, er
 // and the click itself is still open — doClick re-validates the
 // element fresh right before the click — see F-A23W2-1.)
 func (t *inputTool) checkClickSensitive(ctx context.Context, x, y int, snapshotID string, elementID *int) error {
+	_, err := t.checkPointSensitive(ctx, x, y, snapshotID, elementID, "click")
+	return err
+}
+
+// checkPointSensitive is checkClickSensitive generalised to the
+// other point-target ops (scroll, drag endpoints): same
+// precise-box rule, the verb named in refusals, and the window
+// enumeration returned so a drag can also test its path.
+func (t *inputTool) checkPointSensitive(ctx context.Context, x, y int, snapshotID string, elementID *int, verb string) (inputWindowInfo, error) {
 	info := t.windowInfo(ctx)
 	if !info.available {
-		return fmt.Errorf("cannot determine the visible windows (no accessibility tree and no window list): I will not click blind")
+		return info, fmt.Errorf("cannot determine the visible windows (no accessibility tree and no window list): I will not %s blind", verb)
 	}
 	hit := FindSensitiveTitle(info.titles)
 	if hit == "" && info.contentHit == "" {
-		return t.checkSnapshotGeometry(ctx, snapshotID, elementID, info)
+		return info, t.checkSnapshotGeometry(ctx, snapshotID, elementID, info)
 	}
 	// Precise path: every sensitive window — title-sensitive,
 	// content-sensitive, or both — has a KWin-corrected box, so
@@ -2062,17 +2561,17 @@ func (t *inputTool) checkClickSensitive(ctx context.Context, x, y int, snapshotI
 	// box on either signal refuses the click outright, naming
 	// the category of the signal that cannot be placed.
 	if hit != "" && !info.sensitivePrecise {
-		return fmt.Errorf("this screen shows a %s: I will not click while it is visible", SensitiveTitleCategory(hit))
+		return info, fmt.Errorf("this screen shows a %s: I will not %s while it is visible", SensitiveTitleCategory(hit), verb)
 	}
 	if info.contentHit != "" && !info.contentPrecise {
-		return fmt.Errorf("this screen shows a %s: I will not click while it is visible", info.contentHit)
+		return info, fmt.Errorf("this screen shows a %s: I will not %s while it is visible", info.contentHit, verb)
 	}
 	for _, w := range info.windows {
 		if !TitleLooksSensitive(w.Title) {
 			continue
 		}
 		if x >= w.X && x < w.X+w.W && y >= w.Y && y < w.Y+w.H {
-			return fmt.Errorf("the click target (%d, %d) is inside a %s: I will not click there", x, y, SensitiveTitleCategory(w.Title))
+			return info, fmt.Errorf("the %s target (%d, %d) is inside a %s: I will not %s there", verb, x, y, SensitiveTitleCategory(w.Title), verb)
 		}
 	}
 	// F-M2R-14: the same point-in-box test for the windows
@@ -2083,10 +2582,10 @@ func (t *inputTool) checkClickSensitive(ctx context.Context, x, y int, snapshotI
 	for i := range info.contentWindows {
 		w := info.windows[i]
 		if x >= w.X && x < w.X+w.W && y >= w.Y && y < w.Y+w.H {
-			return fmt.Errorf("the click target (%d, %d) is inside a %s: I will not click there", x, y, info.contentHit)
+			return info, fmt.Errorf("the %s target (%d, %d) is inside a %s: I will not %s there", verb, x, y, info.contentHit, verb)
 		}
 	}
-	return t.checkSnapshotGeometry(ctx, snapshotID, elementID, info)
+	return info, t.checkSnapshotGeometry(ctx, snapshotID, elementID, info)
 }
 
 // checkSnapshotGeometry verifies a snapshot click's geometry

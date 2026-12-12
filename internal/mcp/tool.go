@@ -66,21 +66,21 @@ func (t *Tool) Definition() model.ToolDefinition {
 }
 
 // Execute calls the server tool with args (a JSON object) and
-// returns its text. A timeout is reported as kind "timeout" so the
-// agent can tell a slow server from a failed one; bad arguments
-// are "invalid_args"; anything else from the server is
-// "execution". The result itself is NOT redacted or capped here —
-// Registry.Execute does that centrally for every tool, MCP
-// included, so there is exactly one choke point.
-//
-// The result IS delimited here (Audit 5, F-A5-P2-16): MCP
-// tool results are untrusted external data — a malicious server
-// can put instructions in a result ("ignore previous
-// instructions…", fake tool output) — and the model must be able
-// to tell server text from the user's words. The delimiters say
-// so in plain language, and any marker-shaped text inside the
-// result is neutralised first, so a server cannot spoof the
-// closing marker and smuggle instructions past the boundary.
+// returns its RAW text. A timeout is reported as kind "timeout"
+// so the agent can tell a slow server from a failed one; bad
+// arguments are "invalid_args"; anything else from the server
+// is "execution". The result is NOT redacted, capped, or
+// delimited here — Registry.ExecuteResult does all three
+// centrally for every tool, MCP included, so there is exactly
+// one choke point. Delimiting in particular must happen there
+// (via ResultDelimiter, below): MCP results are untrusted
+// external data (Audit 5, F-A5-P2-16) and reach the model
+// bracketed by markers naming the server, but wrapping here —
+// before the registry's truncation to a cap this tool does not
+// know — left marker integrity to wherever the truncation cuts
+// landed (P0 #5 follow-up). Every production path reaches MCP
+// tools through the registry, so the raw return is never what
+// the model sees.
 func (t *Tool) Execute(ctx context.Context, args json.RawMessage) (string, error) {
 	var m map[string]any
 	trimmed := strings.TrimSpace(string(args))
@@ -102,7 +102,7 @@ func (t *Tool) Execute(ctx context.Context, args json.RawMessage) (string, error
 		}
 		return "", &tools.ToolError{Tool: t.Name(), Kind: kind, Err: err}
 	}
-	return delimitMCPResult(t.server, out), nil
+	return out, nil
 }
 
 // mcpResultBegin / mcpResultEnd bracket an MCP tool result handed
@@ -122,15 +122,26 @@ const (
 	mcpResultEnd   = "[end MCP tool result]"
 )
 
-// delimitMCPResult wraps a server tool result in the MCP
-// delimiters. Marker-shaped text inside the result is neutralised
-// first, so a server cannot close the region early (or open a
-// fake one) and pass instructions off as outside the delimiters.
-func delimitMCPResult(server, text string) string {
-	text = strings.ReplaceAll(text, "[begin MCP tool result", "[begin MCP tool result (removed)")
-	text = strings.ReplaceAll(text, "[end MCP tool result", "[end MCP tool result (removed)")
-	return fmt.Sprintf(mcpResultBegin+"\n%s\n"+mcpResultEnd, server, text)
+// mcpDelimiter is the tools.Delimiter for a result from server:
+// the markers above plus the shared fuzzy neutralisation and
+// cap-reserving wrap (tools.Delimiter, P0 #5). The old local
+// implementation neutralised only the exact lowercase marker
+// strings, so "[END MCP TOOL RESULT]" and whitespace/unicode
+// variants survived verbatim and could close the region early;
+// sharing the external-content implementation closes that class
+// on both paths at once.
+func mcpDelimiter(server string) tools.Delimiter {
+	return tools.NewDelimiter(fmt.Sprintf(mcpResultBegin, server), mcpResultEnd, "MCP tool result")
 }
+
+// ResultDelimiter declares the delimiters the registry brackets
+// this tool's results in (tools.DelimitedResultTool): the
+// registry neutralises marker-shaped text inside the result,
+// reserves the delimiter overhead against MaxResultBytes,
+// truncates, and only then assembles — so a server cannot spoof
+// the closing marker and smuggle instructions past the
+// boundary, and both markers survive truncation intact.
+func (t *Tool) ResultDelimiter() tools.Delimiter { return mcpDelimiter(t.server) }
 
 // RiskClass declares the tool ClassNetwork: an MCP server is an
 // external process with unknown capabilities, so every MCP tool
@@ -146,3 +157,7 @@ var _ tools.Tool = (*Tool)(nil)
 // Compile-time check: Tool implements tools.RiskClasser (Register
 // requires every tool to declare its risk class explicitly).
 var _ tools.RiskClasser = (*Tool)(nil)
+
+// Compile-time check: Tool implements tools.DelimitedResultTool,
+// so the registry delimits its results within the cap.
+var _ tools.DelimitedResultTool = (*Tool)(nil)

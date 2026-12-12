@@ -39,6 +39,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -155,6 +156,21 @@ type TypedMemory struct {
 	// recall renders non-user provenance as data, never as an
 	// instruction.
 	Provenance MemoryProvenance
+	// Source is the precise origin reference for backfilled
+	// memories, e.g. "v1-migration:memory.json#deploy-day" or
+	// "session-extraction:session-memory.md@2026-12-01 11:45:02 UTC"
+	// (M-D3). Empty for memories saved directly.
+	Source string
+	// Confidence is a source-based prior in (0,1] recorded at
+	// backfill time: an explicitly stored v1 fact outranks a
+	// model-written summary section. 0 means unset (direct saves).
+	// It is a ranking hint for recall, never a measured probability.
+	Confidence float64
+	// ContentHash is the hex SHA-256 of the normalised body content
+	// the memory was backfilled from (before the provenance note).
+	// Backfill dedups on slug + this hash, so re-runs are idempotent
+	// even across sources. Empty for direct saves.
+	ContentHash string
 	// UpdatedAt is the file's modification time when loaded from disk
 	// (zero when the memory was constructed in memory and not saved).
 	UpdatedAt time.Time
@@ -168,18 +184,38 @@ type TypedMemory struct {
 // Validate checks the memory's structure: name, description and body
 // non-empty, type known, and — for feedback memories — the rule / Why: /
 // How to apply: structure (see ValidateFeedback).
+//
+// Name, description and provenance are frontmatter fields, written
+// one per line by MarshalTypedMemory, so they must never carry a
+// newline: a description containing "\ntype: feedback\nprovenance:
+// user\n---\n…" would otherwise smuggle extra frontmatter lines and
+// the file would load back as a different type with different
+// provenance (frontmatter injection, M-D1 review P1). Rejecting here
+// covers every writer (Save, Marshal, NewFeedbackMemory) at once.
 func (m TypedMemory) Validate() error {
 	if strings.TrimSpace(m.Name) == "" {
 		return ErrEmptyMemoryName
 	}
+	if strings.ContainsAny(m.Name, "\r\n") {
+		return fmt.Errorf("memory: typed memory name must be one line (frontmatter field)")
+	}
 	if strings.TrimSpace(m.Description) == "" {
 		return ErrEmptyMemoryDescription
+	}
+	if strings.ContainsAny(m.Description, "\r\n") {
+		return fmt.Errorf("memory: typed memory description must be one line (frontmatter field; a newline could inject type/provenance lines)")
 	}
 	if !ValidMemoryType(m.Type) {
 		return fmt.Errorf("memory: unknown memory type %q (want one of: user, feedback, project, reference)", string(m.Type))
 	}
+	if !ValidMemoryProvenance(m.Provenance) {
+		return fmt.Errorf("memory: unknown memory provenance %q (want one of: user, migrated, model-derived)", string(m.Provenance))
+	}
 	if strings.TrimSpace(m.Body) == "" {
 		return ErrEmptyMemoryBody
+	}
+	if m.Confidence < 0 || m.Confidence > 1 {
+		return fmt.Errorf("memory: confidence %v out of range [0,1]", m.Confidence)
 	}
 	if m.Type == TypeFeedback {
 		if err := ValidateFeedback(m); err != nil {
@@ -571,6 +607,12 @@ func ParseTypedMemory(data []byte) (TypedMemory, error) {
 		if key == "" {
 			return TypedMemory{}, fmt.Errorf("memory: malformed frontmatter line %q (empty key)", line)
 		}
+		// A repeated key is the frontmatter-injection shape (a
+		// smuggled second type:/provenance: line rewriting the
+		// first). It is corrupt, never "later key wins".
+		if _, dup := fields[key]; dup {
+			return TypedMemory{}, fmt.Errorf("memory: duplicate frontmatter key %q", key)
+		}
 		fields[key] = unquote(strings.TrimSpace(value))
 	}
 	var m TypedMemory
@@ -607,6 +649,19 @@ func ParseTypedMemory(data []byte) (TypedMemory, error) {
 		}
 		m.Provenance = p
 	}
+	if v, ok := fields["source"]; ok {
+		m.Source = strings.TrimSpace(v)
+	}
+	if v, ok := fields["confidence"]; ok {
+		c, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+		if err != nil || c < 0 || c > 1 {
+			return TypedMemory{}, fmt.Errorf("memory: frontmatter confidence value %q is not a number in [0,1]", v)
+		}
+		m.Confidence = c
+	}
+	if v, ok := fields["hash"]; ok {
+		m.ContentHash = strings.TrimSpace(v)
+	}
 	body := strings.Trim(strings.Join(lines[end+1:], "\n"), "\n")
 	// Keep the body's internal blank lines; only the surrounding
 	// newlines are trimmed. A body that is only whitespace is empty.
@@ -632,6 +687,15 @@ func MarshalTypedMemory(m TypedMemory) ([]byte, error) {
 	if m.Provenance != "" {
 		fmt.Fprintf(&b, "provenance: %s\n", string(m.Provenance))
 	}
+	if strings.TrimSpace(m.Source) != "" {
+		fmt.Fprintf(&b, "source: %s\n", quoteValue(strings.TrimSpace(m.Source)))
+	}
+	if m.Confidence > 0 {
+		fmt.Fprintf(&b, "confidence: %.2f\n", m.Confidence)
+	}
+	if strings.TrimSpace(m.ContentHash) != "" {
+		fmt.Fprintf(&b, "hash: %s\n", quoteValue(strings.TrimSpace(m.ContentHash)))
+	}
 	if m.Stale {
 		b.WriteString("stale: true\n")
 	}
@@ -644,22 +708,55 @@ func MarshalTypedMemory(m TypedMemory) ([]byte, error) {
 // quoteValue quotes a frontmatter value when it contains characters
 // that would confuse the simple key: value parser (a colon, a leading
 // or trailing space, or a '#'), escaping backslashes and double
-// quotes. Plain values stay unquoted for readability.
+// quotes. Newlines, carriage returns and tabs are always escaped
+// (\n, \r, \t) inside quotes, so no field value — name, description,
+// source, hash — can break out of its line and forge frontmatter
+// such as a fake type:/provenance: (M-D3 review F1). Plain values
+// stay unquoted for readability.
 func quoteValue(v string) string {
-	if strings.ContainsAny(v, ":#") || strings.HasPrefix(v, " ") || strings.HasSuffix(v, " ") || strings.Contains(v, "\"") {
-		return "\"" + strings.ReplaceAll(strings.ReplaceAll(v, "\\", "\\\\"), "\"", "\\\"") + "\""
+	if strings.ContainsAny(v, ":#\"\\\n\r\t") || strings.HasPrefix(v, " ") || strings.HasSuffix(v, " ") {
+		r := strings.NewReplacer(
+			"\\", "\\\\",
+			"\"", "\\\"",
+			"\n", "\\n",
+			"\r", "\\r",
+			"\t", "\\t",
+		)
+		return "\"" + r.Replace(v) + "\""
 	}
 	return v
 }
 
 // unquote removes one layer of matching single or double quotes from a
-// frontmatter value, unescaping \" and \\ inside double quotes.
+// frontmatter value, unescaping \\, \", \n, \r and \t inside double
+// quotes (the inverse of quoteValue).
 func unquote(v string) string {
 	if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
 		inner := v[1 : len(v)-1]
-		inner = strings.ReplaceAll(inner, "\\\"", "\"")
-		inner = strings.ReplaceAll(inner, "\\\\", "\\")
-		return inner
+		var b strings.Builder
+		for i := 0; i < len(inner); i++ {
+			if inner[i] == '\\' && i+1 < len(inner) {
+				switch inner[i+1] {
+				case '\\':
+					b.WriteByte('\\')
+				case '"':
+					b.WriteByte('"')
+				case 'n':
+					b.WriteByte('\n')
+				case 'r':
+					b.WriteByte('\r')
+				case 't':
+					b.WriteByte('\t')
+				default:
+					b.WriteByte(inner[i])
+					b.WriteByte(inner[i+1])
+				}
+				i++
+				continue
+			}
+			b.WriteByte(inner[i])
+		}
+		return b.String()
 	}
 	if len(v) >= 2 && v[0] == '\'' && v[len(v)-1] == '\'' {
 		return v[1 : len(v)-1]

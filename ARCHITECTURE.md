@@ -14,7 +14,7 @@ internal/app   Wiring: config -> provider -> tools -> memory -> agent
                used by both entrypoints. Per-chat agents, sessions
                (JSONL transcripts), the permission gate, and the
                per-chat budget live here.
-internal/budget  Per-chat daily token budget (default 100,000/UTC day),
+internal/budget  Per-chat daily token budget (default unlimited/UTC day),
                persisted to <DataDir>/budget.json; pre-flight check,
                mid-turn abort, turn-end recording.
 internal/config  JSON config + env overrides + validation (0600 file)
@@ -23,7 +23,9 @@ internal/core    Agent loop: system prompt + recent memory -> provider
                per-iteration timeouts, ctx cancellation, streaming
                final turn, memory recording, graceful shutdown.
                Also: compaction, recall v2, skill activation, hooks
-               wiring, cost attribution.
+               wiring, cost attribution. Tool deferral: only the 15
+               core tools are sent per call; the rest are hidden
+               until tool_search reveals them for the session.
 internal/cost    USD cost estimates: versioned price table
                (v2026-11-13, effective 2026-11-13) + per-(provider,
                model) day pricing for /usage; unknown price reports
@@ -40,15 +42,28 @@ internal/memory  FileStore: JSON file, atomic writes, facts + 200-msg
                Also typed memories (~/.orion/memories/*.md) with
                recall v2, drift verification, and session extraction.
 internal/messaging Telegram gateway (Bot API over HTTP, long polling)
-               + CLI channel. Telegram ONLY — no WhatsApp/Baileys.
-               Both channels call app.Handle -> same agent, same memory.
+               + Discord adapter (opt-in, OFF by default, M-E1:
+               REST + hand-rolled gateway WebSocket, allowlist +
+               mention-or-DM, per-(channel,user) sessions on the
+               same TurnFunc; approvals route to the Telegram
+               owner) + CLI channel. No WhatsApp/Baileys.
+               All channels call app.Handle -> same agent, same memory.
                22 slash commands, per-chat session store
                (sessions.json), sender check + owner tier.
 internal/model   Provider interface {Chat, Stream} + providers:
                openai (OpenAI-compatible: OpenAI, vLLM, OpenRouter,
-               Hermes-class open models), anthropic, ollama, deepseek.
+               Hermes-class open models), anthropic, ollama, deepseek,
+               or-free (local aggregator 127.0.0.1:8791/v1, virtual model "or-free": cascades across all live OpenRouter :free models — server-side fallback, 300 s cooldown on 429/402/404/5xx, retry up to 4; no key needed),
+               custom (generic OpenAI-compatible endpoint added by config alone: providers.custom base_url + model required, api_key optional).
                NewProvider factory; retries with backoff; nested
                connect/progress/total timeouts (10s/60s/100s).
+internal/review  Background-review / self-improvement loop (P2-10,
+               opt-in, default OFF): signal pre-filter + hard token
+               budget + structured pending proposals (memory/
+               feedback/skill, provenance + confidence + dedup) under
+               <DataDir>/review/; the owner applies/rejects via
+               `orion review` — nothing is applied silently. Every
+               run appends to review/review-log.jsonl.
 internal/permissions Permission gate: destructive/network tool classes,
                Telegram Approve/Deny/Always/Never with persisted
                rules (permissions.json, 0600), 90 s timeout, card
@@ -133,20 +148,22 @@ Telegram update / CLI line
 - Tests use `t.TempDir()` and `httptest` only. No test touches the
   real home directory, the live network, or a live destructive command.
 
-## Daemon lifecycle (oriond.service, F-A16-1/5/6, rc22)
+## Daemon lifecycle (orion.service, F-A16-1/5/6, rc22, M-B2b)
 
-- `/restart` exits 0, and the shipped unit sets `Restart=always`,
-  so a clean exit 0 IS a restart trigger. (`Restart=on-failure`
-  never restarts on exit 0 — that combination killed the daemon
-  permanently on every /restart before rc22.) An explicit
-  `systemctl stop` is still a stop, not a restart.
+- `/restart` exits 42 (exitRestartRequested), and the shipped unit
+  (`deploy/systemd/orion.service`, installed as `orion.service`)
+  sets `Restart=always` + `SuccessExitStatus=42`, so exit 42
+  restarts the daemon — as does a clean exit 0 / a SIGTERM kill,
+  which is the safer failure mode for an always-up daemon (the
+  retired on-failure policy left the bot down after a clean-signal
+  kill). An explicit `systemctl stop` is still a stop, not a restart.
 - SIGTERM/SIGINT shut the daemon down with a log line naming the
   signal (`oriond: shutting down on SIGTERM...`); SIGHUP is
   ignored, so a closed terminal cannot silently kill the daemon.
   The same pattern holds for `orion daemon` / `orion telegram poll`.
 - The unit gives up after 12 restarts in 60s (`StartLimitBurst=12`)
   on a persistent fault such as a revoked token; reset with
-  `systemctl --user reset-failed oriond`.
+  `systemctl --user reset-failed orion`.
 - `install.sh --systemd` enables AND starts the unit
   (`enable --now`) and runs `loginctl enable-linger $USER`, so it
   starts at boot and survives logout. Without linger a user unit
@@ -154,7 +171,7 @@ Telegram update / CLI line
 - No watchdog yet: a real watchdog needs sd_notify support in the
   daemon (future work). Boot recovery after a laptop install is
   untested on this VM (no safe way to trigger a reboot there) —
-  check the first boot with `systemctl --user status oriond`.
+  check the first boot with `systemctl --user status orion`.
 
 ## Provider timeouts (internal/model)
 

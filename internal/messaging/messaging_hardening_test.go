@@ -84,19 +84,17 @@ func TestPollEnforcesAllowedChats(t *testing.T) {
 	}
 }
 
-// TestIsChatAllowedNoAllowlist: with no allowlist configured, every
-// chat is allowed at the gateway level. That is per-chat enforcement
-// only: the daemon entry points refuse to start polling with an empty
-// allowlist (see CheckTelegramAllowlist) unless the explicit
-// allow_all_telegram_chats opt-in is set, so a gateway with no
-// allowlist should only ever exist in tests or behind that opt-in.
+// TestIsChatAllowedNoAllowlist: with no allowlist, no owner and no
+// allow-all opt-in, every chat is REFUSED at the gateway level
+// (fail-closed, P0 #9). The daemon entry points additionally refuse
+// to start polling in that state (see CheckTelegramAllowlist).
 func TestIsChatAllowedNoAllowlist(t *testing.T) {
 	g, err := NewTelegramGateway(testToken)
 	if err != nil {
 		t.Fatalf("NewTelegramGateway: %v", err)
 	}
-	if !g.IsChatAllowed(12345) || !g.IsChatAllowed(-678) {
-		t.Fatal("with no allowlist, every chat must be allowed")
+	if g.IsChatAllowed(12345) || g.IsChatAllowed(-678) {
+		t.Fatal("with no allowlist, every chat must be refused (fail closed)")
 	}
 }
 

@@ -59,6 +59,13 @@ type ToolDeps struct {
 	FileRoots          []string
 	TrustedEgressCIDRs []string
 	PlanningStore      *PlanningStore
+	// CronOverrideValidator validates a cron job's optional
+	// per-job provider/model override against live config at
+	// schedule time (M-E5), injected by the app (this package
+	// does not import config). Nil means cron_schedule rejects
+	// an override fail-closed; jobs without an override are
+	// unaffected.
+	CronOverrideValidator CronOverrideValidator
 	// CaptureBudget is the shared computer-use budget
 	// (F-A23W2-14 / F-M2R-16): ground, screenshot and input in
 	// this registry charge it, and a child registry charges the
@@ -74,6 +81,24 @@ type ToolDeps struct {
 	// Ignored when CaptureBudget is nil (the fresh budget is
 	// always owned by its registry).
 	CaptureBudgetOwner bool
+	// ImageGen is the resolved image_generate endpoint (P2-8a),
+	// converted from config by the app (this package does not
+	// import config). The zero value means image generation is
+	// OFF: the tool stays registered and catalogued, but every
+	// call returns "not configured" and no request is made.
+	ImageGen ImageGenDeps
+	// TTS is the resolved text_to_speech local synthesizer
+	// (P2-8b), converted from config by the app. The zero value
+	// (Enabled false) means text-to-speech is OFF: the tool
+	// stays registered and catalogued, but every call returns
+	// "not configured" and nothing is exec'd.
+	TTS TTSDeps
+	// Browser is the resolved browser-tool configuration (P2-8c),
+	// converted from config by the app. The zero value (Enabled
+	// false) means the browser tool is OFF: it stays registered
+	// and catalogued, but every call returns "not configured"
+	// and no browser process is ever launched.
+	Browser BrowserDeps
 }
 
 // Factory builds one tool from deps. It returns an error when the
@@ -335,7 +360,7 @@ type ReplyInterceptor interface {
 // and handed to TransportAware tools. Fields are set by the
 // framework, never by tools. Gateway is the narrow callback
 // surface (never the concrete gateway type); OwnerID is the owner
-// (first allowlisted chat); LogPrefix is "orion" | "oriond" — the
+// (resolved owner); LogPrefix is "orion" | "oriond" — the
 // only per-binary difference. There is no DataDir field: no tool
 // needs it from the host (the planning store's data dir travels
 // with ToolDeps.PlanningStore instead — a ToolDeps.DataDir field

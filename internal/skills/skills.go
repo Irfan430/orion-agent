@@ -55,6 +55,12 @@ type Skill struct {
 	Path string
 	// Content is the full text of the skill file.
 	Content string
+	// Source is "builtin" for an untouched seeded default skill
+	// and "user" for the user's own file (including a seeded
+	// default the user edited), as determined by LoadDir against
+	// the seeding manifest (see defaults.go). Empty for a Skill
+	// constructed by hand and registered directly.
+	Source string
 	// Tools lists the tool names from the "## Tools" section, if any.
 	// Both bulleted ("- exec", "* exec") and numbered ("1. exec",
 	// "1) exec") items are recognised. The list is an anti-drift aid,
@@ -88,20 +94,24 @@ type Registry struct {
 // looks skills up), so skills cannot import tools back.
 var knownBuiltInTools = map[string]bool{
 	"ask_user_question": true,
+	"browser":           true,
+	"code_exec":         true,
 	"calculator":        true, "datetime": true,
-	"cron_cancel": true, "cron_enable": true, "cron_list": true, "cron_schedule": true,
+	"cron_cancel": true, "cron_enable": true, "cron_list": true, "cron_once": true, "cron_schedule": true,
 	"enter_plan_mode": true, "exit_plan_mode": true,
 	"file_edit": true, "file_list": true, "file_read": true, "file_write": true,
 	"glob": true, "grep": true, "ground": true,
-	"input":         true,
-	"process_list":  true,
-	"screenshot":    true,
-	"shell_exec":    true,
-	"skill":         true,
-	"subagent_list": true, "subagent_result": true, "subagent_spawn": true, "subagent_stop": true,
+	"image_generate": true,
+	"input":          true,
+	"process_list":   true,
+	"screenshot":     true,
+	"shell_exec":     true,
+	"skill":          true,
+	"subagent_list":  true, "subagent_result": true, "subagent_spawn": true, "subagent_stop": true,
 	"task_create": true, "task_get": true, "task_list": true, "task_update": true,
-	"todo_write": true,
-	"web_fetch":  true, "web_search": true,
+	"text_to_speech": true,
+	"todo_write":     true, "tool_search": true,
+	"web_fetch": true, "web_search": true,
 }
 
 // KnownBuiltInTools returns the names of every built-in tool
@@ -301,6 +311,10 @@ func (r *Registry) LoadDir(dir string) (int, error) {
 	var errs []error
 	loaded := 0
 	sawMD := false
+	// Seeding manifest, for Source annotation only: a missing or
+	// corrupt manifest makes every skill read as "user" and never
+	// fails the load.
+	man, _ := readBuiltinManifest(dir)
 	// The known-tool set is snapshotted once per load, so a
 	// concurrent SetKnownTools cannot change validation mid-dir.
 	known := r.knownSet()
@@ -334,6 +348,7 @@ func (r *Registry) LoadDir(dir string) (int, error) {
 			errs = append(errs, err)
 			continue
 		}
+		skill.Source = builtinSource(entry.Name(), skill.Content, man)
 		if err := r.Register(skill); err != nil {
 			errs = append(errs, fmt.Errorf("skills: %s: %w", path, err))
 			continue
@@ -2393,6 +2408,18 @@ func isQuotedSkillReference(seg string) bool {
 		}
 	}
 	return true
+}
+
+// ExtractTools returns the tool names the skill parser would read
+// from content's "## Tools" section(s) — every recognised heading
+// variant, bulleted or numbered — without loading a file. Callers
+// validating skill text before it is written (e.g. the background
+// review's skill proposals) use it to check that a body does not
+// smuggle its own Tools section past a declared-tools check: what
+// this returns is exactly what a later LoadFile would parse.
+func ExtractTools(content string) []string {
+	skill, _ := parseSkillWithKnownTools("", content, knownBuiltInTools)
+	return skill.Tools
 }
 
 // parseSkill extracts the name, description, and tools from file content.

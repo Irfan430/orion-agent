@@ -5,10 +5,14 @@
 //
 // Mechanism (chosen after surveying this VM on 2026-11-13):
 //
-//   - bwrap and firejail are NOT installed; systemd-run --user has no
-//     D-Bus to talk to ("Failed to connect to bus"). The only
-//     container mechanism this host offers is Linux namespaces, and
+//   - bwrap and firejail were NOT installed when this was first
+//     surveyed (2026-11-13); systemd-run --user has no D-Bus to
+//     talk to ("Failed to connect to bus"). The only container
+//     mechanism this host offered then was Linux namespaces, and
 //     those work: unshare -rm and unshare -rmn both succeed as root.
+//     bwrap IS installed on the laptop now (and on this VM), and it
+//     is the fallback backend when AppArmor blocks unprivileged
+//     user namespaces entirely (see the bwrap paragraph below).
 //   - So the sandbox is built from namespaces directly, with no new
 //     dependency: the child is started with CLONE_NEWNS,
 //     CLONE_NEWIPC (its own SysV IPC namespace: no host shared memory,
@@ -73,6 +77,28 @@
 //     failure (e.g. the /proc mount) is ordering-dependent too,
 //     and a second probe is cheap — the fail-closed outcome is
 //     the same either way.
+//   - A third backend, bwrap (F-A24-1, 2026-12-11): on the laptop
+//     (Ubuntu 26.04) AppArmor blocks unprivileged user namespaces
+//     entirely — both unshare orderings fail with EPERM at the
+//     uid_map write — so the probe tries bwrap next, which creates
+//     the user namespace in a way AppArmor allows (proven live on
+//     the laptop: the bwrap probe succeeds while `unshare --user -r
+//     true` fails). bwrap is native: it creates the namespaces and
+//     the filesystem view itself from explicit binds only (system
+//     trees read-only, the copied /etc, a fresh /dev with the
+//     allowlist nodes, a fresh /proc for the new PID namespace, a
+//     tmpfs on /tmp, the work dir read-write) — the host root is
+//     never visible, so no chroot or pivot is needed and none is
+//     attempted. The sandboxed process runs with NO capabilities at
+//     all (the bwrap user namespace grants none on such hosts), so
+//     no in-namespace mount, pivot, or unshare would work there;
+//     the command runs directly under bwrap, through
+//     /orion-seccomp when a launcher is staged. bwrap's init is
+//     PID 1 and the command is PID 2; /proc is bwrap's full procfs,
+//     not subset=pid, so /proc/kcore, /proc/kallsyms and
+//     /proc/sysrq-trigger are present (but unreadable/unwritable:
+//     the process has no capabilities). /tmp is a bwrap tmpfs
+//     bounded to 256M via --size, matching the unshare backend.
 //   - A plain chroot is escapable on its own: a process with
 //     CAP_SYS_CHROOT (uid 0 in its user namespace) can chroot to a
 //     subdirectory while its cwd is outside it, walk up past the
@@ -461,19 +487,30 @@ exec unshare --user --map-root-user unshare --mount /bin/sh -c 'cd /work || exit
 //     child starts as root inside its own user namespace. This is
 //     the only ordering that works for an unprivileged user on a
 //     plain host, who has no CAP_SYS_ADMIN for the other namespaces.
+//   - orderingBwrap (the third backend, F-A24-1): no namespaces are
+//     created by the clone at all — bwrap creates them (see
+//     prepareBwrap). This is the only backend that works on a host
+//     where AppArmor blocks unprivileged user namespaces entirely
+//     (the laptop): the unshare binary itself cannot create one,
+//     but bwrap can.
 type sandboxOrdering int
 
 const (
 	orderingAfterClone sandboxOrdering = iota
 	orderingAtClone
+	orderingBwrap
 )
 
 // String names the ordering for logs and `orion config show`.
 func (o sandboxOrdering) String() string {
-	if o == orderingAtClone {
+	switch o {
+	case orderingAtClone:
 		return "userns-at-clone"
+	case orderingBwrap:
+		return "bwrap"
+	default:
+		return "userns-after-clone"
 	}
-	return "userns-after-clone"
 }
 
 var (
@@ -506,7 +543,7 @@ func AvailabilityError() error {
 }
 
 // Ordering reports which namespace ordering the probe selected:
-// "userns-after-clone" or "userns-at-clone". It is "" when the
+// "userns-after-clone", "userns-at-clone" or "bwrap". It is "" when the
 // sandbox is unavailable. It runs the probe itself when needed, so
 // it shares Available's process-lifetime cache: an operator fix to
 // the host (e.g. enabling unprivileged user namespaces) needs a
@@ -560,10 +597,13 @@ func isOrderingDependent(err error) bool {
 // ordering-independent (temp-dir creation, missing binary, probe
 // timeout) is NOT retried: the other ordering would fail the same
 // way, so the error names the first failure and says no fallback
-// was attempted. When both orderings fail the error names both
-// failures, so the operator can see which ordering died where.
-// The function takes the probe so tests can drive the decision
-// without a live host.
+// was attempted. When both unshare orderings fail with
+// ordering-dependent errors, the bwrap backend is tried next
+// (F-A24-1): it is a different mechanism, not another ordering of
+// the same one, so an AppArmor refusal of the unshare path says
+// nothing about it. When bwrap also fails the error names all
+// three backends. The function takes the probe so tests can drive
+// the decision without a live host.
 func selectOrdering(probe func(sandboxOrdering) error) (sandboxOrdering, error) {
 	firstErr := probe(orderingAfterClone)
 	if firstErr == nil {
@@ -582,7 +622,20 @@ func selectOrdering(probe func(sandboxOrdering) error) (sandboxOrdering, error) 
 	if secondErr == nil {
 		return orderingAtClone, nil
 	}
-	return orderingAfterClone, fmt.Errorf("sandbox unavailable: neither namespace ordering works — userns-after-clone ordering: %v; userns-at-clone ordering: %v", firstErr, secondErr)
+	// Same narrowing for the bwrap step: an ordering-independent
+	// second failure (a missing /bin/sh, a temp-dir failure) would
+	// break bwrap the same way, so it is not tried and the error
+	// says so. An ordering-dependent second failure (EPERM, exit
+	// 126) is worth the bwrap attempt: bwrap creates its user
+	// namespace by another route.
+	if !isOrderingDependent(secondErr) {
+		return orderingAfterClone, fmt.Errorf("sandbox unavailable: userns-at-clone probe failed with an ordering-independent error, no bwrap fallback attempted — userns-after-clone: %v; userns-at-clone: %v", firstErr, secondErr)
+	}
+	thirdErr := probe(orderingBwrap)
+	if thirdErr == nil {
+		return orderingBwrap, nil
+	}
+	return orderingAfterClone, fmt.Errorf("sandbox unavailable: no sandbox backend works — userns-after-clone: %v; userns-at-clone: %v; bwrap: %v", firstErr, secondErr, thirdErr)
 }
 
 func runProbe() {
@@ -746,6 +799,12 @@ func resolveRootCanonical(root string) (string, error) {
 // where the PID namespace is silently missing. See SECURITY.md
 // ("PID namespace") for the fail-closed rules.
 //
+// With the bwrap backend (F-A24-1) no namespaces are created here
+// at all: bwrap creates them (see prepareBwrap), and Prepare only
+// builds the root tree and stages the seccomp launcher, exactly as
+// for the other orderings. The command then runs directly under
+// bwrap — no wrapper script, no clone flags.
+//
 // cmd.Env should already hold the caller's scrubbed environment when
 // Prepare is called; Prepare overrides HOME, TMPDIR and PATH to the
 // in-sandbox values. The caller's SysProcAttr (e.g. Setpgid) is
@@ -866,6 +925,15 @@ func (c Config) prepareWithOrdering(cmd *exec.Cmd, command string, ord sandboxOr
 		return err
 	}
 
+	if ord == orderingBwrap {
+		// bwrap creates the namespaces and the filesystem view
+		// itself (see prepareBwrap); there are no clone flags to
+		// set and no wrapper script to run. The root tree above
+		// (dirs, /etc copies, symlinks, staged launcher) is the
+		// same setup the other orderings use.
+		return cfg.prepareBwrap(cmd, command, root, newRoot)
+	}
+
 	cloneFlags := uintptr(syscall.CLONE_NEWNS | syscall.CLONE_NEWIPC | syscall.CLONE_NEWUTS | syscall.CLONE_NEWPID)
 	if !cfg.AllowNetwork {
 		cloneFlags |= uintptr(syscall.CLONE_NEWNET)
@@ -906,6 +974,132 @@ func (c Config) prepareWithOrdering(cmd *exec.Cmd, command string, ord sandboxOr
 	cmd.Args = []string{"/bin/sh", "-c", wrapperScriptFor(ord), "orion-sandbox", root, command}
 	// No Dir: the host cwd is meaningless after chroot; the wrapper
 	// cds to /work inside.
+	cmd.Dir = ""
+	cmd.Env = setEnv(cmd.Env, "HOME", "/work")
+	cmd.Env = setEnv(cmd.Env, "TMPDIR", "/tmp")
+	cmd.Env = setEnv(cmd.Env, "PATH", "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin")
+	return nil
+}
+
+// bwrapTmpSizeBytes is the size bound for the bwrap /tmp tmpfs,
+// matching the unshare backend's 256M.
+const bwrapTmpSizeBytes = 256 * 1024 * 1024
+
+// bwrapBaseArgs returns the bwrap arguments that create the
+// namespaces and the filesystem view, up to (but excluding) the
+// command to run. pidNS selects --unshare-pid; the refusal test's
+// bwrap construction passes false, so the /proc mount is refused
+// and the wrapper exits 126.
+//
+// The view is explicit binds only — bwrap's root starts empty, so
+// the host root is never visible: system trees read-only, the
+// copied /etc (never the host /etc, which contains runtime
+// submounts), a fresh /proc for the PID namespace, a tmpfs on /tmp,
+// and the work dir read-write. Device nodes are the allowlist
+// only, bound individually with --dev-bind (mirrors the wrapper's
+// devAllowlist); --ro-bind/--bind leave device nodes unopenable
+// (bwrap remounts those binds nodev, so open fails with
+// EACCES) — --dev-bind is the device-node bind that allows
+// access. /dev/tty is deliberately absent. Only paths that exist
+// on the host are bound: a missing source makes bwrap fail the
+// whole invocation, so the required trees are checked by
+// prepareBwrap and the optional ones are skipped here when absent.
+func bwrapBaseArgs(cfg Config, root, newRoot string, pidNS bool) ([]string, error) {
+	args := []string{"--unshare-user", "--uid", "0", "--gid", "0"}
+	if pidNS {
+		args = append(args, "--unshare-pid")
+	}
+	args = append(args, "--unshare-ipc", "--unshare-uts")
+	if !cfg.AllowNetwork {
+		args = append(args, "--unshare-net")
+	}
+	for _, sys := range []string{"/usr", "/lib", "/lib64", "/bin"} {
+		if _, err := os.Stat(sys); err != nil {
+			return nil, fmt.Errorf("sandbox: bwrap backend: required system tree %s missing: %w", sys, err)
+		}
+		args = append(args, "--ro-bind", sys, sys)
+	}
+	for _, sys := range []string{"/sbin"} {
+		if _, err := os.Stat(sys); err == nil {
+			args = append(args, "--ro-bind", sys, sys)
+		}
+	}
+	for _, lib := range []string{"lib32", "libx32"} {
+		if _, err := os.Stat(filepath.Join("/usr", lib)); err == nil {
+			args = append(args, "--ro-bind", "/usr/"+lib, "/usr/"+lib)
+		}
+	}
+	for _, d := range devAllowlist {
+		args = append(args, "--dev-bind", "/dev/"+d, "/dev/"+d)
+	}
+	// The copied /etc (allowlist), never the host /etc.
+	args = append(args, "--ro-bind", filepath.Join(newRoot, "etc"), "/etc")
+	args = append(args, "--proc", "/proc")
+	// /tmp is a tmpfs bounded to 256M, like the unshare backend's
+	// size=256M mount: --size sets the size of the next --tmpfs
+	// argument (bytes). The tmpfs still vanishes with the namespace.
+	args = append(args, "--size", fmt.Sprintf("%d", bwrapTmpSizeBytes), "--tmpfs", "/tmp")
+	args = append(args, "--bind", filepath.Join(root, "work"), "/work")
+	return args, nil
+}
+
+// findBwrap resolves the bwrap binary: PATH first, then the
+// standard system locations. The fallback matters because callers
+// may run with a restricted PATH (the seccomp tests set PATH to an
+// empty temp dir to hide the launcher — that must hide the
+// launcher, not bwrap).
+func findBwrap() (string, error) {
+	if p, err := exec.LookPath("bwrap"); err == nil {
+		return p, nil
+	}
+	for _, p := range []string{"/usr/bin/bwrap", "/bin/bwrap"} {
+		if _, err := os.Stat(p); err == nil {
+			return p, nil
+		}
+	}
+	return "", fmt.Errorf("sandbox: bwrap backend: bwrap not found (PATH or /usr/bin/bwrap)")
+}
+
+// prepareBwrap rewrites cmd to run under bwrap: bwrap creates the
+// user, PID, IPC, UTS (and, unless AllowNetwork, network)
+// namespaces and the filesystem view itself (see bwrapBaseArgs),
+// then runs the command directly — through /orion-seccomp when
+// Prepare staged a launcher, else plain /bin/sh. No wrapper script
+// runs inside: the sandboxed process has no capabilities at all
+// under bwrap on AppArmor hosts, so no in-namespace mount, pivot,
+// or unshare would work there. The root tree (dirs, /etc copies,
+// staged launcher) was already built by prepareWithOrdering; this
+// only builds the bwrap invocation. cmd.SysProcAttr is left
+// untouched: bwrap does the namespacing, so there are no clone
+// flags to set, and a caller-provided attr is never disturbed.
+func (c Config) prepareBwrap(cmd *exec.Cmd, command string, root, newRoot string) error {
+	bwrapPath, err := findBwrap()
+	if err != nil {
+		return err
+	}
+	args, err := bwrapBaseArgs(c, root, newRoot, true)
+	if err != nil {
+		return err
+	}
+	// Seccomp launcher, when Prepare staged one into the root.
+	// (The staged file is only created by setupSeccomp in this
+	// same Prepare call; a stale one from an older run behaves
+	// exactly as the wrapper's [ -x /orion-seccomp ] check.)
+	staged := filepath.Join(newRoot, launcherName)
+	hasLauncher := fileExists(staged)
+	if hasLauncher {
+		args = append(args, "--ro-bind", staged, "/"+launcherName)
+	}
+	args = append(args, "--chdir", "/work")
+	if hasLauncher {
+		args = append(args, "/"+launcherName, "/bin/sh", "-c", command)
+	} else {
+		args = append(args, "/bin/sh", "-c", command)
+	}
+	cmd.Path = bwrapPath
+	cmd.Args = append([]string{bwrapPath}, args...)
+	// No Dir: the host cwd is meaningless inside bwrap; --chdir
+	// puts the command in /work.
 	cmd.Dir = ""
 	cmd.Env = setEnv(cmd.Env, "HOME", "/work")
 	cmd.Env = setEnv(cmd.Env, "TMPDIR", "/tmp")

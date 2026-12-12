@@ -6,6 +6,541 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### P0 #3 calculator unary-minus/power precedence (2026-12-12)
+
+- **`-2^2` is now `-4`, not `4`**: the calculator grammar put the
+  unary sign inside the power base (`factor := unary ('^' factor)?`),
+  so a leading minus bound tighter than `^` and `-2^2` evaluated as
+  `(-2)^2`. The sign now sits above power
+  (`factor := ('-'|'+') factor | power`,
+  `power := primary ('^' factor)?`), matching the mathematical
+  convention `-(2^2)`. Parentheses still force a negative base
+  (`(-2)^2 = 4`), signed exponents still parse (`2^-2 = 0.25`,
+  `2^-2^2 = 2^(-(2^2))`), repeated signs still work (`--2 = 2`), and
+  chained powers keep their existing right-associative semantics
+  (`2^3^2 = 512`).
+
+### P0 #9 Telegram auth fail-closed + explicit owner (2026-12-12)
+
+- **`IsChatAllowed`/`IsSenderAllowed` fail closed**: with no
+  allowlist, no owner and no explicit allow-all opt-in, the gateway
+  now refuses every chat/sender (previously it allowed everyone at
+  the enforcement point and relied on the daemon startup guard
+  alone). Chat ID 0 and an allow-all window with no recorded start
+  are likewise refused; a zero-only allowlist no longer satisfies
+  the startup check.
+- **Explicit `telegram_owner_id`**: ownership is a named config
+  field (positive user ID, validated at load) instead of only a
+  list-position convention. When unset, the owner falls back to
+  the first positive `telegram_allowed_chats` entry (existing
+  configs, including the live bot, behave exactly as before, and
+  the startup log still says so); a group chat ID listed first no
+  longer becomes the "owner". The owner always passes the gateway
+  checks, so `telegram_owner_id` alone with an empty allowlist is
+  a complete owner-only, fail-closed configuration.
+
+### P0 file write lock/CAS + verify-keeps-file (2026-12-12)
+
+- **No lost updates, no delete-on-verify-failure (P0 #6)**:
+  file_write/file_edit had no lock or compare-and-swap, so concurrent
+  edits of one file read the same base and the last rename silently
+  discarded the others, and an external change between read and
+  rename was overwritten unseen. Writers of a path are now serialized
+  within the process (per-confined-path lock, context-aware) for the
+  whole read-check-write-verify sequence; file_edit additionally
+  re-checks a SHA-256 of the original content immediately before the
+  rename, and file_write re-checks the target identity (device/inode,
+  size, mtime, mode, or continued absence) captured at start — an
+  intervening change refuses the write with a retry error and leaves
+  the intervening file intact. Post-write verification failure no
+  longer deletes the written file (after the rename it is the only
+  copy of the new content): it is left in place for recovery and the
+  error says so.
+
+### P0 file_edit truncation data-loss (2026-12-12)
+
+- **file_edit no longer edits a truncated buffer (P0 #2)**: the 1 MiB
+  cap was checked only against the fstat size taken before the read,
+  so a file under the cap at fstat that grew past it during the read
+  was edited from the capped (truncated) buffer and written back,
+  silently losing every byte past the cap when the shorter new_text
+  kept the result under the write cap. The guard now also covers the
+  bytes actually read, and a read whose byte count differs from the
+  fstat size (file grew or shrank mid-read, a torn snapshot) is
+  refused with a retry error instead of written back.
+
+### M-F8 separate error log (2026-12-12)
+
+- **Dedicated error log (P3-9)**: error/warning lines from the app
+  logger are tee'd to `<data_dir>/errors.log` as structured JSON
+  (`time`, `level`, `component`, `message`), 0600, secret-redacted
+  on write, rotated by size and count (default 5 MiB × 4 files,
+  `error_log.max_bytes`/`max_files`), with identical-repeat storm
+  suppression (suppressed count reported on the next copy). On by
+  default; opt out with `"error_log": {"disabled": true}`.
+  stderr/journald logging is unchanged, and an error-log write
+  failure never blocks or crashes the daemon. `orion errors
+  [--tail N] [--level error|warn] [--component NAME] [--grep TEXT]`
+  tails/filters it without grepping the main log; `orion config
+  show` prints the `error_log:` state line.
+  Fix round 1: the control-UI log ring now composes with the tee
+  (`MultiWriter(stderr, errLog, ring)`) instead of replacing it, and
+  the Telegram polling-health, Discord lifecycle, hooks-bus,
+  permission-gate, and cron-scheduler loggers route through the app
+  logger so their errors reach `errors.log` too.
+
+### M-F6 screenshot Wayland backend chain (2026-12-12)
+
+- **Screenshot beyond spectacle (P3-7)**: the `screenshot` tool now
+  detects capability per call and captures through a session-aware
+  backend chain — spectacle (KDE), grim (wlroots Wayland),
+  gnome-screenshot (GNOME), scrot (X11 only, never on Wayland) —
+  desktop-preferred order with fall-through on probe and capture
+  failure, behind the unchanged approval/sensitive-window/budget
+  gates and the same bounded scale/format pipeline (plus a 64 MiB
+  raw-capture bound before decode). The summary names the backend
+  that captured and the session kind. No usable backend is an
+  honest `invalid_args` naming session, desktop, what was tried and
+  what to install. Portal ScreenCast/PipeWire remains unvendored —
+  no stock consumer for a zero-dependency repo, and a portal dialog
+  click per session — documented precisely with fallback guidance
+  in `docs/screenshot-wayland.md`.
+
+- **M-F6 review fix round 1**: backend execs are bounded — lazy
+  in-chain probing after the gates (a hanging/broken non-preferred
+  binary is never probed when the preferred backend captures),
+  per-probe (5 s) and per-capture (15 s) timeouts, exec output
+  capped at 1 MiB per stream, backend output truncated in
+  aggregated errors; decode is bounded by a 64-megapixel
+  `DecodeConfig` cap on top of the 64 MiB raw bound, with a
+  bounded read closing the size-check TOCTOU; a garbage
+  (non-image) capture file now falls through to the next backend;
+  the desktop name in the no-backend error is truncated/sanitised;
+  docs state the raw file's permissions exactly (backend-created,
+  umask inside the 0700 dir; finished file 0600).
+
+- **M-F6 re-review fix round 2**: the backend exec timeout now
+  actually bounds the exec — `defaultExecCmd` runs each backend/
+  helper in its own process group with a group-kill `Cancel` and
+  `WaitDelay` (the shell tool's guard), so a pipe-holding
+  grandchild can no longer defeat the 5 s/15 s timeouts or be
+  orphaned. Docs corrected: the 64-megapixel decode cap bounds
+  allocation at ~512 MiB worst case (16-bit PNG), and an
+  all-probes-fail call is budget-charged (not refunded).
+
+### M-F7 per-job cron timezone (2026-12-12)
+
+- **Optional IANA timezone on cron jobs (P3-8)**: `cron_schedule`
+  and `cron_once` accept `timezone` (e.g. `Asia/Singapore`,
+  `America/New_York`), validated at schedule time (unknown zones
+  and `Local` rejected; a hand-edited invalid zone is quarantined
+  at load) and stored with the job, so each chat's jobs carry that
+  chat's zone. A recurring expression is wall-clock time in the
+  zone and the next run is computed DST-correctly at schedule,
+  fire, outcome, and re-enable time; `cron_list` shows the zone
+  and `next_run_local` alongside the UTC instant. No timezone (or
+  explicit `UTC`) is the legacy behaviour, byte-identical on disk.
+  DST policy: a spring-forward gap wall time fires at the first
+  valid instant after the gap (02:30 → 03:00 local); a fall-back
+  overlap wall time fires once, at its first occurrence.
+  `cron_once` also accepts a naive local `at` interpreted in the
+  job's timezone under the same policy. tzdata is embedded
+  (`time/tzdata`) so zone resolution needs no host tzdata package.
+
+### M-F4 cron_once one-shot jobs (2026-12-12)
+
+- **`cron_once` tool (P3-5)**: a one-shot scheduled turn at an
+  absolute (`at`, RFC3339 with offset) or relative (`in`, e.g.
+  `2h30m`) future time, reusing the cron scheduler and unattended
+  path — same approval class (ClassNetwork), group owner rule,
+  per-chat/global caps, and per-job provider/model override
+  (M-E5) as `cron_schedule`. It fires exactly once and then
+  disappears from `cron_list` (which marks it `one_shot:true`),
+  whatever the outcome; there is no retry or backoff. Missed
+  while the daemon was down, it fires late within a 1-hour grace
+  window; past the grace it expires — never run, left listed
+  disabled with an `expired` result, not re-enableable. Fire is
+  idempotent (at-most-once): the claim is persisted before the
+  turn runs, so a crash between fire and outcome record disables
+  the job with a `not re-fired` result instead of double-firing.
+
+### M-F9 persistent approval/question cards (2026-12-12)
+
+- **Pending cards survive restart (P3-10)**: approval and
+  ask_user_question cards persist in one signed atomic 0600 store
+  (`<data_dir>/pending-cards.json`, HMAC key beside it, 128-bit
+  card IDs, redacted summary/question only — never raw arguments;
+  a tool with no summary argument persists only tool+class, so an
+  unpatterned secret cannot sit in the store). On startup unexpired cards are restored and remain
+  answerable exactly once (double-tap/replay safe) by the
+  requester or owner only, until their original expiry; expired
+  or tampered records are dropped. Restore/resolve/expire are
+  audit-logged. Honest limit: the waiting turn died with the old
+  process, so approving a restored card records the decision (and
+  any Always/Never rule) but does not run the tool — the card edit
+  says to send the request again. Review fix round 1: store
+  Remove failures are logged and retried/flushed on the next save
+  (no resurrection of an answered card), the HMAC key file is
+  enforced 0600 and never followed through a symlink, and a
+  restored question answer discloses recorded-not-delivered in
+  the card edit and toast, like approvals.
+
+### M-F3 symlink denylist (2026-12-12)
+
+- **Shell denylist resolves symlinks (P3-4)**: operands are passed
+  through `filepath.EvalSymlinks` (longest existing prefix, so a
+  non-existent write tail under a linked sensitive dir is caught)
+  before the sensitive-path check — chained, relative, parent-dir
+  and intermediate-component links included, for reads and for
+  write targets (redirect/cp/tee/...). `ln -s ~/.orion /tmp/l;
+  cat /tmp/l/config.json` is refused. Documented limit: a symlink
+  swapped between check and exec (TOCTOU) is still only contained
+  by the sandbox; the sandbox-off warning/README/SECURITY now name
+  the three remaining bypass classes. Review fix round 1: glued
+  input redirection (`cat <~/.orion/...`, `0<`, `cat<`, `<>`),
+  glob/brace intermediate components (checked on every match,
+  bounded fail-closed), `cd`-relative and bare relative read/write
+  targets (resolved against the statically-known working
+  directories), and statically-known in-command `ln -s` targets
+  (relative targets resolved against the link's directory) are
+  now refused too, so the three-class enumeration holds. Review
+  fix round 2: glob negation (`[!...]`) and POSIX classes
+  (`[[:alpha:]]`) expand as dash expands them (including a
+  bracket dot not in first position), `$PWD`/`${PWD}`/`$OLDPWD`
+  after a `cd` resolve from the statically-known working
+  directories, overflowing the bounded possible-cwd union
+  refuses relative operands instead of silently dropping a
+  later `cd` target, and a brace expansion past the variant
+  bound no longer loses a dotfile alternative. Review fix
+  round 3: parameter-expansion operator forms
+  (`${PWD:-word}`, `${OLDPWD-word}`, `${HOME:+word}`,
+  `${x%pat}` and the other POSIX/bash forms, nested included)
+  for `$PWD`/`$OLDPWD`/`$HOME` and assigned variables are
+  parsed and checked on both branches in read, write, `cd`,
+  `ln`, /proc and command positions (`${y:-rm}`), with
+  `${NAME:=word}` assignments recorded, `~+`/`~-` resolved,
+  and malformed/over-bound expansions of known variables
+  refused; an assignment prefix no longer hides the previous
+  value from same-command expansions. Review fix round 4:
+  statically-known assignment capture is resolved — for-loop
+  list values, `set --`/`shift`/function-call positional
+  parameters (`$1`, `${1:-...}`, `$@`), conditional (`&&`/`||`)
+  and subshell reassignment unioned with the previous value
+  instead of replacing it, heredoc/herestring `read` capture
+  (including `while read` loops and quoted-delimiter literal
+  bodies), and command substitution with a static echo/printf
+  producer; a value read from a file or the terminal overwrites
+  the previous known value and stays in the documented
+  unresolvable-variable class, and the captured
+  possible-values union is bounded fail-closed. Review fix
+  round 5: branch alternatives union instead of replacing
+  (if/elif/else and case arms, pre-value kept only where a
+  branch may not assign; &&/|| chains and zero-or-more loops
+  likewise), `getopts` OPTARG/option-variable capture from
+  known positionals (glued and multi-option forms), an
+  assignment prefix on a function call is visible in the body
+  (unioned across call sites and with the pre-value),
+  word-splitting at the use site for space-containing captures
+  (plain assignment, heredoc read, IFS=:; a quoted expansion
+  does not split), and assignments/positionals from a
+  statically-known `eval` string propagate (nested included;
+  an unknown eval argument stays in the unresolvable class).
+  Cheap P3s in the same round: `printf -v` format suffixes,
+  array assignment with `${a[0]}`/`${a[@]}` use, `while read`
+  over a process-substitution producer, `x=$(pwd)` after a
+  tracked `cd`, and read capture bounded at 512 distinct
+  heredoc lines, failing closed past the bound. Review fix
+  round 6: an assignment prefix before a POSIX special
+  builtin (`:`, `export`, `eval`, `set`, ...) persists in
+  dash and is captured as a definite/union assignment (a
+  prefix before a regular command still does not persist);
+  word-splitting into positional parameters assigns one
+  positional per split field (`set -- $x`, function calls,
+  `$@` re-splitting, split `getopts` words); a function body
+  — normally or eval-defined — is re-checked at each call
+  site with call-time state, with global assignments
+  propagating back (trap actions and background compounds
+  are likewise checked with the final state); explicit-index
+  array assignment (`a=([5]=$HOME)`) is captured; and a
+  command past 64 KiB is refused fail-closed, bounding the
+  checker cost. Review fix round 7: function
+  definitions inside if/elif/for/while/until bodies (and
+  conditions) register for call-time re-check, unioned with
+  any prior definition, and a conditional `unset -f` keeps
+  the prior body possible (an exhaustive branch redefinition
+  or unset in every arm still replaces); non-whitespace IFS
+  splitting preserves empty fields (leading/doubled
+  delimiters; no trailing field) across `set --`, function
+  arguments, `eval`, `shift`, `$@` re-splitting, array
+  assignment and `read`, with mixed whitespace/non-whitespace
+  IFS per POSIX and literal IFS characters in a word not
+  splitting; bash namerefs (`declare -n`) alias in both
+  directions and coproc commands/compounds are checked with
+  the final state like background compounds. Review fix
+  round 8: `"$*"`/`"$@"` join capture (IFS-first-character
+  separator, space when IFS is unset, none when empty,
+  empty fields preserved) across assignment, `eval`, array,
+  `printf -v` and producer forms, so re-splitting the joined
+  value indexes its fields; `unset` carrying both -f and -v
+  (any order or grouping, definite, conditional or in every
+  exhaustive arm) keeps the function and the variable, as
+  the shells do, and options after the first name are names;
+  an explicit tab/newline IFS (including `IFS=$'\t'`) and a
+  literal tab/newline in a quoted captured value split into
+  positionals from every capture source; bash `time f()`
+  definitions register for call-time re-check; deep nameref
+  and alias chains resolve instead of failing open past the
+  nesting bound (a cycle stays unknown, an over-bound chain
+  fails closed). Review fix round 9: an eval-assigned
+  tab/newline (or other whitespace/control) IFS or value
+  survives eval capture (`t='<TAB>'; eval 'IFS=$t'`,
+  `eval "IFS=\$'\t'"`, nested/branch/function eval, join and
+  `read` uses), as do whitespace values from a static
+  command-substitution producer in an assignment right-hand
+  side; several possible IFS values split per alternative
+  instead of as one unioned delimiter set. Review fix round
+  10: quoted whitespace inside eval code held in a variable
+  (`c='x="/tmp $HOME"'; eval "$c"`, append- and
+  producer-built code included) survives capture, as does a
+  leading/trailing space from a static echo/printf/`pwd`/
+  `eval` command-substitution producer in append and
+  concatenated assignments (`x+=$(echo " $HOME")`,
+  `x=/tmp$(echo " $HOME")`, backtick `printf` form included;
+  trailing newlines stripped exactly as the shell strips
+  them, multi-line producer output joined). Review fix round
+  11: the same quoted-whitespace preservation now holds when
+  eval code arrives through `printf -v`, herestring `read`,
+  array assignment/element, `set --` and function-argument
+  positionals, backtick-built code, and append split at the
+  `=`; `eval --` is captured as eval; producer whitespace
+  survives double-producer concatenation
+  (`x=$(echo /tmp)$(echo " $HOME")`), herestring `read` from
+  a producer, and array append after `a=()`; and nested
+  producer substitution is bounded — substitution nesting
+  past 16 levels is refused fail-closed up front (a depth-100
+  nest, ~1 KiB, went from over 230 s to microseconds; depth
+  16 still checks normally in ~0.1 s). Review fix round 12:
+  producer whitespace also survives glued concatenation
+  where a component is a backtick or quoted producer
+  (``x=$(echo /tmp)`echo " $HOME"` ``,
+  `x=$(echo /tmp)"$(echo " $HOME")"`, declare/array/
+  herestring-`read`/eval-code forms included) and
+  multi-argument `printf -v` capture
+  (`printf -v x '%s%s' "$(echo /tmp)" " $HOME"`); arguments
+  after a producer in the other capture channels
+  (`set --`, `for`, function arguments, `eval`) are captured
+  the same way, glued and separate readings unioned.
+  Review fix round 13: a single unquoted backtick producer
+  element splits into successive array elements
+  (``a=(`echo "/tmp $HOME"`)``, append/`declare -a`/
+  `local -a` forms included, and the same split in
+  `set --`/function arguments), `printf -v x -- ...` and
+  `getopts -- ...` keep their capture past the `--` flag
+  terminator, and eval code glued from a backtick-first or
+  quoted-first producer component keeps its quote-as-data
+  reading. The 64-reading producer-continuation bound is
+  now stated in README/SECURITY: a command with more than
+  six producer-continuation boundaries is refused
+  fail-closed.
+  Review fix round 14: direct-`eval` quoted-first glued code
+  keeps its quote-as-data reading like the via-variable form,
+  backtick append and multi-argument `printf -v` build eval
+  code with quoted whitespace preserved, the ordinary
+  `printf -vx` and `printf -v x[1]` spellings capture, and
+  whole-array copy (`b=("${a[@]}")`, unquoted and
+  `"${a[*]}"` forms included) preserves elements and
+  indices.
+  Review fix round 15: backtick-append eval-code building
+  keeps its quote-as-data reading when the quote is split
+  across appends (`c='x="'` then backtick appends of
+  `/tmp` and ` $HOME"` halves),
+  whole-array slice/substitution (`b=("${a[@]:1}")`,
+  `b=("${a[@]/tmp/etc}")`, direct and `set --` forms
+  included) preserves the element sequence with
+  offset/length/pattern semantics, and scalar whole-array
+  join (`b="${a[*]}"`, `b=${a[@]}`, `declare` and IFS forms
+  included) is captured at assignment time like the
+  positional join.
+  Review fix round 16: eval code copied through another
+  variable, array element, positional parameter or for-loop
+  variable (`e="$c"`, `d=("$c")`, `set -- "$c"`,
+  `for e in "$c"`, operator-form and nameref copies
+  included) keeps its quote-as-data reading,
+  whole-array join through `read`/`mapfile`/a producer
+  (`read b <<< "${a[*]}"`, `read x y`, `read -a`,
+  `mapfile`, while-read, `b=$(echo "${a[*]}")` and
+  process-substitution forms included) is captured as the
+  joined line, and an `IFS=/` scalar join separator is
+  preserved through trim/substring uses
+  (`IFS=/; b="${a[*]}"; cat ${b#/tmp/}/...`, positional
+  `"$*"` form included) like the colon/x/dot separators.
+  Review fix round 17: eval code copied through an
+  operator word, indirect expansion or substring-length
+  form (`e="${u:-$c}"`, `e="${c:+$c}"`, `n=c; e="${!n}"`,
+  `e="${c:0:${#c}}"`, direct-eval/array/positional forms
+  included), through an `IFS=`-prefixed read
+  (`IFS= read -r e <<< "$c"`, the prefix restored after
+  the command as in the shell) and through a function
+  producer (`f(){ echo "$c"; }; e=$(f)`, printf/backtick/
+  argument forms and whole-array join equivalents
+  included), leading-whitespace glued code (`e=" $c"`),
+  and the `IFS=/` join `##*` trim
+  (`cat ${b##*/tmp/}/...`) are captured like the plain
+  copy/read/producer forms.
+  Review fix round 18: the operator-word copy with a
+  positional/special left-hand side (`e="${1:-$c}"`,
+  `e="${@:-$c}"`, function-producer positional defaults
+  `f(){ echo "${1:-$c}"; }; e=$(f)` included) and
+  indirect expansion through an array element or
+  positional name (`d=(c); e="${!d[0]}"`,
+  `declare -A m=([k]=c); e="${!m[k]}"`,
+  `f(){ echo "${!1}"; }; e=$(f c)`) are captured like
+  the identifier forms, through every capture channel.
+  Review fix round 19: subscript-expression element
+  references (`d=(x c); i=1; e="${!d[i]}"`, plain
+  `${d[i]}` and transforming `${d[i]:0}` forms,
+  associative `m[$k]` included) evaluate the
+  statically-known subscript, and the assign operator
+  through an indirect base (`n=u; e="${!n:=$c}"`,
+  `d=(u); e="${!d[0]:=$c}"`, `set -- u; e="${!1:=$c}"`)
+  is captured with its side effect on the indirect
+  target, through every capture channel; the
+  substring-length tail on an indirect/element transform
+  (`${!d[0]:0:${#c}}`), the empty-array keys default
+  (`d=(); e="${!d[@]:-$c}"`) and nameref-to-array/element
+  copies (`declare -n r='d[0]'`, `declare -n r=d;
+  e="${r[0]}"`) are captured too. Review fix round 20:
+  prefix `++`/`--` in an element subscript
+  (`d=(x c); i=0; e="${!d[++i]}"`, plain and transforming
+  forms) resolves to the post-increment index — it used to
+  read as unary pluses and resolve to the pre-increment
+  element — and inc/dec and compound-assignment side
+  effects in a subscript, slice offset, `$((...))`,
+  `((...))` or `let` are recorded for later uses
+  (`e="${d[i++]}"; f="${!d[i]}"`), sequentially within a
+  word, an assignment list and an argument list; a
+  non-EXIT trap action's assignments/eval effects
+  propagate into subsequent segments (`trap 'eval "$c"'
+  DEBUG`/ERR/RETURN/USR1, `trap 'x=$HOME' DEBUG;
+  cat $x/...`), re-propagated when the state changes,
+  while an EXIT trap fires after them and does not
+  propagate; and the assign operator through a nameref
+  (`declare -n r=u; e="${r:=$c}"; eval "$u"`,
+  `r='d[0]'` included) records its side effect on the
+  target. Review fix round 21: a compound-assign side
+  effect in `((...))`/`$((...))` (`i=0; ((i+=1));
+  f="${!d[i]}"`, `e=$((i+=1))`, in a function or trap
+  action too, and `&=`/`|=` whose operator the tokenizer
+  splits) is recorded for later uses — `i+=1` was re-read
+  as a shell string append and corrupted the value — with
+  every compound operator audited across `((...))`,
+  `$((...))`, `let`, subscript and slice contexts and
+  the arithmetic evaluator resolving bitwise/shift
+  forms; a trap-action copy with an inc/dec subscript
+  (`trap 'f="${!d[++i]}"' DEBUG; eval "$f"`, plain,
+  compound, postfix, ERR/USR1 and EXIT-payload forms)
+  propagates, as the action's side effects are no longer
+  recorded definite at definition time; and the assign
+  operator through a subscripted nameref
+  (`declare -n r=u; e="${r[0]:=$c}"; eval "$u"`, chain
+  and `$HOME`-path forms) records its side effect on the
+  target. Review fix round 22: a parenthesized compound
+  assign followed by an operator (`if (( (i-=1)<9 ))`,
+  `while (( (i*=2)<9 ))`, `(( (i&=1) && 1 ))`,
+  `e=$(( (i|=1)<9 ))`, every operator) records its side
+  effect for later uses — the arithmetic expression is
+  rejoined across inner parentheses by depth, with
+  `&&`/`||` short-circuit reachability kept precise; a
+  plain-element copy with a side-effect subscript
+  (`e="${d[++i]}"; eval "${!e}"`) materializes the element
+  taken at assignment time instead of re-evaluating the
+  increment at the later use; a slice side effect in an
+  array element (`a=("${v:i++:1}")`) is recorded; a trap
+  action held in a variable (`t='f="${!d[++i]}"';
+  trap "$t" DEBUG`) and a two-step trap copy propagate;
+  and old-style `$[i&=1]`/`$[i|=1]` side effects record.
+  Review fix round 23: a newline (or CRLF, CR, VT/FF, or a
+  backslash line continuation) inside `((...))`,
+  `$((...))` or `$[...]` is whitespace in the arithmetic
+  rejoin, so multi-line arithmetic (`if (( (i-=1)` split
+  across lines, for-header and `&&` splits included)
+  records its side effects for every operator, with
+  short-circuit precision and nested-subshell forms kept
+  distinct; and a trap action held in an array element,
+  `printf -v`/`read`/`mapfile` value or positional
+  (`a=('f="${!d[++i]}"'); trap "${a[0]}" DEBUG`) propagates
+  like the variable-held form, the code string's side
+  effects recording unioned with the pre-value and
+  read/mapfile elements keeping the raw code line.
+  Review fix round 24: an empty-init for-header
+  (`for ((; i<2; i+=1))`, `for ((;;i+=1))`, empty clauses
+  in any position, space/CRLF/continuation variants)
+  records its condition/increment side effects like the
+  init-present form, the empty clauses seeding the header
+  parts so effects still union; space/tab before `]` in
+  old-style `$[i+=1 ]`/`$[++i ]` rejoins and records for
+  every operator; and trap code-string shapes beyond the
+  quoted assignment — unquoted `f=${!d[++i]}`,
+  leading-space, `:; f=...`, `declare`/`export f=...`,
+  `eval "${!d[++i]}"`, printf format-built
+  `printf -v t 'f="%s"' '${!d[++i]}'` and explicit-index
+  element `a=([0]='f=...')` — propagate through the
+  array-element/`printf -v`/`read`/positional/`mapfile`
+  channels, the raw code text kept beside its expansion
+  and its side effects recording unioned.
+  Checker cost note: a pathological command
+  with very many branch definitions is superlinear and can
+  take seconds within the 64 KiB bound, which still caps
+  the worst case.
+
+### M-E7 multi-agent rooms (2026-12-12)
+
+- **Multi-agent rooms (P2-19), opt-in and CLI-only** (`internal/room`,
+  `orion room create|list|say|transcript`; config `"rooms":
+  {"enabled": true}`, off by default, no Telegram surface): durable
+  hosted rooms under `<data_dir>/rooms` — atomic 0600 metadata +
+  JSONL transcript in a 0700 directory, persisted after every step.
+  Roles: one lead (explicit `ASSIGN @peer:` / `ANSWER:` protocol,
+  synthesises), peers (answer), and a deterministic router
+  (@mention routing + assignment validation, no model, zero
+  tokens). Per-room token budget (exhaustion stops the room
+  cleanly and terminally, recorded in the transcript) and
+  per-agent per-round step cap. Members are configured
+  provider/model personas built from their own provider entries
+  (no secret copied or shared), each with an isolated read-only
+  memory snapshot; room agents are offered no tools (approval gate
+  unchanged, tool calls refused and recorded) and a room cannot
+  spawn rooms (depth 1). Every transcript message carries agent,
+  provider, model and token provenance (estimates marked).
+  Review fix round 1: the token budget is a hard bound (pre-call
+  full-prompt estimate must fit the remaining budget; completion
+  capped at the rest via `MaxTokens`; charge
+  `max(Total, Prompt+Completion)`; zero-usage charged a
+  full-prompt estimate), accounting reconciles from the
+  transcript on read (crash-consistent, negative `tokens_used`
+  rejected), store validates IDs on save/create (no traversal),
+  missing transcript is an error, transcript lines are size-capped
+  on save, say/reply/memory-snapshot sizes are bounded (the capped
+  snapshot goes to every member's provider), and `room list`
+  reports corrupt rooms inline instead of failing.
+
+### M-E1 Discord channel adapter (2026-12-12)
+
+- Opt-in Discord channel (`discord{enabled,token,allowed_user_ids,
+  allowed_channel_ids}`), OFF by default; enabling without a token
+  or with an empty user allowlist is a config-load error. Served by
+  oriond on the identical TurnFunc as Telegram (slash commands,
+  per-(channel,user) session isolation, daily budget, approval
+  gate, redaction); approval cards for Discord turns route to the
+  owner's Telegram chat. Guild messages need an @mention, bots are
+  ignored, replies split at 2000 chars with mention parsing
+  disabled, 429 retry_after honoured, gateway heartbeat/resume
+  with backoff; fatal close codes stop the loop. Stdlib only
+  (hand-rolled gateway WebSocket, like the CDP client). Proven
+  against a fake Discord HTTP/WS server; live use pending the
+  owner's bot token (enablement steps in README). Still no
+  WhatsApp/Baileys.
+
 ### Audit 23 fix batch (2026-11-16)
 
 Thirteen Audit 23 / MEDIA-review findings fixed, one commit per

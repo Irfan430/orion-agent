@@ -6,10 +6,14 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/irfan/orion/internal/budget"
 )
 
 // TestP2AllowAllDefaults: fresh defaults carry a 10-minute allow-all
-// window and a 100K-token per-chat daily budget.
+// window and an unlimited (0) per-chat daily budget — owner order
+// 2026-12-11: no daily limit by default, like Hermes; a limit is
+// opt-in via config or /budget <number>.
 func TestP2AllowAllDefaults(t *testing.T) {
 	cfg := Default()
 	if cfg.AllowAllTelegramChatsWindowMinutes != DefaultAllowAllTelegramWindowMinutes {
@@ -18,8 +22,23 @@ func TestP2AllowAllDefaults(t *testing.T) {
 	if cfg.AllowAllWindow() != 10*time.Minute {
 		t.Errorf("AllowAllWindow() = %s, want 10m", cfg.AllowAllWindow())
 	}
-	if cfg.PerChatDailyTokenBudget != DefaultPerChatDailyTokenBudget {
-		t.Errorf("PerChatDailyTokenBudget = %d, want %d (default)", cfg.PerChatDailyTokenBudget, DefaultPerChatDailyTokenBudget)
+	// Pin the literal 0, not just the constant, so the
+	// owner-ordered unlimited default cannot silently drift back
+	// to a finite cap.
+	if DefaultPerChatDailyTokenBudget != 0 {
+		t.Errorf("DefaultPerChatDailyTokenBudget = %d, want 0 (unlimited)", DefaultPerChatDailyTokenBudget)
+	}
+	if cfg.PerChatDailyTokenBudget != 0 {
+		t.Errorf("PerChatDailyTokenBudget = %d, want 0 (unlimited default)", cfg.PerChatDailyTokenBudget)
+	}
+	// Enforcement passes at the fresh default: a budget built from
+	// it never refuses, however much a chat has already spent.
+	b := budget.New(cfg.PerChatDailyTokenBudget)
+	if err := b.Record(7, 10000000); err != nil {
+		t.Errorf("Record at fresh default = %v, want nil (unlimited)", err)
+	}
+	if err := b.Check(7, 10000000); err != nil {
+		t.Errorf("Check at fresh default = %v, want nil (unlimited)", err)
 	}
 }
 
