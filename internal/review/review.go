@@ -317,47 +317,13 @@ func PreviewMatchesTarget(p Proposal, target memory.TypedMemory, keep *memory.Ty
 var (
 	// redactionProseRe matches the pipeline's own "[redacted: …]"
 	// notes, stripped before pair-concatenation never-store joins.
-	redactionProseRe      = regexp.MustCompile(`\[redacted[^\]]*\]`)
-	safeIdentifierRe      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$`)
-	safeCandidateSourceRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$`)
-	proposalIDRe          = regexp.MustCompile(`^rev-[A-Za-z0-9-]{1,64}$`)
+	redactionProseRe = regexp.MustCompile(`\[redacted[^\]]*\]`)
 )
 
 // maxTurnRef bounds a claimed transcript turn ref; anything beyond
 // is a forged or corrupt provenance claim, dropped at propose time
 // and refused here.
 const maxTurnRef = 1000000
-
-// endsValueFragment reports whether a content field ends
-// in a value fragment awaiting a continuation in the next
-// field: a connector before the last token ("my password
-// is sun" + provenance "shine"), a trailing connector, or
-// a trailing secret-label word whose value could sit in
-// provenance. Complete statements/titles do not.
-func endsValueFragment(s string) bool {
-	trimmed := strings.TrimSpace(s)
-	if strings.HasSuffix(trimmed, ":") ||
-		strings.HasSuffix(trimmed, "=") {
-		return true
-	}
-	f := strings.Fields(trimmed)
-	if len(f) == 0 {
-		return false
-	}
-	last := strings.ToLower(strings.Trim(f[len(f)-1], ".,;:!?\"'"))
-	switch last {
-	case "password", "passcode", "pin", "code", "secret",
-		"token", "key", "otp", "cvv", "credential":
-		return true
-	}
-	if len(f) >= 2 {
-		switch strings.ToLower(strings.Trim(f[len(f)-2], ".,;:!?\"'")) {
-		case "is", "are", "was", "were", "be", "equals", ":":
-			return true
-		}
-	}
-	return false
-}
 
 // validateProposal checks one model-proposed update against the
 // session it claims to come from. Anything malformed is dropped by
@@ -435,9 +401,28 @@ func validateProposal(p Proposal, validRefs, userRefs map[int]bool, knownTools m
 		// P1-1AR: Body label + SaveKind value);
 		// normal enum values are innocent
 		// metadata inside crossFieldSplit.
-		if crossFieldSplit(fields,
+		// Every retained field is in the checked
+		// set (fix round 27, P1-1AT): slugs, tools,
+		// occurrences, id, applied target, hashes
+		// and status beside a label field refuse
+		// when value-bearing; exact-pattern metadata
+		// (rev-<hex>, sha256, sess-<n>) is innocent
+		// inside crossFieldSplit. Known tools are
+		// allowlisted by the tool registry.
+		extra := []string{
 			p.SaveKind, p.Source, p.MemoryType,
-			string(p.Kind), p.Op) {
+			string(p.Kind), p.Op, p.TargetSlug,
+			p.KeepSlug, p.ID, p.AppliedTarget,
+			p.DedupHash, string(p.Status),
+			p.Fingerprint, p.TargetHash, p.KeepHash,
+		}
+		for _, tool := range p.Tools {
+			if knownTools == nil || !knownTools[tool] {
+				extra = append(extra, tool)
+			}
+		}
+		extra = append(extra, p.Occurrences...)
+		if crossFieldSplit(fields, extra...) {
 			return fmt.Errorf("proposal matches the never-store list (credential); refused")
 		}
 		stripRedaction := func(s string) string {
@@ -501,29 +486,37 @@ func validateProposal(p Proposal, validRefs, userRefs map[int]bool, knownTools m
 					continue
 				}
 				provenance := i >= 7 || j >= 7
-				if provenance && i >= 7 {
-					// Provenance-first: identifier
-					// metadata spliced onto a
-					// complete content field
-					// manufactures label shapes
-					// ("sess-1" + "serial number:
-					// checked"). A token split
-					// across the boundary is caught
-					// by the merged-token check and
-					// the fragment check below; a
-					// provenance field that is
-					// itself a secret label word
-					// keeps the clause join.
-					checks = append(checks,
-						lastToken(a)+firstToken(b))
-					switch strings.ToLower(strings.TrimSpace(a)) {
-					case "password", "passcode", "pin",
-						"code", "secret", "token",
-						"key", "otp", "cvv", "credential":
-						checks = append(checks, a+"\n"+b)
+				if provenance || i == 6 || j == 6 {
+					// Provenance (session/source) is
+					// strict-pattern metadata and
+					// Preview is derived display
+					// (fix round 27, P1-1AT):
+					// splicing either onto content
+					// manufactures fragment shapes
+					// never authored ("session:a" +
+					// "tree" -> "session:atree",
+					// title + "[redacted: type
+					// user; …]"). Neither can carry
+					// a split value past the strict
+					// metadata validation, the
+					// individual-field scan and the
+					// cross-field label check, so
+					// only the merged boundary token
+					// is join-checked; a provenance
+					// field that is itself a secret
+					// label word keeps the clause
+					// join.
+					if !provenance {
+						checks = append(checks,
+							lastToken(a)+firstToken(b))
 					}
-					if len([]rune(a)) <= 128 {
-						checks = append(checks, a+lastToken(b))
+					if i >= 7 {
+						switch strings.ToLower(strings.TrimSpace(a)) {
+						case "password", "passcode", "pin",
+							"code", "secret", "token",
+							"key", "otp", "cvv", "credential":
+							checks = append(checks, a+"\n"+b)
+						}
 					}
 					continue
 				}
@@ -542,21 +535,8 @@ func validateProposal(p Proposal, validRefs, userRefs map[int]bool, knownTools m
 						lastToken(a)+firstToken(b))
 					continue
 				}
-				if provenance && i < 7 &&
-					!endsValueFragment(a) {
-					// Content + provenance where
-					// the content does not end in
-					// a value fragment awaiting a
-					// continuation ("Badge note" +
-					// "user-stated"): merged-token
-					// check only, as above.
-					checks = append(checks,
-						lastToken(a)+firstToken(b))
-					continue
-				}
 				checks = append(checks, a+b)
-				if len([]rune(a)) <= 128 &&
-					(!provenance || i >= 7) {
+				if len([]rune(a)) <= 128 {
 					// Short field (provenance/title) + the other
 					// field's closing fragment: the split-secret
 					// shape via source/session + statement ending.
@@ -564,11 +544,20 @@ func validateProposal(p Proposal, validRefs, userRefs map[int]bool, knownTools m
 				}
 			}
 		}
-		for _, frag := range []string{lastToken(p.Body), lastToken(p.Title), lastToken(p.Description)} {
-			if frag != "" {
-				checks = append(checks,
-					p.CandidateSource+p.SessionID+frag,
-					p.SessionID+p.CandidateSource+frag)
+		// Provenance triples only when the provenance
+		// is not strict-pattern metadata (which cannot
+		// carry a split value and is refused below if
+		// malformed): splicing "session:a" onto a
+		// closing fragment manufactures a fragment
+		// label shape never authored.
+		if !validSessionIDField(p.SessionID) ||
+			!validCandidateSourceField(p.CandidateSource) {
+			for _, frag := range []string{lastToken(p.Body), lastToken(p.Title), lastToken(p.Description)} {
+				if frag != "" {
+					checks = append(checks,
+						p.CandidateSource+p.SessionID+frag,
+						p.SessionID+p.CandidateSource+frag)
+				}
 			}
 		}
 		for _, field := range checks {
@@ -581,11 +570,49 @@ func validateProposal(p Proposal, validRefs, userRefs map[int]bool, knownTools m
 	// embedded in applied memory text and audit logs, so they must
 	// be plain identifiers, never secret-shaped free text — for
 	// deletes too, whose session id lands in the apply audit log.
-	if p.SessionID != "" && !safeIdentifierRe.MatchString(p.SessionID) {
-		return fmt.Errorf("session_id is not a plain identifier; refused")
+	// Strict metadata allowlist/patterns (fix round
+	// 27, P1-1AT): every retained metadata/enum field
+	// is validated against its exact known forms —
+	// prefix mimics ("session-sunshine",
+	// "user-sunshine", "morning tea" as save_kind)
+	// refuse, nothing is retained verbatim unchecked.
+	if !validSessionIDField(p.SessionID) {
+		return fmt.Errorf("session_id is not a known session identifier shape; refused")
 	}
-	if p.CandidateSource != "" && !safeCandidateSourceRe.MatchString(p.CandidateSource) {
-		return fmt.Errorf("candidate_source is not a plain identifier; refused")
+	if !validCandidateSourceField(p.CandidateSource) {
+		return fmt.Errorf("candidate_source is not a known extractor origin; refused")
+	}
+	switch p.SaveKind {
+	case "", "correction", "confirmation":
+	default:
+		return fmt.Errorf("save_kind %q is not correction|confirmation", p.SaveKind)
+	}
+	switch p.MemoryType {
+	case "", "user", "project", "reference", "feedback":
+	default:
+		return fmt.Errorf("memory_type %q is not a known memory type", p.MemoryType)
+	}
+	if p.ID != "" && !proposalIDPattern(p.ID) {
+		return fmt.Errorf("proposal id is not rev-<24 hex>; refused")
+	}
+	if p.DedupHash != "" && !isLowerHex64(p.DedupHash) {
+		return fmt.Errorf("dedup_hash is not a sha256 hex digest; refused")
+	}
+	switch p.Status {
+	case "", StatusPending, StatusApplied, StatusRejected:
+	default:
+		return fmt.Errorf("status %q is not a known proposal status", p.Status)
+	}
+	if p.AppliedTarget != "" && p.Status != StatusApplied {
+		return fmt.Errorf("applied_target set on a non-applied proposal; refused")
+	}
+	if p.Kind != KindSkill && len(p.Tools) > 0 {
+		return fmt.Errorf("tools set on a non-skill proposal; refused")
+	}
+	for _, occ := range p.Occurrences {
+		if !validSessionIDField(occ) {
+			return fmt.Errorf("occurrence ref is not a known session/chat source shape; refused")
+		}
 	}
 	// Pipeline update/delete proposals must carry the version hash
 	// and current-content preview the owner signed; a hand-edited
@@ -603,9 +630,6 @@ func validateProposal(p Proposal, validRefs, userRefs map[int]bool, knownTools m
 	}
 	if (p.KeepSlug == "") != (p.KeepHash == "") {
 		return fmt.Errorf("keep_slug and keep_hash must be set together; refused")
-	}
-	if p.ID != "" && !proposalIDRe.MatchString(p.ID) {
-		return fmt.Errorf("proposal id %q is not a plain identifier; refused", p.ID)
 	}
 	if p.TargetHash != "" && !isLowerHex64(p.TargetHash) {
 		return fmt.Errorf("target_hash is not a sha256 hex digest; refused")

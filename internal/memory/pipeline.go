@@ -919,8 +919,17 @@ func noteSubjectFact(stmt string) (string, bool) {
 
 // analyzeFraming decides keep vs removal vs neither for one
 // statement, structurally (see the section comment).
+// keepFramingRe: will/must-always-remember and
+// never-part-with / never-lose-track keep framing
+// (fix round 27, P2): the fact follows, so an
+// unchanged fact NOOPs instead of updating.
+var keepFramingRe = regexp.MustCompile(`(?i)^(?:(?:i|we)\s+(?:will|must|shall|should|can|could|would)\s+(?:always\s+|forever\s+)?remember|always\s+remember|(?:i|we)\s+(?:could|can|would|will)\s+never\s+part\s+with|never\s+part\s+with|never\s+lose\s+track\s+of|(?:i|we)\s+(?:could|can|would|will)\s+never\s+lose\s+track\s+of)\s+(?:the\s+fact\s+that\s+|that\s+)?(.+)$`)
+
 func analyzeFraming(stmt string) framing {
 	tokens := clauseWords(stmt)
+	if m := keepFramingRe.FindStringSubmatch(stmt); m != nil {
+		return framing{keep: true, fact: strings.TrimSpace(m[1])}
+	}
 	// Forgetting-would-be-terrible keep framing.
 	if m := forgettingBadRe.FindStringSubmatch(stmt); m != nil {
 		return framing{keep: true, fact: strings.TrimSpace(m[1])}

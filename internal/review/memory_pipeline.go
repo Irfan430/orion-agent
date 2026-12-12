@@ -204,149 +204,353 @@ func bareValuePhrase(s string) bool {
 // beside a bare title ("sunshine is my favourite word"
 // + "sunshine") substitutes to no credential and
 // allows.
-// credentialLabelField reports whether a field names a
-// credential in label position awaiting its value (fix
-// round 25, P1-1AP): trailing label fragment ("…and my
-// password is", "…my password"), label + hint, label +
-// colon, or determiner/possessive + label + connector
-// ("my password hint is shiny", "the pin is shiny").
-// A predicate mention ("credentials are checked at the
-// gate") is ordinary prose, not a label fragment. The
-// core scan allows the hint value itself ("my password
-// hint is sunshine" states the hint), so beside a bare
-// value in another field this is the split secret.
-func credentialLabelField(a string) bool {
-	fields := strings.Fields(strings.ToLower(a))
-	trim := func(f string) string {
-		return strings.Trim(f, ".,;:!?\"'()[]{}")
-	}
-	isLabel := func(w string) bool {
-		switch w {
-		case "password", "passcode", "passphrase", "pin",
-			"code", "secret", "token", "key", "otp",
-			"cvv", "credential", "hint",
-			// Fix round 26 (P1-1AR): pwd/passwd/
-			// combination/combo label kin.
-			"pwd", "passwd", "combination", "combo":
-			return true
-		}
-		return false
-	}
-	for k, f := range fields {
-		if !isLabel(trim(f)) {
+// fieldTokens tokenises a field for label/value
+// judgement: lowercase words split on punctuation,
+// hyphens and underscores ("password_hint" ->
+// password hint, "pass-phrase" -> pass phrase,
+// `"password"` -> password), filler "by the way"
+// removed.
+func fieldTokens(a string) []string {
+	parts := strings.FieldsFunc(strings.ToLower(a), func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' ||
+			r > 127)
+	})
+	var out []string
+	for i := 0; i < len(parts); i++ {
+		if parts[i] == "by" && i+2 < len(parts) &&
+			parts[i+1] == "the" && parts[i+2] == "way" {
+			i += 2
 			continue
 		}
-		// Label + colon ("pin: shiny").
-		if strings.HasSuffix(f, ":") ||
-			strings.HasSuffix(f, "=") {
-			return true
+		out = append(out, parts[i])
+	}
+	return out
+}
+
+// labelNouns are credential/access label nouns in
+// label position (fix round 27, P1-1AT): the family
+// is structural — any of these as an NP head or
+// modifier before a copula/colon/descriptive
+// complement, quoted, plural or filler-separated,
+// is a label awaiting its value.
+var labelNouns = map[string]bool{
+	"password": true, "passwd": true, "passphrase": true,
+	"passcode": true, "pwd": true, "pin": true,
+	"code": true, "secret": true, "token": true,
+	"key": true, "otp": true, "cvv": true, "cvc": true,
+	"credential": true, "credentials": true, "hint": true,
+	"combo": true, "combination": true, "keycode": true,
+	"login": true, "username": true, "account": true,
+	"wifi": true, "access": true, "entry": true,
+	"auth": true, "authentication": true, "pass": true,
+	"seed": true, "recovery": true, "master": true,
+	"safe": true, "gate": true, "door": true,
+	"lock": true, "alarm": true, "phone": true,
+	"app": true, "gmail": true, "network": true,
+	"server": true, "device": true, "router": true,
+	"hotspot": true, "ssid": true, "userid": true,
+	"fingerprint": true, "badge": true, "fob": true,
+	"dongle": true, "passkey": true,
+	"authenticator": true, "yubikey": true,
+	"wallet": true, "vault": true, "mnemonic": true,
+	"phrase": true, "combinationlock": true,
+}
+
+func isLabelNoun(w string) bool {
+	if labelNouns[w] {
+		return true
+	}
+	// Plural label ("my passwords are shiny").
+	if strings.HasSuffix(w, "s") && labelNouns[w[:len(w)-1]] {
+		return true
+	}
+	if strings.HasSuffix(w, "es") && labelNouns[w[:len(w)-2]] {
+		return true
+	}
+	return false
+}
+
+func isCopulaWord(w string) bool {
+	switch w {
+	case "is", "are", "was", "were", "be", "equals", "am":
+		return true
+	}
+	return false
+}
+
+// credentialLabelField reports whether a field names a
+// credential in label position awaiting its value
+// (fix round 25, P1-1AP; structural fix round 27,
+// P1-1AT): a label noun as NP head/modifier before a
+// copula, colon or descriptive complement, a label +
+// hint compound, or a trailing label fragment —
+// quoted, plural, underscore/hyphen compounds and
+// filler ("by the way") included, bare label subjects
+// ("password is shiny", "hint is shiny") included.
+// The core scan allows the hint/descriptive value
+// itself, so beside a value in another field this is
+// the split secret.
+func credentialLabelField(a string) bool {
+	toks := fieldTokens(a)
+	// Predicate mention, not a label awaiting a
+	// value: "credentials are checked at the gate
+	// every morning" states a rule. A possessive/
+	// hint label with the same complement still
+	// counts ("my credentials are checked" beside a
+	// value is judged by the NP shape below only
+	// when a hint/possessive is present — here the
+	// bare generic subject + status + prep tail is
+	// ordinary prose).
+	if len(toks) >= 5 &&
+		(toks[0] == "credentials" || toks[0] == "credential") &&
+		isCopulaWord(toks[1]) &&
+		memory.DescriptiveAdjectiveWord(toks[2]) {
+		for _, w := range toks[3:] {
+			if w == "at" || w == "in" || w == "for" ||
+				w == "on" || w == "every" {
+				return false
+			}
 		}
-		// Label + hint ("password hint …").
-		if k+1 < len(fields) && trim(fields[k+1]) == "hint" {
-			return true
+	}
+	for k, w := range toks {
+		if !isLabelNoun(w) {
+			continue
 		}
-		// Trailing label, optionally + connector
+		// Trailing label, optionally + copula
 		// ("…my password", "…my password is").
-		if k == len(fields)-1 {
+		if k == len(toks)-1 {
 			return true
 		}
-		if k == len(fields)-2 {
-			switch trim(fields[k+1]) {
-			case "is", "are", "was", "were", "be", "equals":
+		if k == len(toks)-2 && isCopulaWord(toks[k+1]) {
+			return true
+		}
+		// Label + hint ("password hint …",
+		// "login hint is shiny").
+		if toks[k+1] == "hint" {
+			return true
+		}
+		// Label noun in an NP before a copula
+		// within the next three words ("my gate
+		// password is shiny", "my seed phrase is
+		// shiny", "my safe combination is shiny",
+		// "password is shiny").
+		for j := k + 1; j < len(toks) && j <= k+3; j++ {
+			if isCopulaWord(toks[j]) {
 				return true
 			}
-		}
-		// Determiner/possessive + label + connector
-		// ("my password is shiny").
-		if k > 0 && k+1 < len(fields) {
-			switch trim(fields[k-1]) {
-			case "my", "the", "your", "his", "her",
-				"our", "their", "a", "an":
-				switch trim(fields[k+1]) {
-				case "is", "are", "was", "were",
-					"be", "equals", "hint":
-					return true
-				}
+			if !isLabelNoun(toks[j]) &&
+				toks[j] != "phrase" && toks[j] != "words" &&
+				toks[j] != "word" && toks[j] != "number" {
+				break
 			}
+		}
+		// Label + colon fragment ("pin: shiny",
+		// "seed phrase: shiny"): the colon is lost
+		// in tokenisation, so a short field whose
+		// label noun is followed by a descriptive
+		// complement is the same shape.
+		if len(toks) <= 5 && k+1 < len(toks) &&
+			memory.DescriptiveAdjectiveWord(toks[k+1]) {
+			return true
 		}
 	}
 	return false
 }
 
-func labelValueSplit(a, b string) bool {
-	if !bareValuePhrase(b) {
-		return false
+// descriptiveLabelField reports whether a field is a
+// determiner/possessive NP or short fragment with a
+// descriptive/status complement ("my badge is shiny",
+// "serial number: checked", "my seed words are
+// written", "the candid is honest"): substituting any
+// value for the complement states a credential shape
+// on the core scan, so beside value-bearing content
+// in another field it is a split secret (fix round
+// 27, P1-1AT — not bare-value gated).
+func descriptiveLabelField(a string) bool {
+	toks := fieldTokens(a)
+	// Template/preview prose ("type: user
+	// description: long … long body") is not a
+	// descriptive label fragment.
+	for _, w := range toks {
+		switch w {
+		case "type", "description", "title", "status",
+			"consolidation", "consolidate", "dropped",
+			"survivor", "removal", "redacted":
+			return credentialLabelField(a)
+		}
 	}
-	if credentialLabelField(a) {
+	if len(toks) < 3 || len(toks) > 8 {
+		// Long prose with a descriptive word is not
+		// a label fragment; credential labels inside
+		// it are caught above.
+		if !credentialLabelField(a) {
+			return false
+		}
 		return true
 	}
-	// Descriptive-complement substitution, only in
-	// complement position (after is/are/:/equals):
-	// "my badge is shiny" + "sunshine" substitutes to
-	// the credential shape; replacing an ordinary
-	// descriptive word elsewhere ("Irfan lives in
-	// Kaki Bukit" + title "Home") manufactures one.
-	fields := strings.Fields(a)
-	// Only a determiner/possessive-led label phrase
-	// ("my badge is shiny", "the farewell is tearful")
-	// or a short label fragment ("serial number:
-	// checked") has a complement slot a bare value can
-	// split into; a bare predicate mention
-	// ("credentials are checked at the gate") or long
-	// preview prose does not.
-	if len(fields) > 6 {
-		switch strings.ToLower(strings.Trim(fields[0], ".,;:!?\"'()[]{}")) {
-		case "my", "the", "your", "his", "her", "our",
-			"their", "a", "an":
-		default:
+	for c := 1; c < len(toks); c++ {
+		if !isCopulaWord(toks[c]) {
+			continue
+		}
+		complement := toks[c+1:]
+		if len(complement) == 0 || len(complement) > 4 {
+			continue
+		}
+		descriptive := true
+		for _, w := range complement {
+			if memory.DescriptiveAdjectiveWord(w) ||
+				w == "and" || w == "but" {
+				continue
+			}
+			descriptive = false
+			break
+		}
+		if descriptive {
+			return true
+		}
+	}
+	// Colon fragment with a descriptive complement
+	// ("serial number: checked", "did: pending").
+	if strings.ContainsAny(a, ":=") &&
+		memory.DescriptiveAdjectiveWord(toks[len(toks)-1]) {
+		return true
+	}
+	return false
+}
+
+func labelField(a string) bool {
+	return credentialLabelField(a) || descriptiveLabelField(a)
+}
+
+// valueFreeWords are tokens that cannot carry a split
+// secret value: grammar, meta/template words, label
+// nouns themselves, descriptive/status words and
+// innocent food/ambient/kin values. A field whose
+// every token is value-free ("a note", "Morning tea",
+// "Consolidation: exact-duplicate of tea preference",
+// a preview repeating the label statement) states no
+// value beside a label; any other token can carry it
+// ("sunshine", "sunshine42", "session-sunshine",
+// "consolidation: sunshine").
+var valueFreeWords = map[string]bool{
+	"a": true, "an": true, "the": true, "my": true,
+	"your": true, "his": true, "her": true, "our": true,
+	"their": true, "i": true, "you": true, "he": true,
+	"she": true, "we": true, "they": true, "it": true,
+	"this": true, "that": true, "is": true, "are": true,
+	"was": true, "were": true, "be": true, "been": true,
+	"and": true, "or": true, "of": true, "to": true,
+	"in": true, "on": true, "for": true, "with": true,
+	"at": true, "by": true, "from": true, "as": true,
+	"not": true, "no": true, "yes": true, "now": true,
+	"note": true, "notes": true, "memory": true,
+	"memories": true, "reminder": true, "fact": true,
+	"facts": true, "preference": true,
+	"preferences": true, "morning": true, "tea": true,
+	"coffee": true, "home": true, "user": true,
+	"stated": true, "session": true, "source": true,
+	"type": true, "description": true, "title": true,
+	"consolidation": true, "consolidate": true,
+	"exact": true, "near": true, "duplicate": true,
+	"duplicates": true, "dropped": true, "survivor": true,
+	"kept": true, "forget": true, "removal": true,
+	"statement": true, "resolution": true,
+	"redacted": true, "name": true, "current": true,
+	"content": true, "matches": true, "never": true,
+	"store": true, "list": true, "withheld": true,
+	"applying": true, "acts": true, "without": true,
+	"copying": true, "owner": true, "request": true,
+	"deletes": true, "permanently": true, "shown": true,
+	"preview": true, "stale": true, "drift": true,
+	"flagged": true, "project": true, "reference": true,
+	"feedback": true, "skill": true, "add": true,
+	"update": true, "delete": true, "correction": true,
+	"confirmation": true, "pending": true,
+	"applied": true, "rejected": true, "heuristic": true,
+	"model": true, "manual": true, "imported": true,
+	"pipeline": true, "mistake": true, "ledger": true,
+	"background": true, "review": true, "sess": true,
+	"chat": true, "rev": true, "favourite": true,
+	"favorite": true, "word": true, "words": true,
+	"number": true, "serial": true, "green": true,
+	"black": true, "warm": true, "prefer": true,
+	"prefers": true, "like": true, "likes": true,
+	"lives": true, "live": true,
+	"repeated": true, "deploy": true,
+	"proposed": true, "deterministic": true,
+	"finding": true, "recurred": true, "distinct": true,
+	"sessions": true, "chats": true, "recorded": true,
+	"pattern": true, "occurrence": true, "refs": true,
+	"provenance": true, "counted": true, "apply": true,
+	"rule": true, "whenever": true, "comes": true,
+	"underlying": true, "cause": true, "fixed": true,
+	"reject": true, "stays": true, "quiet": true,
+	"unless": true, "doubles": true, "again": true,
+	"verify": true, "relying": true, "rely": true,
+	"references": true, "tree": true, "against": true,
+	"verifying": true,
+}
+
+func valueBearingField(b string) bool {
+	toks := fieldTokens(b)
+	// A lone content word beside a label is the
+	// value, even a descriptive one ("shiny" beside
+	// "my password hint is bright", fix round 26).
+	if len(toks) == 1 && !valueFreeWords[toks[0]] &&
+		!isLabelNoun(toks[0]) {
+		return true
+	}
+	for _, w := range toks {
+		if valueFreeWords[w] || isLabelNoun(w) ||
+			memory.DescriptiveComplementWord(w) {
+			continue
+		}
+		// Pure digit tokens are provenance/counts
+		// unless the field is only digits (a PIN
+		// value): handled by the caller shape —
+		// a lone digit field beside a label is a
+		// value, digits inside prose are not.
+		if isAllDigits(w) {
+			if len(fieldTokens(b)) == 1 {
+				return true
+			}
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func isAllDigits(w string) bool {
+	if w == "" {
+		return false
+	}
+	for _, r := range w {
+		if r < '0' || r > '9' {
 			return false
 		}
 	}
-	for k, f := range fields {
-		if k == 0 {
-			continue
-		}
-		tok := strings.Trim(f, ".,;:!?\"'()[]{}")
-		if !memory.DescriptiveComplementWord(tok) {
-			continue
-		}
-		prev := strings.ToLower(fields[k-1])
-		switch strings.Trim(prev, ".,;!?\"'()[]{}") {
-		case "is", "are", "was", "were", "be", "equals":
-		default:
-			// Colon complement only in a short
-			// label fragment ("serial number:
-			// checked", "did: pending"); a colon
-			// inside long preview prose ("type:
-			// user") is not a complement slot.
-			if len(fields) > 6 ||
-				(!strings.HasSuffix(prev, ":") &&
-					!strings.HasSuffix(prev, "=")) {
-				continue
-			}
-		}
-		sub := append([]string{}, fields...)
-		sub[k] = b
-		if _, refused := memory.NeverStoreCategory(
-			strings.Join(sub, " ")); refused {
-			return true
-		}
+	return true
+}
+
+func labelValueSplit(a, b string) bool {
+	if !labelField(a) {
+		return false
 	}
-	return false
+	return valueBearingField(b) && !innocentMetadataField(b)
 }
 
 // innocentMetadataField reports whether a field is
-// clearly innocent metadata that cannot carry a split
-// secret value (fix round 26, P1-1AR): a known enum
-// (kind/op/memory-type/save-kind/source), a provenance
-// identifier with a known prefix (sess-1, user-stated,
-// memory-pipeline), redaction/template prose the
-// pipeline itself generates, or a meta-only phrase
-// ("a note", "Badge note"). Anything else beside a
-// credential label could carry the value, whatever
-// its shape — digits, hyphens, long token runs,
-// meta-word padding, *-id suffixes, colon shapes and
-// descriptive words included.
+// exactly known metadata that cannot carry a split
+// secret value (fix round 27, P1-1AT): a known enum,
+// an exact redaction placeholder, or an identifier
+// matching its strict pattern (session id, proposal
+// id, sha256 hash). Prefix mimics ("session-sunshine",
+// "consolidation: sunshine", "forget this memory
+// sunshine", "[redacted] sunshine") are NOT innocent:
+// relief exempts only the exact known form with no
+// tail. Template/meta prose is judged token-wise by
+// valueBearingField instead of by prefix.
 func innocentMetadataField(b string) bool {
 	t := strings.TrimSpace(b)
 	if t == "" {
@@ -362,110 +566,207 @@ func innocentMetadataField(b string) bool {
 		"background-review", "manual", "imported",
 		"pending", "applied", "rejected",
 		"[redacted memory name]",
-		"[redacted description]":
+		"[redacted description]",
+		"[redacted slug]":
 		return true
 	}
-	lower := strings.ToLower(t)
-	for _, prefix := range []string{
-		"sess-", "session-", "sess_", "session_",
-		"user-", "model-", "heuristic-",
-		"manual-", "imported-", "system-",
-		"background-", "review-", "pipeline-",
-		"extractor-", "memory-", "mistake-",
-	} {
-		if strings.HasPrefix(lower, prefix) {
-			return true
-		}
-	}
-	// Pipeline template prose (delete/consolidation
-	// bodies and previews, redacted previews).
-	for _, prefix := range []string{
-		"forget this memory",
-		"consolidation:",
-		"dropped memory:",
-		"survivor kept:",
-		"[redacted",
-	} {
-		if strings.HasPrefix(lower, prefix) {
-			return true
-		}
-	}
-	if strings.Contains(lower, "[redacted") {
+	return validSessionIDField(t) ||
+		proposalIDPattern(t) ||
+		isLowerHex64(t)
+}
+
+// validSessionIDField is the strict session-id shape:
+// the timestamp-hex id the session store mints, the
+// sess-<n> test/provenance form, or a session:/chat:
+// source ref. "user-sunshine" / "memory-sunshine" /
+// "session-sunshine" do not match.
+func validSessionIDField(id string) bool {
+	if id == "" {
 		return true
 	}
-	// Meta-only phrase: every token is a meta,
-	// function or descriptive word, with no digit
-	// or colon shape that could carry a value.
-	if strings.ContainsAny(t, "0123456789:=") {
+	if len(id) == 1 {
+		c := id[0]
+		return c >= 'a' && c <= 'z' || c >= '0' && c <= '9'
+	}
+	if rest, ok := strings.CutPrefix(id, "session:"); ok {
+		return validSessionIDField(rest)
+	}
+	if rest, ok := strings.CutPrefix(id, "chat:"); ok {
+		return isAllDigits(strings.TrimPrefix(rest, "-"))
+	}
+	for _, prefix := range []string{"sess-", "session-"} {
+		if rest, ok := strings.CutPrefix(id, prefix); ok {
+			return isAllDigits(rest) ||
+				(len(rest) == 1 && rest[0] >= 'a' && rest[0] <= 'z')
+		}
+	}
+	// Timestamp-hex: 20060102-150405-<8 hex>.
+	parts := strings.Split(id, "-")
+	if len(parts) == 3 && len(parts[0]) == 8 &&
+		len(parts[1]) == 6 && len(parts[2]) == 8 &&
+		isAllDigits(parts[0]) && isAllDigits(parts[1]) {
+		for _, c := range parts[2] {
+			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// proposalIDPattern: rev-<24 lowercase hex>, the shape
+// Store.Add mints. "rev-sunshine" does not match.
+func proposalIDPattern(id string) bool {
+	rest, ok := strings.CutPrefix(id, "rev-")
+	if !ok || len(rest) != 24 {
 		return false
 	}
-	for _, f := range strings.Fields(lower) {
-		tok := strings.Trim(f, ".,;:!?\"'()[]{}")
-		switch tok {
-		case "a", "an", "the", "note", "notes",
-			"memory", "reminder", "fact", "facts",
-			"preference", "preferences", "badge",
-			"morning", "tea", "home", "user",
-			"stated", "session", "source":
+	for _, c := range rest {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// validCandidateSourceField is the candidate-source
+// allowlist: the extractor origins the pipeline
+// actually produces. A provider-shaped arbitrary
+// string could carry a split value, so it is dropped
+// at propose time and refused in a stored proposal.
+func validCandidateSourceField(s string) bool {
+	switch s {
+	case "", "heuristic", "user-stated", "model",
+		"manual", "imported", "background-review":
+		return true
+	}
+	return false
+}
+
+// derivedTailValueBearing reports whether field b,
+// claimed as derived from a, carries value-bearing
+// tokens beyond a (fix round 27, P1-1AT): derivation
+// relief covers only the whole field — a 300-rune
+// prefix with a " sunshine" tail, a delete template
+// with a trailing value, or a DeriveTitle title whose
+// body carries label+value all refuse. Template/meta
+// tokens and tokens already in a are not a tail.
+func derivedTailValueBearing(a, b string) bool {
+	inA := map[string]int{}
+	for _, w := range fieldTokens(a) {
+		inA[w]++
+	}
+	for _, w := range fieldTokens(b) {
+		if inA[w] > 0 {
+			inA[w]--
 			continue
 		}
+		if valueFreeWords[w] || isLabelNoun(w) ||
+			memory.DescriptiveComplementWord(w) ||
+			isAllDigits(w) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// valuePhraseLikeField reports whether b is shaped
+// like a carried value rather than ordinary prose: a
+// short content phrase, a digit-bearing token, or a
+// bare tail after and/but.
+func valuePhraseLikeField(b string) bool {
+	toks := fieldTokens(b)
+	for _, w := range toks {
+		hasDigit, hasLetter := false, false
+		for _, r := range w {
+			if r >= '0' && r <= '9' {
+				hasDigit = true
+			} else {
+				hasLetter = true
+			}
+		}
+		if hasDigit && hasLetter {
+			return true
+		}
+	}
+	if len(toks) >= 2 &&
+		(toks[len(toks)-2] == "and" || toks[len(toks)-2] == "but") &&
+		valueBearingField(toks[len(toks)-1]) {
+		return true
+	}
+	if len(toks) > 6 {
 		return false
+	}
+	for _, w := range toks {
+		if isCopulaWord(w) {
+			return false
+		}
+		switch w {
+		case "in", "on", "at", "for", "with", "from",
+			"by", "of", "to", "into", "about", "after",
+			"before", "when", "whenever", "because":
+			return false
+		}
 	}
 	return true
 }
 
 // crossFieldSplit reports whether any ordered pair of
-// fields splits a credential label and a value across
-// fields (fix round 25, P1-1AP; generalised fix round
-// 26, P1-1AR). Beside a credential-label/hint
-// fragment, ANY other field that is not exactly
-// derived from it and not clearly innocent metadata
-// refuses: the value is recognised by the label it
-// sits beside, not by a narrow token shape. The
-// descriptive-complement substitution check still
-// covers non-credential labels ("my badge is shiny"
-// + "sunshine").
+// fields splits a credential/descriptive label and a
+// value across fields (fix round 25, P1-1AP;
+// structural fix round 27, P1-1AT). Beside a label
+// field, ANY other field that is not wholly derived
+// from it, not exactly innocent metadata and not
+// value-free refuses — whatever its shape (digits,
+// hyphens, sunshine42, template mimics, slugs, tools,
+// occurrences). Every retained field belongs in the
+// checked set; callers pass them all.
 func crossFieldSplit(fields []string, extra ...string) bool {
 	all := append(append([]string{}, fields...), extra...)
 	for i, a := range all {
-		if strings.TrimSpace(a) == "" {
+		if strings.TrimSpace(a) == "" || !labelField(a) {
 			continue
 		}
-		if credentialLabelField(a) {
-			for j, b := range all {
-				if i == j || strings.TrimSpace(b) == "" {
-					continue
-				}
-				if exactDerivedPair(i, j, a, b) ||
-					innocentMetadataField(b) {
-					continue
-				}
-				return true
+		for j, b := range all {
+			if i == j || strings.TrimSpace(b) == "" {
+				continue
 			}
-		}
-		// Descriptive-complement substitution
-		// only among the content fields: an enum
-		// extra ("add") substituted into "my
-		// badge is shiny" manufactures a value.
-		if i < len(fields) {
-			for j, b := range fields {
-				if i == j || strings.TrimSpace(b) == "" {
-					continue
-				}
-				if labelValueSplit(a, b) {
-					return true
-				}
+			if innocentMetadataField(b) ||
+				!valueBearingField(b) {
+				continue
 			}
+			if normField(a) == normField(b) {
+				continue // wholly derived copy
+			}
+			// A descriptive-only label beside long
+			// ordinary prose (feedback why/how
+			// beside a descriptive rule) is not a
+			// split value: the value shapes are
+			// value phrases, digit-bearing tokens
+			// and bare tails, judged below. A
+			// credential label keeps the strict
+			// any-content rule.
+			if !credentialLabelField(a) &&
+				!valuePhraseLikeField(b) {
+				continue
+			}
+			if exactDerivedPair(i, j, a, b) &&
+				!derivedTailValueBearing(a, b) {
+				continue
+			}
+			return true
 		}
 	}
 	return false
 }
 
-// sanitizeSessionID keeps a plain identifier session id and drops
-// anything else (secret-shaped, padded, over-long) to "": dropped
-// provenance is honest, a retained secret is not.
+// sanitizeSessionID keeps a strict-shape session id and
+// drops anything else to "": dropped provenance is
+// honest, a retained secret is not.
 func sanitizeSessionID(id string) string {
-	if id == "" || !safeIdentifierRe.MatchString(id) {
+	if id == "" || !validSessionIDField(id) {
 		return ""
 	}
 	if _, refused := memory.NeverStoreCategory(id); refused {
@@ -475,10 +776,7 @@ func sanitizeSessionID(id string) string {
 }
 
 func sanitizeCandidateSource(s string) string {
-	if s == "" || !safeCandidateSourceRe.MatchString(s) {
-		return ""
-	}
-	if _, refused := memory.NeverStoreCategory(s); refused {
+	if !validCandidateSourceField(s) {
 		return ""
 	}
 	return s

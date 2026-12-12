@@ -536,8 +536,24 @@ func isDescriptiveComplementToken(text, lower string) bool {
 // proposal-validation join handling in internal/review:
 // a content field ending in such a word states no value,
 // so splicing provenance onto it manufactures nothing.
+// DescriptiveAdjectiveWord reports whether w is a
+// descriptive/status/material/colour adjective
+// complement ("shiny", "checked", "brass", "honest"),
+// not a food/abstract noun ("tea", "coffee"): the
+// label-field shape in internal/review keys on the
+// adjective slot a value could split into.
+func DescriptiveAdjectiveWord(w string) bool {
+	w = strings.ToLower(strings.Trim(w, ".,;:!?\"'"))
+	return isDescriptiveComplement(w)
+}
+
 func DescriptiveComplementWord(w string) bool {
 	w = strings.ToLower(strings.Trim(w, ".,;:!?\"'"))
+	switch w {
+	case "note", "notes", "details", "preference",
+		"preferences", "memory", "reminder", "fact":
+		return true
+	}
 	return isDescriptiveComplement(w) ||
 		entryInnocentWords[w] || abstractWords[w] ||
 		innocentValueWords[w]
@@ -578,11 +594,20 @@ var englishIdWords = map[string]bool{
 // ordinary prose mentions are not access context, and
 // a predicate-position lookalike ("she is candid",
 // "my passport is valid until 2028") is cleared at
-// the bare-label site. The length cap keeps long
-// manufactured concatenations from field joins out.
+// the bare-label site. Fix round 27 (P1-1AS): no
+// length cap, and digits/plural are allowed in label
+// position ("id42", "nationalids", "zebraid42",
+// "averylongidentifierid" are the same label).
 func isIdAcronymLabel(w string) bool {
-	if len(w) < 3 || len(w) > 16 ||
-		!strings.HasSuffix(w, "id") {
+	// Strip trailing digits, then a plural -s, so
+	// id42/nationalids/timids/zebraid42 judge as
+	// their *-id stem.
+	stem := strings.TrimRight(w, "0123456789")
+	if len(stem) > 2 && strings.HasSuffix(stem, "s") {
+		stem = stem[:len(stem)-1]
+	}
+	w = stem
+	if len(w) < 2 || !strings.HasSuffix(w, "id") {
 		return false
 	}
 	for _, r := range w {
@@ -1659,7 +1684,10 @@ func judgeLabelWindowForward(label secretLabel, tokens []scanToken, start int) b
 			switch label.seq[0] {
 			case "key", "security", "hardware", "fido",
 				"webauthn", "signing", "otp",
-				"passkey", "titan", "authenticator":
+				"passkey", "titan", "authenticator",
+				// Fix round 27 (P2): "my recovery
+				// key is black" states the device.
+				"recovery", "backup", "seed", "master":
 				if next, _, ok := nextWordInClause(tokens, i+1); !ok ||
 					functionWords[next.lower] ||
 					adverbWords[next.lower] {
@@ -2559,6 +2587,15 @@ func bareAccessLabelAt(tokens []scanToken, i int) (secretLabel, int, bool) {
 				tokens[after].lower == "line" ||
 				tokens[after].lower == "lines" ||
 				tokens[after].lower == "salute" ||
+				// Fix round 27 (P2): farewell
+				// speech/address/glance/kiss/
+				// remarks/toast heads.
+				tokens[after].lower == "speech" ||
+				tokens[after].lower == "address" ||
+				tokens[after].lower == "glance" ||
+				tokens[after].lower == "kiss" ||
+				tokens[after].lower == "remarks" ||
+				tokens[after].lower == "toast" ||
 				// Fix round 26 (P1-1AQ):
 				// parting/farewell/goodbye
 				// song/gesture heads.
@@ -2857,6 +2894,11 @@ func bareAccessLabelAt(tokens []scanToken, i int) (secretLabel, int, bool) {
 		"partingword", "partingwords",
 		"farewellword", "farewellwords",
 		"goodbyeword", "goodbyewords",
+		"farewellspeech", "goodbyespeech",
+		"partingspeech", "farewelladdress",
+		"partingglance", "farewellkiss",
+		"partingremarks", "farewellremarks",
+		"partingtoast", "farewelltoast",
 		// Fix round 24 (P1-1AN/P2): submission-kin,
 		// farewell-kin and access-device descriptive
 		// room ("the offering is generous", "my
@@ -3154,6 +3196,9 @@ func isAccessValue(t scanToken) bool {
 // valueVerbRefuses scans for the value-verb shapes above, plus
 // the structural scan below.
 func valueVerbRefuses(text string) bool {
+	if structuralGeneralRefuses(text) {
+		return true
+	}
 	if verbIndependentRefuses(text) {
 		return true
 	}
@@ -5307,7 +5352,7 @@ func isAccessContextWord(w string) bool {
 	// "orchid: purple", "my passport is valid
 	// until 2028" state no credential.
 	if accessObjects[w] || accessContextExtra[w] ||
-		(isIdAcronymLabel(w) && !englishIdWords[w]) {
+		(len(w) <= 16 && isIdAcronymLabel(w) && !englishIdWords[w]) {
 		return true
 	}
 	if len(w) > 3 && strings.HasSuffix(w, "s") {
