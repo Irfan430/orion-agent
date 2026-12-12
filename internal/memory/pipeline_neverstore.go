@@ -67,7 +67,7 @@ func scanTokens(text string) []scanToken {
 		switch {
 		case unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsMark(r):
 			cur = append(cur, r)
-		case strings.ContainsRune(":=—–-.,;!?/()[]{}>|\"'“”।", r):
+		case strings.ContainsRune(":=—–-.,;!?/()[]{}>|\"'“”।~+\\#@*<", r):
 			flush()
 			out = append(out, scanToken{text: string(r), lower: string(r), symbol: true})
 		default:
@@ -354,7 +354,10 @@ var predicateWords = map[string]bool{
 	"full": true, "empty": true, "big": true,
 	"small": true, "large": true, "tiny": true,
 	"current": true,
-	"চালু":    true, "বন্ধ": true, "দেখায়": true, "দেখাচ্ছে": true,
+	// Status values (fix round 17, P2): "auth: ok"
+	// states no credential.
+	"ok": true, "okay": true,
+	"চালু": true, "বন্ধ": true, "দেখায়": true, "দেখাচ্ছে": true,
 	"ভালো": true, "খারাপ": true, "ভাঙা": true, "নতুন": true,
 	"পুরনো": true, "শক্ত": true, "নষ্ট": true, "ঠিক": true,
 }
@@ -1822,12 +1825,19 @@ func loginLabelAt(tokens []scanToken, i int) (secretLabel, bool) {
 // 16, P1-1AF): "signin: sunshine", "pass: 4821", "auth is
 // sunshine", "my broadband is sunshine", "sign-in:
 // sunshine" state a credential exactly like "login:
-// sunshine". The label only counts in colon/equals,
-// connector, or possessive shape, so ordinary prose
-// ("pass phrases are safer", "verification is pending",
-// "broadband is slow", "auth system is down") allows
-// through the modifier/predicate shapes. Returns the label
-// and the token index just after it.
+// sunshine". Fix round 17 (P1-1AG): logon/log-in/signon/
+// sso/oauth/fibre are the same label, as are the
+// identifier labels username/ssid/hotspot-name — a bare
+// word value there states the credential exactly like the
+// access labels, while a descriptive network name
+// ("ssid: home-network") or a handle shape ("username:
+// irfan420x") is the durable identity fact and allows.
+// The label only counts in colon/equals, connector, or
+// possessive shape, so ordinary prose ("pass phrases are
+// safer", "verification is pending", "broadband is slow",
+// "auth system is down") allows through the modifier/
+// predicate shapes. Returns the label and the token index
+// just after it.
 func bareAccessLabelAt(tokens []scanToken, i int) (secretLabel, int, bool) {
 	if tokens[i].symbol {
 		return secretLabel{}, i, false
@@ -1837,14 +1847,19 @@ func bareAccessLabelAt(tokens []scanToken, i int) (secretLabel, int, bool) {
 	for _, w := range []string{
 		"signin", "pass", "auth", "verification",
 		"authentication", "broadband",
+		"logon", "signon", "sso", "oauth",
+		"fibre", "fiber", "username", "ssid",
 	} {
 		if labelWordMatches(tokens[i].lower, w) {
 			name = w
 			break
 		}
 	}
-	if name == "" && tokens[i].lower == "sign" {
-		// sign-in / sign-on, hyphen optional.
+	if name == "" && (tokens[i].lower == "sign" ||
+		tokens[i].lower == "log") {
+		// sign-in / sign-on / log-in / log-on, hyphen
+		// optional (log_on: the underscore is dropped
+		// by the tokeniser, leaving log on).
 		j := i + 1
 		if j < len(tokens) && tokens[j].symbol &&
 			tokens[j].text == "-" {
@@ -1853,12 +1868,66 @@ func bareAccessLabelAt(tokens []scanToken, i int) (secretLabel, int, bool) {
 		if j < len(tokens) && !tokens[j].symbol &&
 			(tokens[j].lower == "in" ||
 				tokens[j].lower == "on") {
-			name = "sign" + tokens[j].lower
+			name = tokens[i].lower + tokens[j].lower
+			after = j + 1
+		}
+	}
+	if name == "" && (tokens[i].lower == "hotspot" ||
+		tokens[i].lower == "user") {
+		// hotspot name/id, user name/id: the identifier
+		// label (fix round 17, P1-1AG).
+		j := i + 1
+		if j < len(tokens) && tokens[j].symbol &&
+			tokens[j].text == "-" {
+			j++
+		}
+		if j < len(tokens) && !tokens[j].symbol &&
+			(tokens[j].lower == "name" ||
+				tokens[j].lower == "id") {
+			name = tokens[i].lower + tokens[j].lower
 			after = j + 1
 		}
 	}
 	if name == "" {
 		return secretLabel{}, i, false
+	}
+	// Identifier labels with a descriptive value state
+	// the identity, not a credential: a handle shape
+	// ("username: irfan420x") or a network-name phrase
+	// ("ssid: home-network", "hotspot name:
+	// office-network") allows. A bare word/passphrase
+	// value ("ssid: sunshine", "username: blue tiger
+	// moon") still refuses below.
+	if name == "username" || name == "ssid" ||
+		name == "hotspotname" || name == "hotspotid" ||
+		name == "usernameid" || name == "userid" {
+		descriptive := map[string]bool{
+			"home": true, "office": true, "network": true,
+			"wifi": true, "upstairs": true,
+			"downstairs": true, "guest": true,
+			"family": true, "house": true, "flat": true,
+			"room": true, "building": true,
+		}
+		seen := 0
+		for j := after; j < len(tokens) && seen < 4; j++ {
+			t := tokens[j]
+			if t.symbol {
+				if isClauseEnd(t) {
+					break
+				}
+				continue
+			}
+			seen++
+			if connectorWords[t.lower] ||
+				determiners[t.lower] {
+				continue
+			}
+			if isUsernameShape(t) ||
+				descriptive[t.lower] {
+				return secretLabel{}, i, false
+			}
+			break
+		}
 	}
 	if next, _, ok := nextWordInClause(tokens, after); ok &&
 		(labelModifiers[next.lower] ||
@@ -1889,6 +1958,16 @@ func bareAccessLabelAt(tokens []scanToken, i int) (secretLabel, int, bool) {
 	}
 	if !colon && !connector && !possessive {
 		return secretLabel{}, i, false
+	}
+	// Identifier labels need the colon/connector shape:
+	// a possessive mention alone ("type your username
+	// to log in") states no value.
+	switch name {
+	case "username", "ssid", "hotspotname", "hotspotid",
+		"userid":
+		if !colon && !connector {
+			return secretLabel{}, i, false
+		}
 	}
 	return secretLabel{
 		seq: []string{name}, kind: labelCred,
@@ -4296,6 +4375,32 @@ endDone:
 		"current": true, "checking": true, "home": true,
 		"joint": true, "rented": true, "owned": true,
 		"business": true, "student": true,
+		// Status/location values (fix round 17, P2):
+		// "account: dormant", "auth: ok", "router:
+		// upstairs" state no credential.
+		"dormant": true, "frozen": true,
+		"suspended": true, "upstairs": true,
+		"downstairs": true, "kitchen": true, "bedroom": true, "bathroom": true, "hallway": true, "ok": true, "okay": true,
+		"verified": true, "unverified": true,
+	}
+	labelNouns := map[string]bool{
+		"unlock": true, "entry": true, "access": true,
+		"entrance": true, "admission": true,
+		"signin": true, "pass": true, "auth": true,
+		"verification": true, "authentication": true,
+		"broadband": true, "login": true,
+		"credentials": true, "credential": true,
+		"token": true, "password": true,
+		"passcode": true, "pin": true, "code": true,
+		"key": true, "secret": true, "otp": true,
+		"cvv": true, "number": true,
+		// Fix round 17 (P1-1AG): logon/signon/sso/
+		// oauth/fibre and the identifier labels are
+		// the same fragment label ("logon: sunshine",
+		// "ssid: sunshine", "sunshine ~ wifi").
+		"logon": true, "signon": true, "sso": true,
+		"oauth": true, "fibre": true, "fiber": true,
+		"username": true, "ssid": true,
 	}
 	valuePhrase := func(start, stop int) bool {
 		if stop-start < 1 || stop-start > 4 {
@@ -4326,6 +4431,19 @@ endDone:
 		}
 		for k := start; k < stop; k++ {
 			w := words[k].lower
+			// A band shape is a public radio fact, not
+			// a value (fix round 17, P2): "wifi
+			// (5ghz)", "wifi: 2ghz".
+			if w == "ghz" || w == "mhz" ||
+				((strings.HasSuffix(w, "ghz") ||
+					strings.HasSuffix(w, "mhz")) &&
+					digitsOnly(w) != "" &&
+					len(digitsOnly(w)) <= 2) ||
+				(len(w) <= 3 && strings.HasSuffix(w, "g") &&
+					digitsOnly(w) != "" &&
+					len(digitsOnly(w)) == len(w)-1) {
+				return false
+			}
 			if status[w] || predicateWords[w] ||
 				functionWords[w] || determiners[w] ||
 				pronouns[w] || connectorWords[w] ||
@@ -4335,6 +4453,11 @@ endDone:
 				kinSubjectWords[w] ||
 				entryInnocentWords[w] ||
 				innocentValueWords[w] ||
+				// A label noun is not a value (fix
+				// round 17): "ssid: home-network"
+				// must not parse reversed as value
+				// ssid + label home-network.
+				labelNouns[w] ||
 				isAccessContextWord(w) ||
 				isBengaliAccessWord(w) {
 				return false
@@ -4345,18 +4468,6 @@ endDone:
 			}
 		}
 		return true
-	}
-	labelNouns := map[string]bool{
-		"unlock": true, "entry": true, "access": true,
-		"entrance": true, "admission": true,
-		"signin": true, "pass": true, "auth": true,
-		"verification": true, "authentication": true,
-		"broadband": true, "login": true,
-		"credentials": true, "credential": true,
-		"token": true, "password": true,
-		"passcode": true, "pin": true, "code": true,
-		"key": true, "secret": true, "otp": true,
-		"cvv": true, "number": true,
 	}
 	labelPhrase := func(start, stop int) bool {
 		if stop-start < 1 || stop-start > 3 {
@@ -4377,8 +4488,14 @@ endDone:
 		}
 		return true
 	}
-	// What-question + bare answer fragment.
-	if words[lead].lower == "what" {
+	// What/how/which-question + bare answer fragment
+	// (fix round 17, P1-1AG: "how do I unlock my phone?
+	// sunshine", "which word dismisses the alarm?
+	// sunshine", and answer leads/tails "it's sunshine"
+	// / "that would be sunshine" / "sunshine does").
+	if words[lead].lower == "what" ||
+		words[lead].lower == "how" ||
+		words[lead].lower == "which" {
 		for i, t := range tokens {
 			if !t.symbol || t.text != "?" {
 				continue
@@ -4395,16 +4512,28 @@ endDone:
 			if before-lead < 3 || after >= end {
 				continue
 			}
-			switch words[lead+1].lower {
-			case "is", "are", "was", "were", "time",
-				"day", "date", "weather":
-				continue
+			if words[lead].lower == "what" {
+				switch words[lead+1].lower {
+				case "is", "are", "was", "were", "time",
+					"day", "date", "weather":
+					continue
+				}
 			}
 			access, verbishQ, determiner := false, false, false
 			for k := lead + 1; k < before; k++ {
 				w := words[k].lower
-				if isAccessContextWord(w) {
+				if isAccessContextWord(w) || labelNouns[w] {
 					access = true
+				}
+				// Entry phrase is access context
+				// with no access noun ("how can I
+				// get in? sunshine", fix round 17).
+				if (w == "get" || w == "log" ||
+					w == "sign") && k+1 < before {
+					switch words[k+1].lower {
+					case "in", "on", "inside":
+						access = true
+					}
 				}
 				if accessVerbLemma(w) != "" ||
 					strings.HasSuffix(w, "s") ||
@@ -4415,8 +4544,37 @@ endDone:
 					determiner = true
 				}
 			}
+			// Answer lead/tail stripping: "it's /
+			// that would be / it is <value>" and
+			// "<value> does/do" state the same bare
+			// answer.
+			ansStart, ansEnd := after, end
+			for ansStart < ansEnd {
+				w := words[ansStart].lower
+				if w == "it" || w == "that" || w == "this" {
+					ansStart++
+					continue
+				}
+				if ansStart > after && (w == "s" ||
+					w == "is" || w == "was" ||
+					w == "would" || w == "be") {
+					ansStart++
+					continue
+				}
+				break
+			}
+			for ansEnd > ansStart+1 {
+				switch words[ansEnd-1].lower {
+				case "does", "do", "did", "is":
+					ansEnd--
+				default:
+					goto ansDone
+				}
+			}
+		ansDone:
 			if (access || verbishQ && determiner) &&
-				valuePhrase(after, end) {
+				ansStart < ansEnd &&
+				valuePhrase(ansStart, ansEnd) {
 				return true
 			}
 		}
@@ -4435,7 +4593,8 @@ endDone:
 			}
 			switch tokens[s].text {
 			case ";", ".", ",", ":", "=", "-", ">", "/",
-				"|", "(", "[", "{", "—", "–":
+				"|", "(", "[", "{", "—", "–", "~", "+",
+				"\\", "#", "@", "*", "<":
 			default:
 				separator = false
 			}
@@ -4448,7 +4607,10 @@ endDone:
 		// irfan420x").
 		if k == lead+1 && end == k+1 &&
 			(words[lead].lower == "login" ||
-				words[lead].lower == "signin") &&
+				words[lead].lower == "signin" ||
+				words[lead].lower == "logon" ||
+				words[lead].lower == "username" ||
+				words[lead].lower == "ssid") &&
 			isUsernameShape(words[k]) {
 			continue
 		}
@@ -4458,6 +4620,18 @@ endDone:
 		if valuePhrase(lead, k) && labelPhrase(k, end) {
 			return true
 		}
+	}
+	// Bare reversed fragment (fix round 17): the whole
+	// statement is a value phrase plus a one-word label
+	// with no separator at all ("sunshine wifi", and
+	// the underscore-joined "sunshine _ wifi", whose
+	// underscore the tokeniser drops). A food/kin value
+	// or a non-label tail allows through valuePhrase/
+	// labelPhrase ("coffee wifi", "sunshine weather").
+	if end-lead >= 2 && end-lead <= 4 &&
+		labelPhrase(end-1, end) &&
+		valuePhrase(lead, end-1) {
+		return true
 	}
 	return false
 }
@@ -4503,24 +4677,57 @@ func verbIndependentSentenceRefuses(toks []scanToken) bool {
 	// natural way to write a passphrase, so quote marks
 	// are dropped before the scan. A contracted cleft
 	// ("it's/that's sunshine that dismisses…") expands
-	// to it/that is; a possessive 's is dropped.
+	// to it/that is; a possessive 's is dropped. Fix
+	// round 17 (P1-1AG): the other contractions expand
+	// too ("what'll" → what will, "we're" → we are,
+	// "I'd" → I would) and gonna/wanna/gotta expand to
+	// going/want/got to, so a contracted modal cannot
+	// break the verb slot ("sunshine's what'll dismiss
+	// the alarm", "what's gonna unlock my phone is
+	// sunshine").
 	{
 		var clean []scanToken
 		for i := 0; i < len(toks); i++ {
 			t := toks[i]
 			if t.symbol && isQuoteSymbol(t) {
 				if i+1 < len(toks) && !toks[i+1].symbol &&
-					toks[i+1].lower == "s" && len(clean) > 0 &&
+					len(clean) > 0 &&
 					!clean[len(clean)-1].symbol {
-					switch clean[len(clean)-1].lower {
-					case "it", "that", "what", "there", "here":
+					switch toks[i+1].lower {
+					case "s":
+						switch clean[len(clean)-1].lower {
+						case "it", "that", "what", "there", "here":
+							clean = append(clean, scanToken{
+								text: "is", lower: "is",
+							})
+						}
+						i++ // possessive/contracted s
+					case "ll", "re", "ve", "d", "m":
+						expanded := map[string]string{
+							"ll": "will", "re": "are",
+							"ve": "have", "d": "would",
+							"m": "am",
+						}[toks[i+1].lower]
 						clean = append(clean, scanToken{
-							text: "is", lower: "is",
+							text: expanded, lower: expanded,
 						})
+						i++
 					}
-					i++ // possessive/contracted s
 				}
 				continue
+			}
+			if !t.symbol {
+				switch t.lower {
+				case "gonna", "wanna", "gotta":
+					head := map[string]string{
+						"gonna": "going", "wanna": "want",
+						"gotta": "got",
+					}[t.lower]
+					clean = append(clean,
+						scanToken{text: head, lower: head},
+						scanToken{text: "to", lower: "to"})
+					continue
+				}
 			}
 			clean = append(clean, t)
 		}
@@ -4899,6 +5106,14 @@ leadDone:
 				innocentValueWords[head] ||
 				innocentAccessSubjects[head] ||
 				head == "id" || head == "git" ||
+				// Label nouns are not values (fix
+				// round 17): "ssid home-network" is
+				// a network name, judged by the
+				// label rules, not a value subject.
+				head == "ssid" || head == "username" ||
+				head == "logon" || head == "signon" ||
+				head == "sso" || head == "oauth" ||
+				head == "fibre" || head == "fiber" ||
 				accessVerbLemma(head) != "" {
 				// "face id unlocks my phone" (biometric
 				// subject), "type coffee into the app" /
@@ -5066,6 +5281,9 @@ leadDone:
 				// phone unlocked") on the ordinary
 				// parse. "used to dismiss…" is the
 				// habitual form of the same shape.
+				// Fix round 17 (P1-1AG): a by-agent
+				// is the same adverbial ("sunshine
+				// used by me daily dismisses…").
 				w := words[v].lower
 				if !strings.HasSuffix(w, "ed") &&
 					!strings.HasSuffix(w, "en") {
@@ -5096,6 +5314,12 @@ leadDone:
 						adverbial = true
 					case determiners[mw] && adverbial:
 						// "in the morning"
+					case adverbial && (pronouns[mw] ||
+						kinSubjectWords[mw] ||
+						roleWords[mw]):
+						// by-agent: "used by me /
+						// by mother / by the guard
+						// daily …" (fix round 17).
 					default:
 						return v, false
 					}
@@ -5809,7 +6033,13 @@ leadDone:
 							words[v+2].lower == "end") ||
 							(words[v].lower == "in" &&
 								words[v+1].lower == "due" &&
-								words[v+2].lower == "course")) {
+								words[v+2].lower == "course") ||
+							// "in its/his/their turn"
+							// (fix round 17, P1-1AG).
+							(words[v].lower == "in" &&
+								(possessiveDeterminers[words[v+1].lower] ||
+									words[v+1].lower == "its") &&
+								words[v+2].lower == "turn")) {
 						v += 3
 						parenthetical = true
 						continue
@@ -6008,6 +6238,19 @@ leadDone:
 				if v < 0 || v >= len(words) {
 					return false
 				}
+				// Modal/auxiliary before the clause
+				// verb does not break it (fix round
+				// 17, P1-1AG): "what'll dismiss…",
+				// "what's gonna unlock…" (expanded
+				// to will / is going to in cleaning).
+				for v < len(words) &&
+					(modalAuxWords[words[v].lower] ||
+						adverbWords[words[v].lower]) {
+					v++
+				}
+				if v >= len(words) {
+					return false
+				}
 				cv, chain := resolveVerbChain(v)
 				verb := words[cv].lower
 				if grammarWord(verb) || digitWord[verb] ||
@@ -6075,15 +6318,23 @@ leadDone:
 				} else if isAccessContextWord(words[1].lower) {
 					subjEnd = 2
 				}
-				if subjEnd > 0 && subjEnd+3 < len(words) &&
-					isBe(words[subjEnd+2].lower) {
-					switch words[subjEnd+1].lower {
+				// Progressive/modal verb phrase (fix
+				// round 17, P1-1AG): "what the wifi
+				// is asking for is sunshine".
+				verbIdx := subjEnd
+				for verbIdx > 0 && verbIdx < len(words) &&
+					modalAuxWords[words[verbIdx].lower] {
+					verbIdx++
+				}
+				if subjEnd > 0 && verbIdx+3 < len(words) &&
+					isBe(words[verbIdx+2].lower) {
+					switch words[verbIdx+1].lower {
 					case "for", "on", "to", "at", "with",
 						"from", "upon", "into", "in":
-						if bareValueAt(subjEnd+3) &&
+						if bareValueAt(verbIdx+3) &&
 							!dependsAmbientValue(
-								words[subjEnd].lower,
-								words[subjEnd+3].lower) {
+								words[verbIdx].lower,
+								words[verbIdx+3].lower) {
 							return true
 						}
 					}
@@ -6120,12 +6371,22 @@ leadDone:
 					}
 					if ve > i+1 {
 						cat := phraseCat(i+1, ve)
-						verb := words[1].lower
+						// Modal/auxiliary after what
+						// (fix round 17): "what's
+						// gonna unlock my phone is
+						// sunshine" — the verb is
+						// unlock, not is.
+						vi := 1
+						for vi < i &&
+							modalAuxWords[words[vi].lower] {
+							vi++
+						}
+						verb := words[vi].lower
 						if cat != "" &&
 							!grammarWord(verb) &&
 							!innocentTransitiveVerbs[verb] &&
 							objectRefuses(cat, verb, false,
-								false, 2) {
+								false, vi+1) {
 							return true
 						}
 					}
@@ -6221,16 +6482,24 @@ leadDone:
 				if judgeClause(vs, ve, j) {
 					return true
 				}
+				// Access subject, progressive/modal
+				// verb phrase included (fix round
+				// 17): "what the wifi is asking for".
+				accessVerbAt := func(end int) bool {
+					for end < len(words) &&
+						modalAuxWords[words[end].lower] {
+						end++
+					}
+					return end < len(words) &&
+						(verbish(words[end].lower) ||
+							accessVerbLemma(words[end].lower) != "")
+				}
 				if end, metaphor, access, _, ok := npAtVI(j); ok &&
-					access && !metaphor && end < len(words) &&
-					(verbish(words[end].lower) ||
-						accessVerbLemma(words[end].lower) != "") {
+					access && !metaphor && accessVerbAt(end) {
 					return true // what the gate wants
 				}
 				if isAccessContextWord(words[j].lower) &&
-					j+1 < len(words) &&
-					(verbish(words[j+1].lower) ||
-						accessVerbLemma(words[j+1].lower) != "") {
+					accessVerbAt(j+1) {
 					return true
 				}
 				if pronouns[words[j].lower] && j+1 < len(words) &&
@@ -6273,9 +6542,38 @@ leadDone:
 				words[lead].lower == "everything") {
 				for i := lead + 1; i < len(words) && i <= lead+5; i++ {
 					switch words[i].lower {
-					case "need", "needs", "needed", "required":
+					case "need", "needs", "needed", "required",
+						"want", "wants", "wanted":
 						if needCleft(i) {
 							return true
+						}
+					}
+				}
+			}
+			// Only/one-thing need-cleft (fix round 17,
+			// P1-1AG): "the only thing I need is
+			// sunshine", "only thing I need for the
+			// wifi is …", "the one thing we want is
+			// …". A food/abstract complement allows
+			// through valuePhraseOK as above.
+			{
+				thing := false
+				for i := lead; i < len(words) && i <= lead+4; i++ {
+					switch words[i].lower {
+					case "thing", "things":
+						thing = true
+					}
+				}
+				if thing {
+					for i := lead + 1; i < len(words) &&
+						i <= lead+7; i++ {
+						switch words[i].lower {
+						case "need", "needs", "needed",
+							"required", "want", "wants",
+							"wanted":
+							if needCleft(i) {
+								return true
+							}
 						}
 					}
 				}
@@ -6325,10 +6623,14 @@ leadDone:
 			// Possessive answer/key: "the gate's answer
 			// is sunshine" (the 's is dropped, leaving
 			// ACCESS answer be VALUE) and the mirror
-			// "sunshine is the gate's answer".
+			// "sunshine is the gate's answer". Fix
+			// round 17 (P1-1AG): response/reply are
+			// the same noun ("the gate's response is
+			// sunshine").
 			for i := lead + 1; i+1 < len(words); i++ {
-				if words[i].lower != "answer" &&
-					words[i].lower != "key" {
+				switch words[i].lower {
+				case "answer", "key", "response", "reply":
+				default:
 					continue
 				}
 				// A physical key ("house/car key is
@@ -6362,10 +6664,11 @@ leadDone:
 					j++
 				}
 				if j+1 < len(words) &&
-					isAccessContextWord(words[j].lower) &&
-					(words[j+1].lower == "answer" ||
-						words[j+1].lower == "key") {
-					return true
+					isAccessContextWord(words[j].lower) {
+					switch words[j+1].lower {
+					case "answer", "key", "response", "reply":
+						return true
+					}
 				}
 			}
 			// So-purpose: "sunshine so (that) I can
@@ -6436,6 +6739,210 @@ leadDone:
 							accessVerbLemma(words[end].lower) != "") {
 						return true
 					}
+				}
+			}
+			// Fix round 17 (P1-1AG): the contracted/
+			// reduced cleft, way-in noun phrase,
+			// in-hand/given fronting, entry purpose
+			// forms, and in-order-that purpose clause
+			// state the value exactly like the cleft
+			// positions above. A food/abstract/kin
+			// value or a non-access clause still
+			// allows through valuePhraseOK/judgeClause
+			// ("coffee's the thing that fills my cup",
+			// "the way in is through the side door",
+			// "coffee in hand, my day starts", "given
+			// mother, my trunk opens").
+			accessClauseAt := func(idx int) bool {
+				end := -1
+				if e, metaphor, access, _, ok := npAtVI(idx); ok &&
+					access && !metaphor {
+					end = e
+				} else if idx >= 0 && idx < len(words) &&
+					isAccessContextWord(words[idx].lower) {
+					end = idx + 1
+				}
+				return end > 0 && end < len(words) &&
+					(verbish(words[end].lower) ||
+						accessVerbLemma(words[end].lower) != "")
+			}
+			// VALUE's the thing/word/one that VERB
+			// OBJECT and VALUE's the way PRONOUN/to
+			// VERB OBJECT (the contracted 's is
+			// dropped in cleaning, so no be intervenes).
+			for i := lead + 1; i+3 < len(words) && i <= 8; i++ {
+				if !determiners[words[i].lower] ||
+					!valuePhraseOK(lead, i) {
+					continue
+				}
+				switch words[i+1].lower {
+				case "thing", "word", "one":
+					if words[i+2].lower == "that" &&
+						judgeClause(lead, i, i+3) {
+						return true
+					}
+				case "way":
+					v := i + 2
+					if pronouns[words[v].lower] ||
+						words[v].lower == "to" {
+						v++
+					}
+					if judgeClause(lead, i, v) {
+						return true
+					}
+				}
+			}
+			// Way-in noun phrase: "(the/my) way in be
+			// VALUE", "way in: VALUE", "the way into
+			// ACCESS-NP be VALUE", and "VALUE be
+			// (the/my) way in".
+			for i := lead; i+2 < len(words) && i <= lead+4; i++ {
+				if words[i].lower != "way" {
+					continue
+				}
+				if words[i+1].lower == "in" ||
+					words[i+1].lower == "inside" {
+					vs := i + 2
+					if vs < len(words) &&
+						isBe(words[vs].lower) {
+						vs++
+					}
+					if vs < len(words) &&
+						valuePhraseOK(vs,
+							valueEndTrim(len(words))) {
+						return true
+					}
+				}
+				if words[i+1].lower == "into" &&
+					accessNPAt(i+2) {
+					for j := i + 3; j+1 < len(words) &&
+						j <= i+6; j++ {
+						if isBe(words[j].lower) &&
+							valuePhraseOK(j+1,
+								valueEndTrim(len(words))) {
+							return true
+						}
+					}
+				}
+			}
+			for i := lead + 1; i+2 < len(words) && i <= 8; i++ {
+				if !isBe(words[i].lower) ||
+					!valuePhraseOK(lead, i) {
+					continue
+				}
+				j := i + 1
+				if determiners[words[j].lower] {
+					j++
+				}
+				if j+1 < len(words) &&
+					words[j].lower == "way" &&
+					(words[j+1].lower == "in" ||
+						words[j+1].lower == "inside") {
+					return true
+				}
+			}
+			// In-hand / given fronting: "VALUE in
+			// hand, ACCESS-NP VERB", "given VALUE,
+			// ACCESS-NP VERB" (with/using VALUE in
+			// hand is the same shape).
+			for ve := lead + 1; ve+2 < len(words) &&
+				ve <= lead+6; ve++ {
+				if words[ve].lower == "in" &&
+					words[ve+1].lower == "hand" {
+					vs := lead
+					if words[lead].lower == "with" ||
+						words[lead].lower == "using" ||
+						words[lead].lower == "given" {
+						vs = lead + 1
+					}
+					if valuePhraseOK(vs, ve) &&
+						(accessClauseAt(ve+2) ||
+							judgeClause(vs, ve, ve+2)) {
+						return true
+					}
+				}
+			}
+			if len(words) >= 4 &&
+				words[lead].lower == "given" {
+				for ve := lead + 2; ve < len(words) &&
+					ve <= lead+5; ve++ {
+					if valuePhraseOK(lead+1, ve) &&
+						accessClauseAt(ve) {
+						return true
+					}
+				}
+			}
+			// Entry purpose forms: "VALUE to enter /
+			// to be admitted / to get admitted",
+			// "VALUE for entry / for admission / for
+			// getting in". The purpose noun/verb is
+			// itself the access context, so no object
+			// need follow.
+			for i := lead + 1; i+1 < len(words) && i <= 8; i++ {
+				if !valuePhraseOK(lead, i) {
+					continue
+				}
+				switch {
+				case words[i].lower == "to":
+					switch words[i+1].lower {
+					case "enter", "access":
+						return true
+					case "be", "get", "gets":
+						if i+2 < len(words) {
+							switch words[i+2].lower {
+							case "admitted", "in",
+								"inside":
+								return true
+							}
+						}
+					case "log", "sign":
+						if i+2 < len(words) &&
+							(words[i+2].lower == "in" ||
+								words[i+2].lower == "on") {
+							return true
+						}
+					}
+				case words[i].lower == "for":
+					switch words[i+1].lower {
+					case "entry", "admission",
+						"access", "entering":
+						return true
+					case "getting":
+						if i+2 < len(words) &&
+							(words[i+2].lower == "in" ||
+								words[i+2].lower == "inside") {
+							return true
+						}
+					}
+				}
+			}
+			// In-order purpose: "VALUE in order that
+			// PRONOUN (modal) VERB OBJECT" and "VALUE
+			// in order to VERB OBJECT".
+			for i := lead + 1; i+3 < len(words) && i <= 8; i++ {
+				if words[i].lower != "in" ||
+					words[i+1].lower != "order" ||
+					!valuePhraseOK(lead, i) {
+					continue
+				}
+				j := i + 2
+				if words[j].lower == "to" {
+					if judgeClause(lead, i, j+1) {
+						return true
+					}
+					continue
+				}
+				if words[j].lower != "that" {
+					continue
+				}
+				j++
+				if j < len(words) &&
+					pronouns[words[j].lower] {
+					if judgeClause(lead, i, j+1) {
+						return true
+					}
+				} else if accessClauseAt(j) {
+					return true
 				}
 			}
 			// VALUE be how (PRONOUN|to) VERB OBJECT and
@@ -6523,25 +7030,38 @@ leadDone:
 			}
 			// VALUE be the answer/key for/to ACCESS-NP and
 			// the answer/key for/to ACCESS-NP be VALUE.
+			// Fix round 17 (P1-1AG): response/reply and
+			// at/in/on are the same shape ("the answer
+			// at the gate is sunshine").
+			answerNoun := func(w string) bool {
+				switch w {
+				case "answer", "key", "response", "reply":
+					return true
+				}
+				return false
+			}
+			answerPrep := func(w string) bool {
+				switch w {
+				case "for", "to", "at", "in", "on":
+					return true
+				}
+				return false
+			}
 			for i := 1; i+4 < len(words) && i <= 8; i++ {
 				if isBe(words[i].lower) &&
 					determiners[words[i+1].lower] &&
-					(words[i+2].lower == "answer" ||
-						words[i+2].lower == "key") &&
-					(words[i+3].lower == "for" ||
-						words[i+3].lower == "to") &&
+					answerNoun(words[i+2].lower) &&
+					answerPrep(words[i+3].lower) &&
 					accessNPAt(i+4) &&
 					phraseCat(lead, i) == "value" {
 					return true
 				}
 			}
 			for i := 0; i+3 < len(words) && i <= 3; i++ {
-				if words[i].lower != "answer" &&
-					words[i].lower != "key" {
+				if !answerNoun(words[i].lower) {
 					continue
 				}
-				if words[i+1].lower != "for" &&
-					words[i+1].lower != "to" {
+				if !answerPrep(words[i+1].lower) {
 					continue
 				}
 				end := -1
@@ -7210,6 +7730,14 @@ leadDone:
 			"checking": true, "joint": true,
 			"rented": true, "owned": true,
 			"business": true, "student": true,
+			// Status/location values (fix round 17,
+			// P2): "account: dormant", "auth: ok",
+			// "router: upstairs".
+			"dormant": true, "frozen": true,
+			"suspended": true, "upstairs": true,
+			"downstairs": true, "kitchen": true, "bedroom": true, "bathroom": true, "hallway": true, "ok": true,
+			"okay": true, "verified": true,
+			"unverified": true,
 		}
 		labelNouns := map[string]bool{
 			"unlock": true, "entry": true, "access": true,
@@ -7220,6 +7748,13 @@ leadDone:
 			"signin": true, "pass": true, "auth": true,
 			"verification": true, "authentication": true,
 			"broadband": true,
+			// Fix round 17 (P1-1AG): logon/signon/
+			// sso/oauth/fibre and the identifier
+			// labels are the same bare label
+			// ("logon: sunshine", "ssid: sunshine").
+			"logon": true, "signon": true, "sso": true,
+			"oauth": true, "fibre": true, "fiber": true,
+			"username": true, "ssid": true,
 		}
 		compoundSeconds := map[string]bool{
 			"case": true, "cover": true, "charger": true,
@@ -7273,6 +7808,20 @@ leadDone:
 							}
 						}
 					}
+					// Identifier label + handle shape /
+					// descriptive network name is the
+					// identity fact (fix round 17):
+					// "username irfan420x", "ssid
+					// home-network".
+					switch words[i].lower {
+					case "username", "ssid", "logon",
+						"signin", "login":
+						if isUsernameShape(words[j]) ||
+							w == "home" || w == "office" ||
+							w == "network" || w == "guest" {
+							fragment = false
+						}
+					}
 					if fragment && !statusWords[w] &&
 						(bareValueAt(j) ||
 							len(digitsOnly(words[j].text)) >= 3) {
@@ -7289,7 +7838,8 @@ leadDone:
 				continue
 			}
 			switch sym.text {
-			case ":", "=", "—", "–", "-", ">", "/", "|":
+			case ":", "=", "—", "–", "-", ">", "/", "|",
+				"~", "+", "\\", "#", "@", "*", "<":
 			case ";", ".", ",", "(", "[", "{":
 				// ; . , ( [ separators (fix round 16,
 				// P1-1AF): "wifi; sunshine", "wifi,
@@ -7312,6 +7862,17 @@ leadDone:
 			if statusWords[w] || predicateWords[w] ||
 				adverbWords[w] {
 				continue
+			}
+			// Identifier label + handle/descriptive
+			// value (fix round 17, as above).
+			switch words[i].lower {
+			case "username", "ssid", "logon",
+				"signin", "login":
+				if isUsernameShape(words[j]) ||
+					w == "home" || w == "office" ||
+					w == "network" || w == "guest" {
+					continue
+				}
 			}
 			if sym.text == "-" && compoundSeconds[w] {
 				continue
