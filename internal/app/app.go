@@ -901,6 +901,8 @@ func (a *App) Handle(ctx context.Context, input string) (string, error) {
 				UsageSource:      ev.UsageSource,
 				EstimatedTokens:  ev.EstimatedTokens,
 				UsageDelta:       ev.UsageDelta,
+				EstPromptTokens:  ev.EstPromptTokens,
+				SoftStepBudget:   ev.SoftStepBudget,
 			}
 		}
 	})

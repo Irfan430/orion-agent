@@ -155,6 +155,20 @@ type ProgressEvent struct {
 	// would have to guess it. Callers copy it into TurnStats for
 	// the log's side= tag.
 	SideTokens int
+	// EstPromptTokens / SoftStepBudget are the M-H7
+	// pre-turn plan (set on TurnFinished only): the estimated
+	// first-step prompt size (context + tool catalogue, labelled
+	// an estimate wherever shown) and the soft step budget the
+	// turn ran under. Callers copy them into TurnStats for the
+	// footer and the log's est_prompt=/soft_steps= tags, so
+	// estimate error and the expensive-turn tail are measurable
+	// on aggregate. Zero means unknown/disabled: no plan was
+	// computed (a turn that failed before its messages were
+	// built), or the soft budget is off / at-or-past max_steps.
+	// Zero values are omitted from the log tags, never logged
+	// present-but-zero (fix round 1, F7).
+	EstPromptTokens int
+	SoftStepBudget  int
 }
 
 // EventHandler receives ProgressEvents from an Agent run.
@@ -246,8 +260,15 @@ type TurnStats struct {
 	// (security.RedactSecrets is unconditional), so RedactionOn is
 	// stamped true; the field exists so the footer states the
 	// fact rather than implying it.
-	TrustState bool
-	SandboxOn  bool
+	// EstPromptTokens / SoftStepBudget: the M-H7 pre-turn
+	// plan copied from TurnFinished (see ProgressEvent). The
+	// footer shows the estimate labelled as one and steps used
+	// vs the soft budget; zero values (unknown/disabled) render
+	// exactly as before — no fraction, no estimate.
+	EstPromptTokens int
+	SoftStepBudget  int
+	TrustState      bool
+	SandboxOn       bool
 	// SandboxUnavailable: sandbox enabled in config but the host
 	// probe failed (M-G5 fix round 1, P3) — the footer must say
 	// "sandbox unavailable", not claim "on" for a mechanism that

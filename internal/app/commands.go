@@ -130,6 +130,8 @@ func (a *App) HandleStream(ctx context.Context, input string, emit func(core.Pro
 				UsageSource:     ev.UsageSource,
 				EstimatedTokens: ev.EstimatedTokens,
 				UsageDelta:      ev.UsageDelta,
+				EstPromptTokens: ev.EstPromptTokens,
+				SoftStepBudget:  ev.SoftStepBudget,
 			}
 		}
 		if emit != nil {

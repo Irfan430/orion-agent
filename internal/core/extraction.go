@@ -122,7 +122,10 @@ func (a *Agent) noteTurnCompleted(ctx context.Context, transcript []model.Messag
 	a.turnsSinceExtract = 0
 	a.extractMu.Unlock()
 
-	snapshot := append([]model.Message(nil), transcript...)
+	// The in-flight M-H7 cost note is not conversation: it must
+	// never reach the extractor (custom or default) to be
+	// summarised into session memory (fix round 1, F2).
+	snapshot := stripSoftBudgetNotices(transcript)
 	if len(snapshot) > maxExtractionTurns {
 		snapshot = snapshot[len(snapshot)-maxExtractionTurns:]
 	}
@@ -270,6 +273,9 @@ func extractionPrompt(turns []model.Message) string {
 	var b strings.Builder
 	b.WriteString("Recent conversation (most recent last). Summarise only durable decisions, facts and preferences — not chit-chat, not tool output verbatim:\n\n")
 	for _, m := range turns {
+		if isSoftBudgetNotice(m) {
+			continue // in-flight cost note, never summarised (F2)
+		}
 		content := strings.TrimSpace(m.Content)
 		if r := []rune(content); len(r) > maxExtractionMessageRunes {
 			content = string(r[:maxExtractionMessageRunes]) + " […truncated]"

@@ -103,6 +103,7 @@
   "telegram_owner_id": 0,
   "data_dir": "~/.orion",
   "max_steps": 20,
+  "soft_step_budget": 8,
   "timeout_seconds": 120,
   "max_tool_result_bytes": 262144,
   "max_history_tokens": 0,
@@ -116,6 +117,24 @@ honoured by `oriond`, `orion daemon` and `orion telegram poll`), `ORION_DATA_DIR
 `ORION_SANDBOX_ROOT`. Secrets are never printed:
 `orion config show` masks them, and the secret scanner redacts them
 from logs and audit entries.
+
+### Soft step budget (`soft_step_budget`)
+
+Steps are the main cost driver — every step re-sends the whole
+prompt — so a turn also runs under a **soft** step budget
+(`soft_step_budget`, default `0` = 8, allowed `1`–`200`). Past
+it, the model gets one in-flight wrap-up notice (a cost guide,
+never a limit) and the reply footer shows steps used against it
+(`3/8 steps`) beside the pre-turn prompt estimate. The hard cap
+stays `max_steps`; a turn that genuinely needs more steps
+continues. Set `soft_step_budget` to any **negative** value to
+turn it off (no notice, no footer fraction). A value at or past
+`max_steps` disables it effectively too — its notice could never
+fire before the hard cap ends the turn — and the footer then
+shows plain steps. In the turn-usage log the plan tags
+(`est_prompt=`, `soft_steps=`) are omitted when there is no plan
+(a turn that failed before planning) or the budget is disabled:
+absence means unknown, never zero.
 
 ### Size caps: tool results and history
 
@@ -159,7 +178,8 @@ with a marker — instead of failing the turn.
   exceeds the budget it is truncated head-first with a
   `[truncated for context budget …]` marker and the turn
   continues. The full transcript is still kept in memory and in
-  the `MaxStepsError` transcript; only the request window is
+  the `MaxStepsError` transcript (minus the in-flight soft-budget
+  cost note, which is not conversation); only the request window is
   trimmed. Recall counts against the same budget, so recall +
   history together stay within it: when the window is tight, the
   oldest turns pay for the recalled facts, never the system

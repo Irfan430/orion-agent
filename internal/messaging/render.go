@@ -83,8 +83,22 @@ func FormatFooter(stats *core.TurnStats) string {
 	if stats.CacheReported && stats.CacheHitTokens > 0 {
 		tokens += fmt.Sprintf(" (prompt %s, %s cached)", formatThousands(stats.PromptTokens), formatThousands(stats.CacheHitTokens))
 	}
-	footer := fmt.Sprintf("— %s · %s · %d steps · %s",
-		name, tokens, stats.Steps, formatFooterDuration(stats.Duration))
+	// M-H7: steps render against the soft budget ("3/8 steps")
+	// and the pre-turn prompt estimate rides labelled as an
+	// estimate, so the owner sees what a step costs before
+	// judging how many were spent. Stats without a plan — or
+	// with the soft budget disabled / at-or-past max_steps,
+	// which the plan reports as 0 — render exactly as before:
+	// no fraction implying a budget that does not exist (F4).
+	steps := fmt.Sprintf("%d steps", stats.Steps)
+	if stats.SoftStepBudget > 0 {
+		steps = fmt.Sprintf("%d/%d steps", stats.Steps, stats.SoftStepBudget)
+	}
+	if stats.EstPromptTokens > 0 {
+		tokens += fmt.Sprintf(" · pre-turn est. ~%s prompt", formatThousands(stats.EstPromptTokens))
+	}
+	footer := fmt.Sprintf("— %s · %s · %s · %s",
+		name, tokens, steps, formatFooterDuration(stats.Duration))
 	// M-G5 trust segment: sandbox + redaction state on the same
 	// one line, post-turn text only (no provider tokens). Shown
 	// only when the app stamped TrustState (config

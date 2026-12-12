@@ -249,7 +249,17 @@ type Config struct {
 	AllowAllTelegramChatsWindowMinutes int    `json:"allow_all_telegram_chats_window_minutes"`
 	DataDir                            string `json:"data_dir"`
 	MaxSteps                           int    `json:"max_steps"`
-	TimeoutSeconds                     int    `json:"timeout_seconds"`
+	// SoftStepBudget is the M-H7 cost guide: past this many steps
+	// in one turn the model gets one wrap-up notice and the
+	// footer shows steps used vs this budget. It never stops a
+	// turn — MaxSteps stays the only hard cap. 0 means the
+	// default (8, see internal/core); 1-200 sets it explicitly;
+	// any negative value turns it OFF (no notice, no footer
+	// fraction). A value at or past MaxSteps also disables it
+	// effectively: its notice could never fire before the hard
+	// cap ends the turn.
+	SoftStepBudget int `json:"soft_step_budget,omitempty"`
+	TimeoutSeconds int `json:"timeout_seconds"`
 	// MaxToolResultBytes caps the bytes of any single tool result
 	// that reach the model (enforced centrally in the tools
 	// registry; see TruncateToolResult). Results over the cap keep
@@ -1218,6 +1228,12 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxSteps < 1 || c.MaxSteps > 200 {
 		return errors.New("config: max_steps must be between 1 and 200")
+	}
+	// M-H7: 0 means the default soft budget, negative means off
+	// (fix round 1, F4); only an absurd positive value is a typo,
+	// rejected like the caps around it.
+	if c.SoftStepBudget > 200 {
+		return errors.New("config: soft_step_budget must be negative (off), 0 (default), or between 1 and 200")
 	}
 	if c.TimeoutSeconds < 1 || c.TimeoutSeconds > 3600 {
 		return errors.New("config: timeout_seconds must be between 1 and 3600")

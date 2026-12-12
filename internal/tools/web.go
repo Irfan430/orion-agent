@@ -1109,6 +1109,7 @@ func (e searchEnvelope) render(query string) string {
 		}
 	}
 	if !e.degraded {
+		sb.WriteString(snippetSignal(e.results))
 		return sb.String()
 	}
 	var bits []string
@@ -1125,7 +1126,103 @@ func (e searchEnvelope) render(query string) string {
 	if len(e.contributors) > 0 {
 		sb.WriteString(" The results above are rescued from " + joinBackendNames(e.contributors) + ".")
 	}
+	sb.WriteString(snippetSignal(e.results))
 	return sb.String()
+}
+
+// snippetSignal is the M-H7 point-of-decision signal appended to
+// every usable search render: result count, snippet volume, and
+// source spread, judged generically — never against any single
+// question. Three tiers (fix round 1, F1):
+//
+//   - rich (several results, real snippet volume, more than one
+//     source): steer to answering without a fetch chain;
+//   - thin (actual low snippet VOLUME only): say so plainly, so
+//     a needed fetch is not discouraged. Narrow spread or a low
+//     result count never makes rich volume "thin" — 2 results
+//     carrying thousands of chars, or 5 from one source, are not
+//     thin evidence;
+//   - neutral (volume is real but spread/count is narrow): no
+//     label either way, judge sufficiency from the snippets.
+//
+// It is a signal, not a rule: the fetch budget in internal/core
+// remains the mechanical cap, and fetching for insufficiency,
+// contradiction, or requested depth stays available either way.
+// The line costs tens of tokens once; one avoided fetch step
+// re-sends the whole prompt.
+func snippetSignal(results []searchResult) string {
+	if len(results) == 0 {
+		return ""
+	}
+	snippetRunes := 0
+	hosts := map[string]bool{}
+	for _, r := range results {
+		if r.Text != "" && r.Text != r.Title {
+			snippetRunes += len([]rune(r.Text))
+		}
+		if u, err := url.Parse(r.URL); err == nil && u.Host != "" {
+			if h := registrableHost(u.Hostname()); h != "" {
+				hosts[h] = true
+			}
+		}
+	}
+	resultWord := "results"
+	if len(results) == 1 {
+		resultWord = "result"
+	}
+	sourceWord := "sources"
+	if len(hosts) == 1 {
+		sourceWord = "source"
+	}
+	head := fmt.Sprintf("\n[snippet signal: %d %s, ~%d chars of snippet text from %d %s. ",
+		len(results), resultWord, snippetRunes, len(hosts), sourceWord)
+	switch {
+	case len(results) >= 3 && snippetRunes >= 300 && len(hosts) >= 2:
+		return head + "If these snippets answer the question, answer now without fetching pages; " +
+			"fetch only when they are insufficient or contradict each other, or the user asked for depth.]"
+	case snippetRunes < 300:
+		return head + "These snippets are thin: if they do not answer the question, " +
+			"fetch the single best source rather than several pages.]"
+	default:
+		return head + "Judge whether these snippets answer the question: if they do, " +
+			"answer without fetching pages; if they are insufficient or contradict each other, " +
+			"fetch the single best source rather than several pages.]"
+	}
+}
+
+// secondLevelSuffixes are common public suffixes made of two
+// labels, where the registrable domain is three labels
+// (other.co.uk, not co.uk). A short built-in list, not the full
+// public-suffix list: this only feeds a source-spread signal, so
+// an occasional miss costs a slightly-off count, never a wrong
+// answer — and no new dependency is worth that.
+var secondLevelSuffixes = map[string]bool{
+	"ac.uk": true, "co.in": true, "co.jp": true, "co.kr": true,
+	"co.nz": true, "co.uk": true, "com.au": true, "com.br": true,
+	"com.cn": true, "com.sg": true, "com.tw": true, "github.io": true,
+	"gitlab.io": true, "gov.uk": true, "net.au": true, "org.au": true,
+	"org.uk": true,
+}
+
+// registrableHost reduces a URL hostname to the registrable-ish
+// host for source-spread counting (fix round 1, F1): case, port
+// (already stripped by URL.Hostname), a trailing dot and a www.
+// prefix never create a new source, and subdomains of one site
+// count once. IP addresses pass through unchanged.
+func registrableHost(hostname string) string {
+	h := strings.TrimSuffix(strings.ToLower(hostname), ".")
+	h = strings.TrimPrefix(h, "www.")
+	if h == "" || net.ParseIP(h) != nil {
+		return h
+	}
+	labels := strings.Split(h, ".")
+	if len(labels) <= 2 {
+		return h
+	}
+	if secondLevelSuffixes[strings.Join(labels[len(labels)-2:], ".")] {
+		return strings.Join(labels[len(labels)-3:], ".")
+	}
+	return strings.Join(labels[len(labels)-2:], ".")
 }
 
 // errSearchBackendsFailed is the shape of the zero-result error:

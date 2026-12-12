@@ -278,8 +278,13 @@ type MaxStepsError struct {
 
 func (e *MaxStepsError) Error() string { return "core: max steps exceeded" }
 
-// Transcript returns the partial transcript carried by the error.
-func (e *MaxStepsError) Transcript() []model.Message { return e.Messages }
+// Transcript returns the partial transcript carried by the error,
+// without the in-flight M-H7 cost note (fix round 1, F2): it is
+// not from the user and must not be resumed or summarised as
+// conversation.
+func (e *MaxStepsError) Transcript() []model.Message {
+	return stripSoftBudgetNotices(e.Messages)
+}
 
 // NewAgent builds an Agent. provider, tool registry and memory store must
 // all be non-nil; a nil config is replaced with config.Default().
@@ -537,6 +542,11 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 	// so a scheduled turn whose every tool call was denied can
 	// count toward the job's failure accounting (F-C8).
 	var turnToolCalls, turnGateDeniedCalls, turnToolErrors int
+	// plan is the M-H7 pre-turn cost plan, computed once the
+	// first request's messages exist (below) and carried on
+	// TurnFinished. A turn that fails before then reports the
+	// zero plan — no estimate is invented for it.
+	var plan turnPlan
 	lastStep := 0
 	turnFinished := false
 	finishTurn := func(err error) {
@@ -623,6 +633,8 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 			EstimatedTokens: usage.EstimatedTokens,
 			UsageDelta:      usageDelta,
 			SideTokens:      sideUsage.TotalTokens,
+			EstPromptTokens: plan.EstPromptTokens,
+			SoftStepBudget:  plan.SoftStepBudget,
 		})
 		// Stop hooks (rc9, audit P0 #6): fire once per turn, after
 		// the outcome is known. They observe only — a Stop hook
@@ -767,6 +779,19 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 	var fetchCount int
 	var searchedUsable bool
 
+	// M-H7 pre-turn plan: estimate the first provider call's
+	// prompt from the exact messages it will carry (history
+	// trimmed the same way step 1 trims it) plus the tool
+	// catalogue offered on that step. Computed once, before the
+	// loop; later steps re-send this floor plus tool results,
+	// which is what the soft budget exists to make visible.
+	planMessages := messages
+	if trimmed, _ := trimHistoryToBudget(messages, a.maxHistoryTokens()); trimmed != nil {
+		planMessages = trimmed
+	}
+	plan = estimateTurnPlan(planMessages, a.toolDefinitions(), a.cfg.SoftStepBudget, a.maxSteps())
+	softNoticeSent := false
+
 	for step := 0; step < a.maxSteps(); step++ {
 		lastStep = step + 1
 		a.emit(ProgressEvent{Kind: EventStepStarted, Step: step + 1, Usage: usage})
@@ -786,6 +811,18 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 		// it (the no-loss invariant on Steer: consumed by the
 		// run, or returned by DrainPendingSteer).
 		a.drainSteerForStep(&messages)
+		// M-H7 soft budget: the first step past it carries one
+		// in-flight wrap-up notice (never recorded to memory,
+		// like the deferred-call reminder). It informs; it
+		// never stops the turn — max_steps stays the hard cap.
+		if !softNoticeSent && plan.SoftStepBudget > 0 && step+1 > plan.SoftStepBudget {
+			softNoticeSent = true
+			messages = append(messages, model.Message{
+				Role:    "user",
+				Content: softBudgetNotice(plan, step), // step = steps completed so far
+			})
+			a.logf("step %d: past soft step budget %d (pre-turn est. ~%d prompt tokens); wrap-up notice injected", step+1, plan.SoftStepBudget, plan.EstPromptTokens)
+		}
 		// The request window is trimmed to the history budget
 		// first (see trimHistoryToBudget): the in-flight messages
 		// grow with every tool result, and an unbounded request
@@ -1085,7 +1122,7 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 		}
 	}
 
-	merr := &MaxStepsError{Messages: append([]model.Message(nil), messages...)}
+	merr := &MaxStepsError{Messages: stripSoftBudgetNotices(messages)}
 	finishTurn(merr)
 	return "", merr
 }

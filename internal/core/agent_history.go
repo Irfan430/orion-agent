@@ -217,10 +217,13 @@ func trimHistoryToBudget(msgs []model.Message, budget int) ([]model.Message, tri
 	}
 	// The latest user turn is the last user-role message; the loop
 	// may have appended a deferred-call reminder after the original
-	// input, and that reminder is the turn that must survive.
+	// input, and that reminder is the turn that must survive. The
+	// M-H7 cost note is also user-role but is NOT the user's turn:
+	// it never takes this protection from the real question (fix
+	// round 1, F8).
 	lastUser := -1
 	for i := len(out) - 1; i >= 0; i-- {
-		if out[i].Role == "user" {
+		if out[i].Role == "user" && !isSoftBudgetNotice(out[i]) {
 			lastUser = i
 			break
 		}

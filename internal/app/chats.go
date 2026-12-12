@@ -736,6 +736,8 @@ func (a *App) runChatTurnWithImages(ctx context.Context, chatID int64, input str
 				UsageSource:      ev.UsageSource,
 				EstimatedTokens:  ev.EstimatedTokens,
 				UsageDelta:       ev.UsageDelta,
+				EstPromptTokens:  ev.EstPromptTokens,
+				SoftStepBudget:   ev.SoftStepBudget,
 			}
 		}
 		if emit != nil {
@@ -908,8 +910,23 @@ func (a *App) logTurnUsage(chatID int64, stats *core.TurnStats, turnErr error) {
 	if stats.CacheReported {
 		cacheReported = 1
 	}
-	a.Logger.Printf("app: chat %d: turn usage tokens=%d prompt=%d completion=%d cached=%d steps=%d latency=%s model=%s provider=%s source=%s estimated=%d delta=%+d%s outcome=%s first_error=%s tools=%d tool_errors=%d gate_denied=%d side=%d subagent=%d cache_reported=%d",
-		chatID, stats.Tokens, stats.PromptTokens, stats.CompletionTokens, stats.CacheHitTokens, stats.Steps, stats.Duration, stats.Model, stats.Provider, source, stats.EstimatedTokens, stats.UsageDelta, models, outcome, firstError, stats.ToolCalls, stats.ToolErrors, stats.GateDeniedCalls, stats.SideTokens, stats.SubagentTokens, cacheReported)
+	// M-H7 plan tags, appended last like every tag before them:
+	// est_prompt is the pre-turn first-step prompt estimate and
+	// soft_steps the soft budget the turn ran under, so estimate
+	// error (vs prompt= on single-step turns) and the
+	// expensive-turn tail are measurable on aggregate. A zero
+	// value (pre-plan failure, or soft budget disabled) OMITS
+	// its tag (fix round 1, F7): present-but-zero would poison
+	// aggregates that read absence as unknown.
+	planTags := ""
+	if stats.EstPromptTokens > 0 {
+		planTags += fmt.Sprintf(" est_prompt=%d", stats.EstPromptTokens)
+	}
+	if stats.SoftStepBudget > 0 {
+		planTags += fmt.Sprintf(" soft_steps=%d", stats.SoftStepBudget)
+	}
+	a.Logger.Printf("app: chat %d: turn usage tokens=%d prompt=%d completion=%d cached=%d steps=%d latency=%s model=%s provider=%s source=%s estimated=%d delta=%+d%s outcome=%s first_error=%s tools=%d tool_errors=%d gate_denied=%d side=%d subagent=%d cache_reported=%d%s",
+		chatID, stats.Tokens, stats.PromptTokens, stats.CompletionTokens, stats.CacheHitTokens, stats.Steps, stats.Duration, stats.Model, stats.Provider, source, stats.EstimatedTokens, stats.UsageDelta, models, outcome, firstError, stats.ToolCalls, stats.ToolErrors, stats.GateDeniedCalls, stats.SideTokens, stats.SubagentTokens, cacheReported, planTags)
 }
 
 // logTurnRefused writes the M-G1 record for a turn that never ran
