@@ -247,6 +247,12 @@ func (a *Agent) prepareToolCall(ctx context.Context, tc model.ToolCall) *prepare
 		// re-decides it (and its occurrence was already consumed
 		// above, so the sequence still agrees).
 		a.logf("tool %q blocked by active skill: %s", tc.Name, reason)
+		// M-I4 friction counter for the active skill.
+		if active, ok := a.activeSkillState(); ok {
+			if store := a.skillStatsStore(); store != nil {
+				a.recordSkillStat("blocked", store.RecordBlocked(active.name))
+			}
+		}
 		prefix := fmt.Sprintf("Error: tool %q is not allowed while a skill is active: ", boundedName)
 		suffix := ". End the skill with the skill tool (action \"end\") or use an allowed tool."
 		p.result = tools.ToolResult{Text: prefix + sanitiseReason("skill", reason, len(prefix)+len(suffix)) + suffix}
@@ -281,11 +287,13 @@ func (a *Agent) executePreparedToolCall(ctx context.Context, p *preparedToolCall
 	boundedName := tools.BoundEchoedName(tc.Name)
 	var result string
 	var images []model.ImageContent
+	toolFailed := false
 	if tc.Name == "skill" {
 		result = a.executeSkillTool(ctx, tc, args)
 	} else if tc.Name == "tool_search" {
 		result = a.executeToolSearchTool(ctx, tc, args)
 	} else if res, err := a.tools.ExecuteResult(ctx, tc.Name, args); err != nil {
+		toolFailed = true
 		// The registry enforces the security denylist for shell tools; log
 		// denials here so they are visible in the agent log.
 		var toolErr *tools.ToolError
@@ -301,6 +309,17 @@ func (a *Agent) executePreparedToolCall(ctx context.Context, p *preparedToolCall
 	} else {
 		result = res.Text
 		images = res.Images
+	}
+	// M-I4: attribute the executed tool call (and its error,
+	// the friction proxy) to the skill active while it ran.
+	// The skill/tool_search tools themselves are excluded —
+	// invoke/end have their own counters.
+	if tc.Name != "skill" && tc.Name != "tool_search" {
+		if active, ok := a.activeSkillState(); ok {
+			if store := a.skillStatsStore(); store != nil {
+				a.recordSkillStat("tool-call", store.RecordToolCall(active.name, toolFailed))
+			}
+		}
 	}
 	p.executed = true
 	p.done = true

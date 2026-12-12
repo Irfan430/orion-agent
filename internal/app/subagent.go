@@ -316,6 +316,10 @@ func newSubagentExecutor(provider model.Provider, cfg *config.Config, typedSrc *
 		if typedSrc != nil {
 			child.SetTypedMemorySource(&readOnlyTypedSource{src: typedSrc})
 		}
+		// M-I2: children recall with the same hybrid setting as
+		// the parent config (cfg may be nil in tests; the
+		// accessor is nil-safe and defaults off).
+		child.SetHybridRetrieval(cfg.HybridRetrievalEnabled())
 		// Session appender deliberately UNSET (nil): a nil appender
 		// disables session extraction (core checks it before
 		// launching any background work), so subagent turns never

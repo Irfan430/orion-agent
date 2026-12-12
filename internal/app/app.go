@@ -64,6 +64,12 @@ type App struct {
 	// so a re-delivered turn replays recorded tool results
 	// instead of re-executing them.
 	toolJournal *core.ToolJournal
+	// SkillStats is the M-I4 skill-lifecycle counters store
+	// (<dataDir>/skill-stats.json), shared by the global and
+	// per-chat agents; nil for hand-built Apps and when the
+	// store could not be opened (logged, daemon runs without
+	// stats). /usage renders its report.
+	SkillStats *skills.StatsStore
 	// errLog is the dedicated error log (M-F8) tee'd from Logger;
 	// nil when disabled in config or it could not be opened
 	// (stderr/journald logging continues either way).
@@ -373,7 +379,7 @@ func Build(path string) (built *App, buildErr error) {
 	// JSON facts), session-memory extraction, and the layers the
 	// Telegram memory commands use. Best-effort by design — see
 	// wireMemoryV2.
-	typedStore, sessionLog, typedAdapter, driftRoot, mistakeRecorder := wireMemoryV2(logger, cfg.DataDir, mem, agent, cfg.BackgroundReviewSettings().Enabled)
+	typedStore, sessionLog, typedAdapter, driftRoot, mistakeRecorder := wireMemoryV2(logger, cfg.DataDir, mem, agent, cfg.BackgroundReviewSettings().Enabled, cfg.HybridRetrievalEnabled())
 
 	// app is declared here so the usage-sink closure below can close
 	// over it: it is assigned at the return, and the closure only runs
@@ -439,6 +445,17 @@ func Build(path string) (built *App, buildErr error) {
 		return nil, fmt.Errorf("app: register skill tool: %w", err)
 	}
 	agent.SetSkills(skillReg)
+	// Skill lifecycle stats (M-I4): best-effort like the tool
+	// journal — a corrupt/unreadable stats file is logged and
+	// the daemon runs without counters, never a startup failure
+	// and never a silent reset of the owner's history.
+	var skillStats *skills.StatsStore
+	if store, err := skills.OpenStatsStore(filepath.Join(cfg.DataDir, "skill-stats.json")); err != nil {
+		logger.Printf("skill stats: disabled (%v); lifecycle counters are not recorded", err)
+	} else {
+		skillStats = store
+		agent.SetSkillStats(store)
+	}
 
 	// The tool_search tool is the model's discovery path for the
 	// deferred tools (see tools/tool_search.go): it needs the
@@ -464,7 +481,7 @@ func Build(path string) (built *App, buildErr error) {
 
 	app = &App{
 		Config: cfg, Provider: provider, Tools: registry, Memory: mem,
-		Agent: agent, Subagents: mgr, Skills: skillReg, Audit: audit, Logger: logger,
+		Agent: agent, Subagents: mgr, Skills: skillReg, SkillStats: skillStats, Audit: audit, Logger: logger,
 		Budget:        budget.New(cfg.PerChatDailyTokenBudget),
 		Hooks:         hookBus,
 		MCP:           mcpMgr,
@@ -740,6 +757,19 @@ func knownToolNames(reg *tools.Registry) []string {
 	return names
 }
 
+// applySkillWiring installs the skill registry and the M-I4
+// lifecycle stats store on an agent. Every agent build/rebuild
+// path must go through here: a site that sets only the registry
+// silently stops lifecycle counting after a provider switch or
+// chat-agent rebuild (the Audit 4 B P1-1 class).
+func (a *App) applySkillWiring(agent *core.Agent) {
+	if a == nil || agent == nil {
+		return
+	}
+	agent.SetSkills(a.Skills)
+	agent.SetSkillStats(a.SkillStats)
+}
+
 // ReloadSkills re-reads the skills directory without restarting
 // the daemon (F-A17-15, wired to /skills reload): new/changed
 // files load, removed files drop. The reload swaps the registry's
@@ -849,7 +879,7 @@ func (a *App) Handle(ctx context.Context, input string) (string, error) {
 	// switch rebuilds the agent (see SwitchProvider), and the
 	// rebuild path must not silently drop skill discovery. This is
 	// idempotent — SetSkills just installs the pointer.
-	a.agent().SetSkills(a.Skills)
+	a.applySkillWiring(a.agent())
 	// Same for the hook bus: a provider switch rebuilds the agent
 	// (see SwitchProvider in commands.go, which does not re-apply
 	// hooks itself), so re-assert it here on every turn — a switch
@@ -1055,6 +1085,14 @@ func (a *App) Close() error {
 	// servers first would turn those calls into errors.
 	if a.MCP != nil {
 		if err := a.MCP.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	// Flush debounced skill-lifecycle counters (tool calls,
+	// blocked, failed invokes) so shutdown does not lose the
+	// final window.
+	if a.SkillStats != nil {
+		if err := a.SkillStats.Flush(); err != nil {
 			errs = append(errs, err)
 		}
 	}

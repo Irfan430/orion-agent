@@ -3,6 +3,9 @@
 // updates — a typed memory, a feedback memory, or a skill — but it
 // can never apply one. Proposals are structured files the owner
 // lists, applies, or rejects explicitly (`orion review ...`).
+// The same gate carries deterministic proposers that never call
+// a model: the mistake ledger (M-D4) and skill-lifecycle
+// prune/improve proposals from usage stats (M-I4, lifecycle.go).
 //
 // This is deliberately stricter than the reference design (Hermes
 // agent/background_review.py), which prompts a model post-session
@@ -67,7 +70,26 @@ const (
 	KindFeedback Kind = "feedback"
 	// KindSkill proposes a new skill file in the skills dir.
 	KindSkill Kind = "skill"
+	// KindSkillLifecycle proposes pruning or improving an
+	// EXISTING skill (M-I4). It is created only by the
+	// deterministic lifecycle proposer (lifecycle.go) from
+	// usage stats or an explicit improve draft — never by a
+	// model review — and applying it archives the previous
+	// file version, so the owner's approval is reversible.
+	KindSkillLifecycle Kind = "skill_lifecycle"
 )
+
+// Lifecycle actions for KindSkillLifecycle proposals.
+const (
+	LifecyclePrune   = "prune"
+	LifecycleImprove = "improve"
+)
+
+// ProposalSourceSkillLifecycle marks a proposal created by the
+// deterministic skill-lifecycle proposer (M-I4) rather than a
+// model review. Its provenance is the usage-stats evidence in
+// the proposal, not session turns.
+const ProposalSourceSkillLifecycle = "skill-lifecycle"
 
 // Status is a proposal's lifecycle state. Proposals are born
 // pending; only the owner moves them, exactly once.
@@ -137,6 +159,14 @@ type Proposal struct {
 	SaveKind string `json:"save_kind,omitempty"` // correction|confirmation
 	// Tools is set for KindSkill: the skill's ## Tools list.
 	Tools []string `json:"tools,omitempty"`
+	// TargetSkill/LifecycleAction/Evidence are set for
+	// KindSkillLifecycle (M-I4): the existing skill the
+	// proposal acts on, prune|improve, and the usage-stats
+	// evidence behind it. Evidence is volatile (counts grow),
+	// so it never feeds the dedup hash.
+	TargetSkill     string `json:"target_skill,omitempty"`
+	LifecycleAction string `json:"lifecycle_action,omitempty"`
+	Evidence        string `json:"evidence,omitempty"`
 	// Provenance: the session and the exact turns cited.
 	SessionID  string  `json:"session_id"`
 	TurnRefs   []int   `json:"turn_refs"`
@@ -199,6 +229,19 @@ func dedupHashFor(p Proposal) string {
 	norm := func(s string) string {
 		return strings.Join(strings.Fields(strings.ToLower(s)), " ")
 	}
+	if p.Kind == KindSkillLifecycle {
+		// Lifecycle identity is the target + action (+ the
+		// replacement substance for improve). The evidence
+		// counts change as stats grow; hashing them would
+		// re-propose the same prune forever, including after
+		// the owner rejected it.
+		parts := []string{string(p.Kind), p.LifecycleAction, norm(p.TargetSkill)}
+		if p.LifecycleAction == LifecycleImprove {
+			parts = append(parts, norm(p.Description), norm(p.Body), strings.Join(p.Tools, "\x01"))
+		}
+		h := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+		return hex.EncodeToString(h[:])
+	}
 	h := sha256.Sum256([]byte(strings.Join([]string{
 		string(p.Kind), norm(p.Title), norm(p.Description), norm(p.Body),
 		norm(p.Rule), norm(p.Why), norm(p.How), norm(p.SaveKind),
@@ -243,12 +286,13 @@ func validateProposal(p Proposal, validRefs, userRefs map[int]bool, knownTools m
 	if err := validateLedgerProvenance(p); err != nil {
 		return err
 	}
-	if len(p.TurnRefs) == 0 && p.Source != ProposalSourceMistakeLedger {
+	if len(p.TurnRefs) == 0 && p.Source != ProposalSourceMistakeLedger && p.Source != ProposalSourceSkillLifecycle {
 		// Mistake-ledger proposals (M-D4) have no turns to cite:
 		// their provenance is the occurrence refs — the distinct
 		// sessions/chats the deterministic finding recurred in
-		// (shape-checked above). Anything else without turn refs
-		// has no provenance.
+		// (shape-checked above). Skill-lifecycle proposals
+		// (M-I4) likewise cite usage-stats evidence, not turns.
+		// Anything else without turn refs has no provenance.
 		return fmt.Errorf("no turn_refs: provenance is required")
 	}
 	citesUser := userRefs == nil
@@ -312,6 +356,10 @@ func validateProposal(p Proposal, validRefs, userRefs map[int]bool, knownTools m
 		if embedded := skills.ExtractTools(p.Description + "\n\n" + p.Body); len(embedded) > 0 {
 			return fmt.Errorf("skill description/body embeds a ## Tools section (%s); declare tools in the tools field instead", strings.Join(embedded, ", "))
 		}
+	case KindSkillLifecycle:
+		if err := validateLifecycleProposal(p, knownTools); err != nil {
+			return err
+		}
 	default:
 		return fmt.Errorf("unknown kind %q", p.Kind)
 	}
@@ -334,10 +382,24 @@ func validateLedgerProvenance(p Proposal) error {
 		if p.Fingerprint != "" || len(p.Occurrences) != 0 || p.OccurrenceCount != 0 {
 			return fmt.Errorf("mistake-ledger provenance fields set without source %q", ProposalSourceMistakeLedger)
 		}
+		if p.TargetSkill != "" || p.LifecycleAction != "" || p.Evidence != "" {
+			return fmt.Errorf("skill-lifecycle fields set without source %q", ProposalSourceSkillLifecycle)
+		}
+		return nil
+	case ProposalSourceSkillLifecycle:
+		if p.Kind != KindSkillLifecycle {
+			return fmt.Errorf("skill-lifecycle proposals are kind %q only, not %q", KindSkillLifecycle, p.Kind)
+		}
+		if p.Fingerprint != "" || len(p.Occurrences) != 0 || p.OccurrenceCount != 0 {
+			return fmt.Errorf("mistake-ledger provenance fields set on a skill-lifecycle proposal")
+		}
 		return nil
 	case ProposalSourceMistakeLedger:
 	default:
 		return fmt.Errorf("unknown proposal source %q", p.Source)
+	}
+	if p.TargetSkill != "" || p.LifecycleAction != "" || p.Evidence != "" {
+		return fmt.Errorf("skill-lifecycle fields set on a mistake-ledger proposal")
 	}
 	if p.Kind != KindFeedback {
 		return fmt.Errorf("mistake-ledger proposals are feedback-only, not %q", p.Kind)

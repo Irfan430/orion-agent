@@ -282,10 +282,10 @@ func (a *App) rebuildChatAgentLocked(cs *chatSession, provider model.Provider, p
 	// Memory v2 wiring, with the CHAT's session log (not the
 	// shared one): session extraction for this chat appends to
 	// this chat's session-memory.md only.
-	applyMemoryV2WiringTo(agent, a.typedAdapter, cs.sessionLog, a.driftRoot, a.mistakeRecorder)
+	applyMemoryV2WiringTo(agent, a.typedAdapter, cs.sessionLog, a.driftRoot, a.mistakeRecorder, a.Config.HybridRetrievalEnabled())
 	// Skill wiring: the rebuilt agent advertises the same skills
 	// as the app (nil-safe: a hand-built App has no Skills).
-	agent.SetSkills(a.Skills)
+	a.applySkillWiring(agent)
 	// Hook wiring (rc9): the chat agent enforces the same hook
 	// policy as the global agent (nil-safe: a hand-built App has
 	// no Hooks, and SetHooks(nil) means "no hooks").
@@ -2020,10 +2020,10 @@ func (a *App) rebuildChatAgentsForDefault() error {
 		if a.Logger != nil {
 			agent.SetLogger(a.Logger)
 		}
-		applyMemoryV2WiringTo(agent, a.typedAdapter, cs.sessionLog, a.driftRoot, a.mistakeRecorder)
+		applyMemoryV2WiringTo(agent, a.typedAdapter, cs.sessionLog, a.driftRoot, a.mistakeRecorder, a.Config.HybridRetrievalEnabled())
 		// Skill wiring: the rebuilt agent advertises the same skills
 		// as the app (nil-safe: a hand-built App has no Skills).
-		agent.SetSkills(a.Skills)
+		a.applySkillWiring(agent)
 		// Hook wiring (rc9): same hook policy as the global agent
 		// (nil-safe — see AgentForChat).
 		agent.SetHooks(a.Hooks)

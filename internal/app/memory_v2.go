@@ -163,7 +163,7 @@ func wireMistakeLedger(logger *log.Logger, dataDir string, enabled bool) *mistak
 // The wiring itself lives in applyMemoryV2Wiring, shared with
 // SwitchProvider, so a provider switch never silently drops Memory
 // v2 (Audit 4 B P1-1).
-func wireMemoryV2(logger *log.Logger, dataDir string, mem *memory.FileStore, agent *core.Agent, reviewEnabled bool) (*memory.TypedStore, *memory.SessionLog, *typedStoreAdapter, string, *mistakeLedgerAdapter) {
+func wireMemoryV2(logger *log.Logger, dataDir string, mem *memory.FileStore, agent *core.Agent, reviewEnabled bool, hybridRetrieval bool) (*memory.TypedStore, *memory.SessionLog, *typedStoreAdapter, string, *mistakeLedgerAdapter) {
 	var ts *memory.TypedStore
 	var typedAdapter *typedStoreAdapter
 	if store, err := memory.NewTypedStore(dataDir); err != nil {
@@ -204,7 +204,7 @@ func wireMemoryV2(logger *log.Logger, dataDir string, mem *memory.FileStore, age
 	}
 	driftRoot := findDriftRoot(logger)
 	recorder := wireMistakeLedger(logger, dataDir, reviewEnabled)
-	applyMemoryV2WiringTo(agent, typedAdapter, slog, driftRoot, recorder)
+	applyMemoryV2WiringTo(agent, typedAdapter, slog, driftRoot, recorder, hybridRetrieval)
 	return ts, slog, typedAdapter, driftRoot, recorder
 }
 
@@ -215,7 +215,7 @@ func wireMemoryV2(logger *log.Logger, dataDir string, mem *memory.FileStore, age
 // uses it for every replacement agent built by SwitchProvider, and
 // the per-chat agent builders use it with the chat's own session
 // log. A nil layer is skipped — wiring is best-effort, never fatal.
-func applyMemoryV2WiringTo(agent *core.Agent, typedAdapter *typedStoreAdapter, slog *memory.SessionLog, driftRoot string, recorder *mistakeLedgerAdapter) {
+func applyMemoryV2WiringTo(agent *core.Agent, typedAdapter *typedStoreAdapter, slog *memory.SessionLog, driftRoot string, recorder *mistakeLedgerAdapter, hybridRetrieval bool) {
 	if agent == nil {
 		return
 	}
@@ -231,6 +231,10 @@ func applyMemoryV2WiringTo(agent *core.Agent, typedAdapter *typedStoreAdapter, s
 	if recorder != nil {
 		agent.SetMistakeRecorder(recorder)
 	}
+	// M-I2 hybrid retrieval follows the config on every
+	// (re)wiring, so a provider/chat agent rebuild never
+	// silently drops or enables it.
+	agent.SetHybridRetrieval(hybridRetrieval)
 }
 
 // applyMemoryV2Wiring re-applies the Memory v2 wiring to agent: the
@@ -244,7 +248,7 @@ func (a *App) applyMemoryV2Wiring(agent *core.Agent) {
 	if a == nil {
 		return
 	}
-	applyMemoryV2WiringTo(agent, a.typedAdapter, a.sessionLog, a.driftRoot, a.mistakeRecorder)
+	applyMemoryV2WiringTo(agent, a.typedAdapter, a.sessionLog, a.driftRoot, a.mistakeRecorder, a.Config.HybridRetrievalEnabled())
 }
 
 // findDriftRoot locates the repo root for drift verification: the

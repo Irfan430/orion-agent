@@ -477,6 +477,17 @@ type Config struct {
 	// See SideCallConfig.
 	SideCalls *SideCallConfig `json:"side_calls,omitempty"`
 
+	// HybridRetrieval, when true, fuses typed-memory recall's
+	// selector leg with a local BM25 keyword leg over memory
+	// bodies (M-I2, internal/core/hybrid.go), protecting exact
+	// names, codes and Bengali terms the header-only selector
+	// can miss. Nil (absent — the default) or false means OFF:
+	// recall behaves exactly as before, because the feature
+	// changes which memories are injected and the owner flips
+	// it deliberately (the side_calls precedent). It spends no
+	// model tokens and does not raise the injected-item cap.
+	HybridRetrieval *bool `json:"hybrid_retrieval,omitempty"`
+
 	// Rooms configures multi-agent rooms (M-E7, P2-19): durable
 	// CLI collaboration surfaces where configured provider/model
 	// personas work under a lead/peer/router protocol with a
@@ -1026,6 +1037,13 @@ func (c *Config) SideCallSettings() SideCallSettings {
 		s.Escalate = *c.SideCalls.Escalate
 	}
 	return s
+}
+
+// HybridRetrievalEnabled reports whether M-I2 hybrid retrieval
+// (BM25 keyword leg fused with the memory selector) is opted
+// in. Absent key = OFF, exactly the pre-M-I2 recall path.
+func (c *Config) HybridRetrievalEnabled() bool {
+	return c != nil && c.HybridRetrieval != nil && *c.HybridRetrieval
 }
 
 // RoomsConfig is the multi-agent rooms configuration (M-E7; see
