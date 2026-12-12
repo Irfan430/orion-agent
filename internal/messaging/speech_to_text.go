@@ -28,6 +28,7 @@ import (
 	"path"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/irfan/orion/internal/config"
 	"github.com/irfan/orion/internal/model"
@@ -186,6 +187,14 @@ func (g *TelegramGateway) transcribeOnce(ctx context.Context, audio []byte, file
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		class := model.ClassifyProviderError(&model.APIError{Provider: "speech_to_text", Status: resp.StatusCode, Body: string(respBody)})
 		retryable := class == model.FailoverTransient || class == model.FailoverRateLimit
+		// The redacted, capped body excerpt is what makes a 400
+		// diagnosable from the log: without it the .oga
+		// unsupported-format rejection (2026-12-12) read only as
+		// "request rejected (status 400)". Log-only — the user
+		// gets VoiceTranscriptionFailedMessage, never this text.
+		if excerpt := sttErrorExcerpt(string(respBody), g.sttCfg.APIKey); excerpt != "" {
+			return "", retryable, fmt.Errorf("messaging: transcription failed: %s (status %d): %s", sttErrorWhat(class), resp.StatusCode, excerpt)
+		}
 		return "", retryable, fmt.Errorf("messaging: transcription failed: %s (status %d)", sttErrorWhat(class), resp.StatusCode)
 	}
 	var decoded struct {
@@ -221,14 +230,58 @@ func sttErrorWhat(class model.FailoverClass) string {
 	}
 }
 
+// sttErrorExcerpt renders an error response body for the log:
+// secrets redacted, whitespace collapsed to one line, capped at
+// 300 runes (ellipsis included) so a huge or hostile body can
+// neither leak a credential nor flood the log.
+//
+// The exact configured API key is scrubbed explicitly, before
+// and after RedactSecrets: the scanner only knows credential
+// shapes, and a custom endpoint's key (or one echoed in a form
+// no detector matches) must still never reach the log. Control
+// characters are stripped first — ESC/BEL/NUL in a body would
+// otherwise inject terminal escapes into the log, and stripping
+// first also rejoins a secret split by a control character so
+// the scrubbers below see it whole. Whitespace controls become
+// a space (collapsed by Fields); other controls are dropped.
+func sttErrorExcerpt(body, apiKey string) string {
+	clean := strings.Map(func(r rune) rune {
+		switch {
+		case unicode.IsSpace(r):
+			return ' '
+		case unicode.IsControl(r):
+			return -1
+		default:
+			return r
+		}
+	}, body)
+	if key := strings.TrimSpace(apiKey); key != "" {
+		clean = strings.ReplaceAll(clean, key, security.Redacted)
+		clean = security.RedactSecrets(clean)
+		clean = strings.ReplaceAll(clean, key, security.Redacted)
+	} else {
+		clean = security.RedactSecrets(clean)
+	}
+	excerpt := strings.Join(strings.Fields(clean), " ")
+	if runes := []rune(excerpt); len(runes) > 300 {
+		excerpt = string(runes[:297]) + "..."
+	}
+	return excerpt
+}
+
 // voiceFilename picks the upload filename for a downloaded
 // voice/audio file: the extension Telegram's file_path carries
-// when it is a known audio extension (Whisper sniffs the format
-// partly by name), else .ogg for voice notes (Opus) and the
-// MIME-derived extension for audio files.
+// when Groq Whisper accepts it (it validates the format by
+// filename extension — live 400 unsupported_audio_format,
+// 2026-12-12), else .ogg for voice notes (Opus) and the
+// MIME-derived extension for audio files. Telegram voice notes
+// arrive as .oga, which Groq rejects; .oga is the same
+// Ogg/Opus container as .ogg, so it uploads as voice.ogg.
 func voiceFilename(filePath, kind, mimeType string) string {
 	switch ext := strings.ToLower(path.Ext(filePath)); ext {
-	case ".ogg", ".oga", ".opus", ".mp3", ".m4a", ".wav", ".flac", ".webm", ".mp4", ".mpeg", ".mpga":
+	case ".oga":
+		return "voice.ogg"
+	case ".ogg", ".opus", ".mp3", ".m4a", ".wav", ".flac", ".webm", ".mp4", ".mpeg", ".mpga":
 		return "voice" + ext
 	}
 	if kind == "voice" {

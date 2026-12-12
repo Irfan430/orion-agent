@@ -35,6 +35,14 @@ var (
 	// "sk-proj-...", "sk-svcacct-...", "sk-test...". The character class
 	// must therefore admit "-" and "_", not just alphanumerics.
 	openAIRe = regexp.MustCompile(`sk-[A-Za-z0-9_-]{8,}`)
+	// Groq keys are "gsk_" plus alphanumerics. A lowercase+digits
+	// tail slips past the generic high-entropy guard (which
+	// requires an uppercase letter), and the JSON form
+	// {"api_key":"gsk_..."} slips past assignmentRe (no quote
+	// allowed before its colon), so Groq needs its own detector
+	// like the other prefixed provider keys. Hyphens/underscores
+	// are admitted for future key shapes, as with OpenAI.
+	groqRe   = regexp.MustCompile(`gsk_[A-Za-z0-9_-]{8,}`)
 	stripeRe = regexp.MustCompile(`(?i)(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{8,}`)
 	slackRe  = regexp.MustCompile(`xox[baprse]-[A-Za-z0-9-]{10,}`)
 	// Slack incoming-webhook URLs: the whole path after /services/
@@ -93,6 +101,7 @@ var secretPatterns = []secretPattern{
 	{"anthropic", anthropicRe},
 	{"stripe", stripeRe},
 	{"openai", openAIRe},
+	{"groq", groqRe},
 	{"github", githubRe},
 	{"aws", awsRe},
 	{"telegram", telegramRe},
@@ -197,7 +206,7 @@ func redactSchemeToken(scheme, m string) string {
 // unchanged.
 // redactMarkers: Go's regexp engine is slow on large inputs — a
 // single ReplaceAllString over 1 MiB costs 50–400 ms per pattern, so
-// the ~15 detectors in RedactSecrets cost ~1.5 s per MiB (and ~30 s
+// the ~16 detectors in RedactSecrets cost ~1.5 s per MiB (and ~30 s
 // under -race), paid on EVERY tool result the loop handles. Each
 // detector below therefore has a literal marker that MUST be present
 // for the detector to match at all; the regex only runs when its
@@ -268,6 +277,9 @@ func RedactSecrets(text string) string {
 	if strings.Contains(text, "sk-") {
 		redacted = openAIRe.ReplaceAllString(redacted, Redacted)
 	}
+	if strings.Contains(text, "gsk_") {
+		redacted = groqRe.ReplaceAllString(redacted, Redacted)
+	}
 	if strings.Contains(text, "ghp_") || strings.Contains(text, "gho_") ||
 		strings.Contains(text, "ghu_") || strings.Contains(text, "ghs_") ||
 		strings.Contains(text, "ghr_") || strings.Contains(text, "github_pat_") {
@@ -323,7 +335,7 @@ func RedactSecrets(text string) string {
 
 // ScanSecrets returns one Finding per distinct secret value found in
 // text, in detector order (private_key, anthropic, stripe, openai,
-// github, aws, telegram, slack, bearer, basic, jwt, url_password,
+// groq, github, aws, telegram, slack, bearer, basic, jwt, url_password,
 // generic_token, generic). A value already reported under a more
 // specific type is not reported again as "generic".
 func ScanSecrets(text string) []Finding {

@@ -351,3 +351,122 @@ func TestAudioFileTranscribedWithAutoLanguage(t *testing.T) {
 		t.Errorf("STT requests = %+v, want 1 with no language field for auto", reqs)
 	}
 }
+
+// Groq Whisper accepts only flac/mp3/mp4/mpeg/mpga/m4a/ogg/opus/
+// wav/webm uploads (live 400 unsupported_audio_format,
+// 2026-12-12): Telegram voice notes arrive as .oga, which must
+// be uploaded as .ogg (same Ogg/Opus container) or every voice
+// note is rejected. Supported extensions pass through unchanged;
+// an unknown voice extension still defaults to .ogg.
+func TestVoiceFilenameMapsOgaToOgg(t *testing.T) {
+	cases := []struct {
+		filePath, kind, mime, want string
+	}{
+		{"voice/file_1.oga", "voice", "audio/ogg", "voice.ogg"},
+		{"voice/file_1.OGA", "voice", "audio/ogg", "voice.ogg"},
+		{"music/song.oga", "audio", "audio/ogg", "voice.ogg"},
+		{"voice/file_1.ogg", "voice", "audio/ogg", "voice.ogg"},
+		{"voice/file_1.opus", "voice", "audio/ogg", "voice.opus"},
+		{"music/song.mp3", "audio", "audio/mpeg", "voice.mp3"},
+		{"music/song.m4a", "audio", "audio/mp4", "voice.m4a"},
+		{"music/song.wav", "audio", "audio/wav", "voice.wav"},
+		{"music/song.flac", "audio", "audio/flac", "voice.flac"},
+		{"music/song.webm", "audio", "audio/webm", "voice.webm"},
+		{"music/song.mp4", "audio", "audio/mp4", "voice.mp4"},
+		{"music/song.mpeg", "audio", "audio/mpeg", "voice.mpeg"},
+		{"music/song.mpga", "audio", "audio/mpeg", "voice.mpga"},
+		{"voice/file_1", "voice", "", "voice.ogg"},
+		{"voice/file_1.xyz", "voice", "", "voice.ogg"},
+		{"music/song.xyz", "audio", "audio/ogg", "audio.ogg"},
+	}
+	for _, c := range cases {
+		if got := voiceFilename(c.filePath, c.kind, c.mime); got != c.want {
+			t.Errorf("voiceFilename(%q, %q, %q) = %q, want %q", c.filePath, c.kind, c.mime, got, c.want)
+		}
+	}
+}
+
+// A rejected transcription must carry a redacted, capped excerpt
+// of the endpoint's error body: without it the log only said
+// "request rejected (status 400)" and the .oga cause above was
+// invisible (2026-12-12). The excerpt is log-only — the user
+// still gets VoiceTranscriptionFailedMessage.
+func TestTranscriptionErrorIncludesRedactedCappedBodyExcerpt(t *testing.T) {
+	body := `{"error":{"message":"file must be one of the following types: [flac mp3 mp4 mpeg mpga m4a ogg opus wav webm]","code":"unsupported_audio_format"}}` +
+		" Bearer abcdefgh12345678 " + strings.Repeat("x", 1000)
+	stt := &fakeSTT{responses: []sttResponse{{400, body}}}
+	sttSrv := httptest.NewServer(stt)
+	defer sttSrv.Close()
+	g, err := NewTelegramGateway(testToken, WithSpeechToText(sttSettings(sttSrv.URL+"/v1")))
+	if err != nil {
+		t.Fatalf("NewTelegramGateway: %v", err)
+	}
+	_, err = g.transcribe(context.Background(), []byte("fake-ogg"), "voice.ogg")
+	if err == nil {
+		t.Fatal("transcribe succeeded against a 400 endpoint, want error")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "status 400") || !strings.Contains(msg, "unsupported_audio_format") {
+		t.Errorf("error = %q, want status 400 and the endpoint's error code", msg)
+	}
+	if strings.Contains(msg, "abcdefgh12345678") {
+		t.Errorf("error leaks a bearer token from the response body: %q", msg)
+	}
+	if !strings.Contains(msg, "[REDACTED]") {
+		t.Errorf("error = %q, want the body excerpt redacted", msg)
+	}
+	if n := len([]rune(msg)); n > 420 {
+		t.Errorf("error is %d runes, want the body excerpt capped at 300 chars", n)
+	}
+	if stt.count() != 1 {
+		t.Errorf("STT requests = %d, want 1 (400 never retries)", stt.count())
+	}
+}
+
+// The excerpt must also scrub the exact configured API key
+// (whatever shape a custom endpoint's key takes — the scanner
+// cannot know it) and strip control characters, so a hostile
+// or echoing error body can neither leak the credential into
+// the log nor inject terminal escapes into it (review fix
+// round 1, 2026-12-12). The Groq-shaped key here is
+// lowercase+digits only, the shape that slipped past
+// RedactSecrets before the gsk_ detector existed.
+func TestTranscriptionErrorExcerptScrubsExactKeyAndControlChars(t *testing.T) {
+	const groqKey = "gsk_testfake1234567890abcdefghij1234567890"
+	settings := sttSettings("") // base URL filled in below
+	settings.APIKey = "zzcustomkey98765"
+	body := `{"api_key":"` + groqKey + `"} bare ` + groqKey +
+		" echoed " + settings.APIKey + " again " + settings.APIKey +
+		" \x1b[31mred\x07bell\x00nul\x7f end"
+	stt := &fakeSTT{responses: []sttResponse{{400, body}}}
+	sttSrv := httptest.NewServer(stt)
+	defer sttSrv.Close()
+	settings.BaseURL = sttSrv.URL + "/v1"
+	g, err := NewTelegramGateway(testToken, WithSpeechToText(settings))
+	if err != nil {
+		t.Fatalf("NewTelegramGateway: %v", err)
+	}
+	_, err = g.transcribe(context.Background(), []byte("fake-ogg"), "voice.ogg")
+	if err == nil {
+		t.Fatal("transcribe succeeded against a 400 endpoint, want error")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "status 400") || !strings.Contains(msg, "api_key") {
+		t.Errorf("error = %q, want status 400 and the excerpt's non-secret text kept", msg)
+	}
+	if strings.Contains(msg, groqKey) {
+		t.Errorf("error leaks a Groq key from the response body: %q", msg)
+	}
+	if strings.Contains(msg, settings.APIKey) {
+		t.Errorf("error leaks the exact configured API key echoed by the endpoint: %q", msg)
+	}
+	if !strings.Contains(msg, "[REDACTED]") {
+		t.Errorf("error = %q, want the excerpt redacted", msg)
+	}
+	if strings.ContainsAny(msg, "\x1b\x07\x00\x7f\n\r") {
+		t.Errorf("error = %q, want control characters stripped and a single line", msg)
+	}
+	if stt.count() != 1 {
+		t.Errorf("STT requests = %d, want 1 (400 never retries)", stt.count())
+	}
+}

@@ -1,0 +1,114 @@
+# orion-vm.service — systemd SYSTEM unit for the Orion bot on the VM
+# (M-G7 host hardening). This is the hardened template for the live
+# /etc/systemd/system/orion.service on the VM, whose ExecStart is the
+# supervisor loop ~/.orion/run-oriond.sh (self-heals /restart + crashes,
+# refreshes the egress-proxy env each cycle).
+#
+# THIS IS NOT the laptop unit. The single shipped user unit remains
+# deploy/systemd/orion.service (install.sh --systemd). Do NOT copy the
+# mount-namespace directives below into that user unit: on the laptop
+# (non-root, kernel.apparmor_restrict_unprivileged_userns=1) a mount
+# namespace blocks the nested unprivileged user namespace and the
+# bwrap sandbox probe fails (M-B2, verified live 2026-12-11; see the
+# header of deploy/systemd/orion.service). On this VM the bot runs as
+# root, which is not subject to that restriction — every directive
+# below was proven against the real sandbox in throwaway oneshot
+# units on 2026-12-12 (docs/vm-systemd-hardening.md).
+#
+# Why root, deliberately: this VM is itself a nested user-namespace
+# cell; the sandbox's unshare --user --map-root-user uid_map write
+# only works for root here (internal/sandbox package doc), and
+# ~/.orion is root-owned. User=/DynamicUser= would break the sandbox
+# (fail-closed: shell_exec refuses everything). It is the largest
+# remaining exposure and is accepted for this host only.
+#
+# RestrictNamespaces decision (M-G7, empirical): the sandbox needs
+# user+mnt+pid+net+uts+ipc namespaces (clone flags + the nested
+# unshare --user, or bwrap creating the same set). RestrictNamespaces=
+# user and =true were both proven to kill ALL THREE backends
+# (probe: "operation not permitted"; bwrap: "Creating new namespace
+# failed"). Only cgroup namespaces are unused, so only they are
+# restricted: RestrictNamespaces=~cgroup. Do not "tighten" this
+# without re-running the sandbox proof in the doc.
+#
+# CapabilityBoundingSet: CAP_SYS_ADMIN + CAP_SETFCAP are the proven
+# gate for the uid_map write (docs/capability-matrix/); an empty set
+# was proven to kill the sandbox, and the minimal pair passed the
+# sandbox tests. CAP_DAC_OVERRIDE/CAP_FOWNER/CAP_CHOWN/CAP_KILL are
+# kept as insurance for unsandboxed tools' file/signal operations —
+# NOT for "hatch-owned paths": this VM has no hatch user (HOME is
+# root:nogroup), so CAP_CHOWN in particular has almost nothing to
+# chown to here and earns little; it is kept only to avoid an
+# unproven set change. Every other capability is dropped, including
+# CAP_SETUID/CAP_SETGID: with NoNewPrivileges, sudo/runuser/su inside
+# the unit are broken by design (see tradeoffs in the doc).
+# AmbientCapabilities= stays empty.
+#
+# Deliberately NOT set (each proven or reasoned in the doc):
+# - ProtectProc=invisible: silently breaks the process_list tool —
+#   hidepid=2 leaves only the unit's own tree in /proc and the
+#   bounding set has no CAP_SYS_PTRACE to see past it. Dropped in
+#   fix round 1 (score 3.7 -> 3.8); full /proc re-proven under the
+#   remaining set. Do not re-add without fixing process_list.
+# - MemoryDenyWriteExecute: breaks Node/V8 (rc=133 proven); the
+#   daemon's tools run node. Go alone would be fine.
+# - ProcSubset=pid: breaks bwrap (needs /proc/sys/kernel/overflowuid).
+# - PrivateUsers: breaks all sandbox backends (proven).
+# - ProtectHome: the data dir, supervisor log and agent workspace
+#   all live under /home/hatch and must stay writable.
+# - ProtectSystem=strict: /tmp read-only breaks the sandbox probe
+#   unless paired with PrivateTmp, and strict would block agent
+#   tools writing outside home; =full (/usr, /boot, /efi, /etc
+#   read-only) is the chosen level.
+# - PrivateNetwork / IPAddressDeny: Telegram polling + provider
+#   egress go through a rotating egress proxy; no fixed allowlist.
+# - SystemCallFilter=@system-service (allowlist): excludes mount/
+#   pivot_root/unshare the sandbox wrapper needs. The deny-list form
+#   below removes the clock/module/debug/reboot/swap/raw-io classes
+#   instead. NOTE the syntax: only the first token carries the ~.
+#   SystemCallErrorNumber=EPERM: a denied syscall returns EPERM
+#   instead of killing the process with SIGSYS. The syscall is
+#   still denied — only the failure mode changes — so a tool or
+#   library probing a denied call degrades gracefully instead of
+#   taking the daemon down into a Restart=always loop.
+#
+# Apply / rollback: see docs/vm-systemd-hardening.md. Score:
+# systemd-analyze security — 9.6 UNSAFE before, 3.8 OK after.
+
+[Unit]
+Description=Orion Telegram bot (oriond)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/home/hatch/.orion/run-oriond.sh
+Environment=HOME=/home/hatch
+Restart=always
+RestartSec=2
+
+# --- M-G7 hardening (proven set, 2026-12-12) ---
+NoNewPrivileges=true
+ProtectSystem=full
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectHostname=true
+ProtectClock=true
+PrivateMounts=true
+RestrictNamespaces=~cgroup
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+SystemCallFilter=~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SETFCAP CAP_DAC_OVERRIDE CAP_FOWNER CAP_CHOWN CAP_KILL
+AmbientCapabilities=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -33,6 +33,10 @@ const (
 	fakeJWT           = "eyJ0ZXN0ZmFrZWhlYWRlcg.eyJ0ZXN0ZmFrZXBheWxvYWQ.dGVzdGZha2VzaWduYXR1cmU"
 	fakeBasic         = "Basic dGVzdGZha2V1c2VyOnRlc3RmYWtlcGFzc3dvcmQ"
 	fakeURLCreds      = "https://testuser:TestFakePass123@api.example.com/v1"
+	// Groq keys are gsk_ plus alphanumerics; this fake's tail is
+	// lowercase+digits only, so the generic high-entropy guard
+	// (which requires an uppercase letter) cannot catch it.
+	fakeGroq = "gsk_testfake1234567890abcdefghij1234567890"
 )
 
 func TestRedactSecretsNewTypes(t *testing.T) {
@@ -182,6 +186,39 @@ func TestScanSecretsAnthropicNotMisclassifiedAsOpenAI(t *testing.T) {
 	}
 	if len(findings) != 1 {
 		t.Errorf("findings = %d, want 1", len(findings))
+	}
+}
+
+// Groq API keys (gsk_...) need their own detector: a
+// lowercase+digits tail slips past the generic high-entropy
+// guard, and the JSON assignment form ({"api_key":"gsk_..."})
+// slips past assignmentRe, whose separator allows no quote
+// between the key name and the colon. Both forms must redact
+// (STT error-excerpt review, 2026-12-12).
+func TestRedactSecretsGroqKey(t *testing.T) {
+	for _, in := range []string{
+		"key is " + fakeGroq + " end",
+		`{"api_key":"` + fakeGroq + `"}`,
+	} {
+		got := RedactSecrets(in)
+		if strings.Contains(got, fakeGroq) {
+			t.Errorf("RedactSecrets(%q) = %q, Groq key survived", in, got)
+		}
+		if !strings.Contains(got, Redacted) {
+			t.Errorf("RedactSecrets(%q) = %q, no %q marker", in, got, Redacted)
+		}
+	}
+	findings := ScanSecrets("key is " + fakeGroq + " end")
+	if len(findings) != 1 || findings[0].Type != "groq" {
+		t.Errorf("ScanSecrets(groq key) = %v, want exactly one groq finding", findings)
+	}
+	// Merely mentioning the prefix is not a key.
+	clean := "The gsk_ prefix was discussed in the meeting."
+	if got := RedactSecrets(clean); got != clean {
+		t.Errorf("RedactSecrets(%q) = %q, want unchanged", clean, got)
+	}
+	if len(ScanSecrets(clean)) != 0 {
+		t.Errorf("ScanSecrets(%q) found secrets, want none", clean)
 	}
 }
 
