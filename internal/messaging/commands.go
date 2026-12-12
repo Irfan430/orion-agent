@@ -1315,7 +1315,7 @@ func DefaultRegistry(env *CommandEnv) *Registry {
 				}
 			}
 			env.Restart()
-			return "🔄 Restarting… Active runs drain first (up to 30s); if no supervisor (systemd) is running the daemon, start oriond again manually.", nil
+			return "🔄 Restarting… Active runs drain first (up to 30s); with a supervisor the daemon exits and is brought back, without one it re-execs itself in place.", nil
 		},
 	})
 

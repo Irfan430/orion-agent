@@ -171,6 +171,10 @@ func fakeRestartBotAPI(t *testing.T) *httptest.Server {
 // start can take it.
 func TestDaemonRestartExits42(t *testing.T) {
 	scratchHome(t)
+	// M-G3: exit 42 is the SUPERVISED restart path; unsupervised
+	// the daemon re-execs in place instead (proven live against a
+	// separate instance, never in-process).
+	t.Setenv("ORION_SUPERVISED", "1")
 	home := os.Getenv("HOME")
 	cfg := `{"default_provider":"ollama","providers":{"ollama":{"name":"ollama","base_url":"http://localhost:11434","model":"llama3.1"}},"telegram_token":"123456:AAAAAAAAAAAAAAAAAAAA","telegram_allowed_chats":[42],"data_dir":"` + home + `/.orion"}`
 	if err := os.MkdirAll(home+"/.orion", 0o700); err != nil {

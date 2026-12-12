@@ -168,8 +168,39 @@ Telegram update / CLI line
   (`enable --now`) and runs `loginctl enable-linger $USER`, so it
   starts at boot and survives logout. Without linger a user unit
   stops on logout and does not start at boot until login.
-- No watchdog yet: a real watchdog needs sd_notify support in the
-  daemon (future work). Boot recovery after a laptop install is
+- Self-healing (M-G3, internal/selfheal + cmd/oriond/selfheal.go):
+  startup self-check (supervisor detection via ORION_SUPERVISED,
+  or systemd INVOCATION_ID corroborated by service cgroup /
+  systemd-or-init parent — uncorroborated INVOCATION_ID, e.g.
+  leaked into a descendant shell or a systemd-run transient,
+  counts as unsupervised with a prominent warning; telegram-offset
+  integrity; proxy-env discovery from ~/.orion/proxy.env filling
+  only missing proxy variables — an explicit environment value in
+  either case wins — key names logged never values); getMe
+  retries with backoff for 2m at boot (proxy/network may lag a VM
+  replacement), and an unsupervised boot failure then re-execs /
+  retries instead of exiting stranded (supervised still exits
+  for the supervisor); crash-loop backoff persisted in
+  <dataDir>/selfheal-state.json (rapid starts <=5m apart — wider
+  than the ~2m getMe boot-loop period: 0/0/5/15/30/60s delay,
+  owner notified at streak>=4, at most hourly, streak cleared
+  after 5m healthy polling, clean operator /restart excluded);
+  in-daemon health supervisor escalates a poll stall rebuild
+  (2m) -> owner notify (6m, persisted hourly cap) -> restart
+  (15m) on top of the gateway's own 120s/3-timeout transport
+  rebuild. `/restart` with a supervisor still exits 42; with NO
+  supervisor it re-execs in place (same PID) with the instance
+  flock inherited across execve (CLOEXEC cleared on the lock fd
+  only, restored before app.Build spawns children, fd validated
+  by device+inode in the new image and never closed when
+  invalid), so exactly one poller holds throughout — exit 42
+  unsupervised stranded the daemon on 2026-12-12. The executable
+  is preflight-checked before restart teardown; a deleted binary
+  keeps the daemon running and notifies the owner. A wrapper loop
+  that restarts oriond should set ORION_SUPERVISED=1. kill -9 still
+  needs the supervisor/systemd to bring the process back; the
+  watchdog cron is a backstop, not the lifeline. No sd_notify
+  watchdog yet (future work). Boot recovery after a laptop install is
   untested on this VM (no safe way to trigger a reboot there) —
   check the first boot with `systemctl --user status orion`.
 

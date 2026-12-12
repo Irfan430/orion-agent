@@ -9,7 +9,9 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -26,6 +28,7 @@ import (
 	"github.com/irfan/orion/internal/permissions"
 	"github.com/irfan/orion/internal/sandbox"
 	"github.com/irfan/orion/internal/security"
+	"github.com/irfan/orion/internal/selfheal"
 	"github.com/irfan/orion/internal/tools"
 	"github.com/irfan/orion/internal/version"
 )
@@ -89,6 +92,33 @@ Environment:
                           override the Discord REST/gateway endpoints
                           (only read when discord.enabled is true);
                           for local fake-Discord tests
+  ORION_SUPERVISED        1 = a supervisor (systemd/wrapper loop)
+                          restarts oriond on exit, so /restart
+                          exits 42; 0 = nobody restarts it, so
+                          /restart re-execs in place. Unset:
+                          auto-detect (systemd INVOCATION_ID
+                          corroborated by service cgroup or
+                          systemd/init parent; uncorroborated
+                          counts as unsupervised)
+  ORION_NO_SELF_REEXEC    1 disables /restart re-exec (exit 42)
+  ORION_PROXY_ENV         proxy env file to fill missing proxy
+                          variables from (default ~/.orion/proxy.env)
+  ORION_GETME_RETRY_MS    startup getMe retry budget in ms
+                          (default 120000); unsupervised, a
+                          failed boot then re-execs/retries
+                          instead of exiting stranded
+  ORION_POLL_WATCHDOG_MS  poll watchdog interval override (ms)
+  ORION_HEALTH_TICK_MS    health-supervisor tick override (ms,
+                          minimum 100; default 30000)
+  ORION_STALL_RESTART_MS  scale the stall ladder (rebuild/notify/
+                          restart) to this restart bound (ms);
+                          for proofs/tuning, unset in production
+  ORION_REEXEC_LOCK_FD    internal: inherited instance-lock fd
+                          across a self re-exec (set by oriond
+                          itself; never set by hand)
+  ORION_PROXY_DISCOVERED  internal: proxy keys filled from
+                          proxy.env, dropped before re-exec so
+                          the new image re-reads the file
   ORION_PRICE_REFRESH     off disables the startup live price
                           refresh (same as "price_refresh": false;
                           the refresh only runs when openrouter
@@ -99,6 +129,10 @@ Environment:
 // run executes the daemon and returns the process exit code, so the
 // argument handling is testable without spawning a process.
 func run(args []string) int {
+	// M-G3 fix round 1 (P1-1): restore CLOEXEC on the inherited
+	// lock fd before ANY child can be spawned (app.Build starts
+	// MCP servers) — see secureInheritedLockFD.
+	secureInheritedLockFD()
 	if len(args) > 0 {
 		switch args[0] {
 		case "--help", "-h":
@@ -254,6 +288,13 @@ func run(args []string) int {
 		}
 	}()
 
+	// M-G3: proxy env discovery before anything builds an HTTP
+	// transport (ProxyFromEnvironment caches the environment): a
+	// daemon started without the wrapper still gets the egress
+	// proxy from ~/.orion/proxy.env. Key names only are logged.
+	discoverProxyEnv()
+	daemonStart := time.Now()
+
 	a, err := app.Build("")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "oriond: %v\n", err)
@@ -272,12 +313,27 @@ func run(args []string) int {
 	// never leave a stale lock behind; the lock file itself stays
 	// on disk, empty, which is fine — the lock is the flock, not
 	// the file's existence.
-	lockFile, err := acquireInstanceLock(a.Config.DataDir)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "oriond: %v\n", err)
-		return exitAlreadyRunning
+	// M-G3: after a self re-exec the lock fd is inherited (flock
+	// held continuously across execve); adopt it instead of
+	// re-acquiring. Otherwise acquire normally.
+	lockFile, adopted := adoptInheritedLock(a.Config.DataDir)
+	if !adopted {
+		var err error
+		lockFile, err = acquireInstanceLock(a.Config.DataDir)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "oriond: %v\n", err)
+			return exitAlreadyRunning
+		}
 	}
 	defer lockFile.Close()
+
+	// M-G3 startup self-check: supervisor detection, offset
+	// integrity, crash-loop record + backoff (after the lock, so a
+	// refused second instance never pollutes the streak).
+	crashDecision, supervised, _ := startupSelfCheck(ctx, a.Config.DataDir)
+	if ctx.Err() != nil {
+		return 0
+	}
 
 	// M-F2 (P2-4): refresh prices from the live catalog in the
 	// background (free keyless GET, bounded) — only when
@@ -325,6 +381,7 @@ func run(args []string) int {
 	if w := a.Config.SandboxDisabledWarning(); w != "" {
 		fmt.Fprintf(os.Stderr, "oriond: %s\n", w)
 	}
+	ownerID := messaging.ResolveOwnerID(a.Config.TelegramOwnerID, a.Config.TelegramAllowedChats)
 	gwOpts := []messaging.GatewayOption{
 		messaging.WithAllowedChats(a.Config.TelegramAllowedChats...),
 		// Owner (P0 #9): explicit telegram_owner_id wins, else
@@ -363,6 +420,12 @@ func run(args []string) int {
 		// requests and the honest cannot-process reply.
 		messaging.WithSpeechToText(a.Config.SpeechToTextSettings()),
 	}
+	// M-G3: operator/proof tuning for the poll watchdog interval.
+	if raw := os.Getenv("ORION_POLL_WATCHDOG_MS"); raw != "" {
+		if ms, err := strconv.Atoi(raw); err == nil && ms > 0 {
+			gwOpts = append(gwOpts, messaging.WithPollWatchdogInterval(time.Duration(ms)*time.Millisecond))
+		}
+	}
 	if a.Config.AllowAllTelegramChats {
 		// P2-O5 / F-A17-4: the opt-in is time-boxed — IsChatAllowed
 		// refuses every chat once the window elapses. The deadline
@@ -379,10 +442,58 @@ func run(args []string) int {
 		fmt.Fprintf(os.Stderr, "oriond: %v\n", err)
 		return 1
 	}
-	username, err := gw.GetMe(ctx)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "oriond: telegram getMe: %v\n", err)
-		return 1
+	// M-G3 fix round 1 (P1-2): a boot getMe failure must not
+	// strand an unsupervised daemon (stall-restart re-execs into
+	// this boot; a long outage outlasting the retry budget used
+	// to exit 1 with nobody to restart it). Supervised exits for
+	// the supervisor; unsupervised re-execs (fresh proxy
+	// discovery, crash-loop backoff in the new image) or retries
+	// in place when re-exec is opted out / preflight fails.
+	var username string
+	for {
+		var err error
+		username, err = getMeWithRetry(ctx, gw)
+		if err == nil {
+			break
+		}
+		if ctx.Err() != nil {
+			fmt.Fprintf(os.Stderr, "oriond: shutdown during telegram getMe: %v\n", err)
+			return 0
+		}
+		action, reason := selfheal.DecideBootFailure(supervised, os.Getenv, mustExecutable())
+		fmt.Fprintf(os.Stderr, "oriond: telegram getMe failed after %s budget: %v; boot-failure action %s (%s)\n", getMeBudget(), err, action, reason)
+		if action == selfheal.BootExit {
+			return 1
+		}
+		if action == selfheal.BootReexec {
+			if perr := preflightExecutable(mustExecutable()); perr != nil {
+				fmt.Fprintf(os.Stderr, "oriond: WARNING: cannot re-exec to retry boot (%v); retrying getMe in place instead of exiting stranded\n", perr)
+			} else {
+				_ = a.Close()
+				if rerr := reexecSelf(lockFile); rerr != nil {
+					fmt.Fprintf(os.Stderr, "oriond: re-exec to retry boot failed: %v; exiting %d for any supervisor/watchdog\n", rerr, exitRestartRequested)
+					return exitRestartRequested
+				}
+				return exitRestartRequested // unreachable
+			}
+		}
+		// Retry in place after a bounded pause (the getMe budget
+		// already paced attempts; this paces boot cycles).
+		pause := getMeBudget()
+		if pause < time.Second {
+			pause = time.Second
+		}
+		if pause > 30*time.Second {
+			pause = 30 * time.Second
+		}
+		fmt.Fprintf(os.Stderr, "oriond: retrying telegram getMe in %s (daemon stays up; fix network/proxy/token and it recovers)\n", pause)
+		timer := time.NewTimer(pause)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return 0
+		}
 	}
 	active, err := a.Config.ActiveProvider()
 	if err != nil {
@@ -400,6 +511,14 @@ func run(args []string) int {
 	}
 	fmt.Printf("oriond running as @%s (provider %s, model %s); version %s; pid %d; data dir %s; config %s\n",
 		username, a.Provider.Name(), active.Model, version.String(), os.Getpid(), a.Config.DataDir, configPath)
+
+	// M-G3: crash-loop owner notification (rate-limited in the
+	// state file). Sent once the gateway is proven up (getMe
+	// succeeded), so a boot that dies before polling never spams.
+	if crashDecision.Notify && ownerID != 0 {
+		_ = selfheal.MarkNotified(filepath.Join(a.Config.DataDir, crashStateFileName), time.Now())
+		notifyOwner(ctx, gw, ownerID, fmt.Sprintf("⚠️ Orion is crash-looping: %d rapid starts in a row. I am backing off %s before polling; check the daemon log.", crashDecision.Streak, crashDecision.Delay))
+	}
 
 	// F-A21-11: log sandbox availability + probe error at startup —
 	// before this, a daemon on a host without a working sandbox
@@ -464,7 +583,15 @@ func run(args []string) int {
 	// PollStream can send the "Restarting…" reply before the run
 	// loop exits and cancels the polling context.
 	restartCh := make(chan struct{}, 1)
-	restart := func() {
+	// cleanRestart marks an operator-initiated restart (owner
+	// /restart, control UI): the next boot must not count toward
+	// the crash-loop streak. The health supervisor's stall
+	// restart deliberately does NOT set it.
+	var cleanRestart atomic.Bool
+	signalRestart := func(clean bool) {
+		if clean {
+			cleanRestart.Store(true)
+		}
 		go func() {
 			time.Sleep(500 * time.Millisecond)
 			select {
@@ -473,6 +600,8 @@ func run(args []string) int {
 			}
 		}()
 	}
+	restart := func() { signalRestart(true) }
+	stallRestart := func() { signalRestart(false) }
 
 	// --- P1-O2 permission gate + P1-O4 owner tier -------------------
 	// The owner is ResolveOwnerID: explicit telegram_owner_id when
@@ -481,7 +610,6 @@ func run(args []string) int {
 	// chat (backward compatibility). Daemon-wide operations
 	// (/restart) are owner-only; per-chat operations are safe for
 	// any allowlisted chat once isolated (P1-O3).
-	ownerID := messaging.ResolveOwnerID(a.Config.TelegramOwnerID, a.Config.TelegramAllowedChats)
 	if ownerID != 0 {
 		if a.Config.TelegramOwnerID > 0 {
 			fmt.Fprintf(os.Stderr, "oriond: owner chat %d (telegram_owner_id); /restart is owner-only\n", ownerID)
@@ -501,6 +629,7 @@ func run(args []string) int {
 	// The app logger is teed into a bounded ring ONLY when the UI
 	// is enabled, so nothing extra is retained otherwise. Only
 	// oriond serves it: the CLI loops have no exit-42 restart.
+	var controlUI *controlui.Server
 	if a.Config.ControlUI.Enabled {
 		ring := controlui.NewLogRing(0)
 		// Compose, never replace: AttachLogWriter keeps stderr +
@@ -533,6 +662,7 @@ func run(args []string) int {
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "oriond: warning: control UI unavailable: %v (continuing without it)\n", err)
 		} else {
+			controlUI = ui
 			defer ui.Close()
 			fmt.Fprintf(os.Stderr, "oriond: control UI listening on http://%s/ (127.0.0.1 only); restart owner token (this boot only): %s\n", ui.Addr, ui.BootToken)
 		}
@@ -728,94 +858,171 @@ func run(args []string) int {
 		}
 	}
 
+	// M-G3: in-daemon health supervisor (poll-stall escalation:
+	// rebuild -> notify -> restart) + crash-loop streak clearing.
+	go healthSupervisor(ctx, gw, a.Config.DataDir, ownerID, daemonStart, stallRestart)
+
 	pollErr := make(chan error, 1)
 	go func() { pollErr <- gw.PollStream(ctx, turnFn) }()
-	select {
-	case err := <-pollErr:
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "oriond: %v\n", err)
-			fmt.Fprintf(os.Stderr, "oriond: telegram poll health: %s\n", gw.PollHealth())
-			return 1
-		}
-		return 0
-	case <-restartCh:
-		// F-A17-17: honest language — the turn contexts are already
-		// cancelled (their contexts derive from ctx), so Drain only
-		// waits for the cancelled turns to wind down and finish
-		// writing state; it does not let them finish replying.
-		fmt.Fprintf(os.Stderr, "oriond: restart requested; waiting up to %s for cancelled in-flight turns to wind down...\n", drainTimeout)
-		if !a.Drain(drainTimeout) {
-			fmt.Fprintf(os.Stderr, "oriond: restart: some turns had not wound down after %s; exiting anyway (their replies are lost)\n", drainTimeout)
-		}
-		// F-A17-2 (conformed by M-B2b): /restart exits 42
-		// (exitRestartRequested), NOT 0. The shipped unit
-		// (deploy/systemd/orion.service) restarts it with
-		// Restart=always + SuccessExitStatus=42 + RestartSec=5s.
-		// The winning policy was decided on the M-B2 reviewer's
-		// §3c evidence: the retired legacy policy also restarted
-		// on exit 42, but it did NOT restart on a clean signal —
-		// a SIGTERM kill left the bot down — while Restart=always
-		// restarts on any exit, and the kill test observed
-		// NRestarts=1 live. For an always-up daemon, restarting
-		// on a spontaneous clean exit is the safer failure mode.
-		// The burst is 12-in-60s either way
-		// (StartLimitIntervalSec=60s / StartLimitBurst=12), and
-		// /restart cycles are operator-paced, so /restart cannot
-		// "burn the burst" — the old rc23 reasoning that
-		// Restart=always let /restart burn the last restart the
-		// burst allowed was wrong and is corrected here. No claim
-		// is made about SuccessExitStatus and burst counting:
-		// whether listing 42 as a success exit keeps /restart
-		// cycles out of the failure rate limit is UNVERIFIED
-		// (M-B2 review), so it is not asserted as fact.
-		// Rejected: (b) StartLimitIntervalSec 600s — a rapid loop
-		// trips 12-in-600s exactly as it trips 12-in-60s (12
-		// starts in ~60s either way), so it adds no self-recovery
-		// and only makes slow loops strand sooner; (c) a startup
-		// pre-flight check — the daemon already fails fast at
-		// startup (config validate, getMe) and a check cannot
-		// distinguish a transient from a deterministic fault
-		// without error classification, so it duplicates the
-		// existing failures without fixing the classification.
-		// Unit lines (deploy/systemd/orion.service):
-		//   [Service]
-		//   Restart=always
-		//   RestartSec=5s
-		//   SuccessExitStatus=42
-		// ([Unit] StartLimitIntervalSec=60s / StartLimitBurst=12
-		// unchanged.) Without a supervisor the daemon simply exits
-		// 42 and must be started manually — see /restart's reply
-		// and ARCHITECTURE.md.
-		return exitRestartRequested
-	case <-ctx.Done():
-		// SIGINT/SIGTERM: let in-flight turns unwind and persist
-		// before Close saves and closes the memory store — the
-		// /restart path drains the same way. Exiting immediately
-		// could close the store under a turn that is still
-		// recording its last step. Turns are already cancelled
-		// (their contexts derive from ctx), so this is prompt
-		// unless a run is stuck in a non-cancellable operation;
-		// the drainTimeout bound keeps shutdown from hanging either way.
-		// F-A16-5: log which signal stopped the daemon, so the
-		// log can tell a stop from a crash after the fact.
-		// signalName spells it "SIGTERM", not the os.Signal
-		// String() "terminated" — the log must be readable.
-		sigName := "signal"
+	// Loop, not a single select: a restart whose re-exec
+	// preflight fails keeps the daemon running (below) and
+	// returns here to keep polling.
+	for {
 		select {
-		case sig := <-shutdownSig:
-			sigName = signalName(sig)
-		default:
+		case err := <-pollErr:
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "oriond: %v\n", err)
+				fmt.Fprintf(os.Stderr, "oriond: telegram poll health: %s\n", gw.PollHealth())
+				return 1
+			}
+			return 0
+		case <-restartCh:
+			// M-G3 fix round 1 (P2-4): decide + preflight BEFORE any
+			// teardown. If the binary was deleted since start, exec
+			// would fail after cancel/close and strand an
+			// unsupervised daemon; instead keep running, tell the
+			// owner, and keep polling.
+			action, reason := selfheal.DecideRestart(supervised, os.Getenv, mustExecutable())
+			if action == selfheal.ActionReexec {
+				if perr := preflightExecutable(mustExecutable()); perr != nil {
+					fmt.Fprintf(os.Stderr, "oriond: WARNING: restart preflight failed (%v); NOT restarting — daemon keeps running. Restore the binary at %s, then /restart again.\n", perr, mustExecutable())
+					cleanRestart.Store(false)
+					if ownerID != 0 {
+						notifyOwner(ctx, gw, ownerID, fmt.Sprintf("⚠️ Orion restart aborted: the daemon binary cannot be re-exec'd (%v). I am still running on the old image; restore the binary and send /restart again.", perr))
+					}
+					continue
+				}
+			}
+			// Operator /restart does not count toward the crash-loop
+			// streak (stall restart does not set cleanRestart).
+			if cleanRestart.Load() {
+				if err := selfheal.MarkCleanRestart(filepath.Join(a.Config.DataDir, crashStateFileName), time.Now()); err != nil {
+					fmt.Fprintf(os.Stderr, "oriond: warning: mark clean restart: %v\n", err)
+				}
+			}
+			// F-A17-17: honest language — the turn contexts are already
+			// cancelled (their contexts derive from ctx), so Drain only
+			// waits for the cancelled turns to wind down and finish
+			// writing state; it does not let them finish replying.
+			fmt.Fprintf(os.Stderr, "oriond: restart requested; waiting up to %s for cancelled in-flight turns to wind down...\n", drainTimeout)
+			if !a.Drain(drainTimeout) {
+				fmt.Fprintf(os.Stderr, "oriond: restart: some turns had not wound down after %s; exiting anyway (their replies are lost)\n", drainTimeout)
+			}
+			// F-A17-2 (conformed by M-B2b): /restart exits 42
+			// (exitRestartRequested), NOT 0. The shipped unit
+			// (deploy/systemd/orion.service) restarts it with
+			// Restart=always + SuccessExitStatus=42 + RestartSec=5s.
+			// The winning policy was decided on the M-B2 reviewer's
+			// §3c evidence: the retired legacy policy also restarted
+			// on exit 42, but it did NOT restart on a clean signal —
+			// a SIGTERM kill left the bot down — while Restart=always
+			// restarts on any exit, and the kill test observed
+			// NRestarts=1 live. For an always-up daemon, restarting
+			// on a spontaneous clean exit is the safer failure mode.
+			// The burst is 12-in-60s either way
+			// (StartLimitIntervalSec=60s / StartLimitBurst=12), and
+			// /restart cycles are operator-paced, so /restart cannot
+			// "burn the burst" — the old rc23 reasoning that
+			// Restart=always let /restart burn the last restart the
+			// burst allowed was wrong and is corrected here. No claim
+			// is made about SuccessExitStatus and burst counting:
+			// whether listing 42 as a success exit keeps /restart
+			// cycles out of the failure rate limit is UNVERIFIED
+			// (M-B2 review), so it is not asserted as fact.
+			// Rejected: (b) StartLimitIntervalSec 600s — a rapid loop
+			// trips 12-in-600s exactly as it trips 12-in-60s (12
+			// starts in ~60s either way), so it adds no self-recovery
+			// and only makes slow loops strand sooner; (c) a startup
+			// pre-flight check — the daemon already fails fast at
+			// startup (config validate, getMe) and a check cannot
+			// distinguish a transient from a deterministic fault
+			// without error classification, so it duplicates the
+			// existing failures without fixing the classification.
+			// M-G3: with no supervisor, exit 42 strands the daemon
+			// (2026-12-12 12:06). Re-exec in place instead: cancel
+			// polling and wait for the poll loop to stop (no
+			// getUpdates in flight overlaps the new image), flush
+			// sessions/app state (defers do not run across exec),
+			// then exec with the instance flock inherited — held
+			// continuously, so exactly one poller throughout. The
+			// /restart update was already confirmed+persisted before
+			// the restart signal, so it cannot replay.
+			if action == selfheal.ActionReexec {
+				fmt.Fprintf(os.Stderr, "oriond: restart via re-exec (%s)\n", reason)
+				cancel()
+				select {
+				case <-pollErr:
+				case <-time.After(10 * time.Second):
+					fmt.Fprintln(os.Stderr, "oriond: warning: poll loop did not stop within 10s; re-execing anyway (exec kills the old image atomically)")
+				}
+				if err := store.Save(); err != nil {
+					fmt.Fprintf(os.Stderr, "oriond: save sessions before re-exec: %v\n", err)
+				}
+				if dbg != nil {
+					dbg.Close()
+				}
+				if controlUI != nil {
+					controlUI.Close()
+				}
+				_ = a.Close()
+				if err := reexecSelf(lockFile); err != nil {
+					fmt.Fprintf(os.Stderr, "oriond: re-exec failed: %v; exiting %d for any supervisor/watchdog\n", err, exitRestartRequested)
+					return exitRestartRequested
+				}
+				return exitRestartRequested // unreachable: exec replaces the image
+			} else {
+				fmt.Fprintf(os.Stderr, "oriond: restart via exit %d (%s)\n", exitRestartRequested, reason)
+			}
+			// Unit lines (deploy/systemd/orion.service):
+			//   [Service]
+			//   Restart=always
+			//   RestartSec=5s
+			//   SuccessExitStatus=42
+			// ([Unit] StartLimitIntervalSec=60s / StartLimitBurst=12
+			// unchanged.) Without a supervisor the daemon simply exits
+			// 42 and must be started manually — see /restart's reply
+			// and ARCHITECTURE.md.
+			return exitRestartRequested
+		case <-ctx.Done():
+			// SIGINT/SIGTERM: let in-flight turns unwind and persist
+			// before Close saves and closes the memory store — the
+			// /restart path drains the same way. Exiting immediately
+			// could close the store under a turn that is still
+			// recording its last step. Turns are already cancelled
+			// (their contexts derive from ctx), so this is prompt
+			// unless a run is stuck in a non-cancellable operation;
+			// the drainTimeout bound keeps shutdown from hanging either way.
+			// F-A16-5: log which signal stopped the daemon, so the
+			// log can tell a stop from a crash after the fact.
+			// signalName spells it "SIGTERM", not the os.Signal
+			// String() "terminated" — the log must be readable.
+			sigName := "signal"
+			select {
+			case sig := <-shutdownSig:
+				sigName = signalName(sig)
+			default:
+			}
+			fmt.Fprintf(os.Stderr, "oriond: shutting down on %s...\n", sigName)
+			// F-A17-17: same bound as /restart (drainTimeout), and honest
+			// language — Drain only waits for the cancelled turns to
+			// wind down; their replies are already lost.
+			if !a.Drain(drainTimeout) {
+				fmt.Fprintf(os.Stderr, "oriond: shutdown: some turns had not wound down after %s; exiting anyway (their replies are lost)\n", drainTimeout)
+			}
+			fmt.Fprintln(os.Stderr, "oriond: shutdown complete")
+			return 0
 		}
-		fmt.Fprintf(os.Stderr, "oriond: shutting down on %s...\n", sigName)
-		// F-A17-17: same bound as /restart (drainTimeout), and honest
-		// language — Drain only waits for the cancelled turns to
-		// wind down; their replies are already lost.
-		if !a.Drain(drainTimeout) {
-			fmt.Fprintf(os.Stderr, "oriond: shutdown: some turns had not wound down after %s; exiting anyway (their replies are lost)\n", drainTimeout)
-		}
-		fmt.Fprintln(os.Stderr, "oriond: shutdown complete")
-		return 0
 	}
+}
+
+// mustExecutable returns the running binary's path, or "" when it
+// cannot be resolved (DecideRestart then refuses re-exec).
+func mustExecutable() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	return exe
 }
 
 // signalName spells a shutdown signal the way an operator reads
@@ -915,7 +1122,10 @@ func instanceLockReplaced(f *os.File, dataDir string) bool {
 	if !ok {
 		return true
 	}
-	return oldSys.Ino != newSys.Ino
+	// Device AND inode: inode numbers collide across
+	// filesystems, and adopting/keeping a foreign file would
+	// leave the real lock untaken.
+	return oldSys.Dev != newSys.Dev || oldSys.Ino != newSys.Ino
 }
 
 // neutralizeRestoredAllowAll closes a resurrected allow-all window

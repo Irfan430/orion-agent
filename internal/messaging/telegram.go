@@ -814,6 +814,29 @@ func WithModelInfo(fn func(chatID int64) (provider, model string)) GatewayOption
 	}
 }
 
+// WithPollWatchdogInterval overrides the poll watchdog interval
+// (default pollWatchdogInterval, 120s): how long without a completed
+// getUpdates before the poll transport is rebuilt. The daemon wires
+// ORION_POLL_WATCHDOG_MS here for operator tuning and live stall
+// proofs; a non-positive value keeps the default.
+func WithPollWatchdogInterval(d time.Duration) GatewayOption {
+	return func(g *TelegramGateway) {
+		if d > 0 {
+			g.pollWatchdogInterval = d
+		}
+	}
+}
+
+// RebuildPollTransport is the health supervisor's (M-G3) handle on
+// the same rebuild the poll loop's watchdog performs: swap the poll
+// transport for a fresh one. It serialises against any in-flight
+// getUpdates via fetchMu, so calling it from another goroutine is
+// safe — it waits for the current attempt (bounded by the poll
+// deadline) and the next attempt dials fresh.
+func (g *TelegramGateway) RebuildPollTransport(reason string) {
+	g.rebuildPollTransport(reason)
+}
+
 // logf reports a polling-health note when a logger is set; it is a
 // no-op otherwise.
 func (g *TelegramGateway) logf(format string, args ...any) {

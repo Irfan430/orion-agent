@@ -376,7 +376,7 @@ func (s *Server) handleRestart(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusAccepted)
-	_, _ = w.Write([]byte("Restart requested. The daemon will exit and the supervisor will bring it back; this page's token dies with the old process.\n"))
+	_, _ = w.Write([]byte("Restart requested. The daemon will restart (supervisor exit, or re-exec in place when unsupervised); this page's token dies with the old process.\n"))
 	if f, ok := w.(http.Flusher); ok {
 		f.Flush()
 	}
