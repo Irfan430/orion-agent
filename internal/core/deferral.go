@@ -168,7 +168,7 @@ func (a *Agent) executeToolSearchTool(ctx context.Context, tc model.ToolCall, ar
 	result, err := a.tools.Execute(ctx, tc.Name, args)
 	if err != nil {
 		a.logf("tool %q failed: %v", tc.Name, err)
-		return fmt.Sprintf("Error executing tool %q: %v", tc.Name, err)
+		return fmt.Sprintf("Error executing tool %q: %v", tools.BoundEchoedName(tc.Name), err)
 	}
 	revealed, ok := parseRevealedNames(result)
 	if !ok || len(revealed) == 0 {
@@ -190,7 +190,23 @@ func (a *Agent) executeToolSearchTool(ctx context.Context, tc model.ToolCall, ar
 		if len(withheld) > 1 {
 			verb = "are"
 		}
-		result += fmt.Sprintf("\nNote: %s %s not available while the active skill restricts tools.", strings.Join(withheld, ", "), verb)
+		bounded := make([]string, len(withheld))
+		for i, name := range withheld {
+			bounded[i] = tools.BoundEchoedName(name)
+		}
+		note := fmt.Sprintf("\nNote: %s %s not available while the active skill restricts tools.", strings.Join(bounded, ", "), verb)
+		// The note is appended after the registry capped the
+		// result; reserve it so the total model-visible text
+		// still fits MaxResultBytes (fix round 1, P2-1). The
+		// head/tail truncation keeps the REVEALED first line.
+		if capBytes := a.tools.MaxResultBytes(); len(result)+len(note) > capBytes {
+			budget := capBytes - len(note)
+			if budget < 1 {
+				budget = 1
+			}
+			result = tools.TruncateToolResult(result, budget)
+		}
+		result += note
 	}
 	return result
 }

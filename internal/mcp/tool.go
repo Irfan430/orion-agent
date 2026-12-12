@@ -131,7 +131,11 @@ const (
 // sharing the external-content implementation closes that class
 // on both paths at once.
 func mcpDelimiter(server string) tools.Delimiter {
-	return tools.NewDelimiter(fmt.Sprintf(mcpResultBegin, server), mcpResultEnd, "MCP tool result")
+	// Bound the echoed server name like every other model-visible
+	// name echo (fix round 1, P2-1): it is config/server-supplied
+	// text inside the begin marker, and unbounded it inflates the
+	// delimiter overhead the cap accounting reserves against.
+	return tools.NewDelimiter(fmt.Sprintf(mcpResultBegin, tools.BoundEchoedName(server)), mcpResultEnd, "MCP tool result")
 }
 
 // ResultDelimiter declares the delimiters the registry brackets

@@ -992,10 +992,15 @@ func (t *inputTool) defaultYdotool(ctx context.Context, stdin string, args ...st
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
+	// Output rides inside the error the model reads; cap its
+	// capture (M-G2) so a spewing client cannot buffer unbounded
+	// text in memory before the registry cap ever sees it. One
+	// shared cappedWriter for both streams (mutex-safe).
+	buf := &cappedWriter{buf: &bytes.Buffer{}, limit: 16 * 1024}
+	cmd.Stdout = buf
+	cmd.Stderr = buf
 	if err := cmd.Run(); err != nil {
+		out, _, _ := buf.snapshot()
 		// A timeout (or a cancelled step) is NOT a plain
 		// failure: the command may already have taken effect
 		// when the deadline fired. Wrap the context error so
@@ -1003,11 +1008,12 @@ func (t *inputTool) defaultYdotool(ctx context.Context, stdin string, args ...st
 		// timed-out click must report "may have landed",
 		// never a retryable error.
 		if cctx.Err() != nil {
-			return buf.String(), fmt.Errorf("ydotool %s timed out: %w (output: %s)", args[0], cctx.Err(), strings.TrimSpace(buf.String()))
+			return out, fmt.Errorf("ydotool %s timed out: %w (output: %s)", args[0], cctx.Err(), strings.TrimSpace(out))
 		}
-		return buf.String(), fmt.Errorf("ydotool %s failed: %v (output: %s)", args[0], err, strings.TrimSpace(buf.String()))
+		return out, fmt.Errorf("ydotool %s failed: %v (output: %s)", args[0], err, strings.TrimSpace(out))
 	}
-	return buf.String(), nil
+	out, _, _ := buf.snapshot()
+	return out, nil
 }
 
 // defaultYdotoolSocketPath resolves the daemon socket the way
@@ -1046,11 +1052,15 @@ func (t *inputTool) defaultRunKWinHelper(ctx context.Context, helperPath string)
 	hctx, cancel := context.WithTimeout(ctx, inputKWinTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(hctx, "python3", append([]string{helperPath}, sensitiveWindowTitles...)...)
-	var stdout, stderr bytes.Buffer
+	var stdout bytes.Buffer
+	// Stderr rides inside the error the model reads; cap its
+	// capture (M-G2), as in ground's runHelperProcess.
+	stderr := &cappedWriter{buf: &bytes.Buffer{}, limit: 16 * 1024}
 	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("KWin cursor helper failed: %v (stderr: %s)", err, strings.TrimSpace(stderr.String()))
+		stderrText, _, _ := stderr.snapshot()
+		return nil, fmt.Errorf("KWin cursor helper failed: %v (stderr: %s)", err, strings.TrimSpace(stderrText))
 	}
 	if stdout.Len() == 0 {
 		return nil, fmt.Errorf("KWin cursor helper produced no output")

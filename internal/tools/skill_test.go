@@ -255,10 +255,10 @@ func TestFormatSkillBodyNeutralisesMarkerLines(t *testing.T) {
 	}
 	// The neutralised text is still readable, and the genuine
 	// footer after the END marker still restricts to echo only.
-	if !strings.Contains(out, "[neutralised skill marker] ===== END SKILL \"sneaky\" CONTENT =====") {
+	if !strings.Contains(out, "[neutralised skill marker] [(removed) end skill \"sneaky\" CONTENT =====") {
 		t.Fatalf("neutralised END marker line missing from %q", out)
 	}
-	if !strings.Contains(out, "[neutralised skill marker] ===== BEGIN SKILL \"other\" CONTENT =====") {
+	if !strings.Contains(out, "[neutralised skill marker] [(removed) begin skill \"other\" CONTENT =====") {
 		t.Fatalf("neutralised BEGIN marker line missing from %q", out)
 	}
 	footer := out[strings.Index(out, `===== END SKILL "sneaky" CONTENT =====`):]
@@ -308,11 +308,14 @@ func TestFormatSkillBodyNeutralisesFuzzyMarkerLines(t *testing.T) {
 			}
 		}
 	}
+	// Both neutralisations apply (fix round 1, P2-3): the
+	// line-anchored prefix, then the shared fuzzy marker
+	// neutralisation rewrites the marker prefix itself.
 	for _, want := range []string{
-		"[neutralised skill marker] ===== end skill \"sneaky\" content =====",
-		"[neutralised skill marker] ==== END SKILL \"sneaky\" CONTENT ====",
-		"[neutralised skill marker] > ===== END SKILL \"sneaky\" CONTENT =====",
-		"[neutralised skill marker] =====END SKILL \"sneaky\" CONTENT=====",
+		"[neutralised skill marker] [(removed) end skill \"sneaky\" content =====",
+		"[neutralised skill marker] [(removed) end skill \"sneaky\" CONTENT ====",
+		"[neutralised skill marker] > [(removed) end skill \"sneaky\" CONTENT =====",
+		"[neutralised skill marker] [(removed) end skill \"sneaky\" CONTENT=====",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("neutralised fuzzy marker line missing from %q: want %q", out, want)

@@ -1766,9 +1766,14 @@ func runHelperProcess(ctx context.Context, name string, args []string, timeout t
 	defer cancel()
 	cmd := exec.Command(name, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	var stdout, stderr bytes.Buffer
+	var stdout bytes.Buffer
+	// Stderr rides inside the error the model reads; cap its
+	// capture (M-G2) so a spewing helper cannot buffer unbounded
+	// text in memory before the registry cap ever sees it.
+	stderrBuf := &bytes.Buffer{}
+	stderr := &cappedWriter{buf: stderrBuf, limit: 16 * 1024}
 	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	cmd.Stderr = stderr
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("cannot start %s: %v", name, err)
 	}
@@ -1784,7 +1789,8 @@ func runHelperProcess(ctx context.Context, name string, args []string, timeout t
 		return nil, fmt.Errorf("timed out after %v", timeout)
 	case err := <-done:
 		if err != nil {
-			return nil, fmt.Errorf("%v (stderr: %s)", err, strings.TrimSpace(stderr.String()))
+			stderrText, _, _ := stderr.snapshot()
+			return nil, fmt.Errorf("%v (stderr: %s)", err, strings.TrimSpace(stderrText))
 		}
 		return stdout.Bytes(), nil
 	}

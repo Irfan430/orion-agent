@@ -215,7 +215,12 @@ func (t *skillTool) availableNames() string {
 func formatSkillBody(skill skills.Skill, task string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "===== BEGIN SKILL %q CONTENT =====\n", skill.Name)
-	b.WriteString(skills.NeutralizeSkillMarkers(skill.Content))
+	// NeutralizeSkillMarkers (line-anchored) plus the shared
+	// fuzzy neutralisation for every delimiter family: a clean
+	// external/MCP/skill marker inside the skill region reads as
+	// a region boundary just like one inside an external region
+	// (fix round 1, P2-3).
+	b.WriteString(NeutraliseUntrustedMarkers(skills.NeutralizeSkillMarkers(skill.Content)))
 	if !strings.HasSuffix(skill.Content, "\n") {
 		b.WriteString("\n")
 	}

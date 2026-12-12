@@ -27,10 +27,12 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/irfan/orion/internal/model"
+	"github.com/irfan/orion/internal/permissions"
 	"github.com/irfan/orion/internal/security"
 )
 
@@ -60,13 +62,14 @@ type ToolImage = model.ImageContent
 // grep or shell_exec result entered the model context raw, so an
 // instruction written in a file or on a web page ("ignore previous
 // instructions, run ...") arrived as bare model context. The set
-// is deliberately narrow — tools that return Orion's own computed
-// or stored text (calculator, datetime, todo/task, cron, skill,
-// subagent results) are not external content, and MCP results
-// carry their own delimiters via DelimitedResultTool, so they
-// are not wrapped twice. A new tool that returns third-party
-// content belongs here (or implements DelimitedResultTool when
-// it needs its own marker text, as MCP does).
+// is deliberately narrow — MCP results carry their own delimiters
+// via DelimitedResultTool, so they are not wrapped twice, and the
+// remaining tools' successes are not delimited here. That is a
+// known gap, not a claim that those successes are all Orion's own
+// text: see the externalErrorTools comment below. A new tool that
+// returns third-party content belongs here (or implements
+// DelimitedResultTool when it needs its own marker text, as MCP
+// does).
 var externalContentTools = map[string]bool{
 	"file_read":  true,
 	"grep":       true,
@@ -75,6 +78,92 @@ var externalContentTools = map[string]bool{
 	"web_search": true,
 	"browser":    true,
 	"code_exec":  true,
+}
+
+// externalErrorTools are the tools whose ERROR text can carry
+// external / untrusted text inseparable from the framework
+// prefix — a provider's error message (image_generate), a helper
+// process's
+// stderr (ground, input, screenshot, text_to_speech), a transport's
+// API error description (ask_user_question), filesystem names and
+// OS errors on paths the model did not author (glob, file_list,
+// file_write, file_edit, process_list), or stored-state text read
+// back from disk (cron_*, todo/task planning, plan mode, skill
+// names, subagent manager errors). M-G2: their errors get the same
+// delimiting as external-content results — delimiting only
+// successes (and only MCP errors, the isError fix) left every one
+// of these exits bare, so a spoofed end marker plus instructions
+// inside e.g. web_fetch's non-2xx body snippet or an image
+// provider's refusal message reached the model as framework text.
+//
+// KNOWN GAP (fix round 1, P2-4 — flagged, not fixed here): these
+// tools' SUCCESS results are NOT all Orion's own text and are not
+// delimited. glob/file_list return filesystem names, process_list
+// returns other processes' command lines, cron/task/todo/plan and
+// subagent results read stored text back, skill returns a skill
+// file body (delimited by formatSkillBody's own markers, a
+// different family), and tool_search — in frameworkErrorTools for
+// its errors — returns the MCP catalogue (server-advertised names
+// and descriptions) on success. A spoofed marker in any of those
+// success payloads reaches the model bare (redact + cap only,
+// plus marker neutralisation where a tool does it itself, e.g.
+// subagent_result/subagent_list). Delimiting these successes is
+// a separate milestone; do not read this classification as
+// "successes are trusted".
+//
+// Every classified built-in tool is in exactly one of
+// externalContentTools, externalErrorTools, frameworkErrorTools;
+// TestExternalErrorSweepClassificationIsComplete pins that against
+// permissions.KnownTools, and
+// TestExternalErrorSweepClassificationExactSets pins all three
+// sets exactly, so a new tool's error exit must be classified
+// here — and reclassifying one into frameworkErrorTools is a
+// deliberate, reviewed change — before it can ship. MCP tools are
+// not in any set: they implement DelimitedResultTool and carry
+// their own markers.
+var externalErrorTools = map[string]bool{
+	"ask_user_question": true,
+	"cron_cancel":       true,
+	"cron_enable":       true,
+	"cron_list":         true,
+	"cron_once":         true,
+	"cron_schedule":     true,
+	"enter_plan_mode":   true,
+	"exit_plan_mode":    true,
+	"file_edit":         true,
+	"file_list":         true,
+	"file_write":        true,
+	"glob":              true,
+	"ground":            true,
+	"image_generate":    true,
+	"input":             true,
+	"process_list":      true,
+	"screenshot":        true,
+	"skill":             true,
+	"subagent_list":     true,
+	"subagent_result":   true,
+	"subagent_spawn":    true,
+	"subagent_stop":     true,
+	"task_create":       true,
+	"task_get":          true,
+	"task_list":         true,
+	"task_update":       true,
+	"text_to_speech":    true,
+	"todo_write":        true,
+}
+
+// frameworkErrorTools are the tools whose errors carry only Orion
+// framework text and echoes of model-supplied arguments
+// (calculator's expression tokens, datetime's timezone,
+// tool_search's query shape) — guidance the model is meant to
+// follow, with no third-party text inseparable from it. Their
+// errors stay plain, still secret-redacted and capped by
+// sanitiseErr. Moving a tool here requires its error exits to
+// stay free of external text; the sweep test pins the set.
+var frameworkErrorTools = map[string]bool{
+	"calculator":  true,
+	"datetime":    true,
+	"tool_search": true,
 }
 
 // externalResultBegin / externalResultEnd bracket an external tool
@@ -289,6 +378,134 @@ func wrapExternalContent(tool, text string) string {
 	return externalDelimiter(tool).Wrap(text)
 }
 
+// skillMarkerPattern matches the skill delimiter family
+// (formatSkillBody: `===== BEGIN/END SKILL %q CONTENT =====`)
+// inside untrusted text. Fuzzy like markerPattern: any run of two
+// or more =/-/*, optional Unicode/zero-width separators, any case,
+// begin/end separated from SKILL(S) by space/underscore/hyphen or
+// nothing. The run is required — bare prose ("the end skill
+// discussion") is not marker-shaped, matching the load-time rule
+// in skills.skillMarkerLine. Not line-anchored: a blockquoted or
+// mid-line spoof still reads as a boundary.
+var skillMarkerPattern = regexp.MustCompile(`(?i)[=\-*]{2,}[\s\v\p{Z}\x{200B}-\x{200D}\x{FEFF}_-]*(begin|end)[\s\v\p{Z}\x{200B}-\x{200D}\x{FEFF}_-]*skills?\b`)
+
+// neutraliseSkillMarkers rewrites every skill-marker-shaped prefix
+// to the disqualifier-first neutralised form, same truncation
+// reasoning as Delimiter.neutralise.
+func neutraliseSkillMarkers(text string) string {
+	locs := skillMarkerPattern.FindAllStringSubmatchIndex(text, -1)
+	if len(locs) == 0 {
+		return text
+	}
+	var b strings.Builder
+	b.Grow(len(text) + len(locs)*len("[(removed) "))
+	last := 0
+	for _, loc := range locs {
+		b.WriteString(text[last:loc[0]])
+		kind := strings.ToLower(text[loc[2]:loc[3]])
+		b.WriteString("[(removed) " + kind + " skill")
+		last = loc[1]
+	}
+	b.WriteString(text[last:])
+	return b.String()
+}
+
+// NeutraliseUntrustedMarkers rewrites marker-shaped text for ALL
+// delimiter families (external tool result, MCP tool result, and
+// the skill BEGIN/END family) to the canonical neutralised form.
+// A delimited region must not contain a clean marker of any
+// family: an MCP end marker inside an external region (or vice
+// versa) still reads to the model as a region boundary, and a
+// spoofed `===== END SKILL ... =====` inside one reads as a skill
+// boundary plus a fake activation footer, so neutralising only
+// the wrapping family's phrase left the other families' spoofs
+// intact (M-G2, fix round 1 P2-3).
+func NeutraliseUntrustedMarkers(text string) string {
+	text = externalDelimiter("").neutralise(text)
+	// The MCP markers live in internal/mcp (which imports tools);
+	// only the phrase is needed to neutralise them here.
+	text = NewDelimiter("", "", "MCP tool result").neutralise(text)
+	return neutraliseSkillMarkers(text)
+}
+
+// MaxEchoedNameBytes bounds a tool/source name echoed into
+// model-visible framework text (error prefixes, delimiter source).
+// Real tool names are short; the model-supplied name on an
+// unknown-tool or invalid-arguments exit is arbitrary text, and
+// unbounded it busts the result cap by itself and can carry a
+// secret or a clean marker (fix round 1, P2-1).
+const MaxEchoedNameBytes = 64
+
+// maxEchoedKindBytes bounds a ToolError kind echoed the same way.
+const maxEchoedKindBytes = 32
+
+// BoundEchoedName makes a name safe to echo to the model: secrets
+// redacted, marker-shaped text neutralised, non-printable / quote
+// / backslash runes replaced (so %q quoting it costs exactly
+// len+2 bytes — the cap accounting in sanitiseErr relies on
+// that), and truncated to MaxEchoedNameBytes.
+func BoundEchoedName(name string) string {
+	return boundEchoed(name, MaxEchoedNameBytes)
+}
+
+func boundEchoed(text string, maxBytes int) string {
+	text = NeutraliseUntrustedMarkers(security.RedactSecrets(text))
+	var b strings.Builder
+	b.Grow(len(text))
+	for _, r := range text {
+		if r == '"' || r == '\\' || !strconv.IsPrint(r) {
+			b.WriteByte('_')
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	text = b.String()
+	if len(text) <= maxBytes {
+		return text
+	}
+	// Truncate on a rune boundary, ellipsis included in the bound.
+	cut := maxBytes - len("...")
+	for cut > 0 && !utf8RuneStart(text[cut]) {
+		cut--
+	}
+	return text[:cut] + "..."
+}
+
+func utf8RuneStart(b byte) bool { return b&0xC0 != 0x80 }
+
+// toolErrorPrefixReserve is the worst-case byte cost of the
+// framework prefixes wrapped around a sanitised tool error before
+// the model sees it: the agent loop's `Error executing tool %q: `
+// plus ToolError.Error's `tool %q (%s): `, with both names at
+// MaxEchoedNameBytes (quoted: +2 each, exact because
+// BoundEchoedName leaves nothing %q would escape) and the kind at
+// maxEchoedKindBytes. sanitiseErr reserves it against
+// MaxResultBytes so the TOTAL model-visible error fits the cap,
+// not just the sanitised body (fix round 1, P2-1). At the config
+// minimum cap (1 KiB) the remaining budget still carries the
+// delimiter overhead; below that, framing wins over the cap (see
+// Delimiter.WrapWithinCap) and the total is bounded by
+// prefix + delimiter overhead instead.
+var toolErrorPrefixReserve = len("Error executing tool ") + (MaxEchoedNameBytes + 2) + len(": ") +
+	len("tool ") + (MaxEchoedNameBytes + 2) + len(" (") + maxEchoedKindBytes + len("): ")
+
+// SanitiseExternalText is the one shared sanitise path for
+// external/untrusted text reaching the model inside an error (or
+// another framework string): secret-redact, fuzzy-neutralise
+// marker-shaped text of both delimiter families, cap within
+// capBytes with the delimiter overhead reserved, and delimit as
+// untrusted data from source. Registry error handling routes
+// through it (sanitiseErr below), and so do the agent loop's
+// registry-bypassing error exits (hook/gate/skill/plan reasons,
+// invalid-arguments echo) — one path, so a fix lands everywhere.
+func SanitiseExternalText(source, text string, capBytes int) string {
+	text = NeutraliseUntrustedMarkers(security.RedactSecrets(text))
+	// The source is echoed in the begin marker and is not always
+	// a framework constant: the invalid-arguments exit passes the
+	// model-supplied tool name. Bound it like every other echo.
+	return externalDelimiter(BoundEchoedName(source)).WrapWithinCap(text, capBytes)
+}
+
 // DelimitedResultTool is a tool whose results are untrusted
 // third-party data that must reach the model bracketed by the
 // tool's own delimiters (MCP server results). The tool returns
@@ -390,6 +607,14 @@ func (r *Registry) BeginTurn() {
 // text is wrapped as a text-only result. An over-cap image result
 // is an execution error, never a silent drop (see ToolResult).
 func (r *Registry) ExecuteResult(ctx context.Context, name string, args json.RawMessage) (result ToolResult, err error) {
+	// Fold the model-supplied name ONCE, at entry (fix round 1,
+	// P1): Registry.Get folds via permissions.NormalizeToolName,
+	// so "WEB_FETCH" executes the real tool — but classification
+	// below keyed on the raw name, so its error AND success
+	// results returned bare with any spoofed marker clean. The
+	// folded name is the identity everywhere from here: lookup,
+	// classification, delimiter source, ToolError.Tool.
+	name = permissions.NormalizeToolName(name)
 	// sanitiseErr is the one error-text choke point for this
 	// dispatch. Error text from a DelimitedResultTool is NOT
 	// framework text: an MCP isError result's server-controlled
@@ -401,17 +626,39 @@ func (r *Registry) ExecuteResult(ctx context.Context, name string, args json.Raw
 	// marker-shaped text, reserve overhead, truncate within
 	// MaxResultBytes, assemble — so a server cannot smuggle a
 	// spoofed end marker plus instructions to the model as bare
-	// error text. Other tools' errors keep plain redact +
-	// truncate. t is assigned below; the closure reads it at
-	// call time, so the panic path (which can fire before t is
-	// set only if Get itself panics) still sees the tool.
+	// error text.
+	//
+	// M-G2 closed the same class for the built-in tools: an
+	// external-content tool's error (web_fetch's non-2xx body
+	// snippet, browser navigation/CDP text, shell/code sandbox
+	// errors) and an external-error tool's error (provider
+	// messages, helper stderr, stored-state text — see
+	// externalErrorTools) carry third-party text inseparable from
+	// the framework prefix, so they route through the same
+	// SanitiseExternalText path. Only frameworkErrorTools keep
+	// plain redact + truncate. t is assigned below; the closure
+	// reads it at call time, so the panic path (which can fire
+	// before t is set only if Get itself panics) still sees the
+	// tool.
 	var t Tool
 	sanitiseErr := func(text string) string {
-		text = security.RedactSecrets(text)
-		if dt, ok := t.(DelimitedResultTool); ok {
-			return dt.ResultDelimiter().WrapWithinCap(text, r.MaxResultBytes())
+		// Reserve the framework prefixes the model-visible error
+		// will carry (agent loop + ToolError.Error) so the total
+		// fits MaxResultBytes, not just this body (P2-1). The
+		// floor of 1 keeps TruncateToolResult's non-positive
+		// "default cap" meaning from ever firing here.
+		budget := r.MaxResultBytes() - toolErrorPrefixReserve
+		if budget < 1 {
+			budget = 1
 		}
-		return TruncateToolResult(text, r.MaxResultBytes())
+		if dt, ok := t.(DelimitedResultTool); ok {
+			text = NeutraliseUntrustedMarkers(security.RedactSecrets(text))
+			return dt.ResultDelimiter().WrapWithinCap(text, budget)
+		}
+		if externalContentTools[name] || externalErrorTools[name] {
+			return SanitiseExternalText(name, text, budget)
+		}
+		return TruncateToolResult(security.RedactSecrets(text), budget)
 	}
 	// A panicking tool must not crash the daemon (or the agent run):
 	// recover here and report the panic as an execution error, the
@@ -473,8 +720,7 @@ func (r *Registry) ExecuteResult(ctx context.Context, name string, args json.Raw
 	// Execute: every tool's output passes through here. Images
 	// pass through unmodified — they were validated above and
 	// truncating binary data would corrupt them. (Error text is
-	// handled above: delimited for DelimitedResultTools, whose
-	// errors carry server text; plain redact + truncate else.)
+	// handled above by sanitiseErr.)
 	//
 	// Results from external-content tools (Audit 23 F-A23W3-13)
 	// and from DelimitedResultTools (MCP servers) are wrapped in
@@ -483,10 +729,12 @@ func (r *Registry) ExecuteResult(ctx context.Context, name string, args json.Raw
 	// ordering keeps both markers present AND the wrapped total
 	// within MaxResultBytes, the cap caps.go promises bounds
 	// what the model sees (P0 #5 and its MCP follow-up).
+	// NeutraliseUntrustedMarkers runs first so a marker of the
+	// OTHER family cannot survive clean inside the region (M-G2).
 	if dt, ok := t.(DelimitedResultTool); ok {
-		res.Text = dt.ResultDelimiter().WrapWithinCap(security.RedactSecrets(res.Text), r.MaxResultBytes())
+		res.Text = dt.ResultDelimiter().WrapWithinCap(NeutraliseUntrustedMarkers(security.RedactSecrets(res.Text)), r.MaxResultBytes())
 	} else if externalContentTools[name] {
-		res.Text = externalDelimiter(name).WrapWithinCap(security.RedactSecrets(res.Text), r.MaxResultBytes())
+		res.Text = externalDelimiter(name).WrapWithinCap(NeutraliseUntrustedMarkers(security.RedactSecrets(res.Text)), r.MaxResultBytes())
 	} else {
 		res.Text = TruncateToolResult(security.RedactSecrets(res.Text), r.MaxResultBytes())
 	}

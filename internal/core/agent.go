@@ -1642,7 +1642,12 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 			// turn stats, exactly like an executed one.
 			var toolResult tools.ToolResult
 			var gateDenied bool
-			if tc.Name == "web_fetch" && !isPagingFetch(tc.Arguments) {
+			// Fold the name for every exact-name check (fix round
+			// 1, P1): the registry folds, so "WEB_FETCH" executes
+			// the real tool and must count against the budget,
+			// and "WEB_SEARCH" must mark the search usable.
+			foldedName := permissions.NormalizeToolName(tc.Name)
+			if foldedName == "web_fetch" && !isPagingFetch(tc.Arguments) {
 				limit := maxDirectFetchesPerTurn
 				if searchedUsable {
 					limit = maxFollowUpFetchesPerTurn
@@ -1657,7 +1662,7 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 			} else {
 				toolResult, gateDenied = a.executeToolResult(toolCtx, tc)
 			}
-			if tc.Name == "web_search" && searchResultUsable(toolResult.Text) {
+			if foldedName == "web_search" && searchResultUsable(toolResult.Text) {
 				searchedUsable = true
 			}
 			result := toolResult.Text
@@ -1668,7 +1673,7 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 			toolCancel()
 			// Record the execution for recall v2 (recently-used
 			// tools) and the session-extraction tool-call counter.
-			a.noteToolCallExecuted(tc.Name)
+			a.noteToolCallExecuted(foldedName)
 			// Tool "errors" returned as result text (executeTool
 			// returns "Error: ..." strings) count as Err here too.
 			var toolErr error
@@ -1700,7 +1705,9 @@ func appendDeferred(deferred []model.ToolCall, calls ...model.ToolCall) []model.
 	for _, c := range calls {
 		dup := false
 		for _, d := range deferred {
-			if d.Name == c.Name && d.Arguments == c.Arguments {
+			// Folded comparison: the registry folds names, so a
+			// re-issued "WEB_FETCH" is the same pending call.
+			if permissions.NormalizeToolName(d.Name) == permissions.NormalizeToolName(c.Name) && d.Arguments == c.Arguments {
 				dup = true
 				break
 			}
@@ -1716,7 +1723,7 @@ func appendDeferred(deferred []model.ToolCall, calls ...model.ToolCall) []model.
 // (matched by name and arguments), if it was pending.
 func removeDeferred(deferred []model.ToolCall, executed model.ToolCall) []model.ToolCall {
 	for i, d := range deferred {
-		if d.Name == executed.Name && d.Arguments == executed.Arguments {
+		if permissions.NormalizeToolName(d.Name) == permissions.NormalizeToolName(executed.Name) && d.Arguments == executed.Arguments {
 			return append(deferred[:i], deferred[i+1:]...)
 		}
 	}
@@ -2057,10 +2064,47 @@ func (a *Agent) executeTool(ctx context.Context, tc model.ToolCall) (string, boo
 // screenshot is re-captured instead, because a stale image is worse
 // than a fresh one (see journalExcludedTools).
 func (a *Agent) executeToolResult(ctx context.Context, tc model.ToolCall) (tools.ToolResult, bool) {
+	// Fold the model-supplied name ONCE, at entry (fix round 1,
+	// P1): the registry folds via permissions.NormalizeToolName,
+	// so "SKILL" executes the real skill tool — but the exact-name
+	// dispatch below (skill activation, tool_search reveal,
+	// journal exclusion, skill restriction) keyed on the raw name,
+	// so a folded spelling invoked a skill without activating its
+	// restriction, searched without revealing, and journalled
+	// "INPUT" for replay. The folded name is the identity for the
+	// gate, hooks, journal, dispatch, and every echo from here.
+	tc.Name = permissions.NormalizeToolName(tc.Name)
+	// sanitiseReason routes a registry-bypassing error exit's
+	// untrusted text (hook output, gate denial reason, skill/plan
+	// stored-state text, the argument echo) through the same
+	// shared sanitise path as a tool error (M-G2): redacted,
+	// marker-neutralised, capped, delimited. The framework prefix
+	// stays outside the delimiters; only the untrusted part is
+	// bracketed. Logs keep the plain reason. overhead is the byte
+	// cost of that prefix/suffix: it is reserved against the cap
+	// so the TOTAL model-visible text fits MaxResultBytes, not
+	// just the delimited body (fix round 1, P2-1).
+	sanitiseReason := func(source, text string, overhead int) string {
+		capBytes := tools.DefaultMaxToolResultBytes
+		if a.tools != nil {
+			capBytes = a.tools.MaxResultBytes()
+		}
+		budget := capBytes - overhead
+		if budget < 1 {
+			budget = 1
+		}
+		return tools.SanitiseExternalText(source, text, budget)
+	}
+	// boundedName is the name as echoed in framework prefixes:
+	// folded above, but still arbitrary-length model text on an
+	// unknown-tool exit, so bounded/redacted/neutralised.
+	boundedName := tools.BoundEchoedName(tc.Name)
 	args, ok := parseToolArguments(tc)
 	if !ok {
-		a.logf("tool %q: invalid JSON arguments, feeding error back to model", tc.Name)
-		return tools.ToolResult{Text: fmt.Sprintf("Error: invalid arguments for tool %q: %q is not a JSON object", tc.Name, tc.Arguments)}, false
+		a.logf("tool %q: invalid JSON arguments, feeding error back to model", boundedName)
+		prefix := fmt.Sprintf("Error: invalid arguments for tool %q: ", boundedName)
+		suffix := " is not a JSON object"
+		return tools.ToolResult{Text: prefix + sanitiseReason(tc.Name, tc.Arguments, len(prefix)+len(suffix)) + suffix}, false
 	}
 	// Permission/confirmation gate (P1-O2): consulted before the
 	// registry runs anything. A denial is returned as error text
@@ -2081,7 +2125,8 @@ func (a *Agent) executeToolResult(ctx context.Context, tc model.ToolCall) (tools
 			// paths all funnel through Gate.Check above — so
 			// counting it here counts every real denial and
 			// nothing else.
-			return tools.ToolResult{Text: fmt.Sprintf("Error: permission denied for tool %q: %s", tc.Name, reason)}, true
+			prefix := fmt.Sprintf("Error: permission denied for tool %q: ", boundedName)
+			return tools.ToolResult{Text: prefix + sanitiseReason("permission gate", reason, len(prefix))}, true
 		}
 	}
 	// Hook bus, PreToolUse (rc9, audit P0 #6): consulted after the
@@ -2096,7 +2141,8 @@ func (a *Agent) executeToolResult(ctx context.Context, tc model.ToolCall) (tools
 	if bus := a.hooks(); bus != nil {
 		if out := bus.PreToolUse(ctx, tc.Name, args); out.Blocked {
 			a.logf("tool %q blocked by hook: %s", tc.Name, out.Reason)
-			return tools.ToolResult{Text: fmt.Sprintf("Error: tool %q blocked by hook: %s", tc.Name, out.Reason)}, false
+			prefix := fmt.Sprintf("Error: tool %q blocked by hook: ", boundedName)
+			return tools.ToolResult{Text: prefix + sanitiseReason("hook", out.Reason, len(prefix))}, false
 		} else if out.Warning != "" {
 			a.logf("tool %q pre-tool hooks: %s", tc.Name, out.Warning)
 		}
@@ -2158,7 +2204,9 @@ func (a *Agent) executeToolResult(ctx context.Context, tc model.ToolCall) (tools
 		// re-decides it (and its occurrence was already consumed
 		// above, so the sequence still agrees).
 		a.logf("tool %q blocked by active skill: %s", tc.Name, reason)
-		return tools.ToolResult{Text: fmt.Sprintf("Error: tool %q is not allowed while a skill is active: %s. End the skill with the skill tool (action \"end\") or use an allowed tool.", tc.Name, reason)}, false
+		prefix := fmt.Sprintf("Error: tool %q is not allowed while a skill is active: ", boundedName)
+		suffix := ". End the skill with the skill tool (action \"end\") or use an allowed tool."
+		return tools.ToolResult{Text: prefix + sanitiseReason("skill", reason, len(prefix)+len(suffix)) + suffix}, false
 	} else if blocked, reason := a.tools.PlanModeBlocks(ctx, tc.Name); blocked {
 		// Plan-mode enforcement: while a plan is pending approval
 		// for this chat, no mutating tool runs — the agent
@@ -2167,7 +2215,9 @@ func (a *Agent) executeToolResult(ctx context.Context, tc model.ToolCall) (tools
 		// never executed, so it is not journalled: a re-delivered
 		// turn re-decides it (like the skill restriction above).
 		a.logf("tool %q blocked by plan mode: %s", tc.Name, reason)
-		return tools.ToolResult{Text: fmt.Sprintf("Error: tool %q is blocked while a plan is pending approval: %s. Wait for the plan decision, or call exit_plan_mode to abandon the plan.", tc.Name, reason)}, false
+		prefix := fmt.Sprintf("Error: tool %q is blocked while a plan is pending approval: ", boundedName)
+		suffix := ". Wait for the plan decision, or call exit_plan_mode to abandon the plan."
+		return tools.ToolResult{Text: prefix + sanitiseReason("plan mode", reason, len(prefix)+len(suffix)) + suffix}, false
 	} else if res, err := a.tools.ExecuteResult(ctx, tc.Name, args); err != nil {
 		// The registry enforces the security denylist for shell tools; log
 		// denials here so they are visible in the agent log.
@@ -2177,7 +2227,7 @@ func (a *Agent) executeToolResult(ctx context.Context, tc model.ToolCall) (tools
 		} else {
 			a.logf("tool %q failed: %v", tc.Name, err)
 		}
-		result = fmt.Sprintf("Error executing tool %q: %v", tc.Name, err)
+		result = fmt.Sprintf("Error executing tool %q: %v", boundedName, err)
 		// The tool RAN (and failed): its error result is recorded
 		// like any other, so a re-delivered turn does not re-run
 		// a call whose side effects may already have happened.
@@ -2258,9 +2308,12 @@ var journalExcludedTools = map[string]bool{
 }
 
 // journalExcludedTool reports whether name is excluded from the
-// tool journal.
+// tool journal. The name is folded first: the registry folds, so
+// "INPUT" executes the input tool and must be excluded exactly
+// like "input" — replaying it would re-execute clicks (fix round
+// 1, P1).
 func journalExcludedTool(name string) bool {
-	return journalExcludedTools[name]
+	return journalExcludedTools[permissions.NormalizeToolName(name)]
 }
 
 // postToolHooks runs the PostToolUse hooks for a completed tool call

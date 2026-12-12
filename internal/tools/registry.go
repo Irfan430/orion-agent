@@ -34,7 +34,14 @@ type ToolError struct {
 }
 
 func (e *ToolError) Error() string {
-	return fmt.Sprintf("tool %s (%s): %v", e.Tool, e.Kind, e.Err)
+	// %q, not %s: for an unknown tool the name is model-supplied
+	// text, and this string is fed back to the model — a name
+	// carrying a spoofed delimiter plus instructions must stay
+	// quoted on one line, never bare (M-G2). BoundEchoedName
+	// additionally caps/redacts/neutralises the echo: quoted but
+	// unbounded, a 100k-char name busts the result cap by itself
+	// (fix round 1, P2-1). The kind is bounded the same way.
+	return fmt.Sprintf("tool %q (%s): %v", BoundEchoedName(e.Tool), boundEchoed(e.Kind, maxEchoedKindBytes), e.Err)
 }
 
 func (e *ToolError) Unwrap() error { return e.Err }

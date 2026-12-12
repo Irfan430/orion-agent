@@ -268,9 +268,12 @@ func (t *subagentListTool) Execute(ctx context.Context, args json.RawMessage) (s
 			duration = 0
 		}
 		entries = append(entries, subagentListEntry{
-			ID:              ts.ID,
-			Status:          string(ts.Status),
-			Brief:           truncateBrief(ts.Brief, maxListBriefRunes),
+			ID:     ts.ID,
+			Status: string(ts.Status),
+			// Neutralise marker-shaped text in the stored brief
+			// preview, like the subagent_result payload (P3):
+			// it is read back to the model as bare JSON text.
+			Brief:           NeutraliseUntrustedMarkers(truncateBrief(ts.Brief, maxListBriefRunes)),
 			DurationSeconds: duration,
 		})
 	}
@@ -410,15 +413,22 @@ func (t *subagentResultTool) Execute(ctx context.Context, args json.RawMessage) 
 		}
 	}
 
+	// The child's output and error are model-facing text the
+	// registry only redacts + caps (subagent_result is not an
+	// external-content tool: the child is Orion itself). Its error
+	// can still carry a provider error body excerpt, and its
+	// output can quote external content, so marker-shaped text is
+	// neutralised before it reaches the parent model bare (M-G2);
+	// the JSON shape is preserved.
 	payload := map[string]any{
 		"id":               id,
 		"status":           string(status),
 		"duration_seconds": res.Duration.Seconds(),
 		"tokens":           res.Usage.Tokens,
-		"output":           res.Output,
+		"output":           NeutraliseUntrustedMarkers(res.Output),
 	}
 	if res.Err != nil {
-		payload["error"] = res.Err.Error()
+		payload["error"] = NeutraliseUntrustedMarkers(res.Err.Error())
 	}
 	out, err := json.Marshal(payload)
 	if err != nil {

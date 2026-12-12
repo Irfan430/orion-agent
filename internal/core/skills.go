@@ -60,7 +60,9 @@ import (
 	"unicode"
 
 	"github.com/irfan/orion/internal/model"
+	"github.com/irfan/orion/internal/permissions"
 	"github.com/irfan/orion/internal/skills"
+	"github.com/irfan/orion/internal/tools"
 )
 
 // maxSkillsListed caps how many skills the system prompt names: a
@@ -207,7 +209,9 @@ func (a *Agent) toolDefinitions() []model.ToolDefinition {
 	}
 	out := make([]model.ToolDefinition, 0, len(defs))
 	for _, d := range defs {
-		if d.Name == "skill" || active.allowed[d.Name] {
+		// Folded comparison, matching skillAllows: the allowed
+		// set holds folded names (setActiveSkill).
+		if folded := permissions.NormalizeToolName(d.Name); folded == "skill" || active.allowed[folded] {
 			out = append(out, d)
 		}
 	}
@@ -223,6 +227,10 @@ func (a *Agent) skillAllows(tool string) (bool, string) {
 	if !ok || active.allowed == nil {
 		return true, ""
 	}
+	// Folded: the registry folds names, so "FILE_READ" is the
+	// allowed file_read and " SKILL " is the skill tool itself
+	// (fix round 1, P1). The allowed set holds folded names.
+	tool = permissions.NormalizeToolName(tool)
 	if tool == "skill" || active.allowed[tool] {
 		return true, ""
 	}
@@ -260,8 +268,11 @@ func (a *Agent) setActiveSkill(skill skills.Skill) {
 	if len(skill.Tools) > 0 {
 		st.allowed = make(map[string]bool, len(skill.Tools))
 		for _, t := range skill.Tools {
-			if strings.TrimSpace(t) != "" {
-				st.allowed[t] = true
+			// Folded keys: a skill file listing "File_Read"
+			// allows the file_read tool, matching the registry's
+			// name folding.
+			if folded := permissions.NormalizeToolName(t); folded != "" {
+				st.allowed[folded] = true
 			}
 		}
 		if len(st.allowed) == 0 {
@@ -308,13 +319,14 @@ func (a *Agent) executeSkillTool(ctx context.Context, tc model.ToolCall, args js
 		if active, ok := a.activeSkillState(); !ok {
 			return "Error: no skill is active, nothing to end"
 		} else if active.name != strings.TrimSpace(parsed.Name) {
-			return fmt.Sprintf("Error: skill %q is active, not %q — end the active skill, or keep working within it", active.name, strings.TrimSpace(parsed.Name))
+			// Bounded echoes: parsed.Name is model-supplied text.
+			return fmt.Sprintf("Error: skill %q is active, not %q — end the active skill, or keep working within it", tools.BoundEchoedName(active.name), tools.BoundEchoedName(strings.TrimSpace(parsed.Name)))
 		}
 	}
 	result, err := a.tools.Execute(ctx, tc.Name, args)
 	if err != nil {
 		a.logf("tool %q failed: %v", tc.Name, err)
-		return fmt.Sprintf("Error executing tool %q: %v", tc.Name, err)
+		return fmt.Sprintf("Error executing tool %q: %v", tools.BoundEchoedName(tc.Name), err)
 	}
 	if !parsable {
 		return result
