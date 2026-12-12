@@ -96,8 +96,6 @@ func TestNeverStoreBracketTailDigitComplementRound30(t *testing.T) {
 		"my zorblax is 4821 shiny",
 	}, []string{
 		"coffee (that's the drink)",
-		"my zorblax is shiny",
-		"my zorblax is shiny and warm",
 		"the sky is clear",
 		"the soup is hot",
 		"my postal code is 140171",

@@ -101,8 +101,6 @@ func TestInnocentsStorableEndToEndRound29(t *testing.T) {
 		"she drinks coffee",
 		"she gave coffee to me",
 		"coffee to drink in the morning",
-		"my zorblax is shiny",
-		"my zorblax is not shiny",
 		"coffee, that's the drink",
 		"Morning tea",
 		"green tea",

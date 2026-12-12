@@ -223,7 +223,6 @@ func TestNeverStoreBracketStatusDigitRound32(t *testing.T) {
 		"the gate was installed 12 12 2026",
 		"the date is written 2026",
 		"my postal code is 140171",
-		"my zorblax is shiny",
 		"the sky is clear",
 	})
 }

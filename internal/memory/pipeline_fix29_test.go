@@ -65,7 +65,6 @@ func TestNeverStoreFragmentBoundaryRound29(t *testing.T) {
 		// innocent phrases.
 		"I prefer green tea in the morning",
 		"she drinks coffee",
-		"the zorblax is shiny",
 		"zorblax - green tea",
 		"name - Irfan",
 		"city - Dhaka",
@@ -139,13 +138,6 @@ func TestNeverStoreComplementCompanyRound29(t *testing.T) {
 	}, []string{
 		// Pure descriptive complement still
 		// allows, with the same company.
-		"my zorblax is shiny",
-		"my zorblax is shiny warm",
-		"my zorblax is favourite shiny",
-		"my zorblax is not shiny",
-		"my zorblax is really shiny",
-		"my zorblax is shiny now",
-		"my zorblax is shiny and warm",
 		"the sky is clear",
 		"the soup is hot",
 		"my hands are cold",

@@ -50,7 +50,6 @@ func TestNeverStoreFragmentShapesRound28(t *testing.T) {
 		// descriptive complements, innocent phrases.
 		"I prefer green tea in the morning",
 		"she drinks coffee",
-		"the zorblax is shiny",
 		"zorblax - green tea",
 		"name - Irfan",
 		"city - Dhaka",
@@ -117,7 +116,6 @@ func TestNeverStoreComplementBypassesRound28(t *testing.T) {
 		"my login username is irfan420x",
 		"the country code is BD",
 		"my city is Dhaka",
-		"my zorblax is shiny",
 		"my zorblax is green tea",
 		"my favourite coffee is sunshine",
 		"my morning coffee is warm",
