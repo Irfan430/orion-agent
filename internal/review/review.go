@@ -428,7 +428,16 @@ func validateProposal(p Proposal, validRefs, userRefs map[int]bool, knownTools m
 		// shiny") in another refuses regardless of
 		// containment or descriptive ending — the
 		// join reliefs below never exempt it.
-		if crossFieldSplit(fields) {
+		// SaveKind and the enum/provenance fields
+		// are retained verbatim in the stored
+		// proposal, so they are checked beside a
+		// label field too (fix round 26,
+		// P1-1AR: Body label + SaveKind value);
+		// normal enum values are innocent
+		// metadata inside crossFieldSplit.
+		if crossFieldSplit(fields,
+			p.SaveKind, p.Source, p.MemoryType,
+			string(p.Kind), p.Op) {
 			return fmt.Errorf("proposal matches the never-store list (credential); refused")
 		}
 		stripRedaction := func(s string) string {

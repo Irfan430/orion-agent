@@ -224,7 +224,10 @@ func credentialLabelField(a string) bool {
 		switch w {
 		case "password", "passcode", "passphrase", "pin",
 			"code", "secret", "token", "key", "otp",
-			"cvv", "credential", "hint":
+			"cvv", "credential", "hint",
+			// Fix round 26 (P1-1AR): pwd/passwd/
+			// combination/combo label kin.
+			"pwd", "passwd", "combination", "combo":
 			return true
 		}
 		return false
@@ -332,20 +335,126 @@ func labelValueSplit(a, b string) bool {
 	return false
 }
 
+// innocentMetadataField reports whether a field is
+// clearly innocent metadata that cannot carry a split
+// secret value (fix round 26, P1-1AR): a known enum
+// (kind/op/memory-type/save-kind/source), a provenance
+// identifier with a known prefix (sess-1, user-stated,
+// memory-pipeline), redaction/template prose the
+// pipeline itself generates, or a meta-only phrase
+// ("a note", "Badge note"). Anything else beside a
+// credential label could carry the value, whatever
+// its shape — digits, hyphens, long token runs,
+// meta-word padding, *-id suffixes, colon shapes and
+// descriptive words included.
+func innocentMetadataField(b string) bool {
+	t := strings.TrimSpace(b)
+	if t == "" {
+		return true
+	}
+	switch strings.ToLower(t) {
+	case "memory", "feedback", "skill",
+		"user", "project", "reference",
+		"add", "update", "delete",
+		"correction", "confirmation",
+		"memory-pipeline", "mistake-ledger",
+		"user-stated", "heuristic", "model",
+		"background-review", "manual", "imported",
+		"pending", "applied", "rejected",
+		"[redacted memory name]",
+		"[redacted description]":
+		return true
+	}
+	lower := strings.ToLower(t)
+	for _, prefix := range []string{
+		"sess-", "session-", "sess_", "session_",
+		"user-", "model-", "heuristic-",
+		"manual-", "imported-", "system-",
+		"background-", "review-", "pipeline-",
+		"extractor-", "memory-", "mistake-",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	// Pipeline template prose (delete/consolidation
+	// bodies and previews, redacted previews).
+	for _, prefix := range []string{
+		"forget this memory",
+		"consolidation:",
+		"dropped memory:",
+		"survivor kept:",
+		"[redacted",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	if strings.Contains(lower, "[redacted") {
+		return true
+	}
+	// Meta-only phrase: every token is a meta,
+	// function or descriptive word, with no digit
+	// or colon shape that could carry a value.
+	if strings.ContainsAny(t, "0123456789:=") {
+		return false
+	}
+	for _, f := range strings.Fields(lower) {
+		tok := strings.Trim(f, ".,;:!?\"'()[]{}")
+		switch tok {
+		case "a", "an", "the", "note", "notes",
+			"memory", "reminder", "fact", "facts",
+			"preference", "preferences", "badge",
+			"morning", "tea", "home", "user",
+			"stated", "session", "source":
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 // crossFieldSplit reports whether any ordered pair of
-// fields splits a credential label and a bare value
-// across fields (fix round 25, P1-1AP).
-func crossFieldSplit(fields []string) bool {
-	for i, a := range fields {
+// fields splits a credential label and a value across
+// fields (fix round 25, P1-1AP; generalised fix round
+// 26, P1-1AR). Beside a credential-label/hint
+// fragment, ANY other field that is not exactly
+// derived from it and not clearly innocent metadata
+// refuses: the value is recognised by the label it
+// sits beside, not by a narrow token shape. The
+// descriptive-complement substitution check still
+// covers non-credential labels ("my badge is shiny"
+// + "sunshine").
+func crossFieldSplit(fields []string, extra ...string) bool {
+	all := append(append([]string{}, fields...), extra...)
+	for i, a := range all {
 		if strings.TrimSpace(a) == "" {
 			continue
 		}
-		for j, b := range fields {
-			if i == j || strings.TrimSpace(b) == "" {
-				continue
-			}
-			if labelValueSplit(a, b) {
+		if credentialLabelField(a) {
+			for j, b := range all {
+				if i == j || strings.TrimSpace(b) == "" {
+					continue
+				}
+				if exactDerivedPair(i, j, a, b) ||
+					innocentMetadataField(b) {
+					continue
+				}
 				return true
+			}
+		}
+		// Descriptive-complement substitution
+		// only among the content fields: an enum
+		// extra ("add") substituted into "my
+		// badge is shiny" manufactures a value.
+		if i < len(fields) {
+			for j, b := range fields {
+				if i == j || strings.TrimSpace(b) == "" {
+					continue
+				}
+				if labelValueSplit(a, b) {
+					return true
+				}
 			}
 		}
 	}

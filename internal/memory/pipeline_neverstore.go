@@ -468,6 +468,14 @@ var descriptiveComplementWords = map[string]bool{
 	"yes": true, "no": true,
 	"pending": true, "unknown": true, "missing": true,
 	"present": true, "absent": true,
+	// Fix round 26 (P2): character/brightness/weight/
+	// sharpness complements ("the candid is honest",
+	// "my security key is black", "the vivid is
+	// bright", "my solid is heavy").
+	"honest": true, "truthful": true, "sincere": true,
+	"frank": true, "bright": true, "heavy": true,
+	"sharp": true, "shy": true, "voluntary": true,
+	"peaceful": true, "noble": true,
 }
 
 func isDescriptiveComplement(w string) bool {
@@ -557,33 +565,24 @@ var englishIdWords = map[string]bool{
 }
 
 // isIdAcronymLabel reports whether w is a bare *-id
-// identifier acronym label (fix round 24, P1-1AN):
-// ecid/seid/ctid/gcid/fpid and the family generally —
-// a short all-letter token ending in "id" that is not
-// an ordinary English word. Status values still allow
-// through the predicate/descriptive room at each site.
+// label (fix round 24, P1-1AN; generalised fix round
+// 26, P1-1AQ): ANY all-letter word ending in "id" in
+// label position — acronym (ecid/seid), word-stem
+// compound (loginid/nationalid/passportid) or English
+// lookalike (timid/vivid/lucid/rapid) — is
+// indistinguishable from an identifier label, so it
+// refuses with a secret value. Innocent prose allows
+// through the descriptive room at each label site
+// ("the orchid is purple", "the candid is honest",
+// "valid: yes"). Only label sites consult this —
+// ordinary prose mentions are not access context, and
+// a predicate-position lookalike ("she is candid",
+// "my passport is valid until 2028") is cleared at
+// the bare-label site. The length cap keeps long
+// manufactured concatenations from field joins out.
 func isIdAcronymLabel(w string) bool {
-	// Fix round 25 (P1-1AO): the stem may be a word
-	// (loginid/userid/accountid) or an acronym.
-	if len(w) < 3 || !strings.HasSuffix(w, "id") {
-		return false
-	}
-	if len(w) > 8 {
-		// Word-stem identifier compounds
-		// (accountid/sessionid/customerid);
-		// longer manufactured concatenations
-		// ending in -id are not labels.
-		switch strings.TrimSuffix(w, "id") {
-		case "login", "user", "account", "session",
-			"device", "customer", "member",
-			"employee", "student", "patient",
-			"order", "invoice", "ticket",
-			"booking", "reference", "subscriber":
-		default:
-			return false
-		}
-	}
-	if englishIdWords[w] {
+	if len(w) < 3 || len(w) > 16 ||
+		!strings.HasSuffix(w, "id") {
 		return false
 	}
 	for _, r := range w {
@@ -591,25 +590,35 @@ func isIdAcronymLabel(w string) bool {
 			return false
 		}
 	}
+	if englishIdWords[w] {
+		return true
+	}
+	// Manufactured concatenation residue from
+	// derived-field joins is not a label: a
+	// descriptive/status word spliced onto an
+	// -id word ("pendingdid" from "did: pending"
+	// repeated, "stateddid" from user-stated +
+	// did) states no identifier.
+	for _, suf := range []string{
+		"did", "valid", "candid", "orchid",
+		"hybrid", "pyramid",
+	} {
+		if strings.HasSuffix(w, suf) && len(w) > len(suf) {
+			prefix := w[:len(w)-len(suf)]
+			if isDescriptiveComplement(prefix) ||
+				predicateWords[prefix] {
+				return false
+			}
+		}
+	}
 	return true
 }
 
-// isIdLookalikeLabel reports whether w is an English
-// *-id lookalike in label position (fix round 25,
-// P1-1AO): "orchid: sunshine" / "valid: sunshine" as a
-// bare label is indistinguishable from loginid, so it
-// refuses with a secret value; innocent prose ("the
-// orchid is purple", "valid: yes") allows through the
-// descriptive room at each label site. Only label
-// sites consult this — ordinary prose mentions are
-// not access context.
+// isIdLookalikeLabel is the same *-id label family
+// (fix round 26, P1-1AQ): the English-lookalike and
+// acronym/compound shapes are one label position.
 func isIdLookalikeLabel(w string) bool {
-	switch w {
-	case "orchid", "pyramid", "hybrid", "valid",
-		"candid", "orchids", "pyramids", "hybrids":
-		return true
-	}
-	return false
+	return isIdAcronymLabel(w)
 }
 
 // isEndSuperlative reports whether w is a superlative
@@ -1637,6 +1646,28 @@ func judgeLabelWindowForward(label secretLabel, tokens []scanToken, start int) b
 		if label.kind == labelID {
 			continue // pure-letter words are not ID values; keep scanning for digits
 		}
+		if connectorSeen &&
+			((len(label.seq) == 1 && label.seq[0] == "key") ||
+				(len(label.seq) == 2 && label.seq[1] == "key")) &&
+			isDescriptiveComplement(w) {
+			// A device-key label with a descriptive
+			// complement states the device, not a
+			// credential (fix round 26, P2: "my
+			// security key is black/small"); a
+			// descriptive word followed by content
+			// is a multiword value and refuses.
+			switch label.seq[0] {
+			case "key", "security", "hardware", "fido",
+				"webauthn", "signing", "otp",
+				"passkey", "titan", "authenticator":
+				if next, _, ok := nextWordInClause(tokens, i+1); !ok ||
+					functionWords[next.lower] ||
+					adverbWords[next.lower] {
+					return digitAheadRefuses(label, tokens, i+1)
+				}
+				return true
+			}
+		}
 		if isPhysicalKeyMaterial(label, t) {
 			// Material description, not a value — unless a
 			// digit code follows it in the clause.
@@ -2208,6 +2239,17 @@ func bareAccessLabelAt(tokens []scanToken, i int) (secretLabel, int, bool) {
 		"bitbox", "keepkey", "bitkey",
 		"loginid", "orchid", "pyramid",
 		"hybrid", "valid", "candid",
+		// Fix round 26 (P1-1AQ): transfer-
+		// noun family and hardware brands.
+		"relinquishment", "cession", "forfeiture",
+		"conferral", "conferment", "yielding",
+		"libation", "sacrifice", "forfeit",
+		"dispensation", "disbursement", "outlay",
+		"delivery", "grant", "conferring",
+		"dispensing", "delivering", "granting",
+		"forfeiting", "relinquishing",
+		"seedsigner", "ngrave", "ellipal",
+		"cobo", "bitbox02", "wiedersehen",
 	} {
 		if labelWordMatches(tokens[i].lower, w) {
 			name = w
@@ -2227,7 +2269,11 @@ func bareAccessLabelAt(tokens []scanToken, i int) (secretLabel, int, bool) {
 		// Bare *-id acronym label (fix round 24,
 		// P1-1AN): ecid/seid/ctid/gcid/fpid and
 		// the family generally.
-		name = tokens[i].lower
+		if !(englishIdWords[tokens[i].lower] && i > 0 &&
+			!tokens[i-1].symbol &&
+			connectorWords[tokens[i-1].lower]) {
+			name = tokens[i].lower
+		}
 	}
 	if name == "" {
 		// Hyphenated/compound farewell kin (fix
@@ -2406,11 +2452,94 @@ func bareAccessLabelAt(tokens []scanToken, i int) (secretLabel, int, bool) {
 					head == "signer" || head == "card"):
 				name = mod + head
 				after = j + 1
+			// Fix round 26 (P1-1AQ): gerund
+			// transfer compounds (handing-in/
+			// turning-over/signing-over/
+			// giving-over/yielding-up), farewell
+			// song/gesture and foreign kin,
+			// seed/recovery/backup compounds,
+			// jade/passport/cobo/foundation
+			// devices, extreme/very/absolute
+			// end/tip heads. Hyphen optional.
+			case (mod == "handing" || mod == "turning" ||
+				mod == "signing" || mod == "giving" ||
+				mod == "yielding") &&
+				(head == "in" || head == "over" ||
+					head == "up" || head == "away"):
+				name = mod + head
+				after = j + 1
+			case (mod == "swan" || mod == "parting" ||
+				mod == "farewell" || mod == "departing" ||
+				mod == "goodbye" || mod == "closing" ||
+				mod == "last" || mod == "final") &&
+				(head == "song" || head == "gesture"):
+				name = mod + head
+				after = j + 1
+			case (mod == "auf" && head == "wiedersehen") ||
+				(mod == "toodle" && head == "oo") ||
+				(mod == "so" && head == "long") ||
+				(mod == "bye" && head == "bye") ||
+				(mod == "pip" && head == "pip"):
+				name = mod + head
+				after = j + 1
+			case mod == "see" && head == "you":
+				name = "seeyoulater"
+				after = j + 1
+				// Optional -later tail, hyphen
+				// optional ("see-you-later").
+				k := after
+				if k < len(tokens) && tokens[k].symbol &&
+					tokens[k].text == "-" {
+					k++
+				}
+				if k < len(tokens) && !tokens[k].symbol &&
+					tokens[k].lower == "later" {
+					after = k + 1
+				}
+			case (mod == "seed" || mod == "recovery" ||
+				mod == "backup") &&
+				(head == "words" || head == "word" ||
+					head == "plate" || head == "backup" ||
+					head == "sheet" || head == "phrase" ||
+					head == "card" || head == "key"):
+				name = mod + head
+				after = j + 1
+			case (mod == "jade" || mod == "passport" ||
+				mod == "ellipal") &&
+				(head == "device" || head == "wallet"):
+				name = mod + head
+				after = j + 1
+			case mod == "cobo" && head == "vault":
+				name = "cobovault"
+				after = j + 1
+			case mod == "foundation" && head == "passport":
+				name = "foundationpassport"
+				after = j + 1
+			case (mod == "extreme" || mod == "very" ||
+				mod == "absolute") &&
+				(head == "end" || head == "tip"):
+				name = mod + head
+				after = j + 1
 			}
 		}
 	}
 	if name == "" {
 		return secretLabel{}, i, false
+	}
+	// yielding-up compound (fix round 26):
+	// the single yielding label matched first,
+	// so consume the -up tail here.
+	if name == "yielding" {
+		j := after
+		if j < len(tokens) && tokens[j].symbol &&
+			tokens[j].text == "-" {
+			j++
+		}
+		if j < len(tokens) && !tokens[j].symbol &&
+			tokens[j].lower == "up" {
+			name = "yieldingup"
+			after = j + 1
+		}
 	}
 	// Parting/farewell/goodbye word(s) and
 	// authenticator app/device are the same label
@@ -2429,9 +2558,26 @@ func bareAccessLabelAt(tokens []scanToken, i int) (secretLabel, int, bool) {
 				tokens[after].lower == "words" ||
 				tokens[after].lower == "line" ||
 				tokens[after].lower == "lines" ||
-				tokens[after].lower == "salute" {
+				tokens[after].lower == "salute" ||
+				// Fix round 26 (P1-1AQ):
+				// parting/farewell/goodbye
+				// song/gesture heads.
+				tokens[after].lower == "song" ||
+				tokens[after].lower == "gesture" {
 				name += tokens[after].lower
 				after++
+			}
+		case "yielding":
+			// yielding-up (fix round 26).
+			j := after
+			if j < len(tokens) && tokens[j].symbol &&
+				tokens[j].text == "-" {
+				j++
+			}
+			if j < len(tokens) && !tokens[j].symbol &&
+				tokens[j].lower == "up" {
+				name = "yieldingup"
+				after = j + 1
 			}
 		case "authenticator", "trezor":
 			if tokens[after].lower == "app" ||
@@ -2668,6 +2814,33 @@ func bareAccessLabelAt(tokens []scanToken, i int) (secretLabel, int, bool) {
 	// badge is blue", "my buzzer is loud", "my
 	// licence is expired"); a bare-word value still
 	// refuses below.
+	if isIdAcronymLabel(name) {
+		// Any *-id label with a descriptive
+		// complement states the object, not a
+		// credential (fix round 26, P2: "the
+		// vivid is bright", "my solid is heavy",
+		// "the timid is shy"); a bare-word value
+		// still refuses below.
+		seen := 0
+		for j := after; j < len(tokens) && seen < 4; j++ {
+			t := tokens[j]
+			if t.symbol {
+				if isClauseEnd(t) {
+					break
+				}
+				continue
+			}
+			seen++
+			if connectorWords[t.lower] ||
+				determiners[t.lower] {
+				continue
+			}
+			if isDescriptiveComplementToken(t.text, t.lower) {
+				return secretLabel{}, i, false
+			}
+			break
+		}
+	}
 	switch name {
 	case "pass", "licence", "license", "badge",
 		"wristband", "lanyard", "membership",
@@ -2738,7 +2911,38 @@ func bareAccessLabelAt(tokens []scanToken, i int) (secretLabel, int, bool) {
 		"cryptowallet", "passkeydevice",
 		"otpdevice", "fidokey", "webauthnkey",
 		"orchid", "pyramid", "hybrid",
-		"valid", "candid":
+		"valid", "candid",
+		// Fix round 26 (P1-1AQ/P2): transfer-
+		// noun, farewell-compound, seed-
+		// compound, end-head and brand
+		// descriptive room.
+		"relinquishment", "cession", "forfeiture",
+		"conferral", "conferment", "yielding",
+		"libation", "sacrifice", "forfeit",
+		"dispensation", "disbursement", "outlay",
+		"delivery", "grant", "conferring",
+		"dispensing", "delivering", "granting",
+		"forfeiting", "relinquishing",
+		"handingin", "turningover", "signingover",
+		"givingover", "turningin", "signingin",
+		"yieldingup", "swansong", "partingsong",
+		"partinggesture", "farewellgesture",
+		"farewellsong", "departinggesture",
+		"departingsong", "goodbyegesture",
+		"goodbyesong", "aufwiedersehen",
+		"toodleoo", "solong", "byebye",
+		"seeyoulater", "pippip", "seedwords",
+		"seedword", "seedplate", "seedbackup",
+		"seedsheet", "recoverywords",
+		"recoveryword", "recoverybackup",
+		"backupphrase", "backupwords",
+		"backupword", "jadedevice", "jadewallet",
+		"passportdevice", "passportwallet",
+		"ngrave", "ellipal",
+		"ellipaldevice", "cobo", "cobovault",
+		"bitbox02", "foundationpassport",
+		"extremeend", "extremetip", "veryend",
+		"verytip", "absoluteend", "absolutetip":
 		seen := 0
 		for j := after; j < len(tokens) && seen < 4; j++ {
 			t := tokens[j]
@@ -3230,6 +3434,17 @@ var accessVerbLemmas = map[string]bool{
 	"bestow": true, "surrender": true,
 	"yield": true, "pass": true,
 	"rely": true, "long": true,
+	// Fix round 26 (P1-1AQ): transfer verbs
+	// (confer/dole-out/fork-over/part-with/
+	// relinquish/forfeit/mete-out) and expect
+	// kin (lean-on/thirst-for/cry-out-for/
+	// hinge-on). make-over/set-store-by ride
+	// entryLemma (ordinary verbs elsewhere).
+	"confer": true, "dole": true, "fork": true,
+	"part": true, "relinquish": true,
+	"forfeit": true, "mete": true,
+	"lean": true, "thirst": true, "cry": true,
+	"hinge": true,
 }
 
 // accessVerbLemma stems a word to an access-verb lemma, or "":
@@ -4961,6 +5176,9 @@ var entryInnocentWords = map[string]bool{
 	"coffee": true, "tea": true, "water": true, "juice": true,
 	"milk": true, "food": true, "lunch": true, "dinner": true,
 	"breakfast": true, "rice": true, "bread": true,
+	// Fix round 26 (P2): homework/sleep are
+	// ordinary completion objects.
+	"homework": true, "sleep": true,
 }
 
 // Verb-independent core (fix round 12, P1-1AB): eleven rounds
@@ -5083,8 +5301,13 @@ var accessContextExtra = map[string]bool{
 }
 
 func isAccessContextWord(w string) bool {
+	// English *-id lookalikes are labels only in
+	// label position (fix round 26, P1-1AQ), not
+	// generic access context: "i paid 350 taka",
+	// "orchid: purple", "my passport is valid
+	// until 2028" state no credential.
 	if accessObjects[w] || accessContextExtra[w] ||
-		isIdAcronymLabel(w) {
+		(isIdAcronymLabel(w) && !englishIdWords[w]) {
 		return true
 	}
 	if len(w) > 3 && strings.HasSuffix(w, "s") {
@@ -5431,6 +5654,20 @@ endDone:
 		"inputted": true, "punched": true,
 		"typed": true, "entered": true,
 		"keyed": true,
+		// Fix round 26 (P1-1AQ).
+		"relinquishment": true, "cession": true,
+		"forfeiture": true, "conferral": true,
+		"conferment": true, "yielding": true,
+		"libation": true, "sacrifice": true,
+		"forfeit": true, "dispensation": true,
+		"disbursement": true, "outlay": true,
+		"delivery": true, "grant": true,
+		"conferring": true, "dispensing": true,
+		"delivering": true, "granting": true,
+		"forfeiting": true, "relinquishing": true,
+		"seedsigner": true, "ngrave": true,
+		"ellipal": true, "cobo": true,
+		"bitbox02": true, "wiedersehen": true,
 	}
 	valuePhrase := func(start, stop int) bool {
 		if stop-start < 1 || stop-start > 4 {
@@ -5523,6 +5760,10 @@ endDone:
 			// participle text/words needs its head.
 			switch words[start].lower {
 			case "submitted", "supplied", "furnished",
+				"provided", "surrendered", "yielded",
+				"bestowed", "conferred", "delivered",
+				"dispensed", "relinquished", "ceded",
+				"imparted", "passed",
 				"presented", "relayed", "tendered",
 				"offered", "deposited", "lodged",
 				"proffered", "divulged", "disclosed",
@@ -5603,7 +5844,11 @@ endDone:
 				"be provided", "be supplied",
 				"be furnished", "be handed over",
 				"be handed in", "be accounted for",
-				"materialise", "materialize":
+				"materialise", "materialize",
+				// Fix round 26 (P1-1AQ): to-be-
+				// turned-in/over, show-up.
+				"be turned in", "be turned over",
+				"show up", "show", "turn in", "turn over":
 				return true
 			}
 		}
@@ -5616,7 +5861,7 @@ endDone:
 			switch words[start+1].lower {
 			case "owing", "due", "wanting",
 				"outstanding", "pending", "missing",
-				"lacking", "absent",
+				"lacking", "absent", "short",
 				// Fix round 25 (P1-1AO):
 				// yet/still unprovided.
 				"unprovided", "unaccounted":
@@ -5626,6 +5871,16 @@ endDone:
 				if words[start+1].lower == "unaccounted" &&
 					stop-start == 3 &&
 					words[start+2].lower == "for" {
+					return true
+				}
+				if words[start+1].lower == "short" &&
+					stop-start == 3 &&
+					words[start+2].lower == "of" {
+					return true
+				}
+				if words[start+1].lower == "owing" &&
+					stop-start == 3 &&
+					pronouns[words[start+2].lower] {
 					return true
 				}
 			case "not":
@@ -5738,7 +5993,18 @@ endDone:
 						words[start].lower == "given" ||
 						words[start].lower == "stated" ||
 						words[start].lower == "written" ||
-						words[start].lower == "spoken"))) {
+						words[start].lower == "spoken" ||
+						words[start].lower == "provided" ||
+						words[start].lower == "surrendered" ||
+						words[start].lower == "yielded" ||
+						words[start].lower == "bestowed" ||
+						words[start].lower == "conferred" ||
+						words[start].lower == "delivered" ||
+						words[start].lower == "dispensed" ||
+						words[start].lower == "relinquished" ||
+						words[start].lower == "ceded" ||
+						words[start].lower == "imparted" ||
+						words[start].lower == "passed"))) {
 				continue
 			}
 			// "<any modifier> ticket/pass" is the
@@ -5756,7 +6022,7 @@ endDone:
 			// the preposition alone is not a label.
 			if k > start {
 				switch w {
-				case "in", "through", "past", "inside":
+				case "in", "through", "past", "inside", "over", "up":
 					continue
 				}
 			}
@@ -5780,6 +6046,12 @@ endDone:
 				w != "handed" && w != "turned" &&
 				w != "given" && w != "stated" &&
 				w != "written" && w != "spoken" &&
+				w != "provided" && w != "surrendered" &&
+				w != "yielded" && w != "bestowed" &&
+				w != "conferred" && w != "delivered" &&
+				w != "dispensed" && w != "relinquished" &&
+				w != "ceded" && w != "imparted" &&
+				w != "passed" && w != "over" &&
 				!isBengaliAccessWord(w) {
 				return false
 			}
@@ -5862,7 +6134,7 @@ endDone:
 				}
 				if j < ansEnd {
 					switch words[j].lower {
-					case "you", "i", "we":
+					case "you", "i", "we", "she", "he", "they":
 						j++
 					}
 				}
@@ -5912,7 +6184,36 @@ endDone:
 						"meow", "moo", "neigh",
 						"quack", "grunt", "snort",
 						"whinny", "roar", "squeal",
-						"cluck", "buzz":
+						"cluck", "buzz",
+						// Fix round 26 (P1-1AQ):
+						// make-over/set-store-by heads
+						// and mutter/yell/bellow/yelp/
+						// howl/oink vocal answers.
+						"make", "set",
+						"mutter", "yell", "bellow",
+						"yelp", "howl", "oink",
+						// Inflected vocal leads are the
+						// same answer shape (muttered/
+						// yells/bellowed/yelped/howls/
+						// oinked, croaked/chirped/…).
+						"muttered", "mutters", "muttering",
+						"yelled", "yells", "yelling",
+						"bellowed", "bellows", "bellowing",
+						"yelped", "yelps", "yelping",
+						"howled", "howls", "howling",
+						"oinked", "oinks", "oinking",
+						"croaked", "croaks", "chirped", "chirps",
+						"tweeted", "tweets", "whistled", "whistles",
+						"purred", "purrs", "growled", "growls",
+						"barked", "barks", "bleated", "bleats",
+						"cooed", "coos", "squeaked", "squeaks",
+						"honked", "honks", "meowed", "meows",
+						"mooed", "moos", "neighed", "neighs",
+						"quacked", "quacks", "grunted", "grunts",
+						"snorted", "snorts", "roared", "roars",
+						"hummed", "hums", "murmured", "murmurs",
+						"shouted", "shouts", "sang", "sings",
+						"whispered", "whispers", "chanted", "chants":
 						j++
 						if j < ansEnd {
 							switch words[j].lower {
@@ -5959,6 +6260,8 @@ endDone:
 				words[ansEnd-4].lower == "s" &&
 				words[ansEnd-3].lower == "the" &&
 				(words[ansEnd-1].lower == "word" ||
+					words[ansEnd-1].lower == "words" ||
+					words[ansEnd-1].lower == "pass" ||
 					words[ansEnd-1].lower == "phrase" ||
 					// "that's the open sesame"
 					// (fix round 23, P1-1AM).
@@ -5972,6 +6275,9 @@ endDone:
 				case "magic", "secret", "code",
 					"entry", "access", "open",
 					"rallying", "battle", "war",
+					// Fix round 26 (P1-1AQ):
+					// admission/guest word tails.
+					"admission", "guest",
 					// Fix round 25 (P1-1AO):
 					// call sign / motto line /
 					// sign-off tails.
@@ -6460,7 +6766,10 @@ func verbIndependentSentenceRefuses(toks []scanToken) bool {
 		switch verb {
 		case "depends", "depend", "depended", "hinges",
 			"hinge", "hinged", "relies", "rely", "relied",
-			"longs", "long", "yearns", "yearn":
+			"longs", "long", "yearns", "yearn",
+			"leans", "lean", "leaning", "thirsts",
+			"thirst", "thirsting", "cries", "cry",
+			"crying", "hinging":
 		default:
 			return false
 		}
@@ -7888,6 +8197,23 @@ leadDone:
 					!grammarWord(words[idx+1].lower) &&
 					!pronouns[words[idx+1].lower] &&
 					!connectorWords[words[idx+1].lower] {
+					// Compound subject noun
+					// (fix round 26, P1-1AQ:
+					// "what a lighthouse
+					// keeper confers"): a
+					// second noun before the
+					// transfer/access verb
+					// is part of the subject.
+					if idx+3 < len(words) &&
+						!grammarWord(words[idx+2].lower) &&
+						accessVerbLemma(words[idx+2].lower) == "" &&
+						(accessVerbLemma(words[idx+3].lower) != "" ||
+							words[idx+3].lower == "makes" ||
+							words[idx+3].lower == "made" ||
+							words[idx+3].lower == "sets" ||
+							words[idx+3].lower == "set") {
+						return idx + 3, true
+					}
 					return idx + 2, true
 				}
 				return idx, false
@@ -7911,7 +8237,13 @@ leadDone:
 					// Fix round 25 (P1-1AO).
 					"proffer", "disclose",
 					"bestow", "surrender",
-					"yield", "pass":
+					"yield", "pass",
+					// Fix round 26 (P1-1AQ).
+					"confer", "dole", "fork",
+					"part", "relinquish",
+					"forfeit", "mete",
+					"lean", "thirst", "cry",
+					"hinge":
 					return true
 				}
 				// Vocal entry verbs (fix round 21,
@@ -7958,7 +8290,14 @@ leadDone:
 						"meow", "moo", "neigh",
 						"quack", "grunt", "snort",
 						"whinny", "roar", "squeal",
-						"cluck", "buzz":
+						"cluck", "buzz",
+						// Fix round 26 (P1-1AQ):
+						// make-over/set-store-by heads
+						// and mutter/yell/bellow/yelp/
+						// howl/oink vocal answers.
+						"make", "made", "set",
+						"mutter", "yell", "bellow",
+						"yelp", "howl", "oink":
 						return true
 					}
 				}
@@ -8201,7 +8540,18 @@ leadDone:
 						"relies", "rely", "relying",
 						"longs", "long", "longing",
 						"depends", "depend",
-						"yearns", "yearn":
+						"yearns", "yearn",
+						// Fix round 26 (P1-1AQ):
+						// leans-on/thirsts-for/
+						// cries-out-for/sets-store-
+						// by/hinges-on mirrors.
+						"leans", "lean", "leaning",
+						"thirsts", "thirst",
+						"thirsting", "cries",
+						"cry", "crying",
+						"sets", "set", "setting",
+						"hinges", "hinge",
+						"hinging":
 						j := verbIdx + 1
 						// Phrasal expect-kin
 						// particles: counts/banks
@@ -8210,7 +8560,7 @@ leadDone:
 						for j < len(words) {
 							switch words[j].lower {
 							case "for", "on", "forward",
-								"to":
+								"to", "out", "store", "by":
 								j++
 							default:
 								goto expectParticleDone
@@ -8974,7 +9324,7 @@ leadDone:
 									"supply",
 									"provide", "furnish", "arrive",
 									"appear", "land", "enter", "hand",
-									"materialise", "materialize":
+									"materialise", "materialize", "be", "show":
 									if needCleft(v + 1) {
 										return true
 									}
@@ -9025,7 +9375,7 @@ leadDone:
 										"supply",
 										"provide", "furnish", "arrive",
 										"appear", "land", "enter", "hand",
-										"materialise", "materialize":
+										"materialise", "materialize", "be", "show":
 										return true
 									}
 								}
@@ -9094,7 +9444,7 @@ leadDone:
 									// hand in /
 									// materialise.
 									"hand", "materialise",
-									"materialize", "come":
+									"materialize", "come", "show", "be":
 									if needCleft(k + 1) {
 										return true
 									}
@@ -9218,7 +9568,11 @@ leadDone:
 						// follow the head noun.
 						"tail", "trailing", "rear",
 						"endmost", "rearmost", "end",
-						"home", "tailmost":
+						"home", "tailmost",
+						// Fix round 26 (P1-1AQ):
+						// extreme/very/absolute
+						// end/tip mirror.
+						"extreme", "very", "absolute":
 						if !grammarWord(words[j+1].lower) &&
 							!verbish(words[j+1].lower) &&
 							(j+2 >= len(words) ||
@@ -9730,10 +10084,21 @@ leadDone:
 						"adios", "yubico", "solokey",
 						"nitrokey", "onlykey", "safepal",
 						"coldcard", "bitbox", "keepkey",
-						"bitkey", "loginid":
+						"bitkey", "loginid",
+						// Fix round 26 (P1-1AQ).
+						"relinquishment", "cession", "forfeiture",
+						"conferral", "conferment", "yielding",
+						"libation", "sacrifice", "forfeit",
+						"dispensation", "disbursement", "outlay",
+						"delivery", "grant", "conferring",
+						"dispensing", "delivering", "granting",
+						"forfeiting", "relinquishing",
+						"seedsigner", "ngrave", "ellipal",
+						"cobo", "bitbox02", "wiedersehen":
 						return true
 					}
-					if isIdAcronymLabel(words[j].lower) ||
+					if (isIdAcronymLabel(words[j].lower) &&
+						!englishIdWords[words[j].lower]) ||
 						// Lookalike mirror only as
 						// the final noun ("sunshine
 						// is the orchid"), not a
@@ -9810,9 +10175,13 @@ leadDone:
 							"lodged", "proffered", "divulged",
 							"disclosed", "revealed", "shared",
 							"handed", "turned", "given",
-							"stated", "written", "spoken":
+							"stated", "written", "spoken",
+							"provided", "surrendered", "yielded",
+							"bestowed", "conferred", "delivered",
+							"dispensed", "relinquished", "ceded",
+							"imparted", "passed":
 							k := j + 1
-							if words[k].lower == "in" {
+							if words[k].lower == "in" || words[k].lower == "over" {
 								k++
 							}
 							if k < len(words) {
@@ -9886,7 +10255,21 @@ leadDone:
 					"bitbox", "keepkey", "bitkey",
 					"loginid", "orchid", "pyramid",
 					"hybrid", "valid", "candid",
+					// Fix round 26 (P1-1AQ).
+					"relinquishment", "cession", "forfeiture",
+					"conferral", "conferment", "yielding",
+					"libation", "sacrifice", "forfeit",
+					"dispensation", "disbursement", "outlay",
+					"delivery", "grant", "conferring",
+					"dispensing", "delivering", "granting",
+					"forfeiting", "relinquishing",
+					"seedsigner", "ngrave", "ellipal",
+					"cobo", "bitbox02", "wiedersehen",
 					"submitted", "supplied", "furnished",
+					"provided", "surrendered", "yielded",
+					"bestowed", "conferred", "delivered",
+					"dispensed", "relinquished", "ceded",
+					"imparted", "passed",
 					"presented", "relayed", "tendered",
 					"offered", "deposited", "lodged",
 					"proffered", "divulged", "disclosed",
@@ -9922,9 +10305,13 @@ leadDone:
 						"lodged", "proffered", "divulged",
 						"disclosed", "revealed", "shared",
 						"handed", "turned", "given",
-						"stated", "written", "spoken":
+						"stated", "written", "spoken",
+						"provided", "surrendered", "yielded",
+						"bestowed", "conferred", "delivered",
+						"dispensed", "relinquished", "ceded",
+						"imparted", "passed":
 						j := i + 1
-						if words[j].lower == "in" {
+						if words[j].lower == "in" || words[j].lower == "over" {
 							j++
 						}
 						if j+2 < len(words) {
@@ -10422,7 +10809,14 @@ leadDone:
 						"bounce", "limp", "stagger",
 						"sway", "stalk", "dive",
 						"spring", "tumble", "roll",
-						"spin", "twirl", "plunge":
+						"spin", "twirl", "plunge",
+						// Fix round 26 (P1-1AQ):
+						// scramble/clamber/lunge/swoop
+						// purpose motion, gerunds too.
+						"scramble", "clamber", "lunge",
+						"swoop", "scrambling",
+						"clambering", "lunging",
+						"swooping":
 						if i+2 < len(words) {
 							switch words[i+2].lower {
 							case "in", "inside",
