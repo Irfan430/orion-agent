@@ -5494,6 +5494,7 @@ var ambientObjectVI = map[string]bool{
 	"street": true, "streets": true, "world": true,
 	"neighbourhood": true, "neighborhood": true,
 	"audience": true, "traffic": true, "garden": true,
+	"flower": true, "flowers": true,
 	"morning": true, "evening": true, "afternoon": true,
 	"night": true,
 	"sky":   true, "air": true, "ground": true,
