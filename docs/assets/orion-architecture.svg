@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="560" viewBox="0 0 1280 560" role="img" aria-label="Orion architecture">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0A0C1C"/><stop offset="1" stop-color="#14172B"/>
+    </linearGradient>
+    <linearGradient id="l1" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#7C3AED"/><stop offset="1" stop-color="#3B82F6"/>
+    </linearGradient>
+    <linearGradient id="l2" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#6D28D9"/><stop offset="1" stop-color="#2563EB"/>
+    </linearGradient>
+    <linearGradient id="l3" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#5B21B6"/><stop offset="1" stop-color="#0E7490"/>
+    </linearGradient>
+    <linearGradient id="l4" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#4C1D95"/><stop offset="1" stop-color="#155E75"/>
+    </linearGradient>
+    <filter id="ds" x="-20%" y="-40%" width="140%" height="200%">
+      <feDropShadow dx="0" dy="10" stdDeviation="9" flood-color="#000000" flood-opacity=".5"/>
+    </filter>
+  </defs>
+  <rect width="1280" height="560" rx="28" fill="url(#bg)"/>
+  <text x="640" y="58" text-anchor="middle" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="34" font-weight="800" letter-spacing="4" fill="#FFFFFF">ORION ARCHITECTURE</text>
+
+  <!-- isometric layers: top face + front face -->
+  <g font-family="Segoe UI, Helvetica, Arial, sans-serif" filter="url(#ds)">
+    <!-- layer 1 channels -->
+    <polygon points="240,96 1040,96 1100,132 300,132" fill="#A78BFA"/>
+    <rect x="240" y="96" width="800" height="58" fill="url(#l1)"/>
+    <polygon points="1040,96 1100,132 1100,190 1040,154" fill="#1E3A8A"/>
+    <text x="640" y="122" text-anchor="middle" font-size="24" font-weight="700" fill="#FFFFFF">CHANNELS</text>
+    <text x="640" y="146" text-anchor="middle" font-size="19" fill="#DBEAFE">Telegram · Discord · CLI · Control UI · Rooms</text>
+
+    <!-- layer 2 agent core -->
+    <polygon points="240,196 1040,196 1100,232 300,232" fill="#8B5CF6"/>
+    <rect x="240" y="196" width="800" height="58" fill="url(#l2)"/>
+    <polygon points="1040,196 1100,232 1100,290 1040,254" fill="#172554"/>
+    <text x="640" y="222" text-anchor="middle" font-size="24" font-weight="700" fill="#FFFFFF">AGENT CORE</text>
+    <text x="640" y="246" text-anchor="middle" font-size="19" fill="#DBEAFE">Loop · Subagents · Skills · Memory · Cron · Budget</text>
+
+    <!-- layer 3 tools -->
+    <polygon points="240,296 1040,296 1100,332 300,332" fill="#6366F1"/>
+    <rect x="240" y="296" width="800" height="58" fill="url(#l3)"/>
+    <polygon points="1040,296 1100,332 1100,390 1040,354" fill="#082F49"/>
+    <text x="640" y="322" text-anchor="middle" font-size="24" font-weight="700" fill="#FFFFFF">TOOLS</text>
+    <text x="640" y="346" text-anchor="middle" font-size="19" fill="#CFFAFE">Shell · Files · Browser · Vision · Voice · MCP · Search</text>
+
+    <!-- layer 4 security -->
+    <polygon points="240,396 1040,396 1100,432 300,432" fill="#22D3EE"/>
+    <rect x="240" y="396" width="800" height="58" fill="url(#l4)"/>
+    <polygon points="1040,396 1100,432 1100,490 1040,454" fill="#042F2E"/>
+    <text x="640" y="422" text-anchor="middle" font-size="24" font-weight="700" fill="#FFFFFF">SECURITY FLOOR</text>
+    <text x="640" y="446" text-anchor="middle" font-size="19" fill="#CCFBF1">Sandbox · Approvals · Denylist · Audit log · Fail-closed auth</text>
+  </g>
+
+  <!-- provider pills -->
+  <g font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="18" font-weight="600">
+    <rect x="300" y="502" width="150" height="38" rx="19" fill="#14172B" stroke="#8B5CF6" stroke-width="2"/>
+    <text x="375" y="527" text-anchor="middle" fill="#C4B5FD">DeepSeek</text>
+    <rect x="470" y="502" width="150" height="38" rx="19" fill="#14172B" stroke="#3B82F6" stroke-width="2"/>
+    <text x="545" y="527" text-anchor="middle" fill="#93C5FD">OpenRouter</text>
+    <rect x="640" y="502" width="150" height="38" rx="19" fill="#14172B" stroke="#22D3EE" stroke-width="2"/>
+    <text x="715" y="527" text-anchor="middle" fill="#67E8F9">Anthropic</text>
+    <rect x="810" y="502" width="150" height="38" rx="19" fill="#14172B" stroke="#EC4899" stroke-width="2"/>
+    <text x="885" y="527" text-anchor="middle" fill="#F9A8D4">Ollama · any</text>
+  </g>
+</svg>

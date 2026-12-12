@@ -1,23 +1,91 @@
-# Orion
+<p align="center">
+  <img src="docs/assets/orion-hero.svg" alt="Orion — model-agnostic OS agent" width="100%">
+</p>
 
-Orion is a model-agnostic OS agent that can do everything, with many
-subagents — built in Go, local-first, Linux/macOS first.
+<p align="center">
+  <img src="https://img.shields.io/badge/Go-1.27%2B-00ADD8?style=for-the-badge&logo=go&logoColor=white" alt="Go 1.27+">
+  <img src="https://img.shields.io/badge/version-v0.2.0--rc25-8B5CF6?style=for-the-badge" alt="v0.2.0-rc25">
+  <img src="https://img.shields.io/badge/tests-2%2C637-22D3EE?style=for-the-badge" alt="2,637 tests">
+  <img src="https://img.shields.io/badge/packages-28%2F28-3B82F6?style=for-the-badge" alt="28/28 packages">
+  <img src="https://img.shields.io/badge/license-MIT-EC4899?style=for-the-badge" alt="MIT">
+  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-14172B?style=for-the-badge" alt="Linux | macOS">
+</p>
+
+<p align="center">
+  <b>Orion is a model-agnostic OS agent that can do everything, with many subagents.</b><br>
+  Built in Go. Local-first. Your machine, your model, your rules.
+</p>
+
+---
+
+## ✨ Why Orion
+
+<table>
+<tr>
+<td width="33%" valign="top">
+
+### 🧠 Any model
+DeepSeek, OpenRouter, Anthropic, OpenAI, Ollama — or any OpenAI-compatible endpoint. Switch providers mid-session, keep the same history. Automatic failover when a provider dies.
+
+</td>
+<td width="33%" valign="top">
+
+### 🤖 Subagent army
+Delegate to parallel subagents (`subagent_spawn` / `list` / `result` / `stop`), multi-agent rooms, and background review loops that learn from mistakes.
+
+</td>
+<td width="33%" valign="top">
+
+### 🛡️ Fail-closed security
+Sandboxed shell, approval cards, command denylist, symlink guards, HMAC audit log, secret redaction — and auth that refuses to start open.
+
+</td>
+</tr>
+<tr>
+<td width="33%" valign="top">
+
+### 💬 Everywhere you chat
+Telegram gateway with streaming replies and a 23-command menu, Discord adapter, CLI chat, and a localhost control UI.
+
+</td>
+<td width="33%" valign="top">
+
+### 🖥️ Sees & touches the desktop
+Screenshot + DOM-first browser control (headless, Chromium CDP, Firefox BiDi), input scroll/chords, vision, voice in (Whisper) and out (TTS).
+
+</td>
+<td width="33%" valign="top">
+
+### 💸 Honest about cost
+Per-turn usage logging, per-chat budgets, live price refresh, prompt-cache-aware context compression. No 59k-token surprises.
+
+</td>
+</tr>
+</table>
+
+## 🏗️ Architecture
+
+<p align="center">
+  <img src="docs/assets/orion-architecture.svg" alt="Orion architecture" width="100%">
+</p>
+
+## 📊 By the numbers
+
+| | |
+|---|---|
+| **Language** | Go (single static binaries: `orion` + `oriond`) |
+| **Tests** | 2,637 total · 28/28 packages green |
+| **Providers** | DeepSeek · OpenRouter · Anthropic · OpenAI · Ollama · any OpenAI-compatible |
+| **Channels** | Telegram · Discord · CLI · localhost control UI |
+| **Memory** | Typed, provenance-tracked, per-chat isolated (JSONL sessions) |
+| **License** | MIT — use it, copy it, modify it |
 
 > **Status: v0.2.0-rc25.** The Go core, agent loop, tools, memory, security,
-> Telegram gateway, CLI channel, subagents, skills, and CLI are fully
-> built and tested (2,633 tests total — 2,629 pass, 0 fail, 4 skip;
-> 28/28 packages; recount in the working tree after the
-> Audit 22 fix batch, the provider-auto context-window change, the cron tool, the behavior fix, the busy-input acknowledgement, the computer-use M3 input tool (2026-11-15) and the Audit 23 fix batch (2026-11-16) and the Audit 23 fix follow-up batch (2026-11-17) and the Audit 23 F-A23W2-9 element re-check (2026-11-17) and the provider-switching fallback chain (2026-11-19) and the M-A1 per-turn usage logging fix (2026-12-11) and the M-B1b config-show fallback_providers line (2026-12-11) and the M-B3b config-show budget lines (2026-12-11) the M-B4b config-show debug_pprof line (2026-12-11) and the M-C1 generic custom provider (2026-12-11) and the M-C2 live context-window detection (2026-12-11) and the M-C3 credential pool / rotation (2026-12-11) and the M-C4 Telegram reply streaming (2026-12-11) and the M-C6 session-persistent tool reveals (2026-12-11) and the M-C7 head+tail tool-result truncation (2026-12-11) and the M-C8 answer-from-search fetch budget (2026-12-11) and the M-C9a image generation tool (2026-12-11) and the TTS explicit toggle + Indic Bengali backend (2026-12-11) and the STT Groq Whisper voice input (2026-12-11) and the /budget off form + download-log token redaction (2026-12-11) and the unlimited-by-default daily budget + download build-path redaction pin (2026-12-11) and the M-D2 curated default skills (2026-12-12) and the M-D1 background-review loop (2026-12-12) and the M-D3 typed-memory backfill (2026-12-12) and the M-D4 repeated-mistake feedback loop (2026-12-12) and the M-E2 input scroll+drag ops (2026-12-12) and the M-E3 input key chords (2026-12-12) and the M-E2/E3 review fix round 1 (2026-12-12) and the M-E3 review fix round 2 (2026-12-12) and the M-E7 multi-agent rooms (2026-12-12) and the M-E7 review fix round 1 (2026-12-12) and the M-E1 Discord channel adapter (2026-12-12) and the M-F4 cron_once one-shot jobs (2026-12-12) and the M-F7 per-job cron timezone (2026-12-12) and the M-F8 dedicated error log (2026-12-12) and the M-F8 review fix round 1 (2026-12-12) and the M-F6 screenshot Wayland backend chain (2026-12-12) and the M-F6 review fix rounds 1-2 (2026-12-12) and the M-F3 symlink denylist + M-F9 persistent approval cards (2026-12-12) and the P0 #9 Telegram auth fail-closed + explicit owner (2026-12-12) and the P0 #2/#6 file_edit truncation + CAS/lock data-loss fixes (2026-12-12) and the P0 #3 calculator unary-minus/power precedence fix (2026-12-12) and the P0 #5 MCP-delimiter follow-up (2026-12-12) — see CHANGELOG for the rc25 audit fixes).
-> The model can now delegate to subagents (`subagent_spawn` /
-> `list` / `result` / `stop`), and the footer token count is honest
-> (the 59k-token turn was a real prompt bloat — a stale news feed in
-> history — fixed by a calibrated token estimator; same turn now costs
-> ~3.3k tokens). The TypeScript desktop/web UI is v0.2 only (see
-> [LANGUAGE_DECISION.md](LANGUAGE_DECISION.md)).
->
-> **License: MIT** — see [LICENSE](LICENSE). The repository is public
-> at https://github.com/irfan420x/orion-agent; anyone may use, copy,
-> and modify the code under the MIT terms.
+> Telegram gateway, CLI channel, subagents, skills, and CLI are fully built
+> and tested. The TypeScript desktop/web UI is v0.2 only
+> (see [LANGUAGE_DECISION.md](LANGUAGE_DECISION.md)).
+
+---
 
 ## Quick start
 

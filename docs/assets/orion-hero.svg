@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="420" viewBox="0 0 1280 420" role="img" aria-label="Orion — model-agnostic OS agent">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0A0C1C"/>
+      <stop offset=".55" stop-color="#14172B"/>
+      <stop offset="1" stop-color="#1B1035"/>
+    </linearGradient>
+    <linearGradient id="title" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset=".45" stop-color="#C4B5FD"/>
+      <stop offset=".75" stop-color="#8B5CF6"/>
+      <stop offset="1" stop-color="#22D3EE"/>
+    </linearGradient>
+    <linearGradient id="cubeTop" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#A78BFA"/><stop offset="1" stop-color="#7C3AED"/>
+    </linearGradient>
+    <linearGradient id="cubeLeft" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#6D28D9"/><stop offset="1" stop-color="#3B0764"/>
+    </linearGradient>
+    <linearGradient id="cubeRight" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2563EB"/><stop offset="1" stop-color="#0E7490"/>
+    </linearGradient>
+    <radialGradient id="glow" cx=".5" cy=".5" r=".5">
+      <stop offset="0" stop-color="#8B5CF6" stop-opacity=".55"/>
+      <stop offset="1" stop-color="#8B5CF6" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="soft" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="10"/>
+    </filter>
+    <filter id="ds" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="14" stdDeviation="12" flood-color="#000000" flood-opacity=".55"/>
+    </filter>
+  </defs>
+
+  <rect width="1280" height="420" rx="28" fill="url(#bg)"/>
+  <ellipse cx="980" cy="190" rx="330" ry="210" fill="url(#glow)"/>
+  <ellipse cx="180" cy="60" rx="260" ry="140" fill="url(#glow)" opacity=".5"/>
+
+  <!-- stars -->
+  <g fill="#FFFFFF">
+    <circle cx="70" cy="60" r="2" opacity=".9"/><circle cx="180" cy="130" r="1.6" opacity=".6"/>
+    <circle cx="300" cy="48" r="2.2" opacity=".8"/><circle cx="470" cy="90" r="1.5" opacity=".5"/>
+    <circle cx="620" cy="42" r="2" opacity=".85"/><circle cx="740" cy="120" r="1.4" opacity=".5"/>
+    <circle cx="860" cy="56" r="2.1" opacity=".8"/><circle cx="1120" cy="70" r="1.7" opacity=".65"/>
+    <circle cx="1210" cy="150" r="2.3" opacity=".9"/><circle cx="1040" cy="330" r="1.6" opacity=".55"/>
+    <circle cx="90" cy="330" r="1.8" opacity=".6"/><circle cx="560" cy="360" r="1.5" opacity=".5"/>
+    <circle cx="1180" cy="300" r="1.5" opacity=".6"/><circle cx="390" cy="330" r="1.3" opacity=".45"/>
+  </g>
+  <!-- constellation -->
+  <g stroke="#22D3EE" stroke-width="1.4" opacity=".55">
+    <path d="M70 60 L180 130 L300 48 L470 90" fill="none"/>
+    <path d="M860 56 L1120 70 L1210 150" fill="none"/>
+  </g>
+
+  <!-- floor grid -->
+  <g stroke="#8B5CF6" stroke-width="1" opacity=".18">
+    <path d="M0 360 L1280 330"/><path d="M0 392 L1280 372"/>
+    <path d="M160 420 L420 340"/><path d="M420 420 L620 338"/>
+    <path d="M700 420 L840 336"/><path d="M980 420 L1060 334"/>
+  </g>
+
+  <!-- isometric 3D cube cluster -->
+  <g filter="url(#ds)">
+    <!-- big cube -->
+    <g>
+      <polygon points="980,86 1086,147 980,208 874,147" fill="url(#cubeTop)"/>
+      <polygon points="874,147 980,208 980,330 874,269" fill="url(#cubeLeft)"/>
+      <polygon points="1086,147 980,208 980,330 1086,269" fill="url(#cubeRight)"/>
+      <polygon points="980,86 1086,147 980,208 874,147" fill="none" stroke="#DDD6FE" stroke-width="2" opacity=".7"/>
+      <!-- core -->
+      <circle cx="980" cy="147" r="30" fill="#0A0C1C" opacity=".35"/>
+      <circle cx="980" cy="147" r="19" fill="#22D3EE"/>
+      <circle cx="980" cy="147" r="19" fill="none" stroke="#FFFFFF" stroke-width="3" opacity=".85"/>
+      <circle cx="973" cy="140" r="6" fill="#FFFFFF" opacity=".9"/>
+    </g>
+    <!-- small cube left -->
+    <g opacity=".95">
+      <polygon points="812,196 868,228 812,260 756,228" fill="url(#cubeTop)"/>
+      <polygon points="756,228 812,260 812,324 756,292" fill="url(#cubeLeft)"/>
+      <polygon points="868,228 812,260 812,324 868,292" fill="url(#cubeRight)"/>
+    </g>
+    <!-- small cube right -->
+    <g opacity=".9">
+      <polygon points="1148,210 1196,238 1148,266 1100,238" fill="#22D3EE"/>
+      <polygon points="1100,238 1148,266 1148,322 1100,294" fill="#0E7490"/>
+      <polygon points="1196,238 1148,266 1148,322 1196,294" fill="#155E75"/>
+    </g>
+    <!-- floating shard -->
+    <polygon points="900,52 930,86 900,120 870,86" fill="#EC4899" opacity=".9"/>
+    <polygon points="900,52 930,86 900,120" fill="#BE185D" opacity=".9"/>
+  </g>
+  <ellipse cx="980" cy="352" rx="190" ry="20" fill="#000000" opacity=".45" filter="url(#soft)"/>
+
+  <!-- text -->
+  <text x="84" y="150" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="30" font-weight="600" letter-spacing="8" fill="#22D3EE">MODEL-AGNOSTIC · LOCAL-FIRST · GO</text>
+  <text x="78" y="248" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="118" font-weight="800" letter-spacing="6" fill="url(#title)">ORION</text>
+  <text x="84" y="300" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="31" fill="#E5E7EB">The OS agent that can do everything —</text>
+  <text x="84" y="340" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="31" fill="#A5B4FC">with an army of subagents.</text>
+</svg>
