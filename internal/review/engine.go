@@ -629,12 +629,26 @@ func (e *Engine) applyMemoryOp(p Proposal) (string, error) {
 	if p.TargetHash != "" && TargetHash(existing) != p.TargetHash {
 		return "", fmt.Errorf("review: memory %q changed since proposal %s was stored; refusing to apply against a version the owner was not shown — reject it and re-propose", memory.SafeSlugLabel(existing.Name, p.TargetSlug), p.ID)
 	}
+	var keepPtr *memory.TypedMemory
 	if p.KeepSlug != "" {
 		keep, found, err := e.Typed.Load(p.KeepSlug)
 		if err != nil || !found || memory.Slugify(keep.Name) != p.KeepSlug ||
 			(p.KeepHash != "" && TargetHash(keep) != p.KeepHash) {
 			return "", fmt.Errorf("review: consolidation survivor %q for proposal %s no longer exists unchanged; refusing to drop %q", memory.SafeSlugLabel("", p.KeepSlug), p.ID, memory.SafeSlugLabel(existing.Name, p.TargetSlug))
 		}
+		keepPtr = &keep
+	}
+	// Preview binding (fix round 3): the stored preview must be
+	// the preview recomputed from the target as it is now. A
+	// hand-edited fake preview — harmless-looking text over a
+	// real deletion — refuses here, however valid its hash is.
+	// Legacy proposals with no preview still apply (the CLI
+	// warns); pipeline proposals always carry one (validate).
+	if strings.TrimSpace(p.Preview) != "" && !PreviewMatchesTarget(p, existing, keepPtr) {
+		return "", fmt.Errorf("review: proposal %s preview does not match the current content of memory %q; refusing to apply against a preview the owner was not shown — reject it and re-propose", p.ID, memory.SafeSlugLabel(existing.Name, p.TargetSlug))
+	}
+	if p.MemoryType != "" && p.MemoryType != string(existing.Type) {
+		return "", fmt.Errorf("review: proposal %s labels memory %q as type %q but it is type %q; refusing to apply a mislabelled proposal — reject it and re-propose", p.ID, memory.SafeSlugLabel(existing.Name, p.TargetSlug), p.MemoryType, existing.Type)
 	}
 	if p.Op == ProposalOpDelete {
 		if err := e.Typed.Delete(existing.Name); err != nil {

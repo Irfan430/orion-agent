@@ -139,7 +139,7 @@ func TestUpdateApplyRedactsSecretHistory(t *testing.T) {
 		Kind: KindMemory, Op: ProposalOpUpdate, TargetSlug: "password-hunter2secret",
 		TargetHash: TargetHash(secretNamed), Title: "[redacted memory name]",
 		Description: "Irfan prefers green tea in the morning", Body: "Irfan prefers green tea in the morning",
-		Preview: "[redacted: current content withheld]", MemoryType: "user", Confidence: 0.9,
+		Preview: memory.RedactedPreview(secretNamed), MemoryType: "user", Confidence: 0.9,
 		Source: ProposalSourceMemoryPipeline,
 	})
 	if err != nil {

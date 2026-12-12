@@ -89,21 +89,12 @@ type heuristicRule struct {
 	confidence float64
 }
 
-// keepForgetPattern is negated-forget intent, not an enumeration of
-// exact phrases: a negator, optional ever/really, optional
-// want/wish/intend/plan/hope/need-to, optional ever, then forget —
-// "never want to forget", "never ever forget", "do not ever forget",
-// "don't want to ever forget" all match (fix round 2, P1-2R). The
-// want-to-never-forget order matches too.
-const keepForgetPattern = `(?:never|must\s+never|should\s+never|will\s+never|can\s+never|don'?t|do\s+not|must\s+not|should\s+not|won'?t|will\s+not|can'?t|cannot|not)\s+(?:ever\s+|really\s+)?(?:(?:want|wish|intend|plan|hope|need)\s+to\s+)?(?:ever\s+)?(?:to\s+)?forget|(?:want|wish|hope)\s+(?:to\s+)?never\s+(?:ever\s+)?forget`
-
+// Keep/removal framing is structural (fix round 3, P1-2S), decided
+// by analyzeFraming below: forget preceded within a window by any
+// negator or aversion verb is keep-this, never removal; removal is
+// only the bare imperative / no-longer shape. The extractor checks
+// framing before these content-marker rules.
 var heuristicRules = []heuristicRule{
-	// Keep-this phrasing first: negated-forget variants ("never
-	// want to forget", "never ever forget", "do not ever forget")
-	// are remember instructions, never removals (P1-4/P1-2R).
-	{keepRe, TypeUser, 0.95},
-	{regexp.MustCompile(`(?i)\b(no longer|not anymore)\b|(?:^|\s)আর না(?:\s|$|[।,.])|ভুলে যাও`), TypeUser, 0.9},
-	{regexp.MustCompile(`(?i)(?:^|\bplease\s+|\bto\s+)forget\b`), TypeUser, 0.9},
 	{regexp.MustCompile(`(?i)\b(my name is|i live in|i work as|i am from)\b|আমার নাম`), TypeUser, 0.9},
 	{regexp.MustCompile(`(?i)\b(decided|decision|we will use|let'?s use|going with)\b|সিদ্ধান্ত`), TypeProject, 0.8},
 	{regexp.MustCompile(`(?i)\b(i prefer|my preference|i like|i don'?t like|i hate|always|never|from now on)\b|পছন্দ|সবসময়`), TypeUser, 0.8},
@@ -111,11 +102,7 @@ var heuristicRules = []heuristicRule{
 
 // rememberPrefixRe strips the "remember that ..." framing so the
 // statement is the fact, not the request to store it.
-var rememberPrefixRe = regexp.MustCompile(`(?i)^(please\s+)?(?:i\s+|we\s+)?(remember(?:ing)?|keep in mind|` + keepForgetPattern + `)(\s+that)?\s*[:,-]?\s*`)
-
-// rememberToForgetRe is removal intent wearing remember framing:
-// "remember to forget X" asks for deletion, not keeping (P3).
-var rememberToForgetRe = regexp.MustCompile(`(?i)\bremember\s+to\s+forget\b`)
+var rememberPrefixRe = regexp.MustCompile(`(?i)^(please\s+)?(?:i\s+|we\s+)?(remember(?:ing)?|keep in mind)(\s+that)?\s*[:,-]?\s*`)
 
 // quotedOrLogRe marks sentences that are quoted/pasted third-party
 // text or transcript log lines, not the owner's own statement: a
@@ -145,29 +132,49 @@ func (HeuristicExtractor) Extract(turns []SourceTurn) []Candidate {
 			if len(strings.Fields(stmt)) < 3 || len([]rune(stmt)) > 4000 || quotedOrLogRe.MatchString(stmt) {
 				continue
 			}
-			for _, rule := range heuristicRules {
-				if !rule.re.MatchString(stmt) {
-					continue
-				}
-				clean := stripKeepFraming(stmt)
-				if len(strings.Fields(clean)) < 3 {
-					clean = stmt
-				}
-				key := strings.ToLower(clean)
-				if seen[key] {
-					break
-				}
-				seen[key] = true
-				out = append(out, Candidate{
-					Title:      DeriveTitle(clean),
-					Statement:  clean,
-					Type:       rule.typ,
-					Confidence: rule.confidence,
-					Source:     "heuristic",
-					TurnRef:    turn.Ref,
-				})
-				break
+			// Framing first: keep-this (negated/aversive forget,
+			// remember) and removal (bare imperative forget,
+			// no-longer) sentences are candidates whose statement
+			// keeps the framing decision resolution needs.
+			framing := analyzeFraming(stmt)
+			type ruleMatch struct {
+				typ        MemoryType
+				confidence float64
 			}
+			var match *ruleMatch
+			switch {
+			case framing.keep:
+				match = &ruleMatch{TypeUser, 0.95}
+			case framing.removal:
+				match = &ruleMatch{TypeUser, 0.9}
+			default:
+				for _, rule := range heuristicRules {
+					if rule.re.MatchString(stmt) {
+						match = &ruleMatch{rule.typ, rule.confidence}
+						break
+					}
+				}
+			}
+			if match == nil {
+				continue
+			}
+			clean := stripKeepFraming(stmt)
+			if len(strings.Fields(clean)) < 3 {
+				clean = stmt
+			}
+			key := strings.ToLower(clean)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, Candidate{
+				Title:      DeriveTitle(clean),
+				Statement:  clean,
+				Type:       match.typ,
+				Confidence: match.confidence,
+				Source:     "heuristic",
+				TurnRef:    turn.Ref,
+			})
 		}
 	}
 	return out
@@ -409,6 +416,22 @@ func mnemonicLike(text string) bool {
 // detectors that redact tool output) plus card/SSN/IBAN/NRIC/
 // hex-key/mnemonic shapes.
 func NeverStoreCategory(text string) (category string, refused bool) {
+	return neverStoreCategory(text, true)
+}
+
+// NeverStoreCategoryWithoutMnemonic is NeverStoreCategory without
+// the mnemonic word-run detector, for pair-concatenation checks
+// in proposal validation: joining two fields manufactures word
+// runs out of innocent prose and the pipeline's own redaction
+// notes, which must not refuse a legitimate proposal (fix round
+// 3). Individual fields are always checked with the full
+// detector, mnemonic included; split-token/label secrets across
+// fields are still caught here.
+func NeverStoreCategoryWithoutMnemonic(text string) (category string, refused bool) {
+	return neverStoreCategory(text, false)
+}
+
+func neverStoreCategory(text string, includeMnemonic bool) (category string, refused bool) {
 	text = normalizeBengaliDigits(text)
 	if pemHeaderRe.MatchString(text) || hexKeyRe.MatchString(text) {
 		return "credential", true
@@ -457,7 +480,7 @@ func NeverStoreCategory(text string) (category string, refused bool) {
 			return "credential", true
 		}
 	}
-	if mnemonicLike(text) {
+	if includeMnemonic && mnemonicLike(text) {
 		return "credential", true
 	}
 	if m := nidValueRe.FindStringSubmatch(text); m != nil && len(digitsOnly(m[1])) >= 8 {
@@ -573,49 +596,248 @@ type Resolution struct {
 	Similarity float64 // best token similarity found, 0..1
 }
 
-// Similarity thresholds. At or above noopSimilarity the candidate
-// says what the memory already says; at or above updateSimilarity
-// it is about the same fact with different content. Between them
-// sits the changed-value case ("green tea" → "black tea" shares
-// most tokens but is not the same fact), which is why negation
-// flips and refinements are checked before the NOOP band.
+// Similarity thresholds are for TARGETING only (which memory a
+// candidate is about, and whether a removal matches one). NOOP is
+// never similarity-based (fix round 3, P1-3S): isDuplicate decides
+// it strictly, and anything merely similar proposes UPDATE.
 const (
-	noopSimilarity   = 0.85
 	updateSimilarity = 0.45
 	deleteSimilarity = 0.35
 )
 
-// removalRe is removal INTENT, not the bare token "forget":
-// imperative forget ("forget that…", "please forget…", "want to
-// forget…"), no-longer phrasing, and explicit remove/delete.
-// Keep-this phrasing ("never forget", "don't want to forget") is
-// checked first and never resolves to deletion (fix round 1, P1-4).
-var removalRe = regexp.MustCompile(`(?i)\b(no longer|not anymore|remove|removed|stopped|quit|delete|deleted)\b|(?:^|\bplease\s+|\bto\s+)forget\b|(?:^|\s)আর না(?:\s|$|[।,.])|ভুলে যাও`)
-var keepRe = regexp.MustCompile(`(?i)\b(remember(?:ing)?|keep in mind|` + keepForgetPattern + `)\b|মনে র(া|ে)খ`)
-var negationRe = regexp.MustCompile(`(?i)\b(not|no|never|don'?t|doesn'?t|didn'?t|isn'?t|aren'?t|won'?t|can'?t)\b|(?:^|\s)(?:না|নয়)(?:\s|$|[।,.])`)
+// --- Keep/removal framing (structural, fix round 3 P1-2S) ---
+//
+// Forget preceded within a bounded window by ANY negator or
+// aversion verb (never/not/can't/cannot/mustn't/shouldn't/hate/
+// afraid/afford/…) is keep-this phrasing: never removal, never a
+// negation flip. Removal is only the bare imperative shape
+// (forget/remove/delete at the head of the clause, please/want-to/
+// remember-to wrappers) or no-longer phrasing, with no negator or
+// aversion verb in the window. Any other forget ("try to forget",
+// "I forget…") is non-removal framing. This is a window rule, not
+// an enumeration of keep phrases: the next ordinary negated or
+// aversive verb phrase cannot walk around it.
 
-// stripKeepFraming removes remember/never-forget framing so the
-// fact itself is what resolution compares.
-func stripKeepFraming(stmt string) string {
-	if rememberToForgetRe.MatchString(stmt) {
-		// Removal intent: strip only the remember-to wrapper so
-		// the forget imperative is what resolution sees.
-		loc := rememberToForgetRe.FindStringIndex(stmt)
-		return strings.TrimSpace("forget " + stmt[loc[1]:])
-	}
-	clean := strings.TrimSpace(rememberPrefixRe.ReplaceAllString(stmt, ""))
-	// Mid-sentence framing: "I don't want to forget that I prefer…"
-	if loc := keepRe.FindStringIndex(clean); loc != nil && loc[0] > 0 {
-		rest := strings.TrimSpace(clean[loc[1]:])
-		rest = strings.TrimSpace(strings.TrimPrefix(rest, "that"))
-		if len(strings.Fields(rest)) >= 3 {
-			return rest
+type framing struct {
+	keep    bool
+	removal bool
+	fact    string // statement with framing stripped, when extractable
+}
+
+// negatorAversionWords: any of these in the window before forget
+// (or remove/delete) makes it keep-this. Contractions are
+// normalised to "… not" before tokenising, so mustn't/shouldn't/
+// can't all arrive as the negator "not".
+var negatorAversionWords = map[string]bool{
+	"never": true, "not": true, "no": true, "none": true,
+	"nobody": true, "nothing": true, "nowhere": true,
+	"neither": true, "nor": true, "hate": true, "hates": true,
+	"hated": true, "afraid": true, "fear": true, "fears": true,
+	"feared": true, "scared": true, "dread": true, "dreads": true,
+	"dreaded": true, "reluctant": true, "unwilling": true,
+	"refuse": true, "refuses": true, "refused": true,
+	"avoid": true, "avoids": true, "avoided": true,
+	"afford": true, "bear": true, "unable": true,
+	"impossible": true, "না": true, "নয়": true,
+}
+
+// imperativePrefixWords may precede a bare imperative forget/
+// remove/delete without changing its shape ("please forget…",
+// "I want to forget…", "remember to forget…", "let me forget…").
+var imperativePrefixWords = map[string]bool{
+	"please": true, "just": true, "now": true, "kindly": true,
+	"remember": true, "to": true, "want": true, "wants": true,
+	"need": true, "needs": true, "going": true, "i": true,
+	"we": true, "you": true, "let": true, "me": true,
+	"us": true, "help": true,
+}
+
+var negationRe = regexp.MustCompile(`(?i)\b(not|no|never|cannot|\w+n'?t)\b|(?:^|\s)(?:না|নয়)(?:\s|$|[।,.])`)
+
+// clauseWords tokenises a statement for framing analysis:
+// lowercase words, contractions normalised ("can't" → "can not",
+// "mustn't" → "must not"), clause boundaries kept as markers.
+func clauseWords(stmt string) []string {
+	s := strings.ToLower(stmt)
+	s = strings.ReplaceAll(s, "’", "'")
+	s = strings.ReplaceAll(s, "can't", "can not")
+	s = strings.ReplaceAll(s, "cannot", "can not")
+	s = strings.ReplaceAll(s, "won't", "will not")
+	s = strings.ReplaceAll(s, "shan't", "shall not")
+	s = strings.ReplaceAll(s, "n't", " not")
+	var out []string
+	var cur []rune
+	flush := func() {
+		if len(cur) > 0 {
+			out = append(out, string(cur))
+			cur = nil
 		}
 	}
-	if len(strings.Fields(clean)) >= 3 {
-		return clean
+	for _, r := range s {
+		switch {
+		case unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsMark(r):
+			cur = append(cur, r)
+		case strings.ContainsRune(",;:!?।.", r):
+			flush()
+			out = append(out, string(r))
+		default:
+			flush()
+		}
 	}
-	return stmt
+	flush()
+	return out
+}
+
+func isClauseBoundary(tok string) bool {
+	return len(tok) == 1 && strings.ContainsRune(",;:!?।.", []rune(tok)[0])
+}
+
+// negatorAversionBefore reports whether a negator/aversion word
+// appears within the bounded window before tokens[idx], in the
+// same clause.
+func negatorAversionBefore(tokens []string, idx int) bool {
+	words := 0
+	for i := idx - 1; i >= 0 && words < 8; i-- {
+		if isClauseBoundary(tokens[i]) {
+			return false
+		}
+		words++
+		if negatorAversionWords[tokens[i]] {
+			return true
+		}
+	}
+	return false
+}
+
+// imperativeShape reports whether tokens[idx] heads its clause
+// modulo imperative prefix words.
+func imperativeShape(tokens []string, idx int) bool {
+	for i := idx - 1; i >= 0; i-- {
+		if isClauseBoundary(tokens[i]) {
+			return true
+		}
+		if !imperativePrefixWords[tokens[i]] {
+			return false
+		}
+	}
+	return true
+}
+
+var forgetWordRe = regexp.MustCompile(`(?i)\bforget(?:ting)?\b`)
+
+// factAfterWord extracts the text after the nth occurrence of a
+// verb pattern, stripping leading that/about and punctuation.
+func factAfterWord(stmt string, re *regexp.Regexp, occurrence int) string {
+	locs := re.FindAllStringIndex(stmt, -1)
+	if occurrence >= len(locs) {
+		return ""
+	}
+	rest := strings.TrimSpace(stmt[locs[occurrence][1]:])
+	rest = strings.TrimLeft(rest, " :,-")
+	for _, prefix := range []string{"that ", "about "} {
+		if strings.HasPrefix(strings.ToLower(rest), prefix) {
+			rest = strings.TrimSpace(rest[len(prefix):])
+		}
+	}
+	return strings.TrimSpace(rest)
+}
+
+// analyzeFraming decides keep vs removal vs neither for one
+// statement, structurally (see the section comment).
+func analyzeFraming(stmt string) framing {
+	tokens := clauseWords(stmt)
+	// Bengali keep/removal shapes.
+	if strings.Contains(stmt, "মনে রা") || strings.Contains(stmt, "মনে রে") {
+		fact := stmt
+		if idx := strings.Index(stmt, "যে "); idx >= 0 {
+			fact = strings.TrimSpace(stmt[idx+len("যে "):])
+		}
+		return framing{keep: true, fact: fact}
+	}
+	if strings.Contains(stmt, "ভুল") {
+		if strings.Contains(stmt, " না") || strings.Contains(stmt, "না।") {
+			fact := stmt
+			if idx := strings.Index(stmt, "যে "); idx >= 0 {
+				fact = strings.TrimSpace(stmt[idx+len("যে "):])
+			}
+			return framing{keep: true, fact: fact}
+		}
+		if strings.Contains(stmt, "ভুলে যাও") || strings.Contains(stmt, "ভুলতে চাই") {
+			return framing{removal: true, fact: stmt}
+		}
+	}
+	// Forget: first occurrence decides.
+	forgetOccurrence := 0
+	for i, tok := range tokens {
+		if tok != "forget" && tok != "forgetting" {
+			continue
+		}
+		fact := factAfterWord(stmt, forgetWordRe, forgetOccurrence)
+		switch {
+		case negatorAversionBefore(tokens, i):
+			return framing{keep: true, fact: fact}
+		case tok == "forget" && imperativeShape(tokens, i):
+			return framing{removal: true, fact: fact}
+		default:
+			// Non-imperative forget is never removal.
+			return framing{keep: true, fact: fact}
+		}
+	}
+	// No-longer shapes are removal in themselves (their own
+	// no/not is the shape, not a negator in the window).
+	for i, tok := range tokens {
+		if i+1 < len(tokens) &&
+			((tok == "no" && tokens[i+1] == "longer") ||
+				(tok == "not" && tokens[i+1] == "anymore") ||
+				(tok == "আর" && tokens[i+1] == "না")) {
+			if negatorAversionBefore(tokens, i) {
+				return framing{keep: true, fact: stmt}
+			}
+			fact := regexp.MustCompile(`(?i)\b(no longer|not anymore)\b|আর না`).ReplaceAllString(stmt, "")
+			return framing{removal: true, fact: strings.Join(strings.Fields(fact), " ")}
+		}
+	}
+	// Remove/delete and past-removal verbs.
+	for i, tok := range tokens {
+		switch tok {
+		case "remove", "delete", "erase", "removed", "deleted", "stopped", "quit":
+		default:
+			continue
+		}
+		if negatorAversionBefore(tokens, i) {
+			return framing{keep: true, fact: stmt}
+		}
+		return framing{removal: true, fact: stmt}
+	}
+	// Remember framing is keep-this.
+	if loc := rememberPrefixRe.FindStringIndex(stmt); loc != nil {
+		return framing{keep: true, fact: strings.TrimSpace(stmt[loc[1]:])}
+	}
+	if strings.Contains(strings.ToLower(stmt), "keep in mind") {
+		return framing{keep: true, fact: stmt}
+	}
+	return framing{}
+}
+
+// stripKeepFraming renders a statement for candidate storage:
+// keep framing is stripped to the fact; removal framing is kept
+// as a bare "forget <fact>" so resolution still sees removal.
+func stripKeepFraming(stmt string) string {
+	f := analyzeFraming(stmt)
+	switch {
+	case f.removal:
+		if len(strings.Fields(f.fact)) >= 2 && !strings.EqualFold(f.fact, stmt) {
+			return "forget " + f.fact
+		}
+		return stmt
+	case f.keep:
+		if len(strings.Fields(f.fact)) >= 3 {
+			return f.fact
+		}
+		return stmt
+	default:
+		return stmt
+	}
 }
 
 // stopwords are dropped before similarity so shared grammar does
@@ -739,23 +961,6 @@ func seqEqual(a, b []string) bool {
 	return true
 }
 
-func seqMultisetEqual(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	counts := map[string]int{}
-	for _, x := range a {
-		counts[x]++
-	}
-	for _, x := range b {
-		counts[x]--
-		if counts[x] < 0 {
-			return false
-		}
-	}
-	return true
-}
-
 // seqContiguous reports whether sub appears as a contiguous run in
 // super, in order.
 func seqContiguous(sub, super []string) bool {
@@ -764,33 +969,6 @@ func seqContiguous(sub, super []string) bool {
 	}
 	for i := 0; i+len(sub) <= len(super); i++ {
 		if seqEqual(sub, super[i:i+len(sub)]) {
-			return true
-		}
-	}
-	return false
-}
-
-// relationMarkers are words whose presence makes order/subset
-// unsafe to call identity: comparatives and preference relations
-// ("green tea over black tea", "more than"), transfer verbs with
-// two roles ("gave", "sent", "paid"), and ordering words. A
-// relation-bearing statement NOOPs only on exact ordered equality
-// with the stored field; anything else proposes UPDATE for the
-// owner. When in doubt, UPDATE — never a silent NOOP.
-var relationMarkers = map[string]bool{
-	"than": true, "over": true, "more": true, "less": true,
-	"better": true, "worse": true, "rather": true, "instead": true,
-	"gave": true, "give": true, "given": true, "sent": true,
-	"send": true, "paid": true, "pay": true, "owe": true,
-	"owed": true, "borrowed": true, "lent": true, "taught": true,
-	"told": true, "asked": true, "before": true, "after": true,
-	"above": true, "below": true, "higher": true, "lower": true,
-	"older": true, "younger": true, "first": true, "last": true,
-}
-
-func hasRelationMarker(seq []string) bool {
-	for _, tok := range seq {
-		if relationMarkers[tok] {
 			return true
 		}
 	}
@@ -838,15 +1016,17 @@ func memorySimilarity(stmt string, m TypedMemory) float64 {
 }
 
 // isDuplicate reports whether the statement says exactly what the
-// memory already says — the only NOOP case. Strict and
-// order-sensitive by design (fix rounds 1-2, P1-5/P1-3R): exact
-// ordered equality with the description or a current-body line;
-// relation-free reordering; or ordered contiguous containment
-// (a body line must be mostly covered). Relation-bearing
-// statements (comparative/preference/role) NOOP only on exact
-// ordered equality, negation parity is checked per matched
-// field/line, and numeric tokens must agree. Anything else that
-// is merely similar is a changed fact and proposes an UPDATE for
+// memory already says — the only NOOP case, and strictly so (fix
+// round 3, P1-3S): exact ordered token equality (normalised:
+// case, punctuation, stopwords, light stemming) with the
+// description or a current-body line, or strict ordered
+// containment — the statement's token sequence appears as a
+// contiguous ordered run inside the field (a body line must also
+// be mostly covered, so a short statement inside a long line is
+// not identity) — with negation parity per matched field/line
+// and numeric agreement. There is no similarity-based NOOP and
+// no relation-marker list: reordered, role-reversed, or merely
+// similar statements are changed facts and propose UPDATE for
 // the owner, never a silent NOOP.
 func isDuplicate(stmt string, m TypedMemory) bool {
 	stmtSeq := contentTokenSeq(stmt)
@@ -876,30 +1056,15 @@ func isDuplicate(stmt string, m TypedMemory) bool {
 		if len(f.seq) == 0 {
 			continue
 		}
-		// Negation parity is per matched field/line, not
-		// description-only: a negated body line must not NOOP its
-		// positive restatement (P1-3R).
+		// Negation parity is per matched field/line: a negated
+		// body line must not NOOP its positive restatement.
 		if negationRe.MatchString(stmt) != negationRe.MatchString(f.text) {
 			continue
 		}
 		if seqEqual(stmtSeq, f.seq) {
 			return true
 		}
-		if hasRelationMarker(stmtSeq) || hasRelationMarker(f.seq) {
-			// Comparative/preference/role statements: subset or
-			// reordered tokens can reverse the relation
-			// ("prefers black tea" inside "prefers green tea over
-			// black tea"; "Bob gave Alice" vs "Alice gave Bob").
-			// Only exact ordered equality (above) is identity.
-			continue
-		}
-		if seqMultisetEqual(stmtSeq, f.seq) {
-			return true // reordered, relation-free: same fact
-		}
 		if seqContiguous(stmtSeq, f.seq) {
-			// Ordered contiguous containment. A body line must
-			// also be mostly covered, so a short statement inside
-			// a long line is not identity.
 			if !f.line || float64(len(stmtSeq)) >= 0.6*float64(len(f.seq)) {
 				return true
 			}
@@ -917,10 +1082,13 @@ func ResolveCandidate(c Candidate, existing []TypedMemory) Resolution {
 		res.Op, res.Reason = OpNoop, "empty statement"
 		return res
 	}
-	keep := keepRe.MatchString(stmt) && !rememberToForgetRe.MatchString(stmt)
+	framing := analyzeFraming(stmt)
 	matchStmt := stmt
-	if keep {
-		matchStmt = stripKeepFraming(stmt)
+	if (framing.keep || framing.removal) && len(strings.Fields(framing.fact)) >= 2 {
+		// Match on the fact, not the framing: keep phrasing must
+		// not read as a negation flip, removal phrasing must not
+		// dilute the match.
+		matchStmt = framing.fact
 	}
 	// Best-matching existing memory, deterministic on ties
 	// (existing order is name-sorted from TypedStore.List).
@@ -948,7 +1116,7 @@ func ResolveCandidate(c Candidate, existing []TypedMemory) Resolution {
 		res.TargetName = existing[idx].Name
 	}
 
-	if !keep && removalRe.MatchString(stmt) {
+	if framing.removal {
 		if bestIdx >= 0 && bestSim >= deleteSimilarity {
 			target(bestIdx)
 			res.Op, res.Reason = OpDelete, "removal statement matches existing memory"
@@ -1230,10 +1398,12 @@ func survivorIs(a, b TypedMemory) bool { // is a the better survivor than b?
 // merge band with identical numeric tokens (empty on both sides is
 // agreement) and negation parity. Either way a drop is proposed
 // only in a direction that loses nothing: the dropped copy's
-// description/body tokens must be a subset of the survivor's (a
-// one-token substitution — Monday vs Tuesday in a long body — is a
-// changed fact, not a duplicate, however high the similarity), its
-// ## History tokens must survive in the keeper, and the keeper's
+// description/body token sequences must be ordered-contained in
+// the survivor's (order-sensitive, fix round 3: a one-token
+// substitution — Monday vs Tuesday — or a role reversal — "Alice
+// hired Bob" vs "Bob hired Alice" — is a changed fact, not a
+// duplicate, however high the token similarity), its ## History
+// sequence must survive in the keeper, and the keeper's
 // type must rank at least the drop's. The survivor is the copy
 // that loses least (type, provenance, detail), not merely the
 // newest. Stale means drift-flagged project/reference, or a
@@ -1243,8 +1413,10 @@ func survivorIs(a, b TypedMemory) bool { // is a the better survivor than b?
 // dropped. Nothing is deleted here; the owner approves each drop.
 func ConsolidationPlan(existing []TypedMemory, now time.Time, staleAfter time.Duration) []ConsolidationFinding {
 	type prepared struct {
-		descTokens, bodyTokens, historyTokens, allTokens, numeric map[string]bool
-		negated                                                   bool
+		descTokens, bodyTokens, numeric map[string]bool
+		descSeq, bodySeq                []string
+		historySeq, allSeq              []string
+		negated                         bool
 	}
 	prep := make([]prepared, len(existing))
 	for i, m := range existing {
@@ -1252,17 +1424,29 @@ func ConsolidationPlan(existing []TypedMemory, now time.Time, staleAfter time.Du
 		if idx := strings.Index(m.Body, "\n## History"); idx >= 0 {
 			history = m.Body[idx:]
 		}
+		historySeq := contentTokenSeq(history)
+		// Strip the section heading tokens; the fact sequence is
+		// what must survive in the keeper.
+		for len(historySeq) > 0 && (historySeq[0] == "history" ||
+			historySeq[0] == "previous" || historySeq[0] == "version") {
+			historySeq = historySeq[1:]
+		}
 		prep[i] = prepared{
-			descTokens:    contentTokens(m.Description),
-			bodyTokens:    contentTokens(currentBody(m.Body)),
-			historyTokens: contentTokens(history),
-			allTokens:     contentTokens(m.Description + " " + m.Body),
-			numeric:       numericTokens(m.Description + " " + currentBody(m.Body)),
-			negated:       negationRe.MatchString(m.Description + " " + currentBody(m.Body)),
+			descTokens: contentTokens(m.Description),
+			bodyTokens: contentTokens(currentBody(m.Body)),
+			descSeq:    contentTokenSeq(m.Description),
+			bodySeq:    contentTokenSeq(currentBody(m.Body)),
+			historySeq: historySeq,
+			allSeq:     contentTokenSeq(m.Description + " " + m.Body),
+			numeric:    numericTokens(m.Description + " " + currentBody(m.Body)),
+			negated:    negationRe.MatchString(m.Description + " " + currentBody(m.Body)),
 		}
 	}
-	subsetOrEmpty := func(sub, super map[string]bool) bool {
-		return len(sub) == 0 || tokenSubset(sub, super)
+	// orderedOrEmpty: the drop sequence appears in the keeper in
+	// order, contiguously — token-set subset is not enough, it
+	// cannot see role reversal.
+	orderedOrEmpty := func(sub, super []string) bool {
+		return len(sub) == 0 || seqEqual(sub, super) || seqContiguous(sub, super)
 	}
 	type pair struct {
 		keep, drop int
@@ -1299,11 +1483,11 @@ func ConsolidationPlan(existing []TypedMemory, now time.Time, staleAfter time.Du
 				if keepType < dropType {
 					continue
 				}
-				if !exact && !(subsetOrEmpty(prep[drop].descTokens, prep[keep].descTokens) &&
-					subsetOrEmpty(prep[drop].bodyTokens, prep[keep].bodyTokens)) {
+				if !exact && !(orderedOrEmpty(prep[drop].descSeq, prep[keep].descSeq) &&
+					orderedOrEmpty(prep[drop].bodySeq, prep[keep].bodySeq)) {
 					continue
 				}
-				if !subsetOrEmpty(prep[drop].historyTokens, prep[keep].allTokens) {
+				if !orderedOrEmpty(prep[drop].historySeq, prep[keep].allSeq) {
 					continue
 				}
 				chosen = di

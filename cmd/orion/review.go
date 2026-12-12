@@ -283,9 +283,9 @@ func cmdReviewDecide(action, id string, force bool) error {
 		return err
 	}
 	if action == "apply" {
-		fmt.Printf("applied %s (%s) -> %s\n", p.ID, p.Title, p.AppliedTarget)
+		fmt.Printf("applied %s (%s) -> %s\n", safeRenderField(p.ID), safeRenderField(p.Title), safeRenderField(p.AppliedTarget))
 	} else {
-		fmt.Printf("rejected %s (%s); nothing was created\n", p.ID, p.Title)
+		fmt.Printf("rejected %s (%s); nothing was created\n", safeRenderField(p.ID), safeRenderField(p.Title))
 	}
 	return nil
 }
@@ -303,6 +303,17 @@ func printProposal(engine *review.Engine, p review.Proposal) {
 	fmt.Print(renderProposal(engine, p))
 }
 
+// safeRenderField renders one proposal field for the terminal:
+// a hand-edited secret-shaped field is redacted by category,
+// never printed verbatim into the terminal/transcript, even
+// though apply would refuse the proposal (fix round 3).
+func safeRenderField(s string) string {
+	if category, refused := memory.NeverStoreCategory(s); refused {
+		return "[redacted: field matches the never-store list (" + category + "); withheld]"
+	}
+	return s
+}
+
 func renderProposal(engine *review.Engine, p review.Proposal) string {
 	var b strings.Builder
 	refs := make([]string, len(p.TurnRefs))
@@ -310,7 +321,8 @@ func renderProposal(engine *review.Engine, p review.Proposal) string {
 		refs[i] = fmt.Sprintf("%d", r)
 	}
 	fmt.Fprintf(&b, "%s [%s] %s — %s (confidence %.2f, session %s, turns %s)\n",
-		p.ID, p.Status, p.Kind, p.Title, p.Confidence, p.SessionID, strings.Join(refs, ","))
+		safeRenderField(p.ID), safeRenderField(string(p.Status)), safeRenderField(string(p.Kind)),
+		safeRenderField(p.Title), p.Confidence, safeRenderField(p.SessionID), strings.Join(refs, ","))
 	// Operation + target + source: the owner must know whether
 	// they are signing a creation, a rewrite, or a deletion.
 	targetLabel := memory.SafeSlugLabel(p.Title, p.TargetSlug)
@@ -325,7 +337,7 @@ func renderProposal(engine *review.Engine, p review.Proposal) string {
 	if p.Kind == review.KindMemory && p.MemoryType != "" {
 		// The type that results (add/update) or goes away
 		// (delete, incl. a feedback drop) is part of the signature.
-		fmt.Fprintf(&b, "  type: %s\n", p.MemoryType)
+		fmt.Fprintf(&b, "  type: %s\n", safeRenderField(p.MemoryType))
 	}
 	if p.KeepSlug != "" {
 		fmt.Fprintf(&b, "  consolidation survivor kept: %q\n", memory.SafeSlugLabel("", p.KeepSlug))
@@ -343,20 +355,57 @@ func renderProposal(engine *review.Engine, p review.Proposal) string {
 	case review.ProposalSourceMemoryPipeline:
 		src := "  source: memory-pipeline (deterministic extraction/resolution, no model call)"
 		if p.CandidateSource != "" {
-			src += ", candidate source: " + p.CandidateSource
+			src += ", candidate source: " + safeRenderField(p.CandidateSource)
 		}
 		b.WriteString(src + "\n")
 	case review.ProposalSourceMistakeLedger:
 		// M-D4: no model proposed this and there are no turns to
 		// cite — the provenance is the distinct sessions/chats
 		// the deterministic finding recurred in.
+		occurrences := make([]string, len(p.Occurrences))
+		for i, occ := range p.Occurrences {
+			occurrences[i] = safeRenderField(occ)
+		}
 		fmt.Fprintf(&b, "  source: mistake ledger (deterministic, no model call), fingerprint %s, seen in %d distinct session(s): %s\n",
-			p.Fingerprint, p.OccurrenceCount, strings.Join(p.Occurrences, ", "))
+			safeRenderField(p.Fingerprint), p.OccurrenceCount, strings.Join(occurrences, ", "))
 	}
 	if p.Description != "" {
-		fmt.Fprintf(&b, "  %s\n", p.Description)
+		fmt.Fprintf(&b, "  %s\n", safeRenderField(p.Description))
 	}
-	if p.Preview != "" {
+	// Preview binding (fix round 3): for a pending update/delete,
+	// verify the stored preview against the target as it is now.
+	// A mismatch is marked unverified, the stored text is not
+	// shown as current content, and the recomputed preview is
+	// shown instead — apply refuses such a proposal.
+	displayPreview := safeRenderField(p.Preview)
+	if p.Status == review.StatusPending && engine != nil && engine.Typed != nil &&
+		p.Kind == review.KindMemory &&
+		(p.Op == review.ProposalOpUpdate || p.Op == review.ProposalOpDelete) &&
+		strings.TrimSpace(p.Preview) != "" {
+		if target, found, err := engine.Typed.Load(p.TargetSlug); err == nil && found {
+			var keepPtr *memory.TypedMemory
+			if p.KeepSlug != "" {
+				if keep, kfound, kerr := engine.Typed.Load(p.KeepSlug); kerr == nil && kfound {
+					keepPtr = &keep
+				}
+			}
+			if !review.PreviewMatchesTarget(p, target, keepPtr) {
+				b.WriteString("  WARNING: stored preview does not match the current target content (unverified or hand-edited) — apply will refuse; reject and re-propose. Recomputed current content is shown below instead of the stored preview.\n")
+				displayPreview = memory.RedactedPreview(target)
+				if keepPtr != nil {
+					displayPreview = "Dropped memory:\n" + displayPreview +
+						"\n\nSurvivor kept:\n" + memory.RedactedPreview(*keepPtr)
+				}
+			}
+			if p.MemoryType != "" && p.MemoryType != string(target.Type) {
+				fmt.Fprintf(&b, "  WARNING: type label %q does not match the target memory type %q — apply will refuse\n",
+					safeRenderField(p.MemoryType), target.Type)
+			}
+		} else {
+			b.WriteString("  WARNING: stored preview is unverified — the target memory cannot be loaded to check it against current content\n")
+		}
+	}
+	if displayPreview != "" {
 		label := "current content"
 		if p.Op == review.ProposalOpUpdate {
 			label = "current content (being replaced)"
@@ -364,25 +413,30 @@ func renderProposal(engine *review.Engine, p review.Proposal) string {
 			label = "current content (being deleted)"
 		}
 		fmt.Fprintf(&b, "  %s:\n", label)
-		for _, line := range strings.Split(strings.TrimSpace(p.Preview), "\n") {
+		for _, line := range strings.Split(strings.TrimSpace(displayPreview), "\n") {
 			fmt.Fprintf(&b, "    %s\n", line)
 		}
 	}
 	if p.Kind == review.KindFeedback {
-		fmt.Fprintf(&b, "  rule: %s\n  why: %s\n  how: %s\n", p.Rule, p.Why, p.How)
+		fmt.Fprintf(&b, "  rule: %s\n  why: %s\n  how: %s\n",
+			safeRenderField(p.Rule), safeRenderField(p.Why), safeRenderField(p.How))
 	} else if p.Body != "" {
 		if p.Op == review.ProposalOpUpdate {
 			b.WriteString("  proposed new content:\n")
 		}
-		for _, line := range strings.Split(strings.TrimSpace(p.Body), "\n") {
+		for _, line := range strings.Split(strings.TrimSpace(safeRenderField(p.Body)), "\n") {
 			fmt.Fprintf(&b, "  %s\n", line)
 		}
 	}
 	if len(p.Tools) > 0 {
-		fmt.Fprintf(&b, "  tools: %s\n", strings.Join(p.Tools, ", "))
+		tools := make([]string, len(p.Tools))
+		for i, tool := range p.Tools {
+			tools[i] = safeRenderField(tool)
+		}
+		fmt.Fprintf(&b, "  tools: %s\n", strings.Join(tools, ", "))
 	}
 	if p.AppliedTarget != "" {
-		fmt.Fprintf(&b, "  applied -> %s\n", p.AppliedTarget)
+		fmt.Fprintf(&b, "  applied -> %s\n", safeRenderField(p.AppliedTarget))
 	}
 	if p.Status == review.StatusPending && engine != nil && engine.Typed != nil {
 		switch {
@@ -417,15 +471,16 @@ func renderProposal(engine *review.Engine, p review.Proposal) string {
 					prov = "user (legacy)"
 				}
 				fmt.Fprintf(&b, "  WARNING: memory %q already exists (type %s, provenance %s) — apply will refuse; use apply --force only if replacing it is intended\n",
-					memory.Slugify(p.Title), existing.Type, prov)
+					memory.SafeSlugLabel(p.Title, memory.Slugify(p.Title)), existing.Type, prov)
 			} else if err != nil {
 				fmt.Fprintf(&b, "  WARNING: memory %q exists but cannot be read (%v) — apply will refuse without --force\n",
-					memory.Slugify(p.Title), err)
+					memory.SafeSlugLabel(p.Title, memory.Slugify(p.Title)), err)
 			}
 		case p.Kind == review.KindSkill:
 			target := filepath.Join(engine.SkillsDir, memory.Slugify(p.Title)+".md")
 			if _, err := os.Stat(target); err == nil {
-				fmt.Fprintf(&b, "  WARNING: skill file %s already exists — apply will refuse to overwrite it\n", target)
+				fmt.Fprintf(&b, "  WARNING: skill file %s already exists — apply will refuse to overwrite it\n",
+					filepath.Join(engine.SkillsDir, memory.SafeSlugLabel(p.Title, memory.Slugify(p.Title))+".md"))
 			}
 		}
 	}

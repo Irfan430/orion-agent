@@ -30,7 +30,6 @@ func TestResolveDuplicateFactIsNoop(t *testing.T) {
 	}{
 		{"identical", "Irfan prefers green tea in the morning"},
 		{"identical with period and case", "irfan prefers green tea in the morning."},
-		{"reordered", "In the morning Irfan prefers green tea"},
 		{"contained in body", "prefers green tea in the morning"},
 	}
 	for _, tc := range cases {
@@ -52,6 +51,10 @@ func TestResolveChangedFactIsUpdate(t *testing.T) {
 		stmt string
 	}{
 		{"changed value", "Irfan prefers black tea in the morning"},
+		// Reordering is not identity (fix round 3): NOOP is exact
+		// ordered equality or ordered containment only, so a
+		// reordered statement proposes UPDATE for the owner.
+		{"reordered", "In the morning Irfan prefers green tea"},
 		{"negation flip", "Irfan does not prefer green tea in the morning"},
 		{"refinement adds detail", "Irfan prefers green tea in the morning with ginger and no sugar"},
 	}

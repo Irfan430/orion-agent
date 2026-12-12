@@ -284,9 +284,40 @@ func TargetHash(m memory.TypedMemory) string {
 	return hex.EncodeToString(h[:])
 }
 
+// PreviewMatchesTarget reports whether a proposal's stored
+// Preview is exactly the preview the pipeline would render for
+// the target (and consolidation survivor) as they are now —
+// candidate/forget form, or consolidation dropped/survivor form,
+// truncated as ProposeConsolidation truncates. A hand-edited
+// fake preview does not match: apply refuses it and the CLI
+// marks it unverified and shows the recomputed content instead
+// (fix round 3). TargetHash binds the version; this binds the
+// display the owner signed.
+func PreviewMatchesTarget(p Proposal, target memory.TypedMemory, keep *memory.TypedMemory) bool {
+	if strings.TrimSpace(p.Preview) == "" {
+		return false
+	}
+	forms := []string{memory.RedactedPreview(target)}
+	dropped := "Dropped memory:\n" + memory.RedactedPreview(target)
+	forms = append(forms, truncateRunes(dropped, 4000))
+	if keep != nil {
+		forms = append(forms, truncateRunes(
+			dropped+"\n\nSurvivor kept:\n"+memory.RedactedPreview(*keep), 4000))
+	}
+	for _, form := range forms {
+		if p.Preview == form {
+			return true
+		}
+	}
+	return false
+}
+
 // Provenance identifier shapes (fix round 1, P2-1/P2-3): plain
 // identifiers only, bounded length.
 var (
+	// redactionProseRe matches the pipeline's own "[redacted: …]"
+	// notes, stripped before pair-concatenation never-store joins.
+	redactionProseRe      = regexp.MustCompile(`\[redacted[^\]]*\]`)
 	safeIdentifierRe      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$`)
 	safeCandidateSourceRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$`)
 	proposalIDRe          = regexp.MustCompile(`^rev-[A-Za-z0-9-]{1,64}$`)
@@ -347,7 +378,27 @@ func validateProposal(p Proposal, validRefs, userRefs map[int]bool, knownTools m
 	{
 		fields := []string{p.Title, p.Description, p.Body, p.Rule, p.Why, p.How,
 			p.Preview, p.SessionID, p.CandidateSource}
-		checks := append([]string{}, fields...)
+		// Individual fields: full detector. Pair/triple joins:
+		// mnemonic-scoped detector with the pipeline's own
+		// redaction prose stripped — joining fields manufactures
+		// word runs out of innocent text and redaction notes
+		// ("…Survivor kept: morning-tea." + "Dropped memory:
+		// [redacted: …]"), which refused legitimate secret-drop
+		// consolidations as a false mnemonic (fix round 3).
+		for _, field := range fields {
+			if category, refused := memory.NeverStoreCategory(field); refused {
+				return fmt.Errorf("proposal matches the never-store list (%s); refused", category)
+			}
+		}
+		stripRedaction := func(s string) string {
+			return redactionProseRe.ReplaceAllString(s, " ")
+		}
+		joinFields := make([]string, len(fields))
+		for i, f := range fields {
+			joinFields[i] = stripRedaction(f)
+		}
+		fields = joinFields
+		var checks []string
 		// No join-everything check: concatenating all fields
 		// manufactures a long mixed-case token out of innocent
 		// title+description+body+session text. Ordered pairs (and
@@ -381,7 +432,7 @@ func validateProposal(p Proposal, validRefs, userRefs map[int]bool, knownTools m
 			}
 		}
 		for _, field := range checks {
-			if category, refused := memory.NeverStoreCategory(field); refused {
+			if category, refused := memory.NeverStoreCategoryWithoutMnemonic(field); refused {
 				return fmt.Errorf("proposal matches the never-store list (%s); refused", category)
 			}
 		}
