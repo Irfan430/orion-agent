@@ -50,6 +50,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/irfan/orion/internal/memory"
 	"github.com/irfan/orion/internal/skills"
 )
 
@@ -67,6 +68,18 @@ const (
 	KindFeedback Kind = "feedback"
 	// KindSkill proposes a new skill file in the skills dir.
 	KindSkill Kind = "skill"
+)
+
+// Proposal operations (M-I1): what applying a KindMemory proposal
+// does to existing memory. "" is the legacy add. Update/delete
+// proposals come only from the deterministic memory pipeline
+// (memory.ResolveCandidate) — a model reply can never forge one
+// (parseProposals clears Op/TargetSlug), and applying one is still
+// the owner's explicit act.
+const (
+	ProposalOpAdd    = "add"
+	ProposalOpUpdate = "update"
+	ProposalOpDelete = "delete"
 )
 
 // Status is a proposal's lifecycle state. Proposals are born
@@ -128,8 +141,16 @@ type Proposal struct {
 	Title       string `json:"title"`
 	Description string `json:"description,omitempty"`
 	Body        string `json:"body"`
-	// MemoryType is set for KindMemory: user|project|reference.
+	// MemoryType is set for KindMemory: user|project|reference
+	// (a delete proposal may also carry feedback or be empty: it
+	// creates nothing, so the type only labels what goes away).
 	MemoryType string `json:"memory_type,omitempty"`
+	// Op is the memory operation (M-I1): ""/add creates, update
+	// rewrites TargetSlug, delete removes TargetSlug.
+	Op string `json:"op,omitempty"`
+	// TargetSlug is the existing memory an update/delete
+	// proposal addresses, by slug. Empty for adds.
+	TargetSlug string `json:"target_slug,omitempty"`
 	// Rule/Why/How/SaveKind are set for KindFeedback.
 	Rule     string `json:"rule,omitempty"`
 	Why      string `json:"why,omitempty"`
@@ -187,6 +208,14 @@ type LogEntry struct {
 	Budget     int       `json:"budget,omitempty"`
 	ProposalID string    `json:"proposal_id,omitempty"`
 	Detail     string    `json:"detail,omitempty"`
+	// Memory-pipeline resolution counts (M-I1): how the batch
+	// resolved, including NOOP duplicates and never-store
+	// refusals (category only in Detail, never content).
+	Added   int `json:"added,omitempty"`
+	Updated int `json:"updated,omitempty"`
+	Deleted int `json:"deleted,omitempty"`
+	Noop    int `json:"noop,omitempty"`
+	Refused int `json:"refused,omitempty"`
 }
 
 // dedupHashFor hashes the proposal's full substance (kind +
@@ -203,6 +232,10 @@ func dedupHashFor(p Proposal) string {
 		string(p.Kind), norm(p.Title), norm(p.Description), norm(p.Body),
 		norm(p.Rule), norm(p.Why), norm(p.How), norm(p.SaveKind),
 		norm(p.MemoryType), strings.Join(p.Tools, "\x01"),
+		// Op+target are substance (M-I1): an update and a delete
+		// of the same memory with the same wording are different
+		// proposals, never deduped into each other.
+		norm(p.Op), norm(p.TargetSlug),
 	}, "\x00")))
 	return hex.EncodeToString(h[:])
 }
@@ -240,10 +273,37 @@ func validateProposal(p Proposal, validRefs, userRefs map[int]bool, knownTools m
 	if p.Confidence <= 0 || p.Confidence > 1 {
 		return fmt.Errorf("confidence %v outside (0,1]", p.Confidence)
 	}
+	// Never-store (M-I1): secrets/credentials/IDs are refused
+	// before a proposal exists and again here, so a hand-edited
+	// stored proposal cannot smuggle one past apply. Only the
+	// category is reported, never the matched content.
+	for _, field := range []string{p.Title, p.Description, p.Body, p.Rule, p.Why, p.How} {
+		if category, refused := memory.NeverStoreCategory(field); refused {
+			return fmt.Errorf("proposal matches the never-store list (%s); refused", category)
+		}
+	}
+	// Operation shape (M-I1): update/delete address an existing
+	// memory by slug and are memory-only; an add addresses
+	// nothing. Half-claimed operations are refused, not guessed.
+	switch p.Op {
+	case "", ProposalOpAdd:
+		if p.TargetSlug != "" {
+			return fmt.Errorf("add proposal carries target_slug %q; only update/delete address a memory", p.TargetSlug)
+		}
+	case ProposalOpUpdate, ProposalOpDelete:
+		if p.Kind != KindMemory {
+			return fmt.Errorf("op %q is memory-only, not kind %q", p.Op, p.Kind)
+		}
+		if p.TargetSlug == "" || memory.Slugify(p.TargetSlug) != p.TargetSlug {
+			return fmt.Errorf("op %q needs a valid target_slug, got %q", p.Op, p.TargetSlug)
+		}
+	default:
+		return fmt.Errorf("unknown proposal op %q", p.Op)
+	}
 	if err := validateLedgerProvenance(p); err != nil {
 		return err
 	}
-	if len(p.TurnRefs) == 0 && p.Source != ProposalSourceMistakeLedger {
+	if len(p.TurnRefs) == 0 && p.Source != ProposalSourceMistakeLedger && p.Source != ProposalSourceMemoryPipeline {
 		// Mistake-ledger proposals (M-D4) have no turns to cite:
 		// their provenance is the occurrence refs — the distinct
 		// sessions/chats the deterministic finding recurred in
@@ -265,10 +325,20 @@ func validateProposal(p Proposal, validRefs, userRefs map[int]bool, knownTools m
 	}
 	switch p.Kind {
 	case KindMemory:
-		switch p.MemoryType {
-		case "user", "project", "reference":
-		default:
-			return fmt.Errorf("memory_type %q is not user|project|reference (feedback proposals use kind=feedback)", p.MemoryType)
+		if p.Op == ProposalOpDelete {
+			// A delete creates nothing; its type only labels what
+			// goes away, so feedback/empty are honest labels here.
+			switch p.MemoryType {
+			case "", "user", "project", "reference", "feedback":
+			default:
+				return fmt.Errorf("memory_type %q is not a known memory type", p.MemoryType)
+			}
+		} else {
+			switch p.MemoryType {
+			case "user", "project", "reference":
+			default:
+				return fmt.Errorf("memory_type %q is not user|project|reference (feedback proposals use kind=feedback)", p.MemoryType)
+			}
 		}
 		if strings.TrimSpace(p.Body) == "" || len([]rune(p.Body)) > 4000 {
 			return fmt.Errorf("body empty or over 4000 runes")
@@ -333,6 +403,16 @@ func validateLedgerProvenance(p Proposal) error {
 	case "":
 		if p.Fingerprint != "" || len(p.Occurrences) != 0 || p.OccurrenceCount != 0 {
 			return fmt.Errorf("mistake-ledger provenance fields set without source %q", ProposalSourceMistakeLedger)
+		}
+		return nil
+	case ProposalSourceMemoryPipeline:
+		// Deterministic pipeline proposals (M-I1): memory-only,
+		// and never carrying mistake-ledger provenance.
+		if p.Kind != KindMemory {
+			return fmt.Errorf("memory-pipeline proposals are memory-only, not %q", p.Kind)
+		}
+		if p.Fingerprint != "" || len(p.Occurrences) != 0 || p.OccurrenceCount != 0 {
+			return fmt.Errorf("memory-pipeline proposal carries mistake-ledger provenance fields")
 		}
 		return nil
 	case ProposalSourceMistakeLedger:

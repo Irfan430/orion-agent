@@ -391,6 +391,12 @@ func parseProposals(reply string, sess Session, knownTools map[string]bool) (val
 		p.Fingerprint = ""
 		p.Occurrences = nil
 		p.OccurrenceCount = 0
+		// Update/delete operations are the deterministic memory
+		// pipeline's alone (M-I1): a model proposal is always an
+		// add, so a reply cannot forge a rewrite or removal of an
+		// existing memory.
+		p.Op = ""
+		p.TargetSlug = ""
 		if err := validateProposal(p, validRefs, userRefs, knownTools); err != nil {
 			dropped++
 			continue
@@ -444,7 +450,12 @@ func (e *Engine) apply(idOrPrefix string, force bool) (Proposal, error) {
 	if err := validateProposal(p, validRefs, nil, e.knownToolSet()); err != nil {
 		return Proposal{}, fmt.Errorf("review: proposal %s fails validation, refusing to apply: %w", p.ID, err)
 	}
-	if (p.Kind == KindMemory || p.Kind == KindFeedback) && !force {
+	// The no-overwrite guard protects adds. Update/delete
+	// proposals address their target explicitly (that is their
+	// substance, shown to the owner), so they check the target
+	// exists instead, in the switch below.
+	if (p.Kind == KindMemory || p.Kind == KindFeedback) && !force &&
+		p.Op != ProposalOpUpdate && p.Op != ProposalOpDelete {
 		if e.Typed == nil {
 			return Proposal{}, fmt.Errorf("review: no typed-memory store wired for apply")
 		}
@@ -465,6 +476,14 @@ func (e *Engine) apply(idOrPrefix string, force bool) (Proposal, error) {
 	case KindMemory:
 		if e.Typed == nil {
 			return Proposal{}, fmt.Errorf("review: no typed-memory store wired for apply")
+		}
+		if p.Op == ProposalOpUpdate || p.Op == ProposalOpDelete {
+			t, err := e.applyMemoryOp(p)
+			if err != nil {
+				return Proposal{}, err
+			}
+			target = t
+			break
 		}
 		desc := p.Description
 		if desc == "" {
@@ -527,6 +546,58 @@ func (e *Engine) apply(idOrPrefix string, force bool) (Proposal, error) {
 		return p, fmt.Errorf("review: proposal %s was applied to %s but appending to the review log failed: %w", p.ID, target, err)
 	}
 	return p, nil
+}
+
+// applyMemoryOp applies an owner-approved update/delete proposal
+// (M-I1) against its target memory. The target must still exist —
+// applying against a memory that vanished since the proposal was
+// stored fails and leaves the proposal pending, never recreates
+// or silently succeeds. An update preserves the target's name and
+// type (the proposal changes the fact, not its slot), keeps the
+// previous body as history, and carries model-derived provenance:
+// owner approval does not launder origin. Feedback memories are
+// never rewritten by a memory update (guidance changes go through
+// feedback proposals); deleting one is allowed — forget must be
+// able to remove guidance too.
+func (e *Engine) applyMemoryOp(p Proposal) (string, error) {
+	existing, found, err := e.Typed.Load(p.TargetSlug)
+	if err != nil {
+		return "", fmt.Errorf("review: proposal %s targets memory %q, which exists but cannot be read; refusing to touch it: %w", p.ID, p.TargetSlug, err)
+	}
+	if !found {
+		return "", fmt.Errorf("review: proposal %s targets memory %q, which no longer exists; reject the proposal", p.ID, p.TargetSlug)
+	}
+	if p.Op == ProposalOpDelete {
+		if err := e.Typed.Delete(existing.Name); err != nil {
+			return "", fmt.Errorf("review: apply delete proposal: %w", err)
+		}
+		return "memory-deleted:" + p.TargetSlug, nil
+	}
+	if existing.Type == memory.TypeFeedback {
+		return "", fmt.Errorf("review: proposal %s would rewrite feedback memory %q; guidance changes go through a feedback proposal, not a memory update", p.ID, p.TargetSlug)
+	}
+	desc := p.Description
+	if desc == "" {
+		desc = p.Title
+	}
+	prev := existing.Body
+	if r := []rune(prev); len(r) > 1000 {
+		prev = string(r[:1000]) + " […]"
+	}
+	m := memory.TypedMemory{
+		Name:        existing.Name,
+		Description: desc,
+		Type:        existing.Type,
+		Body: p.Body + "\n\n## History\n\nPrevious version (replaced by owner-approved proposal " + p.ID + "):\n" + prev +
+			"\n\n(Proposed by the memory pipeline; approved by the owner.)\n",
+		Provenance: memory.ProvenanceModelDerived,
+		Source:     "memory-pipeline:" + p.ID,
+		Confidence: p.Confidence,
+	}
+	if err := e.Typed.Save(m); err != nil {
+		return "", fmt.Errorf("review: apply update proposal: %w", err)
+	}
+	return "memory:" + p.TargetSlug, nil
 }
 
 // applySkill writes the skill file without ever overwriting an
