@@ -64,10 +64,11 @@ func TestFileReadMarksTruncationWhenFileGrows(t *testing.T) {
 	if res.err != nil {
 		t.Fatalf("file_read: %v", res.err)
 	}
-	want := strings.Repeat("x", maxFileRead) + "\n[truncated to 1MB]"
-	if res.out != want {
-		t.Fatalf("file_read output len = %d, want %d; has marker = %v",
-			len(res.out), len(want), strings.HasSuffix(res.out, "\n[truncated to 1MB]"))
+	// M-H6: bounded head plus a footer marking the 1MB read
+	// limit — growth past the cap is still never silent.
+	if len(res.out) > defaultFileReadBytes+512 || !strings.Contains(res.out, "1MB read limit") {
+		t.Fatalf("file_read output len = %d; has limit footer = %v",
+			len(res.out), strings.Contains(res.out, "1MB read limit"))
 	}
 }
 
@@ -115,9 +116,9 @@ func TestFileReadTruncationDoesNotSplitUTF8(t *testing.T) {
 	if !utf8.ValidString(res.out) {
 		t.Fatalf("file_read output is not valid UTF-8 (len %d)", len(res.out))
 	}
-	want := strings.Repeat("a", maxFileRead-1) + "\n[truncated to 1MB]"
-	if res.out != want {
-		t.Fatalf("file_read output = %d bytes, want %d (rune-safe cut)", len(res.out), len(want))
+	// M-H6: bounded head (rune-safe) plus the limit footer.
+	if len(res.out) > defaultFileReadBytes+512 || !strings.Contains(res.out, "1MB read limit") {
+		t.Fatalf("file_read output = %d bytes, want bounded with limit footer", len(res.out))
 	}
 }
 

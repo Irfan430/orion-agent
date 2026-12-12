@@ -21,6 +21,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -40,7 +41,12 @@ func init() {
 const (
 	defaultShellTimeout = 30
 	maxShellTimeout     = 120
-	maxShellOutput      = 64 * 1024 // 64KB
+	// maxShellOutput is the capture self-bound at the default
+	// configured cap: 4x shell_exec's 16 KiB per-tool cap, so
+	// the registry's head/tail truncation (not this head-only
+	// bound) decides what the model sees. The live bound
+	// scales with the configured cap (shellExecTool.outputLimit).
+	maxShellOutput = 64 * 1024 // 64KB
 )
 
 // scrubEnv returns the process environment with secrets removed, for
@@ -254,6 +260,25 @@ func sandboxRefusalMessage(sandboxErr error, unavailable bool) string {
 
 type shellExecTool struct {
 	sandboxCfg sandbox.Config
+	// resultCap is the configured global cap pushed by the
+	// registry (resultCapAware); zero means the default. Atomic:
+	// a cap push can land while a command is running.
+	resultCap atomic.Int64
+}
+
+// SetResultCapBytes records the configured global cap so the
+// capture self-bound scales with it (see outputLimit).
+func (t *shellExecTool) SetResultCapBytes(configured int) {
+	t.resultCap.Store(int64(clampConfiguredCap(configured)))
+}
+
+// outputLimit is the capture self-bound: 4x shell_exec's
+// effective per-tool cap, so raising max_tool_result_bytes
+// really returns more shell output (head AND tail, via the
+// registry truncation) and lowering it captures less. At the
+// default cap it is maxShellOutput.
+func (t *shellExecTool) outputLimit() int {
+	return 4 * CapForTool("shell_exec", int(t.resultCap.Load()))
 }
 
 func (t *shellExecTool) Name() string { return "shell_exec" }
@@ -407,8 +432,9 @@ func (t *shellExecTool) Execute(ctx context.Context, args json.RawMessage) (stri
 	}
 	// Bound how long Run may wait for pipe-copying goroutines after kill.
 	cmd.WaitDelay = 2 * time.Second
+	outputLimit := t.outputLimit()
 	var buf bytes.Buffer
-	out := &cappedWriter{buf: &buf, limit: maxShellOutput}
+	out := &cappedWriter{buf: &buf, limit: outputLimit}
 	// One shared writer for both streams: exec gives the child a
 	// single pipe for Stdout==Stderr, preserving combined ordering,
 	// and cappedWriter's mutex makes the sharing race-free.
@@ -417,8 +443,8 @@ func (t *shellExecTool) Execute(ctx context.Context, args json.RawMessage) (stri
 
 	err := cmd.Run()
 	output, truncated, total := out.snapshot()
-	if len(output) > maxShellOutput {
-		output = output[:maxShellOutput]
+	if len(output) > outputLimit {
+		output = output[:outputLimit]
 		truncated = true
 	}
 
@@ -447,7 +473,7 @@ func (t *shellExecTool) Execute(ctx context.Context, args json.RawMessage) (stri
 		// Keep the "[truncated]" marker (existing callers and tests
 		// match on it) and add the true output size, which the
 		// writer counted even for discarded bytes.
-		sb.WriteString(fmt.Sprintf("\n[truncated] (output exceeded %d bytes; total output was %d bytes)", maxShellOutput, total))
+		sb.WriteString(fmt.Sprintf("\n[truncated] (output exceeded %d bytes; total output was %d bytes)", outputLimit, total))
 	}
 	if sandboxWarn != "" {
 		sb.WriteString("\n[warning: " + sandboxWarn + "]")

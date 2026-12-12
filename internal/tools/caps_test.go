@@ -170,22 +170,22 @@ func TestFileReadMultiMBTruncates(t *testing.T) {
 	if err := os.WriteFile(path, []byte(strings.Repeat("x", size)), 0o600); err != nil {
 		t.Fatalf("write big file: %v", err)
 	}
-	// Tool level: first 1 MiB plus a marker with the true size.
+	// Tool level (M-H6 budgeted retrieval): a multi-MB file is
+	// not dumped — the first defaultFileReadBytes plus a footer
+	// stating the true size and the 1MB read limit.
 	tool := &fileReadTool{roots: []string{dir}}
 	out, err := tool.Execute(context.Background(), mustJSON(t, map[string]any{"path": path}))
 	if err != nil {
 		t.Fatalf("file_read of a 3 MiB file should truncate, not fail: %v", err)
 	}
-	marker := fmt.Sprintf("\n[truncated to 1MB] (file is %d bytes)", size)
-	if !strings.HasSuffix(out, marker) {
-		t.Fatalf("missing size marker: tail %q", out[len(out)-100:])
+	if len(out) > defaultFileReadBytes+512 {
+		t.Fatalf("file_read output len = %d, want bounded near %d", len(out), defaultFileReadBytes)
 	}
-	if len(out) != maxFileRead+len(marker) {
-		t.Fatalf("file_read output len = %d, want %d", len(out), maxFileRead+len(marker))
+	if !strings.Contains(out, fmt.Sprintf("file is %d bytes", size)) || !strings.Contains(out, "1MB read limit") {
+		t.Fatalf("missing size/limit footer: tail %q", out[len(out)-300:])
 	}
-	// Registry level (the central choke point): the same read
-	// reaches the model capped at the default 256 KiB, with the
-	// registry's own marker carrying the size it saw.
+	// Registry level: the same read reaches the model within
+	// file_read's per-tool cap, delimiters included.
 	reg, err := DefaultRegistry()
 	if err != nil {
 		t.Fatalf("DefaultRegistry: %v", err)
@@ -194,20 +194,11 @@ func TestFileReadMultiMBTruncates(t *testing.T) {
 	if err != nil {
 		t.Fatalf("registry file_read: %v", err)
 	}
-	if len(regOut) > DefaultMaxToolResultBytes+512 {
-		// +512, not +100: the registry truncates at the cap and
-		// then wraps an external-content result in the
-		// untrusted-data delimiters (Audit 23 F-A23W3-13),
-		// which add ~370 bytes after truncation.
-		t.Fatalf("registry result not capped: %d bytes", len(regOut))
+	if len(regOut) > CapForTool("file_read", DefaultMaxToolResultBytes) {
+		t.Fatalf("registry result over per-tool cap: %d bytes", len(regOut))
 	}
-	if _, _, _, total := parseTruncNotice(t, regOut); total != maxFileRead+len(marker) {
-		t.Fatalf("registry notice total = %d, want %d", total, maxFileRead+len(marker))
-	}
-	// Head+tail (P2-7): file_read's own end marker, previously cut
-	// off by head-only registry truncation, now survives in the tail.
-	if !strings.Contains(regOut, "[truncated to 1MB]") {
-		t.Fatal("file_read tail marker should survive registry truncation")
+	if !strings.Contains(regOut, "1MB read limit") {
+		t.Fatal("file_read guidance footer should survive the registry")
 	}
 }
 

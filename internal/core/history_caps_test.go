@@ -293,7 +293,9 @@ func TestRunContinuesAfterMultiMBToolResult(t *testing.T) {
 	stored := mem.allMessages()
 	found := false
 	for _, m := range stored {
-		if m.Role == "tool" && strings.Contains(m.Content, "[truncated:") {
+		// M-H6: file_read bounds itself with range guidance;
+		// either marker proves the stored result was capped.
+		if m.Role == "tool" && (strings.Contains(m.Content, "[truncated:") || strings.Contains(m.Content, "1MB read limit")) {
 			found = true
 		}
 	}

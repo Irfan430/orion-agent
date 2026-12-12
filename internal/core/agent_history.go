@@ -329,3 +329,56 @@ func trimHistoryToBudget(msgs []model.Message, budget int) ([]model.Message, tri
 	}
 	return kept, stats
 }
+
+// recentWindowBudget is the token budget for the recent-history
+// window fed to the model each turn (M-H6): an eighth of the
+// history budget, floored so a tiny configured budget still
+// carries a few turns and capped so a huge context window does
+// not re-inflate per-turn cost. The window is continuity, not
+// archive — recall covers older facts — and the rest of the
+// history budget is headroom for the system prompt, recall, and
+// in-turn tool results. trimHistoryToBudget remains the
+// per-step backstop.
+func recentWindowBudget(maxHistory int) int {
+	budget := maxHistory / 8
+	if budget < 1024 {
+		budget = 1024
+	}
+	if budget > 8192 {
+		budget = 8192
+	}
+	return budget
+}
+
+// selectRecentWindow picks the recent-history window by token
+// budget instead of the old fixed last-10 messages (M-H6):
+// newest units first until the budget or the maxRecentMessages
+// ceiling is reached. Units are historyUnits, so an assistant
+// tool-call message and its tool results are kept or dropped
+// together — the window never orphans a tool result or dangles
+// a call (repairHistory remains the backstop for stored damage).
+// The most recent unit is always kept whole even when it alone
+// exceeds the budget: dropping the latest turn loses continuity,
+// and trimHistoryToBudget truncates its content per step if the
+// request still does not fit.
+func selectRecentWindow(msgs []model.Message, budget int) []model.Message {
+	if len(msgs) == 0 {
+		return nil
+	}
+	units := historyUnits(msgs)
+	start := len(msgs)
+	used := 0
+	for ui := len(units) - 1; ui >= 0; ui-- {
+		u := units[ui]
+		cost := 0
+		for i := u[0]; i < u[1]; i++ {
+			cost += messageTokens(msgs[i])
+		}
+		if ui < len(units)-1 && (used+cost > budget || (len(msgs)-u[0]) > maxRecentMessages) {
+			break
+		}
+		used += cost
+		start = u[0]
+	}
+	return append([]model.Message(nil), msgs[start:]...)
+}

@@ -176,8 +176,11 @@ func TestExecuteResultDelimitsAfterTruncation(t *testing.T) {
 	if lines[len(lines)-1] != "[end external tool result]" {
 		t.Errorf("truncated result last line = %q, want the end delimiter (wrap must follow truncation)", lines[len(lines)-1])
 	}
-	if !strings.Contains(out, "[truncated:") {
-		t.Errorf("truncated result lost the truncation marker: tail %q", out[len(out)-140:])
+	// M-H6: file_read bounds itself and carries range guidance
+	// instead of relying on registry truncation; either marker
+	// proves the cut was announced, never silent.
+	if !strings.Contains(out, "[truncated:") && !strings.Contains(out, "1MB read limit") {
+		t.Errorf("truncated result lost its truncation marker/guidance: tail %q", out[len(out)-140:])
 	}
 }
 
@@ -252,8 +255,16 @@ func TestExecuteResultExternalWrapStaysWithinCap(t *testing.T) {
 	if lines[len(lines)-1] != "[end external tool result]" {
 		t.Errorf("last line = %q, want the end delimiter", lines[len(lines)-1])
 	}
-	if !strings.Contains(out, "[truncated:") {
-		t.Errorf("truncated result lost the truncation marker")
+	// M-H6: at this lowered cap file_read's self-bound scales
+	// down with the cap, so its output fits whole and the
+	// registry never truncates — the read-budget footer is the
+	// cut announcement instead of the registry marker
+	// (TestLoweredCapScalesFileReadSelfBound asserts the marker's
+	// absence for exactly this reason). Either form proves the
+	// cut was announced, never silent; the cap and delimiter
+	// assertions above are unchanged.
+	if !strings.Contains(out, "[truncated:") && !strings.Contains(out, "was cut at the") {
+		t.Errorf("truncated result lost its truncation marker/guidance: tail %q", out[len(out)-140:])
 	}
 }
 

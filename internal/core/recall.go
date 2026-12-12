@@ -1,7 +1,7 @@
 // Fact-aware memory recall for the agent loop.
 //
-// The loop's recent window (maxRecentMessages) only covers the last few
-// turns, so a fact the user stated long ago — or stored explicitly with
+// The loop's recent window (token-budgeted, selectRecentWindow) only
+// covers the last few turns, so a fact the user stated long ago — or stored explicitly with
 // AddFact — is invisible to the model when it is needed. Recall bridges
 // that gap by injecting a short, ranked "Relevant things the user told
 // you earlier" section into the system message.

@@ -647,7 +647,7 @@ func (r *Registry) ExecuteResult(ctx context.Context, name string, args json.Raw
 		// fits MaxResultBytes, not just this body (P2-1). The
 		// floor of 1 keeps TruncateToolResult's non-positive
 		// "default cap" meaning from ever firing here.
-		budget := r.MaxResultBytes() - toolErrorPrefixReserve
+		budget := r.CapForTool(name) - toolErrorPrefixReserve
 		if budget < 1 {
 			budget = 1
 		}
@@ -732,11 +732,11 @@ func (r *Registry) ExecuteResult(ctx context.Context, name string, args json.Raw
 	// NeutraliseUntrustedMarkers runs first so a marker of the
 	// OTHER family cannot survive clean inside the region (M-G2).
 	if dt, ok := t.(DelimitedResultTool); ok {
-		res.Text = dt.ResultDelimiter().WrapWithinCap(NeutraliseUntrustedMarkers(security.RedactSecrets(res.Text)), r.MaxResultBytes())
+		res.Text = dt.ResultDelimiter().WrapWithinCap(NeutraliseUntrustedMarkers(security.RedactSecrets(res.Text)), r.CapForTool(name))
 	} else if externalContentTools[name] {
-		res.Text = externalDelimiter(name).WrapWithinCap(NeutraliseUntrustedMarkers(security.RedactSecrets(res.Text)), r.MaxResultBytes())
+		res.Text = externalDelimiter(name).WrapWithinCap(NeutraliseUntrustedMarkers(security.RedactSecrets(res.Text)), r.CapForTool(name))
 	} else {
-		res.Text = TruncateToolResult(security.RedactSecrets(res.Text), r.MaxResultBytes())
+		res.Text = TruncateToolResult(security.RedactSecrets(res.Text), r.CapForTool(name))
 	}
 	return res, nil
 }

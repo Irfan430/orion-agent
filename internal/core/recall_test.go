@@ -210,12 +210,16 @@ func systemMessageOf(t *testing.T, prov *fakeProvider) string {
 }
 
 // runFillerTurns runs n throwaway turns so earlier turns slide out of
-// the 10-message recent window. Each turn adds 2 messages (user +
-// assistant), so 6 turns push a first turn's 2 messages out.
+// the recent window. Each turn adds 2 messages (user + assistant);
+// since M-H6 the window is token-budgeted with a 40-message ceiling,
+// so 25 turns (50 messages) push a first turn out of it.
 func runFillerTurns(t *testing.T, a *Agent, n int) {
 	t.Helper()
 	for i := 0; i < n; i++ {
-		if _, err := a.Run(context.Background(), fmt.Sprintf("filler %d", i)); err != nil {
+		// No digits: a "filler 17" turn would make the recalled
+		// value 17 already visible in the window and recall
+		// would correctly suppress it.
+		if _, err := a.Run(context.Background(), "filler turn"); err != nil {
 			t.Fatalf("filler turn %d: %v", i, err)
 		}
 	}
@@ -229,9 +233,9 @@ func TestRunRecallsStoredFactOutsideWindow(t *testing.T) {
 	}
 	a := newTestAgent(t, testConfig(5), prov, tools.NewRegistry(), mem)
 
-	// 6 filler turns = 12 messages; the fact was never in a message,
-	// and the window only holds the last 10.
-	runFillerTurns(t, a, 6)
+	// 25 filler turns push any stating turn out of the window;
+	// the fact was never in a message.
+	runFillerTurns(t, a, 25)
 
 	if _, err := a.Run(context.Background(), "What is my favourite number?"); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -251,7 +255,7 @@ func TestRunRecallsStoredFactOutsideWindow(t *testing.T) {
 // TestRunRecallsOlderMessageOutsideWindow: the loop never calls
 // AddFact, so a fact stated in conversation lives only in old
 // messages. After enough filler turns to push the stating turn out
-// of the 10-message window, recall must still surface it from the
+// of the recent window, recall must still surface it from the
 // older message history.
 func TestRunRecallsOlderMessageOutsideWindow(t *testing.T) {
 	prov := &fakeProvider{}
@@ -261,7 +265,7 @@ func TestRunRecallsOlderMessageOutsideWindow(t *testing.T) {
 	if _, err := a.Run(context.Background(), "My favourite number is 17."); err != nil {
 		t.Fatalf("Run(stating turn): %v", err)
 	}
-	runFillerTurns(t, a, 6)
+	runFillerTurns(t, a, 25)
 
 	if _, err := a.Run(context.Background(), "What is my favourite number?"); err != nil {
 		t.Fatalf("Run: %v", err)
@@ -337,7 +341,7 @@ func TestRunRecallSectionIsSeparateFromSystemPrompt(t *testing.T) {
 		t.Fatalf("AddFact: %v", err)
 	}
 	a := newTestAgent(t, testConfig(5), prov, tools.NewRegistry(), mem)
-	runFillerTurns(t, a, 6)
+	runFillerTurns(t, a, 25)
 	if _, err := a.Run(context.Background(), "What is my favourite number?"); err != nil {
 		t.Fatalf("Run: %v", err)
 	}

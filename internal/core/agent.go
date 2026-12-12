@@ -36,9 +36,12 @@ const (
 	// it. The config default matches (see internal/config).
 	defaultMaxSteps       = 40
 	defaultTimeoutSeconds = 120
-	// maxRecentMessages is how many recent conversation messages from
-	// memory are included as context for each run.
-	maxRecentMessages = 10
+	// maxRecentMessages is the message-count ceiling on the recent
+	// history window (M-H6): the window itself is selected by token
+	// budget (selectRecentWindow), so a chatty history keeps more
+	// than the old fixed 10 short messages while a tool-heavy one
+	// keeps fewer, bounded by tokens either way.
+	maxRecentMessages = 40
 )
 
 // systemPrompt is Orion's identity and operating rules.
@@ -693,11 +696,7 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 				allHistory = r2
 			}
 		}
-		if len(allHistory) > maxRecentMessages {
-			recent = allHistory[len(allHistory)-maxRecentMessages:]
-		} else {
-			recent = allHistory
-		}
+		recent = selectRecentWindow(allHistory, recentWindowBudget(a.maxHistoryTokens()))
 		// Repair the window before it is sent: an earlier run that
 		// ended after storing an assistant tool-call message but
 		// before its tool result (cancelled in between, crashed,

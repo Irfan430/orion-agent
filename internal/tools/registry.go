@@ -68,15 +68,22 @@ type Registry struct {
 func NewRegistry() *Registry { return &Registry{tools: map[string]Tool{}} }
 
 // SetMaxResultBytes overrides the per-result cap enforced by Execute.
-// A non-positive value restores the default. It is safe for
-// concurrent use with Execute.
+// A non-positive value restores the default and a value past
+// MaxToolResultBytes clamps to it (clampConfiguredCap), so an
+// out-of-bounds caller can neither overflow the per-tool scaling
+// nor store an unbounded cap. The clamped value is also pushed
+// into every resultCapAware tool, whose own self-bound scales
+// with it. It is safe for concurrent use with Execute.
 func (r *Registry) SetMaxResultBytes(n int) {
+	n = clampConfiguredCap(n)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if n <= 0 {
-		n = DefaultMaxToolResultBytes
-	}
 	r.maxResultBytes = n
+	for _, t := range r.tools {
+		if aware, ok := t.(resultCapAware); ok {
+			aware.SetResultCapBytes(n)
+		}
+	}
 }
 
 // MaxResultBytes returns the per-result cap Execute enforces.
@@ -87,6 +94,13 @@ func (r *Registry) MaxResultBytes() int {
 		return DefaultMaxToolResultBytes
 	}
 	return r.maxResultBytes
+}
+
+// CapForTool returns the effective model-visible cap for one
+// tool's result: the per-tool budget (M-H6, see caps.go) bounded
+// by the configured global cap.
+func (r *Registry) CapForTool(name string) int {
+	return CapForTool(name, r.MaxResultBytes())
 }
 
 // PlanModeBlocks reports whether tool is blocked by a pending plan
@@ -194,6 +208,12 @@ func (r *Registry) Register(t Tool) error {
 		return fmt.Errorf("tools: duplicate tool %q", t.Name())
 	}
 	r.tools[key] = t
+	// A resultCapAware tool registered after the cap was set
+	// still gets it (SetMaxResultBytes only reaches tools
+	// already registered).
+	if aware, ok := t.(resultCapAware); ok {
+		aware.SetResultCapBytes(clampConfiguredCap(r.maxResultBytes))
+	}
 	// The plan-mode checker is installed on first sight (see
 	// PlanModeChecker): exactly one tool per registry implements
 	// it, so first-wins is unambiguous in practice.

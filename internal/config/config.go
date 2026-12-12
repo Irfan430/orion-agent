@@ -307,7 +307,12 @@ type Config struct {
 	TimeoutSeconds int `json:"timeout_seconds"`
 	// MaxToolResultBytes caps the bytes of any single tool result
 	// that reach the model (enforced centrally in the tools
-	// registry; see TruncateToolResult). Results over the cap keep
+	// registry; see TruncateToolResult). Bulk-producing tools have
+	// tighter per-tool budgets under this ceiling (M-H6, see
+	// tools.CapForTool); raising this value scales them up,
+	// including file_read's read budget and shell_exec's capture
+	// bound, and lowering it scales every bound down.
+	// Results over the cap keep
 	// their head (40%) and tail (60%) with a "[truncated: omitted
 	// ...]" note between them carrying the omitted and original
 	// sizes, never dropped and never an error.

@@ -25,6 +25,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -43,9 +44,19 @@ func init() {
 }
 
 const (
-	maxFileRead    = 1 * 1024 * 1024 // 1MB
-	maxFileWrite   = 1 * 1024 * 1024 // 1MB
-	maxListEntries = 200
+	maxFileRead = 1 * 1024 * 1024 // 1MB
+	// defaultFileReadBytes bounds what one file_read returns to
+	// the model at the default configured cap (M-H6 budgeted
+	// retrieval): a large file returns its first lines up to
+	// this budget plus range guidance, not a whole-file dump.
+	// 24 KiB is 3/4 of file_read's 32 KiB per-tool cap, leaving
+	// room for the guidance footer and the registry's
+	// untrusted-data delimiters inside the cap. The live budget
+	// scales with the configured cap (fileReadTool.budget), so
+	// raising max_tool_result_bytes raises this bound too.
+	defaultFileReadBytes = 24 * 1024
+	maxFileWrite         = 1 * 1024 * 1024 // 1MB
+	maxListEntries       = 200
 	// maxListRead caps how many directory entries file_list reads
 	// into memory. A directory with millions of entries must not
 	// exhaust memory; the total is counted exactly up to this cap
@@ -629,6 +640,30 @@ type fileReadTool struct {
 	// roots confines the tool; nil means the default roots (working
 	// directory and temp directory).
 	roots []string
+	// resultCap is the configured global cap pushed by the
+	// registry (resultCapAware); zero means the default. Atomic:
+	// a cap push can land while a read is in flight.
+	resultCap atomic.Int64
+}
+
+// SetResultCapBytes records the configured global cap so the
+// read budget scales with it (see budget).
+func (t *fileReadTool) SetResultCapBytes(configured int) {
+	t.resultCap.Store(int64(clampConfiguredCap(configured)))
+}
+
+// budget is the byte budget one read returns: 3/4 of file_read's
+// effective per-tool cap, leaving the remaining quarter for the
+// footer and the registry's untrusted-data delimiters — raised
+// caps return proportionally more, lowered caps proportionally
+// less. At the default cap it is defaultFileReadBytes. At tiny
+// configured caps (1024/2048) the quarter left over can be
+// smaller than the footer plus delimiters, so the result may
+// still exceed the cap and the registry's truncation is the
+// backstop there; the 3/4 split only guarantees the content
+// alone stays within the cap.
+func (t *fileReadTool) budget() int {
+	return CapForTool("file_read", int(t.resultCap.Load())) * 3 / 4
 }
 
 func (t *fileReadTool) Name() string { return "file_read" }
@@ -637,7 +672,7 @@ func (t *fileReadTool) Name() string { return "file_read" }
 func (t *fileReadTool) RiskClass() permissions.Class { return permissions.ClassSafe }
 
 func (t *fileReadTool) Description() string {
-	return "Read a text file (up to 1MB) and return its contents. Larger files are truncated to 1MB with a marker stating the true size. Paths are confined to the working directory and the temp directory. Symlinked files are refused."
+	return "Read a text file and return its contents. Small files are returned whole. For a large file, search first with grep, then read only the lines you need with start_line/end_line (1-based, inclusive); without a range a large file returns its first lines plus guidance, never a whole-file dump. Paths are confined to the working directory and the temp directory. Symlinked files are refused."
 }
 
 func (t *fileReadTool) Definition() model.ToolDefinition {
@@ -647,7 +682,9 @@ func (t *fileReadTool) Definition() model.ToolDefinition {
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"path": map[string]any{"type": "string", "description": "Path of the file to read."},
+				"path":       map[string]any{"type": "string", "description": "Path of the file to read."},
+				"start_line": map[string]any{"type": "integer", "description": "First line to return, 1-based. Use with grep to read only the relevant range of a large file."},
+				"end_line":   map[string]any{"type": "integer", "description": "Last line to return, 1-based inclusive. Defaults to the end of the file (bounded by the read budget)."},
 			},
 			"required": []string{"path"},
 		},
@@ -658,10 +695,25 @@ type filePathArgs struct {
 	Path string `json:"path"`
 }
 
+type fileReadArgs struct {
+	Path      string `json:"path"`
+	StartLine *int   `json:"start_line,omitempty"`
+	EndLine   *int   `json:"end_line,omitempty"`
+}
+
 func (t *fileReadTool) Execute(ctx context.Context, args json.RawMessage) (string, error) {
-	var a filePathArgs
+	var a fileReadArgs
 	if err := decodeArgs(t.Name(), args, &a); err != nil {
 		return "", err
+	}
+	if a.StartLine != nil && *a.StartLine < 1 {
+		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: fmt.Errorf("start_line must be >= 1, got %d", *a.StartLine)}
+	}
+	if a.EndLine != nil && *a.EndLine < 1 {
+		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: fmt.Errorf("end_line must be >= 1, got %d", *a.EndLine)}
+	}
+	if a.StartLine != nil && a.EndLine != nil && *a.EndLine < *a.StartLine {
+		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: fmt.Errorf("end_line %d is before start_line %d", *a.EndLine, *a.StartLine)}
 	}
 	path, err := confinePath(a.Path, t.roots)
 	if err != nil {
@@ -688,28 +740,184 @@ func (t *fileReadTool) Execute(ctx context.Context, args json.RawMessage) (strin
 	if info.IsDir() {
 		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: fmt.Errorf("path %q is a directory, not a file", path)}
 	}
-	// No size refusal here: a file over the read cap is truncated
-	// with a marker (below), not an error — the model gets the
-	// first megabyte and knows the rest was cut, instead of getting
-	// nothing. readFileBounded reads at most maxFileRead+1 bytes,
-	// so memory stays bounded whatever the file size.
-	if len(data) > maxFileRead {
-		// The file grew between fstat and read: truncate and say so
-		// instead of silently returning a partial file. Back off to a
-		// UTF-8 boundary so the cut never splits a multi-byte rune.
-		// When fstat knew the true size (a regular file over the cap),
-		// report it; for a FIFO the size is unknown (0 at fstat) and
-		// the plain marker is used, as the grow-path tests expect.
-		cut := data[:maxFileRead]
-		for len(cut) > 0 && !utf8.Valid(cut) {
-			cut = cut[:len(cut)-1]
+	// Budgeted retrieval (M-H6): a small file with no range is
+	// returned byte-identical; a large file returns its first
+	// lines up to the read budget plus range guidance; an
+	// explicit range returns exactly those lines (bounded by the
+	// same budget, with a footer saying where to continue). A
+	// file over the 1MB read cap is rendered from its first 1MB
+	// and the footer says so — never a silent partial dump.
+	return renderFileRead(t.Name(), data, info, a, t.budget())
+}
+
+// renderFileRead renders file_read output from the bounded read
+// within budget bytes of content (plus footer). info is the
+// opened file's fstat: the true size is known only when fstat
+// itself reported past the 1MB read cap — for a FIFO (size 0)
+// or a file that grew during the read, the size is unknown and
+// the footer says so instead of inventing the capped byte
+// count as an exact size.
+func renderFileRead(tool string, data []byte, info os.FileInfo, a fileReadArgs, budget int) (string, error) {
+	beyond := len(data) > maxFileRead
+	usable := data
+	if beyond {
+		usable = data[:maxFileRead]
+		for len(usable) > 0 && !utf8.Valid(usable) {
+			usable = usable[:len(usable)-1]
 		}
-		if info.Size() > maxFileRead {
-			return string(cut) + fmt.Sprintf("\n[truncated to 1MB] (file is %d bytes)", info.Size()), nil
-		}
-		return string(cut) + "\n[truncated to 1MB]", nil
 	}
-	return string(data), nil
+	ranged := a.StartLine != nil || a.EndLine != nil
+	if !ranged && !beyond && len(usable) <= budget {
+		return string(usable), nil
+	}
+	lines := strings.SplitAfter(string(usable), "\n")
+	if n := len(lines); n > 0 && lines[n-1] == "" {
+		lines = lines[:n-1]
+	}
+	totalLines := len(lines)
+	start := 1
+	if a.StartLine != nil {
+		start = *a.StartLine
+	}
+	if start > totalLines {
+		if beyond {
+			// The file continues past the 1MB read window; the
+			// requested line may exist there. Never claim it is
+			// past the end of the file.
+			return "", &ToolError{Tool: tool, Kind: "invalid_args", Err: fmt.Errorf("start_line %d is past the %d lines in the first 1MB read (the file exceeds the 1MB read limit, so its later lines were not read); use grep to find relevant lines or shell_exec to read content past 1MB", start, totalLines)}
+		}
+		return "", &ToolError{Tool: tool, Kind: "invalid_args", Err: fmt.Errorf("start_line %d is past the end of the file (%d lines read)", start, totalLines)}
+	}
+	end := totalLines
+	if a.EndLine != nil && *a.EndLine < end {
+		end = *a.EndLine
+	}
+	// Accumulate whole lines up to the byte budget. A single line
+	// whose content is longer than the whole budget is cut
+	// mid-line; cutLine / cutShown / cutLineBytes record that so
+	// the footer can say the line itself was cut — claiming the
+	// whole line was shown, or offering a range continuation
+	// past it, would silently skip a remainder no range can
+	// reach. A line whose content is exactly the budget is NOT
+	// cut: only its newline overflows, the whole content is
+	// shown, and claiming a cut would invent an unreachable
+	// remainder that does not exist.
+	var sb strings.Builder
+	shownEnd := start - 1
+	byteCut := false
+	cutLine, cutShown, cutLineBytes := 0, 0, 0
+	for i := start; i <= end; i++ {
+		line := lines[i-1]
+		if sb.Len()+len(line) > budget {
+			if sb.Len() == 0 {
+				content := strings.TrimSuffix(line, "\n")
+				if len(content) <= budget {
+					sb.WriteString(content)
+					shownEnd = i
+				} else {
+					cut := line[:budget]
+					for len(cut) > 0 && !utf8.ValidString(cut) {
+						cut = cut[:len(cut)-1]
+					}
+					sb.WriteString(cut)
+					shownEnd = i
+					cutLine, cutShown = i, len(cut)
+					cutLineBytes = len(content)
+				}
+			}
+			byteCut = true
+			break
+		}
+		sb.WriteString(line)
+		shownEnd = i
+	}
+	// windowTruncLine is the final line in the read window when
+	// the file continues past 1MB and that line has no newline
+	// inside the window: only its in-window part was read, so
+	// its full length is unknown and showing that part must
+	// never be stated as showing the whole line (or, for a
+	// budget-cut line reaching the window end, its in-window
+	// length as its total). A final line ending with its
+	// newline inside the window is whole.
+	windowTruncLine := 0
+	if beyond && totalLines > 0 && !strings.HasSuffix(lines[totalLines-1], "\n") {
+		windowTruncLine = totalLines
+	}
+	shownWindowTrunc := windowTruncLine > 0 && shownEnd == windowTruncLine
+	cutReachesWindow := cutLine > 0 && cutLine == windowTruncLine
+	partial := byteCut || shownEnd < totalLines || start > 1 || beyond
+	if !partial {
+		return sb.String(), nil
+	}
+	if sb.Len() > 0 && !strings.HasSuffix(sb.String(), "\n") {
+		sb.WriteString("\n")
+	}
+	// knownSize is exact only when fstat knew it: a regular file
+	// past the cap, or a fully-read file (bytes read are the
+	// size). Past the cap with an fstat at or under it (FIFO,
+	// grew during read) the true size is unknown.
+	knownSize := int64(len(data))
+	sizeKnown := true
+	if beyond {
+		if info.Size() > maxFileRead {
+			knownSize = info.Size()
+		} else {
+			sizeKnown = false
+		}
+	}
+	// Footer sentences, assembled so the cut-line, beyond-limit
+	// and unknown-size facts compose instead of each branch
+	// restating (or misstating) the others.
+	var foot []string
+	switch {
+	case cutLine > 0:
+		foot = append(foot, fmt.Sprintf("showing the first %d bytes of line %d", cutShown, cutLine))
+	case shownWindowTrunc:
+		foot = append(foot, fmt.Sprintf("showing lines %d-%d of %d lines read, but line %d is cut off at the end of the 1MB read window", start, shownEnd, totalLines, windowTruncLine))
+	case beyond:
+		foot = append(foot, fmt.Sprintf("showing lines %d-%d of %d lines read", start, shownEnd, totalLines))
+	case !ranged:
+		foot = append(foot, fmt.Sprintf("showing lines %d-%d", start, shownEnd))
+	default:
+		foot = append(foot, fmt.Sprintf("showing lines %d-%d of %d", start, shownEnd, totalLines))
+	}
+	switch {
+	case beyond && sizeKnown:
+		foot = append(foot, fmt.Sprintf("file is %d bytes and exceeds the 1MB read limit, so only its first 1MB was read", knownSize))
+	case beyond:
+		foot = append(foot, "file size is unknown and exceeds the 1MB read limit, so only its first 1MB was read")
+	case !ranged:
+		foot = append(foot, fmt.Sprintf("file is %d bytes, %d lines", knownSize, totalLines))
+	default:
+		foot = append(foot, fmt.Sprintf("file is %d bytes", knownSize))
+	}
+	switch {
+	case cutReachesWindow:
+		// The cut line reaches the window end: cutLineBytes is
+		// only its in-window length, never its total.
+		foot = append(foot, fmt.Sprintf("line %d was cut at the %d-byte read budget (showing its first %d of at least %d bytes within the first 1MB); the remainder of line %d is not reachable with start_line/end_line ranges — use grep to search within it or shell_exec to extract the rest", cutLine, budget, cutShown, cutLineBytes, cutLine))
+	case cutLine > 0:
+		foot = append(foot, fmt.Sprintf("line %d was cut at the %d-byte read budget (showing its first %d of %d bytes); the remainder of line %d is not reachable with start_line/end_line ranges — use grep to search within it or shell_exec to extract the rest", cutLine, budget, cutShown, cutLineBytes, cutLine))
+	case shownWindowTrunc:
+		// The window-truncated final line fits the budget, so
+		// its whole in-window part is shown — but that is not
+		// the whole line, and no range can reach past the
+		// window to the rest of it.
+		shownBytes := len(strings.TrimSuffix(lines[windowTruncLine-1], "\n"))
+		foot = append(foot, fmt.Sprintf("line %d continues past the 1MB read window — only its first %d bytes were read and are shown; the remainder of line %d is not reachable with start_line/end_line ranges — use grep to search within it or shell_exec to extract the rest", windowTruncLine, shownBytes, windowTruncLine))
+	}
+	switch {
+	case cutLine > 0 && ranged && shownEnd < totalLines:
+		foot = append(foot, fmt.Sprintf("Continue with start_line=%d for the following lines, skipping the rest of line %d", shownEnd+1, cutLine))
+	case beyond:
+		foot = append(foot, "Use grep to find relevant lines, then file_read with start_line/end_line, or shell_exec for content past 1MB")
+	case !ranged && cutLine == 0 && shownEnd < totalLines:
+		foot = append(foot, "Use grep to find relevant lines, then file_read with start_line/end_line for the range you need — do not re-read the whole file")
+	case ranged && shownEnd < totalLines:
+		foot = append(foot, fmt.Sprintf("Continue with start_line=%d if you need more", shownEnd+1))
+	}
+	sb.WriteString("[" + strings.Join(foot, "; ") + ".]")
+	return sb.String(), nil
 }
 
 // ---------------------------------------------------------------- file_write
