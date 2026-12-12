@@ -680,9 +680,8 @@ func (e *Engine) applyMemoryOp(p Proposal) (string, error) {
 	// updating a secret-bearing memory to clean content actually
 	// sanitises it (fix round 2). Clean history is kept in full.
 	history := existing.Body
-	if category, refused := memory.NeverStoreCategory(existing.Description + "\n" + existing.Body); refused {
-		history = "[redacted: previous version matched the never-store list (" + category +
-			") and was not retained in history]"
+	if _, refused := memory.NeverStoreCategory(existing.Description + "\n" + existing.Body); refused {
+		history = "[redacted: previous version matched the never-store list and was not retained in history]"
 	}
 	m := memory.TypedMemory{
 		Name:        existing.Name,

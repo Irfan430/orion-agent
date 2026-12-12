@@ -206,6 +206,43 @@ Consequences the operator must know:
   `/work`; see [SECURITY.md](../SECURITY.md).
 
 
+## Memory never-store gate (M-I1)
+
+Owner-signed memory proposals pass a never-store gate
+(`internal/memory/pipeline_neverstore.go`) before a proposal
+exists, and again at apply time. The gate is two layers, and
+syntax never rescues anything:
+
+1. **Lexical trigger, default-deny.** If a candidate or proposal
+   field set (each field alone, all fields joined, and every
+   pairwise splice) contains a secret-label lexeme — password,
+   pin, otp, token, secret, api key, private key, credentials,
+   seed/recovery phrase, card/account number, passcode,
+   passphrase, keycode, cvv, ssn/nid/passport number, bank
+   account, mnemonic, verification/one-time/2fa code, auth/
+   session token, bearer, and the Bengali equivalents
+   (পাসওয়ার্ড, পিন, ওটিপি, টোকেন, গোপন, সিড ফ্রেজ, কার্ড নম্বর,
+   অ্যাকাউন্ট নম্বর, পাসকোড, …) — it is refused outright,
+   whatever the syntax. An innocent mention ("the password is
+   hard to remember") refuses too; that is the accepted cost of
+   a gate that cannot be talked around. Matching is
+   word-boundary aware, so shipping/tokenize/secretary pass.
+   Bare "key"/"চাবি" and bare "combination"/"combo" are ordinary
+   words and only refuse in secret phrases/contexts.
+2. **Format/entropy detectors** for unlabeled secrets: known
+   key/token formats (sk-…, ghp_/github_pat_, AKIA…, xox[baprs]-,
+   Bearer …, JWT, PEM blocks, …), hex key material, UUIDs,
+   long digit sequences (12+ digits; dates, times and phone
+   numbers stay allowed), SSN/NRIC/IBAN shapes, mnemonic word
+   runs, and a high-entropy token heuristic (20+ chars, mixed
+   classes, Shannon entropy ≥ 4.3 bits/char).
+
+**Documented residual:** a bare unlabeled low-entropy value
+with no label lexeme and no secret format is out of scanner
+scope by design. The mitigation is the owner gate — the exact
+proposal preview the owner signs, the audit log, and forget.
+Only the refusal category is ever recorded, never the content.
+
 ## Safety
 
 See [SECURITY.md](../SECURITY.md). The short version: one canonical

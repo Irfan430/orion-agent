@@ -47,7 +47,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"regexp"
 	"strings"
 	"time"
 
@@ -312,14 +311,6 @@ func PreviewMatchesTarget(p Proposal, target memory.TypedMemory, keep *memory.Ty
 	return false
 }
 
-// Provenance identifier shapes (fix round 1, P2-1/P2-3): plain
-// identifiers only, bounded length.
-var (
-	// redactionProseRe matches the pipeline's own "[redacted: …]"
-	// notes, stripped before pair-concatenation never-store joins.
-	redactionProseRe = regexp.MustCompile(`\[redacted[^\]]*\]`)
-)
-
 // maxTurnRef bounds a claimed transcript turn ref; anything beyond
 // is a forged or corrupt provenance claim, dropped at propose time
 // and refused here.
@@ -358,267 +349,26 @@ func validateProposal(p Proposal, validRefs, userRefs map[int]bool, knownTools m
 	if p.Confidence <= 0 || p.Confidence > 1 {
 		return fmt.Errorf("confidence %v outside (0,1]", p.Confidence)
 	}
-	// Never-store (M-I1): secrets/credentials/IDs are refused
-	// before a proposal exists and again here, so a hand-edited
-	// stored proposal cannot smuggle one past apply. Only the
-	// category is reported, never the matched content. EVERY field
-	// is checked — title/description/body/rule/why/how, the
-	// display Preview, and the provenance identifiers — for every
-	// op including delete: our constructors redact secret-bearing
-	// titles/descriptions/previews, so a secret-shaped field here
-	// is hand-edited, and never-store must not make a secret-bearing
-	// memory undeletable (the redacted delete still validates).
-	// Fields are checked individually, concatenated, in every
-	// ordered pair, and provenance+statement-fragment joins, so a
-	// secret split across fields (title+body, source/session +
-	// statement ending) does not slip between them.
+	// Never-store (M-I1, round-38 gate): content fields are
+	// gated as a field set — each alone, all joined, and every
+	// ordered pairwise splice — so a secret-label lexeme or a
+	// secret format anywhere refuses, whatever the syntax, and
+	// a lexeme/format split across a field boundary is caught
+	// by the splice. Only the category is reported. This runs
+	// for every op including delete: our constructors redact
+	// secret-bearing titles/descriptions/previews (with
+	// lexeme-free redaction notes), so a gated field here is
+	// hand-edited, and never-store must not make a
+	// secret-bearing memory undeletable. Metadata fields
+	// (session/source/slugs/hashes/enums) are not gated here:
+	// they are allowlist/shape-validated below — hashes are
+	// hex by design, and the target slug must still address a
+	// secret-bearing memory so it can be forgotten.
 	{
-		fields := []string{p.Title, p.Description, p.Body, p.Rule, p.Why, p.How,
-			p.Preview, p.SessionID, p.CandidateSource}
-		// Individual fields: full detector. Pair/triple joins:
-		// mnemonic-scoped detector with the pipeline's own
-		// redaction prose stripped — joining fields manufactures
-		// word runs out of innocent text and redaction notes
-		// ("…Survivor kept: morning-tea." + "Dropped memory:
-		// [redacted: …]"), which refused legitimate secret-drop
-		// consolidations as a false mnemonic (fix round 3).
-		for _, field := range fields {
-			if category, refused := memory.NeverStoreCategory(field); refused {
-				return fmt.Errorf("proposal matches the never-store list (%s); refused", category)
-			}
-		}
-		// Split-secret check (fix round 25, P1-1AP):
-		// a bare value in one field beside a label
-		// fragment (trailing "my password is",
-		// descriptive-ending "my password hint is
-		// shiny") in another refuses regardless of
-		// containment or descriptive ending — the
-		// join reliefs below never exempt it.
-		// SaveKind and the enum/provenance fields
-		// are retained verbatim in the stored
-		// proposal, so they are checked beside a
-		// label field too (fix round 26,
-		// P1-1AR: Body label + SaveKind value);
-		// normal enum values are innocent
-		// metadata inside crossFieldSplit.
-		// Every retained field is in the checked
-		// set (fix round 27, P1-1AT): slugs, tools,
-		// occurrences, id, applied target, hashes
-		// and status beside a label field refuse
-		// when value-bearing; exact-pattern relief
-		// is role-bound (fix round 29, P3): rev-<hex>/
-		// sha256 patterns only in metadata fields,
-		// sess-<n> only in the strict provenance
-		// session/occurrence fields, never in
-		// authored content. Known tools are
-		// allowlisted by the tool registry.
-		extra := []string{
-			p.SaveKind, p.Source, p.MemoryType,
-			string(p.Kind), p.Op, p.TargetSlug,
-			p.KeepSlug, p.ID, p.AppliedTarget,
-			p.DedupHash, string(p.Status),
-			p.Fingerprint, p.TargetHash, p.KeepHash,
-		}
-		for _, tool := range p.Tools {
-			if knownTools == nil || !knownTools[tool] {
-				extra = append(extra, tool)
-			}
-		}
-		typed := make([]crossField, 0, len(fields)+len(extra)+len(p.Occurrences))
-		for i, f := range fields {
-			role := fieldContent
-			if i == 7 {
-				role = fieldSession // SessionID
-			} else if i == 8 {
-				role = fieldMetadata // CandidateSource
-			}
-			typed = append(typed, crossField{f, role})
-		}
-		for _, f := range extra {
-			typed = append(typed, crossField{f, fieldMetadata})
-		}
-		for _, f := range p.Occurrences {
-			// Occurrence refs are provenance, like
-			// the session field.
-			typed = append(typed, crossField{f, fieldSession})
-		}
-		if crossFieldSplitTyped(typed) {
-			return fmt.Errorf("proposal matches the never-store list (credential); refused")
-		}
-		stripRedaction := func(s string) string {
-			return redactionProseRe.ReplaceAllString(s, " ")
-		}
-		joinFields := make([]string, len(fields))
-		for i, f := range fields {
-			joinFields[i] = stripRedaction(f)
-		}
-		fields = joinFields
-		var checks []string
-		// No join-everything check: concatenating all fields
-		// manufactures a long mixed-case token out of innocent
-		// title+description+body+session text. Ordered pairs (and
-		// the provenance triples below) cover split secrets.
-		//
-		// Derived-repetition relief (fix round 24, P2): the
-		// pipeline derives title/description/body from one
-		// authored statement (title = its first words,
-		// description = body = the statement), so splicing
-		// those fields together manufactures a value that was
-		// never authored ("my badge is shiny" + "my badge is
-		// shiny" -> badge value "shinymy") and refused
-		// innocent descriptive facts end-to-end. A pair where
-		// one field repeats/contain the other is therefore
-		// not join-checked at all (even clause-separated
-		// repetition re-triggers: the value phrase spans
-		// the repeat); each field is still
-		// checked individually above with the full detector,
-		// so a secret value in any derived field still
-		// refuses, and non-repetition pairs keep the splice
-		// check that catches a secret split across fields.
-		// Provenance (session/source, fields 7-8) is
-		// identifier metadata, not prose: splicing it onto a
-		// content field that ends in a descriptive/status
-		// complement ("…is shiny" + "sess-1") likewise
-		// manufactures the value, so that splice is replaced
-		// by the merged-boundary-token check; a content field
-		// ending in anything else keeps the full splice, and
-		// provenance-first splits keep theirs.
-		lastToken := func(s string) string {
-			f := strings.Fields(s)
-			if len(f) == 0 {
-				return ""
-			}
-			return strings.Trim(f[len(f)-1], ".,;:!?\"'()[]{}<>|/\\")
-		}
-		firstToken := func(s string) string {
-			f := strings.Fields(s)
-			if len(f) == 0 {
-				return ""
-			}
-			return strings.Trim(f[0], ".,;:!?\"'()[]{}<>|/\\")
-		}
-		for i, a := range fields {
-			for j, b := range fields {
-				if i == j || a == "" || b == "" {
-					continue
-				}
-				if exactDerivedPair(i, j, a, b) {
-					continue
-				}
-				provenance := i >= 7 || j >= 7
-				if provenance || i == 6 || j == 6 {
-					// Provenance (session/source) is
-					// strict-pattern metadata and
-					// Preview is derived display
-					// (fix round 27, P1-1AT):
-					// splicing either onto content
-					// manufactures fragment shapes
-					// never authored ("session:a" +
-					// "tree" -> "session:atree",
-					// title + "[redacted: type
-					// user; …]"). Neither can carry
-					// a split value past the strict
-					// metadata validation, the
-					// individual-field scan and the
-					// cross-field label check, so
-					// only the merged boundary token
-					// is join-checked; a provenance
-					// field that is itself a secret
-					// label word keeps the clause
-					// join.
-					if !provenance {
-						checks = append(checks,
-							lastToken(a)+firstToken(b))
-					}
-					if i >= 7 {
-						switch strings.ToLower(strings.TrimSpace(a)) {
-						case "password", "passcode", "pin",
-							"code", "secret", "token",
-							"key", "otp", "cvv", "credential":
-							checks = append(checks, a+"\n"+b)
-						}
-					}
-					continue
-				}
-				if (memory.DescriptiveComplementWord(lastToken(a)) ||
-					strings.HasSuffix(strings.ToLower(lastToken(a)), "ly")) &&
-					!bareValuePhrase(b) &&
-					!memory.LabelLikeField(a) {
-					// A field ending in a
-					// descriptive/status complement
-					// states no value; splicing the
-					// next field onto it ("…is
-					// shiny" + "Badge note" /
-					// "sess-1") manufactures the
-					// value. Only the merged
-					// boundary token itself can be
-					// secret-shaped.
-					checks = append(checks,
-						lastToken(a)+firstToken(b))
-					continue
-				}
-				checks = append(checks, a+b)
-				if len([]rune(a)) <= 128 {
-					// Short field (provenance/title) + the other
-					// field's closing fragment: the split-secret
-					// shape via source/session + statement ending.
-					// Only a fragment/provenance-shaped short
-					// field can split a secret this way: a
-					// multiword title/description phrase ending
-					// in an ordinary noun ("Editor choice",
-					// "Reply style") spliced onto a closing
-					// word manufactures a compound token
-					// ("choicereplacement") never authored.
-					// The full a+b join above and the
-					// cross-field label check still judge
-					// the pair.
-					closing := lastToken(b)
-					// An unknown label-like field
-					// keeps the splice check (fix
-					// round 30, P1-1AY: "Morning
-					// zorblax notes" + closing
-					// "sunshine" splices to a
-					// core-refusing fragment); an
-					// innocent multiword title
-					// ("Editor choice" +
-					// "replacement") is not
-					// unknown-label-shaped and
-					// keeps its relief.
-					fragmentShaped := labelField(a) ||
-						memory.LabelLikeField(a) ||
-						len(strings.Fields(a)) <= 1 ||
-						isCopulaWord(strings.ToLower(lastToken(a))) ||
-						isLabelNoun(strings.ToLower(lastToken(a))) ||
-						strings.HasSuffix(strings.TrimSpace(a), ":") ||
-						strings.HasSuffix(strings.TrimSpace(a), "-") ||
-						strings.ContainsAny(a, "0123456789") ||
-						strings.ContainsAny(closing, "0123456789")
-					if fragmentShaped {
-						checks = append(checks, a+closing)
-					}
-				}
-			}
-		}
-		// Provenance triples only when the provenance
-		// is not strict-pattern metadata (which cannot
-		// carry a split value and is refused below if
-		// malformed): splicing "session:a" onto a
-		// closing fragment manufactures a fragment
-		// label shape never authored.
-		if !validSessionIDField(p.SessionID) ||
-			!validCandidateSourceField(p.CandidateSource) {
-			for _, frag := range []string{lastToken(p.Body), lastToken(p.Title), lastToken(p.Description)} {
-				if frag != "" {
-					checks = append(checks,
-						p.CandidateSource+p.SessionID+frag,
-						p.SessionID+p.CandidateSource+frag)
-				}
-			}
-		}
-		for _, field := range checks {
-			if category, refused := memory.NeverStoreCategoryWithoutMnemonic(field); refused {
-				return fmt.Errorf("proposal matches the never-store list (%s); refused", category)
-			}
+		fields := []string{p.Title, p.Description, p.Body, p.Rule, p.Why, p.How, p.Preview}
+		fields = append(fields, p.Tools...)
+		if category, refused := memory.NeverStoreCategoryFields(fields...); refused {
+			return fmt.Errorf("proposal matches the never-store list (%s); refused", category)
 		}
 	}
 	// Provenance shapes: session id and candidate source are

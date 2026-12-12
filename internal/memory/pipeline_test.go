@@ -163,9 +163,12 @@ func TestNeverStoreCategory(t *testing.T) {
 	}
 	allowed := []string{
 		"Irfan prefers green tea in the morning",
-		"the password is hard to remember, use a manager",
+		// Round 38: a label lexeme refuses whatever the syntax,
+		// so innocent mentions of one are NOT in this list; the
+		// corpora live in pipeline_neverstore_test.go.
+		"the parcel is shipping tomorrow",
 		"meeting on 2026-12-12 at 4242 words long",
-		"order number 1234 5678 9012 shipped", // not Luhn-valid card shape
+		"order number 1234 5678 shipped yesterday",
 	}
 	for _, text := range allowed {
 		if cat, bad := NeverStoreCategory(text); bad {
