@@ -261,15 +261,21 @@ func Build(path string) (built *App, buildErr error) {
 	if err != nil {
 		return nil, fmt.Errorf("app: active provider: %w", err)
 	}
-	provider, err := model.NewProvider(model.ProviderConfig{
-		Name:    active.Name,
-		APIKey:  active.APIKey,
-		APIKeys: active.APIKeys,
-		BaseURL: active.BaseURL,
-		Model:   active.Model,
-	})
+	provider, err := model.NewProvider(ModelProviderConfig(active))
 	if err != nil {
 		return nil, fmt.Errorf("app: provider %q: %w", active.Name, err)
+	}
+	// Free-pool warm-up (M-H4): discover the pool at startup so
+	// the first turn does not pay the catalog fetch and the
+	// context window below is the pool's real minimum. Bounded
+	// and failure-proof like the probe: a catalog outage logs a
+	// warning and the first turn retries under the same bounds.
+	if active.FreePool != nil && active.FreePool.Enabled {
+		if n, werr := model.WarmFreePool(context.Background(), provider); werr != nil {
+			logger.Printf("free pool: catalog discovery failed at startup (%v); first turn will retry, no paid fallback", werr)
+		} else {
+			logger.Printf("free pool: native router on, %d eligible free model(s) discovered (never paid)", n)
+		}
 	}
 	// Live context-window detection (P2-2): probe the provider's
 	// /models endpoint once at startup so a model whose window
@@ -280,7 +286,12 @@ func Build(path string) (built *App, buildErr error) {
 	// costs at most the probe timeout and the static table
 	// applies — startup never fails on the probe. The log line
 	// is the operator surface for which window is in force.
-	if window, detected := model.DetectContextWindow(context.Background(), provider); detected {
+	if active.FreePool != nil && active.FreePool.Enabled {
+		// The router is not probed: its window is the smallest
+		// eligible pool window from the warm-up discovery.
+		window, _ := model.ContextWindow(provider)
+		logger.Printf("context window: provider %s model %s window %d tokens (free-pool minimum)", active.Name, model.FreePoolModelName, window)
+	} else if window, detected := model.DetectContextWindow(context.Background(), provider); detected {
 		logger.Printf("context window: provider %s model %s window %d tokens (detected via /models)", active.Name, active.Model, window)
 	} else {
 		logger.Printf("context window: provider %s model %s window %d tokens (static table fallback)", active.Name, active.Model, window)

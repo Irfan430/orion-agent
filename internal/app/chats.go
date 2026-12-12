@@ -140,8 +140,18 @@ type chatSession struct {
 	// provider ("" = the entry's model): a same-provider model
 	// switch persists here, next to the provider, so /model
 	// deepseek/deepseek-v4-pro survives a restart. It is only
-	// meaningful while override != "".
+	// meaningful while override != "". A bare free-pool route
+	// deliberately stores "" (follow the entry, pool on) rather
+	// than the configured model, which would read as a pin
+	// after a configured-model change.
 	modelOverride string
+	// freePoolOff records that this chat's override is an
+	// explicit model pin against a free-pool provider (M-H4):
+	// the pool stays off for this chat even if the configured
+	// model later becomes the pinned model (which would make
+	// the override indistinguishable from a bare pool route).
+	// Persisted in the override file next to the model.
+	freePoolOff bool
 	// once is a one-turn provider route (--once): applied at the
 	// start of the next turn and cleared as soon as that turn
 	// begins, so the turn after runs on the override (or the
@@ -207,9 +217,10 @@ func (a *App) chatSessionFor(chatID int64) (*chatSession, error) {
 		} else {
 			cs.sessionLog = slog
 		}
-		if name, modelName, err := readChatProviderOverride(dir); err == nil && name != "" {
+		if name, modelName, poolOff, err := readChatProviderOverride(dir); err == nil && name != "" {
 			cs.override = name
 			cs.modelOverride = modelName
+			cs.freePoolOff = poolOff
 			cs.providerName = name
 			cs.modelName = modelName
 		}
@@ -350,6 +361,13 @@ func (a *App) buildChatProviderLocked(cs *chatSession) (model.Provider, string, 
 		entry, key, found := a.lookupProviderEntry(cs.override)
 		if !found {
 			return nil, "", "", fmt.Errorf("app: provider %q is not configured (supported providers: %s)", cs.override, strings.Join(config.KnownProviderNames(), ", "))
+		}
+		if cs.freePoolOff && entry.FreePool != nil && entry.FreePool.Enabled {
+			// Persisted pin (M-H4): pool off for this chat
+			// regardless of what the configured model now is.
+			fp := *entry.FreePool
+			fp.Enabled = false
+			entry.FreePool = &fp
 		}
 		provider, entry, key, err := a.buildProviderEntry(entry, key, cs.modelOverride)
 		if err != nil {
@@ -1341,17 +1359,42 @@ func (a *App) SwitchProviderForChat(chatID int64, name string) error {
 	// route named none. It is stored separately from the
 	// provider, so a later read never has to re-parse a route.
 	modelName := entry.Model
+	// Free-pool pin (M-H4): the pin rule resolved this route
+	// with the pool disabled while config has it enabled — that
+	// pool-off is part of the override and persists with it, so
+	// the pin cannot silently become the pool after a restart
+	// or a configured-model change.
+	poolOff := false
+	// Bare pool route (M-H4 fix round 2): the route resolved
+	// with the pool still on. Persist NO model for it: storing
+	// the configured model would make the override read as an
+	// explicit pin once the configured model changes (the pin
+	// rule disables the pool for a model different from the
+	// configured one), silently turning a pool chat into a
+	// paid-model chat after a restart or config edit. An empty
+	// model override follows the entry, so the pool stays on.
+	modelOverride := modelName
+	if stored, _, found := a.lookupProviderEntry(key); found &&
+		stored.FreePool != nil && stored.FreePool.Enabled &&
+		entry.FreePool != nil {
+		if entry.FreePool.Enabled {
+			modelOverride = ""
+		} else {
+			poolOff = true
+		}
+	}
 	// Persist first, then swap: if the write fails the chat keeps
 	// running on its old provider instead of diverging from disk.
 	if cs.dir != "" {
-		if err := writeChatProviderOverride(cs.dir, key, modelName); err != nil {
+		if err := writeChatProviderOverride(cs.dir, key, modelOverride, poolOff); err != nil {
 			return fmt.Errorf("app: switch provider for chat %d: save override: %w", chatID, err)
 		}
 	}
 	a.chatsMu.Lock()
 	defer a.chatsMu.Unlock()
 	cs.override = key
-	cs.modelOverride = modelName
+	cs.modelOverride = modelOverride
+	cs.freePoolOff = poolOff
 	cs.providerName = key
 	cs.modelName = modelName
 	// A manual switch cancels an active --once: the agent is no
@@ -1418,6 +1461,7 @@ func (a *App) ClearProviderOverrideForChat(chatID int64) error {
 	}
 	cs.override = ""
 	cs.modelOverride = ""
+	cs.freePoolOff = false
 	cs.once = ""
 	cs.onceActive = false
 	cs.providerName = a.defaultProviderName()
@@ -1601,6 +1645,22 @@ func (a *App) ExpensiveSwitchWarning(currentProvider, currentModel, targetRoute 
 	targetProvider, targetModel, err := a.Config.ResolveRoute(targetRoute)
 	if err != nil {
 		return false, ""
+	}
+	// Free-pool route (M-H4): switching to the openrouter pool
+	// (bare route, configured model) is switching to $0 models,
+	// whatever the pinned model's price says. An explicit
+	// different model is a pin and keeps its warning.
+	if targetProvider == "openrouter" {
+		if entry, _, found := a.lookupProviderEntry("openrouter"); found &&
+			entry.FreePool != nil && entry.FreePool.Enabled {
+			configured := strings.TrimSpace(entry.Model)
+			if configured == "" {
+				configured = strings.TrimSpace(a.Config.Model)
+			}
+			if strings.EqualFold(strings.TrimSpace(targetModel), configured) {
+				return false, ""
+			}
+		}
 	}
 	tbl := a.currentPriceTable()
 	curPrice, curOK := tbl.PriceFor(currentProvider, currentModel)
@@ -2012,9 +2072,16 @@ const chatProviderOverrideFile = "provider.json"
 // v2 adds the optional model: a same-provider model switch
 // persists next to the provider. v1 files (provider only) still
 // read fine — Model unmarshals as "" and the entry's model applies.
+// FreePoolOff (M-H4) marks an explicit pin against a free-pool
+// provider: the pool stays off for this chat even if the
+// configured model later equals the pinned model. A bare pool
+// route is the opposite shape: Model empty and FreePoolOff
+// false, so the chat follows the entry with the pool on even
+// after the configured model changes.
 type chatProviderOverride struct {
-	Provider string `json:"provider"`
-	Model    string `json:"model,omitempty"`
+	Provider    string `json:"provider"`
+	Model       string `json:"model,omitempty"`
+	FreePoolOff bool   `json:"free_pool_off,omitempty"`
 }
 
 // readChatProviderOverride reads the override for a chat directory.
@@ -2023,29 +2090,29 @@ type chatProviderOverride struct {
 // treats it as no override rather than failing the chat, so a bad
 // override file can never stop a chat from working (it just follows
 // the default until the operator re-switches).
-func readChatProviderOverride(dir string) (provider, modelName string, err error) {
+func readChatProviderOverride(dir string) (provider, modelName string, freePoolOff bool, err error) {
 	data, err := os.ReadFile(filepath.Join(dir, chatProviderOverrideFile))
 	if err != nil {
 		if os.IsNotExist(err) {
-			return "", "", nil
+			return "", "", false, nil
 		}
-		return "", "", err
+		return "", "", false, err
 	}
 	var p chatProviderOverride
 	if err := json.Unmarshal(data, &p); err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
-	return strings.ToLower(strings.TrimSpace(p.Provider)), strings.TrimSpace(p.Model), nil
+	return strings.ToLower(strings.TrimSpace(p.Provider)), strings.TrimSpace(p.Model), p.FreePoolOff, nil
 }
 
 // writeChatProviderOverride persists a chat's provider override
 // atomically (temp file 0600 + rename + dir fsync). A model of ""
 // omits the field (v1 shape); a non-empty model writes it.
-func writeChatProviderOverride(dir, name, modelName string) error {
+func writeChatProviderOverride(dir, name, modelName string, freePoolOff bool) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("app: create chat dir %q: %w", dir, err)
 	}
-	data, err := json.MarshalIndent(chatProviderOverride{Provider: name, Model: modelName}, "", "  ")
+	data, err := json.MarshalIndent(chatProviderOverride{Provider: name, Model: modelName, FreePoolOff: freePoolOff}, "", "  ")
 	if err != nil {
 		return fmt.Errorf("app: encode provider override: %w", err)
 	}

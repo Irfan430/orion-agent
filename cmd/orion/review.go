@@ -25,6 +25,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/irfan/orion/internal/app"
 	"github.com/irfan/orion/internal/config"
 	"github.com/irfan/orion/internal/memory"
 	"github.com/irfan/orion/internal/model"
@@ -186,13 +187,9 @@ func cmdReviewRun(ctx context.Context, idOrPrefix string) error {
 	if err != nil {
 		return fmt.Errorf("review run: %w", err)
 	}
-	provider, err := model.NewProvider(model.ProviderConfig{
-		Name:    active.Name,
-		APIKey:  active.APIKey,
-		APIKeys: active.APIKeys,
-		BaseURL: active.BaseURL,
-		Model:   active.Model,
-	})
+	// As configured, free_pool included (M-H4): a review run on
+	// the pool provider routes over free models like a turn does.
+	provider, err := model.NewProvider(app.ModelProviderConfig(active))
 	if err != nil {
 		return fmt.Errorf("review run: provider %q: %w", active.Name, err)
 	}

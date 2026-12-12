@@ -605,7 +605,7 @@ func (p *anthropicProvider) Chat(ctx context.Context, req ChatRequest) (*ChatRes
 		return nil, fmt.Errorf("anthropic: encoding request: %w", err)
 	}
 	url := strings.TrimSuffix(p.cfg.BaseURL, "/") + "/messages"
-	status, body, err := doWithRetryPool(ctx, p.client, http.MethodPost, url, p.poolForCall(), p.headersFor, payload)
+	status, body, err := doWithRetryPool(ctx, p.client, http.MethodPost, url, p.poolForCall(), p.headersFor, payload, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -706,7 +706,7 @@ func (p *anthropicProvider) Stream(ctx context.Context, req ChatRequest, fn func
 	ctx, cancel := context.WithTimeout(ctx, totalTimeout)
 	defer cancel()
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		resp, err := doStreamRequestPool(ctx, p.client, http.MethodPost, url, p.poolForCall(), headersFor, payload)
+		resp, err := doStreamRequestPool(ctx, p.client, http.MethodPost, url, p.poolForCall(), headersFor, payload, 0)
 		if err != nil {
 			return nil, fmt.Errorf("anthropic: stream request failed: %w", err)
 		}

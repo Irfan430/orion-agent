@@ -125,6 +125,15 @@ func ClassifyProviderError(err error) FailoverClass {
 	if err == nil {
 		return FailoverNone
 	}
+	// Free-pool failures never fail over (M-H4 never-paid scope):
+	// the next provider in the chain may be paid, so a pool error
+	// — empty/exhausted/cooled pool, catalog failure, auth — ends
+	// the turn instead of continuing it on a paid leg. Checked
+	// before the wrapped error's own class.
+	var poolErr *freePoolError
+	if errors.As(err, &poolErr) {
+		return FailoverNone
+	}
 	var apiErr *APIError
 	if errors.As(err, &apiErr) {
 		switch {

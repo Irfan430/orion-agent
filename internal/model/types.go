@@ -5,6 +5,7 @@ package model
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -297,6 +298,71 @@ type ProviderConfig struct {
 	APIKeys []string `json:"api_keys,omitempty"`
 	BaseURL string   `json:"base_url"` // override endpoint; empty = provider default
 	Model   string   `json:"model"`
+	// FreePool opts this provider into the native free-pool
+	// router (M-H4). Only valid on openrouter; disabled (the
+	// zero value) means the pinned Model is used exactly as
+	// before. config.ProviderConfig mirrors this field.
+	FreePool FreePoolConfig `json:"free_pool,omitempty"`
+}
+
+// FreePoolConfig configures the native OpenRouter free-pool
+// router (M-H4, freepool.go): live discovery of 0/0-priced
+// models, health-scored rotation, cooldowns, and a hard
+// never-paid guarantee (only catalog-verified free models are
+// ever attempted; the pinned Model is not a fallback, and
+// pool failures never fail over to another provider). Zero
+// numeric fields take the documented defaults; out-of-range
+// values are rejected by NewProvider/config validation, never
+// silently clamped.
+type FreePoolConfig struct {
+	// Enabled turns the router on. Default false: opt-in only.
+	Enabled bool `json:"enabled,omitempty"`
+	// MaxAttempts bounds how many distinct pool models one
+	// Chat/Stream call may try. 0 = default 4; valid 1-8.
+	// Credential rotation inside an attempt may add one
+	// request per configured key, so the worst case is
+	// MaxAttempts x keys (+ catalog fetches) — hard-capped at
+	// 32 total HTTP requests per call (freepool.go).
+	MaxAttempts int `json:"max_attempts,omitempty"`
+	// RefreshSeconds is the catalog snapshot TTL. 0 = default
+	// 600; valid 60-3600.
+	RefreshSeconds int `json:"refresh_seconds,omitempty"`
+	// CooldownSeconds is the base bench time after a
+	// rate-limit/billing/not-found failure (transient failures
+	// bench for min(this, 60s); consecutive failures escalate).
+	// 0 = default 300; valid 10-3600.
+	CooldownSeconds int `json:"cooldown_seconds,omitempty"`
+	// RequireTools restricts the pool to models whose catalog
+	// entry lists "tools" in supported_parameters. Nil (the
+	// default) means true — the agent loop needs tool calls;
+	// set false only to widen the pool for tool-less use.
+	RequireTools *bool `json:"require_tools,omitempty"`
+}
+
+// FreePool defaults and bounds (M-H4). Shared by config
+// validation and NewProvider so the two gates cannot disagree.
+const (
+	FreePoolDefaultMaxAttempts     = 4
+	FreePoolMaxAttemptsLimit       = 8
+	FreePoolDefaultRefreshSeconds  = 600
+	FreePoolDefaultCooldownSeconds = 300
+)
+
+// ValidateFreePool checks bounds; name is the provider name for
+// error messages. A disabled pool with stray numeric fields is
+// still validated: a typo'd bound must fail loudly at load, not
+// wait until the operator flips enabled.
+func ValidateFreePool(name string, fp FreePoolConfig) error {
+	if fp.MaxAttempts < 0 || fp.MaxAttempts > FreePoolMaxAttemptsLimit {
+		return fmt.Errorf("free_pool.max_attempts for provider %q must be 0 (default %d) or 1-%d, got %d", name, FreePoolDefaultMaxAttempts, FreePoolMaxAttemptsLimit, fp.MaxAttempts)
+	}
+	if fp.RefreshSeconds != 0 && (fp.RefreshSeconds < 60 || fp.RefreshSeconds > 3600) {
+		return fmt.Errorf("free_pool.refresh_seconds for provider %q must be 0 (default %d) or 60-3600, got %d", name, FreePoolDefaultRefreshSeconds, fp.RefreshSeconds)
+	}
+	if fp.CooldownSeconds != 0 && (fp.CooldownSeconds < 10 || fp.CooldownSeconds > 3600) {
+		return fmt.Errorf("free_pool.cooldown_seconds for provider %q must be 0 (default %d) or 10-3600, got %d", name, FreePoolDefaultCooldownSeconds, fp.CooldownSeconds)
+	}
+	return nil
 }
 
 // Keys returns the provider's credential pool in rotation order:

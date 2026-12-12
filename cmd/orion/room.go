@@ -308,6 +308,9 @@ func (a *providerRoomAgent) Reply(ctx context.Context, m room.Member, history []
 	if !ok {
 		return room.Reply{}, fmt.Errorf("provider %q is not configured", m.Provider)
 	}
+	// The member's explicit model is a pin (M-H4 pin rule):
+	// free_pool is deliberately not passed, so a room member
+	// runs exactly the model it names.
 	provider, err := model.NewProvider(model.ProviderConfig{
 		Name: entry.Name, APIKey: entry.APIKey, APIKeys: entry.APIKeys,
 		BaseURL: entry.BaseURL, Model: m.Model,

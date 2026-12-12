@@ -143,6 +143,15 @@ var sharedHTTPClient = newSharedHTTPClient()
 // NewProvider builds the provider named by cfg.Name. The core never
 // hardcodes a provider; selection happens only here, from config.
 func NewProvider(cfg ProviderConfig) (Provider, error) {
+	// Free-pool router (M-H4): openrouter-only, opt-in. Enabled
+	// anywhere else is a config error, never silently ignored —
+	// the operator believes a never-paid router is in force.
+	if cfg.FreePool.Enabled && strings.ToLower(strings.TrimSpace(cfg.Name)) != "openrouter" {
+		return nil, fmt.Errorf("free_pool is only supported on the openrouter provider (provider %q cannot run the native free-pool router)", cfg.Name)
+	}
+	if err := ValidateFreePool(cfg.Name, cfg.FreePool); err != nil {
+		return nil, err
+	}
 	switch strings.ToLower(strings.TrimSpace(cfg.Name)) {
 	case "openai":
 		if len(cfg.Keys()) == 0 {
@@ -185,6 +194,12 @@ func NewProvider(cfg ProviderConfig) (Provider, error) {
 		}
 		if strings.TrimSpace(cfg.Model) == "" {
 			cfg.Model = defaultOpenRouterModel
+		}
+		if cfg.FreePool.Enabled {
+			// Native free-pool router (M-H4): cfg.Model is the
+			// pinned model and is NOT attempted while the pool
+			// is on — only catalog-verified 0/0 models are.
+			return newFreePoolProvider(cfg, sharedHTTPClient)
 		}
 		return &openAIProvider{name: "openrouter", cfg: cfg, client: sharedHTTPClient, pool: newCredentialPool("openrouter", cfg)}, nil
 	case "or-free":
@@ -548,7 +563,7 @@ func readCappedBody(resp *http.Response, url string) ([]byte, error) {
 // retried, since re-issuing the request would return the same
 // oversized body.
 func doWithRetry(ctx context.Context, client *http.Client, method, url string, headers map[string]string, body []byte) (int, []byte, error) {
-	return doWithRetryPool(ctx, client, method, url, nil, func(string) map[string]string { return headers }, body)
+	return doWithRetryPool(ctx, client, method, url, nil, func(string) map[string]string { return headers }, body, 0)
 }
 
 // doWithRetryPool is doWithRetry with credential rotation (P2-4):
@@ -562,7 +577,10 @@ func doWithRetry(ctx context.Context, client *http.Client, method, url string, h
 // keyless provider behaves exactly as doWithRetry always has.
 // Non-rotating statuses (400/402/404/5xx) never consume the next
 // key. A nil pool is the keyless/static-headers case.
-func doWithRetryPool(ctx context.Context, client *http.Client, method, url string, pool *credentialPool, headersFor func(key string) map[string]string, body []byte) (int, []byte, error) {
+func doWithRetryPool(ctx context.Context, client *http.Client, method, url string, pool *credentialPool, headersFor func(key string) map[string]string, body []byte, attempts int) (int, []byte, error) {
+	if attempts <= 0 {
+		attempts = maxAttempts
+	}
 	if client == nil {
 		client = sharedHTTPClient
 	}
@@ -572,7 +590,7 @@ func doWithRetryPool(ctx context.Context, client *http.Client, method, url strin
 	order := pool.order()
 	for ki, idx := range order {
 		key := pool.keyAt(idx)
-		for attempt := 0; attempt < maxAttempts; attempt++ {
+		for attempt := 0; attempt < attempts; attempt++ {
 			if err := ctx.Err(); err != nil {
 				return 0, nil, err
 			}
@@ -585,11 +603,11 @@ func doWithRetryPool(ctx context.Context, client *http.Client, method, url strin
 			}
 			resp, err := client.Do(req)
 			if err != nil {
-				lastErr = fmt.Errorf("request to %s failed (attempt %d/%d): %w", url, attempt+1, maxAttempts, err)
+				lastErr = fmt.Errorf("request to %s failed (attempt %d/%d): %w", url, attempt+1, attempts, err)
 				if ctx.Err() != nil {
 					return 0, nil, ctx.Err()
 				}
-				if attempt < maxAttempts-1 && isRetryableTransportError(err) {
+				if attempt < attempts-1 && isRetryableTransportError(err) {
 					if berr := sleepBackoff(ctx, backoffDelays[attempt]); berr != nil {
 						return 0, nil, berr
 					}
@@ -603,8 +621,8 @@ func doWithRetryPool(ctx context.Context, client *http.Client, method, url strin
 				// request like a failed round trip. A truncation
 				// error is not retried — the same oversized body
 				// would come back.
-				if attempt < maxAttempts-1 && (isProgressTimeout(readErr) || isRetryableTransportError(readErr)) {
-					lastErr = fmt.Errorf("request to %s failed reading the response (attempt %d/%d): %w", url, attempt+1, maxAttempts, readErr)
+				if attempt < attempts-1 && (isProgressTimeout(readErr) || isRetryableTransportError(readErr)) {
+					lastErr = fmt.Errorf("request to %s failed reading the response (attempt %d/%d): %w", url, attempt+1, attempts, readErr)
 					if berr := sleepBackoff(ctx, backoffDelays[attempt]); berr != nil {
 						return 0, nil, berr
 					}
@@ -621,7 +639,7 @@ func doWithRetryPool(ctx context.Context, client *http.Client, method, url strin
 				pool.noteRotation(idx, order[ki+1], resp.StatusCode)
 				break
 			}
-			if isRetryableStatus(resp.StatusCode) && attempt < maxAttempts-1 {
+			if isRetryableStatus(resp.StatusCode) && attempt < attempts-1 {
 				lastErr = fmt.Errorf("request to %s returned retryable status %d", url, resp.StatusCode)
 				if berr := sleepBackoff(ctx, retryDelay(resp, attempt)); berr != nil {
 					return 0, nil, berr
@@ -637,7 +655,7 @@ func doWithRetryPool(ctx context.Context, client *http.Client, method, url strin
 	if lastErr != nil {
 		return 0, nil, lastErr
 	}
-	return 0, nil, fmt.Errorf("request to %s failed after %d attempts", url, maxAttempts)
+	return 0, nil, fmt.Errorf("request to %s failed after %d attempts", url, attempts)
 }
 
 // doStreamRequest performs the setup request for a streaming call,
@@ -665,7 +683,7 @@ func doWithRetryPool(ctx context.Context, client *http.Client, method, url strin
 // totalTimeout for the whole call (setup attempts, scan, fallback)
 // and pass it in.
 func doStreamRequest(ctx context.Context, client *http.Client, method, url string, headers map[string]string, body []byte) (*http.Response, error) {
-	return doStreamRequestPool(ctx, client, method, url, nil, func(string) map[string]string { return headers }, body)
+	return doStreamRequestPool(ctx, client, method, url, nil, func(string) map[string]string { return headers }, body, 0)
 }
 
 // doStreamRequestPool is doStreamRequest with credential
@@ -675,7 +693,10 @@ func doStreamRequest(ctx context.Context, client *http.Client, method, url strin
 // chunk has flowed — so rotation can never duplicate streamed
 // output. Once a response is returned the caller owns the body
 // and no further rotation happens.
-func doStreamRequestPool(ctx context.Context, client *http.Client, method, url string, pool *credentialPool, headersFor func(key string) map[string]string, body []byte) (*http.Response, error) {
+func doStreamRequestPool(ctx context.Context, client *http.Client, method, url string, pool *credentialPool, headersFor func(key string) map[string]string, body []byte, attempts int) (*http.Response, error) {
+	if attempts <= 0 {
+		attempts = maxAttempts
+	}
 	if client == nil {
 		client = sharedHTTPClient
 	}
@@ -683,7 +704,7 @@ func doStreamRequestPool(ctx context.Context, client *http.Client, method, url s
 	order := pool.order()
 	for ki, idx := range order {
 		key := pool.keyAt(idx)
-		for attempt := 0; attempt < maxAttempts; attempt++ {
+		for attempt := 0; attempt < attempts; attempt++ {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -696,11 +717,11 @@ func doStreamRequestPool(ctx context.Context, client *http.Client, method, url s
 			}
 			resp, err := client.Do(req)
 			if err != nil {
-				lastErr = fmt.Errorf("request to %s failed (attempt %d/%d): %w", url, attempt+1, maxAttempts, err)
+				lastErr = fmt.Errorf("request to %s failed (attempt %d/%d): %w", url, attempt+1, attempts, err)
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
-				if attempt < maxAttempts-1 && isRetryableTransportError(err) {
+				if attempt < attempts-1 && isRetryableTransportError(err) {
 					if berr := sleepBackoff(ctx, backoffDelays[attempt]); berr != nil {
 						return nil, berr
 					}
@@ -713,7 +734,7 @@ func doStreamRequestPool(ctx context.Context, client *http.Client, method, url s
 				resp.Body.Close()
 				break
 			}
-			if isRetryableStatus(resp.StatusCode) && attempt < maxAttempts-1 {
+			if isRetryableStatus(resp.StatusCode) && attempt < attempts-1 {
 				lastErr = fmt.Errorf("request to %s returned retryable status %d", url, resp.StatusCode)
 				delay := retryDelay(resp, attempt)
 				resp.Body.Close()
@@ -734,7 +755,7 @@ func doStreamRequestPool(ctx context.Context, client *http.Client, method, url s
 	if lastErr != nil {
 		return nil, lastErr
 	}
-	return nil, fmt.Errorf("request to %s failed after %d attempts", url, maxAttempts)
+	return nil, fmt.Errorf("request to %s failed after %d attempts", url, attempts)
 }
 
 // estimateUsage fills in only the usage fields the provider left at

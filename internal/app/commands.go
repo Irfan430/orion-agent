@@ -245,18 +245,47 @@ func cronOverrideValidator(cfg *config.Config) tools.CronOverrideValidator {
 		if strings.TrimSpace(entry.Name) == "" {
 			entry.Name = name
 		}
+		// M-H4 pin rule, mirrored from buildProviderEntry: an
+		// explicit cron model different from the configured one
+		// validates as a pin, not as the pool.
+		if entry.FreePool != nil && entry.FreePool.Enabled &&
+			!strings.EqualFold(strings.TrimSpace(resolvedModel), strings.TrimSpace(entry.Model)) &&
+			strings.TrimSpace(modelName) != "" {
+			fp := *entry.FreePool
+			fp.Enabled = false
+			entry.FreePool = &fp
+		}
 		entry.Model = resolvedModel
-		if _, err := model.NewProvider(model.ProviderConfig{
-			Name:    entry.Name,
-			APIKey:  entry.APIKey,
-			APIKeys: entry.APIKeys,
-			BaseURL: entry.BaseURL,
-			Model:   entry.Model,
-		}); err != nil {
+		if _, err := model.NewProvider(ModelProviderConfig(entry)); err != nil {
 			return "", "", fmt.Errorf("app: provider %q: %w", name, err)
 		}
 		return name, resolvedModel, nil
 	}
+}
+
+// ModelProviderConfig converts a config entry to the model-layer
+// provider config, free_pool block included (M-H4). Every build
+// site goes through here so a field added to the mirror types
+// cannot be silently dropped by one path (daemon default,
+// per-chat rebuild, fallback leg, cron override, CLI review).
+func ModelProviderConfig(entry config.ProviderConfig) model.ProviderConfig {
+	out := model.ProviderConfig{
+		Name:    entry.Name,
+		APIKey:  entry.APIKey,
+		APIKeys: entry.APIKeys,
+		BaseURL: entry.BaseURL,
+		Model:   entry.Model,
+	}
+	if entry.FreePool != nil {
+		out.FreePool = model.FreePoolConfig{
+			Enabled:         entry.FreePool.Enabled,
+			MaxAttempts:     entry.FreePool.MaxAttempts,
+			RefreshSeconds:  entry.FreePool.RefreshSeconds,
+			CooldownSeconds: entry.FreePool.CooldownSeconds,
+			RequireTools:    entry.FreePool.RequireTools,
+		}
+	}
+	return out
 }
 
 // lookupProviderEntry resolves a provider name to its config entry
@@ -285,21 +314,35 @@ func (a *App) buildProviderEntry(entry config.ProviderConfig, key, modelName str
 	if strings.TrimSpace(entry.Name) == "" {
 		entry.Name = key
 	}
+	// Effective configured model, before any explicit override:
+	// the free-pool pin rule below compares against it.
+	configuredModel := strings.TrimSpace(entry.Model)
+	if configuredModel == "" && a.Config != nil {
+		configuredModel = strings.TrimSpace(a.Config.Model)
+	}
 	if strings.TrimSpace(modelName) != "" {
 		entry.Model = modelName
 	} else if strings.TrimSpace(entry.Model) == "" && a.Config != nil {
 		entry.Model = a.Config.Model
 	}
+	// Free-pool pin rule (M-H4): an explicit model different from
+	// the configured one is a deliberate pin (a cron override,
+	// a chat override) and wins over the pool for this build;
+	// the returned entry
+	// carries the pool disabled so a global switch persists the
+	// pin coherently. A bare provider route resolves to the
+	// configured model and keeps the pool.
+	if entry.FreePool != nil && entry.FreePool.Enabled &&
+		strings.TrimSpace(modelName) != "" &&
+		!strings.EqualFold(strings.TrimSpace(modelName), configuredModel) {
+		fp := *entry.FreePool
+		fp.Enabled = false
+		entry.FreePool = &fp
+	}
 	if providerNeedsAPIKey(key) && !entry.HasAPIKey() {
 		return nil, config.ProviderConfig{}, "", fmt.Errorf("app: provider %q requires an API key (set providers.%s.api_key or api_keys, or ORION_API_KEY)", key, key)
 	}
-	provider, err := model.NewProvider(model.ProviderConfig{
-		Name:    entry.Name,
-		APIKey:  entry.APIKey,
-		APIKeys: entry.APIKeys,
-		BaseURL: entry.BaseURL,
-		Model:   entry.Model,
-	})
+	provider, err := model.NewProvider(ModelProviderConfig(entry))
 	if err != nil {
 		return nil, config.ProviderConfig{}, "", fmt.Errorf("app: provider %q: %w", key, err)
 	}
@@ -328,6 +371,13 @@ func (a *App) ModelDetail() string {
 	// The auto route choice is always explained (M-F1): what
 	// /model auto resolves to under this config, stated up front.
 	lines := []string{a.Config.AutoRouteExplanation()}
+	if entry, _, found := a.lookupProviderEntry("openrouter"); found && entry.FreePool != nil && entry.FreePool.Enabled {
+		attempts := entry.FreePool.MaxAttempts
+		if attempts == 0 {
+			attempts = model.FreePoolDefaultMaxAttempts
+		}
+		lines = append(lines, fmt.Sprintf("Free pool: native router ON for openrouter (live 0/0-priced models only, never paid — pool failures do not fail over to another provider, max %d attempts; an explicit model pin bypasses the pool and persists pool-off)", attempts))
+	}
 	if len(a.Config.ProviderAliases) > 0 {
 		aliases := make([]string, 0, len(a.Config.ProviderAliases))
 		for alias, target := range a.Config.ProviderAliases {
@@ -380,15 +430,26 @@ func (a *App) SwitchProvider(name string) error {
 	oldDefault := a.Config.DefaultProvider
 	oldEntry := a.Config.Providers[key]
 	a.Config.DefaultProvider = key
-	if strings.TrimSpace(entry.Model) != "" {
-		// A route with an explicit model updates the entry, so
-		// the model survives a restart (the same-provider model
-		// switch, persisted). A bare provider switch leaves the
-		// entry's model untouched.
-		if p, ok := a.Config.Providers[key]; ok {
+	if p, ok := a.Config.Providers[key]; ok {
+		if strings.TrimSpace(entry.Model) != "" {
+			// A route with an explicit model updates the entry,
+			// so the model survives a restart (the same-provider
+			// model switch, persisted). A bare provider switch
+			// leaves the entry's model untouched.
 			p.Model = entry.Model
-			a.Config.Providers[key] = p
 		}
+		if entry.FreePool != nil {
+			// Persist the free_pool block WITH the model
+			// (M-H4): an explicit pin resolves with the pool
+			// disabled, and that pool-off must reach disk —
+			// persisting only the model would resurrect the
+			// pool on restart (pinned model == configured
+			// model reads as a bare pool route) or on the
+			// next bare switch, silently dropping the pin.
+			fp := *entry.FreePool
+			p.FreePool = &fp
+		}
+		a.Config.Providers[key] = p
 	}
 	if err := a.Config.Save(""); err != nil {
 		a.Config.DefaultProvider = oldDefault
@@ -436,6 +497,13 @@ func (a *App) SwitchProvider(name string) error {
 	}
 	a.Agent = agent
 	a.Provider = provider
+	if entry.FreePool == nil || !entry.FreePool.Enabled {
+		// Switched away from the pool (or to a pin with the pool
+		// off): drop the shared pool state so /usage stops
+		// reporting a router no longer in force. A later pool
+		// build (fallback leg, switch back) relearns fresh.
+		model.ClearFreePoolRegistry()
+	}
 	if a.Subagents != nil {
 		// Re-point the subagent executor at a child-agent factory
 		// built on the NEW provider (children share the active
@@ -606,6 +674,17 @@ func (a *App) RefreshPrices(ctx context.Context, client cost.HTTPDoer, url strin
 // the day as untracked instead of inventing numbers. It never
 // returns an error: a missing piece is shown as "unknown" rather
 // than failing the /usage command.
+// freePoolUsageLines returns the /usage free-pool block only
+// while the pool is enabled in config: with the pool off, stale
+// registry stats must not render as if the router were live.
+func (a *App) freePoolUsageLines() []string {
+	if entry, _, found := a.lookupProviderEntry("openrouter"); !found ||
+		entry.FreePool == nil || !entry.FreePool.Enabled {
+		return nil
+	}
+	return model.FreePoolUsageLines()
+}
+
 func (a *App) UsageLineForChat(chatID int64) string {
 	if a == nil {
 		return "Usage today (this chat): unknown (app not initialised)"
@@ -618,7 +697,11 @@ func (a *App) UsageLineForChat(chatID int64) string {
 		modelName = "unknown"
 	}
 	if a.Budget == nil {
-		return fmt.Sprintf("Usage today (this chat): not tracked (no budget configured)\nProvider: %s\nModel: %s", providerName, modelName)
+		out := fmt.Sprintf("Usage today (this chat): not tracked (no budget configured)\nProvider: %s\nModel: %s", providerName, modelName)
+		if pool := a.freePoolUsageLines(); len(pool) > 0 {
+			out += "\n" + strings.Join(pool, "\n")
+		}
+		return out
 	}
 	du := a.Budget.DayUsage(chatID)
 	var b strings.Builder
@@ -673,6 +756,12 @@ func (a *App) UsageLineForChat(chatID int64) string {
 	} else {
 		fmt.Fprintf(&b, "Daily token budget: %s tokens (%s remaining, resets %s)",
 			formatThousands(limit), formatThousands(a.Budget.Remaining(chatID)), a.Budget.ResetAt().Format("2006-01-02 15:04 UTC"))
+	}
+	// Free-pool per-model stats (M-H4): daemon-wide learning
+	// table, shown only while the pool is enabled and a router
+	// has actually run.
+	for _, line := range a.freePoolUsageLines() {
+		b.WriteString("\n" + line)
 	}
 	return b.String()
 }

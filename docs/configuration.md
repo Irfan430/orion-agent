@@ -31,6 +31,36 @@
   // is complete, keyless providers (or-free, custom without a
   // key, ollama) are unaffected, and `orion config show`
   // reports only the key count.
+  // Native free-pool router (M-H4, openrouter only, OFF unless
+  // enabled): instead of one pinned model, Orion discovers
+  // OpenRouter's live free pool from its catalog and rotates
+  // across verifiably 0/0-priced, tool-capable models by learned
+  // health (success/tool success/latency) with cooldowns. The
+  // pinned "model" is NOT a fallback while the pool is on: an
+  // empty/exhausted/cooled pool or a catalog failure is an
+  // error, never a paid call — and pool failures do NOT fail
+  // over to another provider in the fallback chain either, so
+  // a pool turn either runs on a catalog-verified free model
+  // or fails. An explicit model pin (a /model switch to a
+  // different model, a per-chat pin, a cron override, a room
+  // member) bypasses the pool; a global or per-chat pin
+  // persists pool-off with the pin, so it survives restarts
+  // and bare provider switches (re-enable by editing
+  // free_pool.enabled back to true). A bare per-chat pool
+  // route persists no model, so it stays on the pool even
+  // after the configured model changes. Internal catalog /
+  // chat / stream timeouts are pool failures too — they never
+  // fail over to a paid provider. Per-model stats show in
+  // /usage while the pool is on. Defaults: max_attempts 4
+  // (1-8 distinct models per call; credential rotation inside
+  // an attempt can add one request per key, so worst case is
+  // max_attempts x keys + catalog fetches, hard-capped at 32
+  // total HTTP requests per call), refresh_seconds 600
+  // (60-3600), cooldown_seconds 300 (10-3600), require_tools
+  // true. Requires an openrouter api_key:
+  //   "openrouter": { "name": "openrouter", "api_key": "...",
+  //     "model": "meta/muse-ember-1.1:free",
+  //     "free_pool": { "enabled": true } }
   // Image generation (off unless this section is present): name a
   // configured provider + an image model; the provider's base URL and
   // API key pool are reused for its /images/generations endpoint.

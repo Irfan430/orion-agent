@@ -148,6 +148,51 @@ type ProviderConfig struct {
 	APIKeys []string `json:"api_keys,omitempty"`
 	BaseURL string   `json:"base_url"`
 	Model   string   `json:"model"`
+	// FreePool opts this entry into the native free-pool router
+	// (M-H4, openrouter only). Disabled (zero value) keeps the
+	// pinned Model exactly as before. model.FreePoolConfig
+	// mirrors this type; keep the two in sync.
+	// Pointer so an absent block stays absent on save (a struct
+	// value would serialise as "free_pool":{} on every entry).
+	FreePool *FreePoolConfig `json:"free_pool,omitempty"`
+}
+
+// FreePoolConfig mirrors model.FreePoolConfig (config stays
+// model-free to avoid an import cycle; the app converts at the
+// boundary). Bounds mirror model.ValidateFreePool — keep in sync.
+type FreePoolConfig struct {
+	Enabled         bool  `json:"enabled,omitempty"`
+	MaxAttempts     int   `json:"max_attempts,omitempty"`
+	RefreshSeconds  int   `json:"refresh_seconds,omitempty"`
+	CooldownSeconds int   `json:"cooldown_seconds,omitempty"`
+	RequireTools    *bool `json:"require_tools,omitempty"`
+}
+
+// validateFreePool checks one entry's free_pool block: bounds,
+// openrouter-only, and a key when enabled (discovery and chat
+// both need it — an enabled pool without a key can never run, so
+// it fails at load like an incomplete custom entry).
+func validateFreePool(key, entryName string, p ProviderConfig) error {
+	if p.FreePool == nil {
+		return nil
+	}
+	fp := *p.FreePool
+	if fp.MaxAttempts < 0 || fp.MaxAttempts > 8 {
+		return fmt.Errorf("config: provider %q free_pool.max_attempts must be 0 (default 4) or 1-8, got %d", key, fp.MaxAttempts)
+	}
+	if fp.RefreshSeconds != 0 && (fp.RefreshSeconds < 60 || fp.RefreshSeconds > 3600) {
+		return fmt.Errorf("config: provider %q free_pool.refresh_seconds must be 0 (default 600) or 60-3600, got %d", key, fp.RefreshSeconds)
+	}
+	if fp.CooldownSeconds != 0 && (fp.CooldownSeconds < 10 || fp.CooldownSeconds > 3600) {
+		return fmt.Errorf("config: provider %q free_pool.cooldown_seconds must be 0 (default 300) or 10-3600, got %d", key, fp.CooldownSeconds)
+	}
+	if fp.Enabled && entryName != "openrouter" {
+		return fmt.Errorf("config: provider %q free_pool is only supported on the openrouter provider", key)
+	}
+	if fp.Enabled && !p.HasAPIKey() {
+		return fmt.Errorf("config: provider %q free_pool requires an API key (set providers.%s.api_key or api_keys)", key, key)
+	}
+	return nil
 }
 
 // Keys returns the provider's credential pool in rotation order:
@@ -1359,6 +1404,12 @@ func (c *Config) Validate() error {
 			if strings.TrimSpace(p.Model) == "" {
 				return errors.New("config: provider \"custom\" requires a model (set providers.custom.model)")
 			}
+		}
+		// Free-pool router (M-H4): bounds + openrouter-only +
+		// key-when-enabled, for spare entries too — an enabled
+		// pool that cannot run must fail at load, not mid-turn.
+		if err := validateFreePool(key, entryName, p); err != nil {
+			return err
 		}
 	}
 	// Fallback chain: every entry must be a known provider that is

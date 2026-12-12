@@ -30,6 +30,20 @@ type openAIProvider struct {
 	// Nil only for hand-built providers in tests; poolForCall
 	// then derives an ephemeral pool from cfg.
 	pool *credentialPool
+	// attempts bounds same-model internal retries; 0 = the
+	// package maxAttempts. The free-pool router sets 1: it owns
+	// rotation across models, so a same-model retry would only
+	// delay the switch and multiply requests in a rate-limit
+	// storm (M-H4).
+	attempts int
+}
+
+// attemptLimit is this provider's same-model retry bound.
+func (p *openAIProvider) attemptLimit() int {
+	if p.attempts > 0 {
+		return p.attempts
+	}
+	return maxAttempts
 }
 
 // poolForCall returns the provider's credential pool, deriving
@@ -538,7 +552,7 @@ func (p *openAIProvider) Chat(ctx context.Context, req ChatRequest) (*ChatRespon
 		return nil, fmt.Errorf("%s: encoding request: %w", p.Name(), err)
 	}
 	url := strings.TrimSuffix(p.cfg.BaseURL, "/") + "/chat/completions"
-	status, body, err := doWithRetryPool(ctx, p.client, http.MethodPost, url, p.poolForCall(), p.headersFor, payload)
+	status, body, err := doWithRetryPool(ctx, p.client, http.MethodPost, url, p.poolForCall(), p.headersFor, payload, p.attemptLimit())
 	if err != nil {
 		return nil, err
 	}
@@ -617,8 +631,8 @@ func (p *openAIProvider) Stream(ctx context.Context, req ChatRequest, fn func(ch
 	// provider can never eat the agent step's whole budget.
 	ctx, cancel := context.WithTimeout(ctx, totalTimeout)
 	defer cancel()
-	for attempt := 0; attempt < maxAttempts; attempt++ {
-		resp, err := doStreamRequestPool(ctx, p.client, http.MethodPost, url, p.poolForCall(), headersFor, payload)
+	for attempt := 0; attempt < p.attemptLimit(); attempt++ {
+		resp, err := doStreamRequestPool(ctx, p.client, http.MethodPost, url, p.poolForCall(), headersFor, payload, p.attemptLimit())
 		if err != nil {
 			return nil, fmt.Errorf("%s: stream request failed: %w", p.Name(), err)
 		}
@@ -723,7 +737,7 @@ func (p *openAIProvider) Stream(ctx context.Context, req ChatRequest, fn func(ch
 			}
 		}
 		if scanErr != nil {
-			if isProgressTimeout(scanErr) && emitted == 0 && !haveToolCalls && attempt < maxAttempts-1 {
+			if isProgressTimeout(scanErr) && emitted == 0 && !haveToolCalls && attempt < p.attemptLimit()-1 {
 				// The stream went silent before delivering
 				// anything usable: the attempt is worthless
 				// and safe to repeat — nothing was shown to
@@ -786,7 +800,7 @@ func (p *openAIProvider) Stream(ctx context.Context, req ChatRequest, fn func(ch
 		}
 		return &ChatResponse{Message: msg, FinishReason: finishReason, Usage: usage, ServingModel: servingModel}, nil
 	}
-	return nil, fmt.Errorf("%s: stream failed after %d attempts", p.Name(), maxAttempts)
+	return nil, fmt.Errorf("%s: stream failed after %d attempts", p.Name(), p.attemptLimit())
 }
 
 // mergeStreamToolCalls merges one SSE delta's tool calls into the
