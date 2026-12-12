@@ -381,6 +381,41 @@ func (a *Agent) ModelName() string {
 	return ""
 }
 
+// servingModelOr returns the provider-reported serving model when
+// a step reported one (M-F1), else the configured model name.
+func servingModelOr(reported, configured string) string {
+	if strings.TrimSpace(reported) != "" {
+		return reported
+	}
+	return configured
+}
+
+// configuredModelFor names the model provider p is configured
+// for: the provider's own declaration when it has one, else its
+// config entry's model, else the global model. It attributes a
+// step whose provider reported no serving model (P2-3) — a
+// fallback leg names ITS configured model, never the previous
+// leg's reported one.
+func (a *Agent) configuredModelFor(p model.Provider) string {
+	if p != nil {
+		if name, ok := model.ModelName(p); ok && strings.TrimSpace(name) != "" {
+			return name
+		}
+		if a.cfg != nil {
+			want := strings.ToLower(strings.TrimSpace(p.Name()))
+			for key, entry := range a.cfg.Providers {
+				if strings.ToLower(strings.TrimSpace(key)) == want && strings.TrimSpace(entry.Model) != "" {
+					return entry.Model
+				}
+			}
+		}
+	}
+	if a.cfg != nil {
+		return a.cfg.Model
+	}
+	return ""
+}
+
 // SetFallbackChain installs the daemon-wide failover chain (nil
 // clears it). It waits for an in-flight turn, so a chain is never
 // swapped under a running turn.
@@ -593,19 +628,12 @@ func (a *Agent) AddSideChannelUsage(u model.Usage) {
 	}
 	a.sideMu.Lock()
 	defer a.sideMu.Unlock()
-	a.sideUsage.PromptTokens += u.PromptTokens
-	a.sideUsage.CompletionTokens += u.CompletionTokens
-	a.sideUsage.TotalTokens += u.TotalTokens
-	// The cache split accumulates with the counts, so a side
-	// query that hit the cache still reports its cached tokens
-	// when the turn folds the side usage in — never dropped, and
-	// never double-counted (takeSideChannelUsage resets the
-	// accumulator after one fold).
-	a.sideUsage.PromptCacheHitTokens += u.PromptCacheHitTokens
-	a.sideUsage.PromptCacheMissTokens += u.PromptCacheMissTokens
-	if u.CacheReported {
-		a.sideUsage.CacheReported = true
-	}
+	// Counts, cache split, source and estimated total accumulate
+	// together (Usage.Add), so a side query that hit the cache
+	// still reports its cached tokens when the turn folds the
+	// side usage in — never dropped, and never double-counted
+	// (takeSideChannelUsage resets the accumulator after one fold).
+	a.sideUsage.Add(u)
 }
 
 // takeSideChannelUsage returns the accumulated side-channel usage
@@ -653,19 +681,12 @@ func (a *Agent) checkTurnUsageLimit(usage model.Usage) error {
 	if fn == nil {
 		return nil
 	}
-	side := a.sideChannelUsageSoFar()
-	usage.PromptTokens += side.PromptTokens
-	usage.CompletionTokens += side.CompletionTokens
-	usage.TotalTokens += side.TotalTokens
-	// Cache fields ride along so the check sees the same split
-	// the turn will record; a side query that reported no cache
-	// data contributes no hit, so its tokens stay priced at the
-	// miss rate (conservative, never a discount without a report).
-	usage.PromptCacheHitTokens += side.PromptCacheHitTokens
-	usage.PromptCacheMissTokens += side.PromptCacheMissTokens
-	if side.CacheReported {
-		usage.CacheReported = true
-	}
+	// Cache fields ride along (Usage.Add) so the check sees the
+	// same split the turn will record; a side query that
+	// reported no cache data contributes no hit, so its tokens
+	// stay priced at the miss rate (conservative, never a
+	// discount without a report).
+	usage.Add(a.sideChannelUsageSoFar())
 	return fn(usage)
 }
 
@@ -1078,6 +1099,24 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 	// (lowercase names): each provider is tried at most once per
 	// turn, across all steps.
 	var hops []model.FallbackHop
+	// servingModel is the model id reported for the FINAL step
+	// (M-F1: behind `auto`, the concrete model, not the virtual
+	// route). It is overwritten on every successful step — empty
+	// included — so a fallback leg that reports no model never
+	// inherits a previous leg's model (P2-3); finishTurn then
+	// names the current provider's configured model.
+	// servingUsage accumulates each step under its own
+	// (provider, serving model) bucket in first-served order,
+	// and servingModels lists the distinct models in step order.
+	servingModel := ""
+	// lastStepProvider/lastStepModel name the last SUCCESSFUL
+	// step's provider and bucket model, so a turn whose final
+	// attempt failed still attributes the spend to the leg that
+	// actually served, not the one that failed.
+	lastStepProvider, lastStepModel := "", ""
+	var servingUsage []ServingUsageBucket
+	servingBucketIndex := map[string]int{}
+	var servingModels []string
 	usageByProvider := map[string]model.Usage{}
 	attempted := map[string]bool{}
 	// The provider the turn starts on (after any restore) counts
@@ -1120,21 +1159,33 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 		// therefore the footer and the budget) sees the turn's
 		// real spend. Extraction that reports after this turn
 		// finished stays in the accumulator for the next turn.
-		side := a.takeSideChannelUsage()
-		usage.PromptTokens += side.PromptTokens
-		usage.CompletionTokens += side.CompletionTokens
-		usage.TotalTokens += side.TotalTokens
-		usage.PromptCacheHitTokens += side.PromptCacheHitTokens
-		usage.PromptCacheMissTokens += side.PromptCacheMissTokens
-		if side.CacheReported {
-			usage.CacheReported = true
-		}
+		usage.Add(a.takeSideChannelUsage())
 		// The per-provider split is copied defensively: the
 		// event escapes to handlers, and the map must not be
 		// mutated under them.
 		providerUsageCopy := make(map[string]model.Usage, len(usageByProvider))
 		for name, u := range usageByProvider {
 			providerUsageCopy[name] = u
+		}
+		// M-F10 reconciliation: source defaults to provider for
+		// a hand-built usage that never passed a provider client
+		// (real clients always stamp it); delta is only
+		// meaningful when an estimate was kept.
+		usageSource := usage.Source
+		if usageSource == "" && usage.TotalTokens > subagentTokens {
+			usageSource = model.UsageSourceProvider
+		}
+		usageDelta := 0
+		if usage.EstimatedTokens > 0 {
+			usageDelta = usage.TotalTokens - subagentTokens - usage.EstimatedTokens
+		}
+		servingProvider := lastStepProvider
+		if servingProvider == "" {
+			servingProvider = a.ProviderName()
+		}
+		finalServingModel := lastStepModel
+		if finalServingModel == "" {
+			finalServingModel = servingModelOr(servingModel, a.configuredModelFor(a.getProvider()))
 		}
 		a.emit(ProgressEvent{
 			Kind:            EventTurnFinished,
@@ -1146,10 +1197,15 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 			SubagentTokens:  subagentTokens,
 			ToolCalls:       turnToolCalls,
 			GateDeniedCalls: turnGateDeniedCalls,
-			ServingProvider: a.ProviderName(),
-			ServingModel:    a.ModelName(),
+			ServingProvider: servingProvider,
+			ServingModel:    finalServingModel,
+			ServingUsage:    append([]ServingUsageBucket(nil), servingUsage...),
+			ServingModels:   append([]string(nil), servingModels...),
 			FallbackHops:    append([]model.FallbackHop(nil), hops...),
 			ProviderUsage:   providerUsageCopy,
+			UsageSource:     usageSource,
+			EstimatedTokens: usage.EstimatedTokens,
+			UsageDelta:      usageDelta,
 		})
 		// Stop hooks (rc9, audit P0 #6): fire once per turn, after
 		// the outcome is known. They observe only — a Stop hook
@@ -1422,26 +1478,37 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 		// that switched providers meters each leg under its own
 		// provider instead of lumping the whole turn on the one
 		// that answered last.
-		usage.PromptTokens += resp.Usage.PromptTokens
-		usage.CompletionTokens += resp.Usage.CompletionTokens
-		usage.TotalTokens += resp.Usage.TotalTokens
-		usage.PromptCacheHitTokens += resp.Usage.PromptCacheHitTokens
-		usage.PromptCacheMissTokens += resp.Usage.PromptCacheMissTokens
-		if resp.Usage.CacheReported {
-			usage.CacheReported = true
-		}
+		servingModel = strings.TrimSpace(resp.ServingModel)
+		usage.Add(resp.Usage)
 		if provider != nil {
 			name := strings.ToLower(strings.TrimSpace(provider.Name()))
 			u := usageByProvider[name]
-			u.PromptTokens += resp.Usage.PromptTokens
-			u.CompletionTokens += resp.Usage.CompletionTokens
-			u.TotalTokens += resp.Usage.TotalTokens
-			u.PromptCacheHitTokens += resp.Usage.PromptCacheHitTokens
-			u.PromptCacheMissTokens += resp.Usage.PromptCacheMissTokens
-			if resp.Usage.CacheReported {
-				u.CacheReported = true
-			}
+			u.Add(resp.Usage)
 			usageByProvider[name] = u
+			// Per-step serving-model bucket (P2-3): this
+			// step's usage under the model that served IT
+			// (reported, else the provider's configured
+			// model), so budgets price each step at its
+			// own model's rate.
+			stepModel := servingModelOr(servingModel, a.configuredModelFor(provider))
+			lastStepProvider, lastStepModel = name, stepModel
+			key := name + "\x00" + stepModel
+			if idx, ok := servingBucketIndex[key]; ok {
+				servingUsage[idx].Usage.Add(resp.Usage)
+			} else {
+				servingBucketIndex[key] = len(servingUsage)
+				servingUsage = append(servingUsage, ServingUsageBucket{Provider: name, Model: stepModel, Usage: resp.Usage})
+			}
+			seenModel := false
+			for _, m := range servingModels {
+				if m == stepModel {
+					seenModel = true
+					break
+				}
+			}
+			if stepModel != "" && !seenModel {
+				servingModels = append(servingModels, stepModel)
+			}
 		}
 		// Mid-turn budget enforcement (F-A5-6): the pre-flight
 		// check cannot bound a turn whose first response already

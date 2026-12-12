@@ -191,7 +191,7 @@ func newFakeInputEnv(t *testing.T) *fakeInputEnv {
 	tool := env.tool
 	tool.homeDir = func() (string, error) { return home, nil }
 	tool.now = func() time.Time { return env.clock }
-	tool.sleep = func(time.Duration) {}
+	tool.sleep = func(ctx context.Context, d time.Duration) error { return ctx.Err() }
 	tool.lookPath = func(name string) (string, error) { return "/usr/bin/" + name, nil }
 	tool.socketPath = func() (string, error) { return env.socketPath, nil }
 	tool.ydotool = func(ctx context.Context, stdin string, args ...string) (string, error) {
@@ -204,6 +204,9 @@ func newFakeInputEnv(t *testing.T) *fakeInputEnv {
 				// post-click window list (focus included).
 				env.kwinWindows = env.kwinWindowsAfterClick
 			}
+		}
+		if len(args) > 1 && args[0] == "mousemove" && args[1] == "--wheel" {
+			return "", nil // wheel scroll: the cursor does not move
 		}
 		if len(args) > 0 && args[0] == "mousemove" {
 			env.moveCount++
@@ -687,7 +690,7 @@ func TestInputClickValidation(t *testing.T) {
 		`{"op": "click", "x": -5, "y": 1}`:                            "non-negative",
 		`{"op": "move"}`:                                              "move needs x and y",
 		`{"op": "move", "x": -1, "y": 1}`:                             "non-negative",
-		`{"op": "drag", "x": 1, "y": 1}`:                              "op must be move, click, type or key",
+		`{"op": "hover", "x": 1, "y": 1}`:                             "op must be move, click, type, key, scroll or drag",
 		`{"op": "type", "text": ""}`:                                  "needs non-empty text",
 		`{"op": "key", "key": ""}`:                                    "not in the allowlist",
 		`{"op": "key", "key": "a"}`:                                   "not in the allowlist",
@@ -1172,6 +1175,72 @@ func TestInputKWinHelperMarkerEntropy(t *testing.T) {
 	}
 }
 
+// TestInputKWinHelperNoTitles pins the caption-leak fix (the
+// input helper's half of F-M2R-15): the KWin script's print()
+// output lands in the systemd journal, so the helper must never
+// print a window caption — only geometries, the app class and
+// the sensitive pattern matched inside KWin. Before the fix the
+// script pushed the raw caption into the journal payload (and
+// never set the sens flag the Go focus/sensitive guards read,
+// so those guards saw an always-empty flag from this helper).
+func TestInputKWinHelperNoTitles(t *testing.T) {
+	if strings.Contains(inputKWinHelperSource, `"caption"`) || strings.Contains(inputKWinHelperSource, "caption:") {
+		t.Errorf("input KWin helper source prints a caption — titles must never reach the journal (F-M2R-15)")
+	}
+	if !strings.Contains(inputKWinHelperSource, "sens") {
+		t.Errorf("input KWin helper source has no sensitive flag — the check must run inside KWin")
+	}
+	// The script reads the caption only to match it locally,
+	// against the patterns the Go caller passes as argv.
+	if !strings.Contains(inputKWinHelperSource, "w.caption") {
+		t.Errorf("input KWin helper source does not read w.caption for the in-script sensitive match")
+	}
+	if !strings.Contains(inputKWinHelperSource, "sys.argv[1:]") {
+		t.Errorf("input KWin helper source does not take the sensitive patterns from argv")
+	}
+}
+
+// TestInputKWinHelperPassesSensitivePatterns pins the Go half of
+// the fix: defaultRunKWinHelper must pass sensitiveWindowTitles
+// as argv (the same list ground's helper receives), or the
+// in-KWin match has no patterns and sens is always empty. A fake
+// python3 on PATH records the argv it was invoked with.
+func TestInputKWinHelperPassesSensitivePatterns(t *testing.T) {
+	bin := t.TempDir()
+	record := filepath.Join(bin, "argv")
+	script := "#!/bin/sh\n" +
+		"printf '%s\\n' \"$@\" > \"" + record + "\"\n" +
+		"echo '{\"cursor\":{\"x\":1,\"y\":2},\"screen\":null,\"kwin_windows\":[]}'\n"
+	if err := os.WriteFile(filepath.Join(bin, "python3"), []byte(script), 0755); err != nil {
+		t.Fatalf("write fake python3: %v", err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	tool := newInputTool()
+	out, err := tool.defaultRunKWinHelper(context.Background(), "/home/user/.orion/input-kwin-helper.py")
+	if err != nil {
+		t.Fatalf("defaultRunKWinHelper = %v", err)
+	}
+	if !strings.Contains(string(out), `"cursor"`) {
+		t.Errorf("helper stdout = %q, want the fake python3 JSON", out)
+	}
+	raw, err := os.ReadFile(record)
+	if err != nil {
+		t.Fatalf("read argv record: %v", err)
+	}
+	argv := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(argv) != 1+len(sensitiveWindowTitles) {
+		t.Fatalf("helper argv = %q, want the helper path plus %d sensitive patterns", argv, len(sensitiveWindowTitles))
+	}
+	if argv[0] != "/home/user/.orion/input-kwin-helper.py" {
+		t.Errorf("helper argv[0] = %q, want the helper path", argv[0])
+	}
+	for i, want := range sensitiveWindowTitles {
+		if argv[1+i] != want {
+			t.Errorf("helper argv[%d] = %q, want sensitive pattern %q", 1+i, argv[1+i], want)
+		}
+	}
+}
+
 func TestInputFrameworkIntegration(t *testing.T) {
 	reg, err := DefaultRegistry()
 	if err != nil {
@@ -1194,8 +1263,8 @@ func TestInputFrameworkIntegration(t *testing.T) {
 		t.Fatalf("definition has no op property")
 	}
 	enums, _ := op["enum"].([]string)
-	if fmt.Sprint(enums) != fmt.Sprint([]string{"move", "click", "type", "key"}) {
-		t.Errorf("op enum = %v, want [move click type key]", enums)
+	if fmt.Sprint(enums) != fmt.Sprint([]string{"move", "click", "type", "key", "scroll", "drag"}) {
+		t.Errorf("op enum = %v, want [move click type key scroll drag]", enums)
 	}
 	// Execute (text-only) delegates to ExecuteResult: the same
 	// move returns the same JSON text through both entry points.

@@ -242,6 +242,10 @@ func intPtrValue(p *int) (int, bool) {
 }
 
 type openAIChatResponse struct {
+	// Model is the model the server reports serving the response:
+	// for server-side selection (or-free cascade, openrouter/auto)
+	// it names the concrete model behind the virtual route (M-F1).
+	Model   string `json:"model"`
 	Choices []struct {
 		Message struct {
 			Role      string           `json:"role"`
@@ -255,6 +259,7 @@ type openAIChatResponse struct {
 }
 
 type openAIStreamChunk struct {
+	Model   string `json:"model"`
 	Choices []struct {
 		Delta struct {
 			Content   string           `json:"content,omitempty"`
@@ -577,7 +582,7 @@ func (p *openAIProvider) Chat(ctx context.Context, req ChatRequest) (*ChatRespon
 	// the counts, and a provider that reports no cache fields
 	// leaves the split unreported, never a fabricated 0.
 	usage := estimateUsage(req, msg, toModelUsage(resp.Usage))
-	return &ChatResponse{Message: msg, FinishReason: choice.FinishReason, Usage: usage}, nil
+	return &ChatResponse{Message: msg, FinishReason: choice.FinishReason, Usage: usage, ServingModel: strings.TrimSpace(resp.Model)}, nil
 }
 
 // Stream performs a streaming completion, calling fn for each content
@@ -626,6 +631,7 @@ func (p *openAIProvider) Stream(ctx context.Context, req ChatRequest, fn func(ch
 		var content strings.Builder
 		var toolCalls []openAIToolCall
 		var streamUsage *openAIUsage
+		servingModel := ""
 		finishReason := ""
 		emitted := 0
 		scanner := bufio.NewScanner(resp.Body)
@@ -645,6 +651,9 @@ func (p *openAIProvider) Stream(ctx context.Context, req ChatRequest, fn func(ch
 			var chunk openAIStreamChunk
 			if err := json.Unmarshal([]byte(data), &chunk); err != nil {
 				continue
+			}
+			if m := strings.TrimSpace(chunk.Model); m != "" {
+				servingModel = m
 			}
 			if chunk.Usage != nil {
 				// The usage chunk is accepted ONLY when it rides
@@ -775,7 +784,7 @@ func (p *openAIProvider) Stream(ctx context.Context, req ChatRequest, fn func(ch
 		} else {
 			usage = estimateUsage(req, msg, Usage{})
 		}
-		return &ChatResponse{Message: msg, FinishReason: finishReason, Usage: usage}, nil
+		return &ChatResponse{Message: msg, FinishReason: finishReason, Usage: usage, ServingModel: servingModel}, nil
 	}
 	return nil, fmt.Errorf("%s: stream failed after %d attempts", p.Name(), maxAttempts)
 }

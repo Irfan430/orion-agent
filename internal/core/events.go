@@ -34,6 +34,17 @@ const (
 	EventTextDelta EventKind = "text_delta"
 )
 
+// ServingUsageBucket is one (provider, serving model) slice of a
+// turn's usage: the summed usage of every step that provider
+// served under that model. Model is the provider-reported serving
+// model when the step reported one, else the provider's
+// configured model.
+type ServingUsageBucket struct {
+	Provider string
+	Model    string
+	Usage    model.Usage
+}
+
 // ProgressEvent is one step of an agent turn, emitted synchronously on the
 // goroutine running the turn. Handlers MUST be fast and non-blocking and
 // MUST NOT call back into the Agent (no Run/RunStream/Shutdown from a
@@ -86,9 +97,24 @@ type ProgressEvent struct {
 	// when a mid-turn failover happened: the footer and the
 	// budget must charge the provider that actually served the
 	// turn, not the one that failed. Without a failover they are
-	// the turn's provider/model, exactly as before.
+	// the turn's provider/model, exactly as before. A final leg
+	// that reports no serving model names its own configured
+	// model — never a previous leg's reported model (P2-3).
 	ServingProvider string
 	ServingModel    string
+	// ServingUsage attributes the turn's usage per (provider,
+	// serving model) step bucket, in first-served order (set on
+	// TurnFinished only). On a multi-step auto/or-free turn each
+	// call may be served by a different concrete model; budgets
+	// record each bucket under its own model so earlier steps
+	// are never priced at the last step's rate (P2-3). The
+	// buckets partition the provider-call usage; subagent and
+	// side-channel tokens ride only on Usage's total.
+	ServingUsage []ServingUsageBucket
+	// ServingModels lists the distinct serving models in step
+	// order (set on TurnFinished only), for the footer/log to
+	// name every model that served the turn.
+	ServingModels []string
 	// FallbackHops records every provider switch inside the turn
 	// (set on TurnFinished only; empty when the turn never
 	// switched). Each hop names the failed provider, the provider
@@ -102,6 +128,17 @@ type ProgressEvent struct {
 	// under its own provider instead of lumping the whole turn
 	// on the serving provider.
 	ProviderUsage map[string]model.Usage
+	// UsageSource / EstimatedTokens / UsageDelta are the M-F10
+	// reconciliation (set on TurnFinished only): where the
+	// turn's counts came from (provider-reported, estimated
+	// fallback, or mixed), the CountTokens heuristic total for
+	// the same calls, and provider-minus-estimated delta
+	// (subagent tokens excluded; 0 when no estimate was kept).
+	// Budgets charge the provider numbers; the delta is how far
+	// the heuristic would have been off.
+	UsageSource     string
+	EstimatedTokens int
+	UsageDelta      int
 }
 
 // EventHandler receives ProgressEvents from an Agent run.
@@ -159,6 +196,21 @@ type TurnStats struct {
 	// that meter per (provider, model) record each bucket under
 	// its own provider.
 	ProviderUsage map[string]model.Usage
+	// ServingUsage / ServingModels: per-(provider, serving
+	// model) step buckets and the distinct serving models in
+	// step order (copied from TurnFinished; see ProgressEvent).
+	// The budget records ServingUsage buckets so each step is
+	// priced at its own serving model's rate; the footer and
+	// turn log list ServingModels.
+	ServingUsage  []ServingUsageBucket
+	ServingModels []string
+	// UsageSource / EstimatedTokens / UsageDelta: the M-F10
+	// reconciliation copied from TurnFinished (see
+	// ProgressEvent). The footer marks estimated counts, the
+	// turn log prints all three.
+	UsageSource     string
+	EstimatedTokens int
+	UsageDelta      int
 }
 
 // EventHandler returns the agent's current progress-event handler, or

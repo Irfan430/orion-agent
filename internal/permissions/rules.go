@@ -345,12 +345,14 @@ func (s *RuleStore) encodedRulesLocked() map[string]Action {
 	return out
 }
 
-// newRequestID returns 16 hex chars of cryptographic randomness for
-// a pending approval request. Callback data carries it, so it must
-// not be guessable or sequential: an attacker who could guess the
-// next ID could approve their own tool call.
+// newRequestID returns 32 hex chars (128 bits) of cryptographic
+// randomness for a pending approval request (M-F9: cards now
+// persist across restart, so the ID is a longer-lived capability).
+// Callback data carries it, so it must not be guessable or
+// sequential: an attacker who could guess the next ID could
+// approve their own tool call.
 func newRequestID() string {
-	var b [8]byte
+	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		// crypto/rand failing is catastrophic and unrecoverable
 		// here; fall back to a timestamp-derived value rather than

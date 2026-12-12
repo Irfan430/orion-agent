@@ -53,7 +53,6 @@ import (
 
 	"github.com/irfan/orion/internal/config"
 	"github.com/irfan/orion/internal/core"
-	"github.com/irfan/orion/internal/cost"
 	"github.com/irfan/orion/internal/memory"
 	"github.com/irfan/orion/internal/model"
 	"github.com/irfan/orion/internal/permissions"
@@ -446,11 +445,18 @@ func (a *App) ChatProviderName(chatID int64) string {
 	return provider
 }
 
-// ModelInfoForChat returns the chat's provider/model and the known
-// provider names, for /model.
+// ModelInfoForChat returns the chat's provider/model and the
+// configured provider names, for /model. Only providers the
+// operator actually added are listed
+// (config.ConfiguredProviderNames): the shipped default entries
+// for keyless spares are not switchable targets and must not be
+// offered as if they were.
 func (a *App) ModelInfoForChat(chatID int64) (provider, modelName string, providers []string) {
 	provider, modelName = a.chatProviderInfo(chatID)
-	return provider, modelName, config.KnownProviderNames()
+	if a == nil || a.Config == nil {
+		return provider, modelName, nil
+	}
+	return provider, modelName, a.Config.ConfiguredProviderNames()
 }
 
 // SetPermissionGate installs the permission gate on the app: future
@@ -565,14 +571,18 @@ func (a *App) turnLock(chatID int64) *sync.Mutex {
 // prompt/completion/subagent split, so the footer and /usage can
 // show the turn honestly.
 func (a *App) runChatTurn(ctx context.Context, chatID int64, input string, emit func(core.ProgressEvent)) (string, *core.TurnStats, error) {
-	return a.runChatTurnWithImages(ctx, chatID, input, nil, emit)
+	return a.runChatTurnWithImages(ctx, chatID, input, nil, emit, "", "")
 }
 
 // runChatTurnWithImages is runChatTurn with image input attached to
 // the user turn (vision): the images ride the agent run for this
 // turn only and are never persisted in the chat's message store
-// (see Agent.RunWithEventHandlerWithImages).
-func (a *App) runChatTurnWithImages(ctx context.Context, chatID int64, input string, images []model.ImageContent, emit func(core.ProgressEvent)) (string, *core.TurnStats, error) {
+// (see Agent.RunWithEventHandlerWithImages). overrideProvider/
+// overrideModel, when set, pin THIS turn to that provider/model
+// (M-E5 cron per-job override; see
+// HandleStreamForChatWithProviderOverride) — empty means the
+// chat's effective route, exactly as before.
+func (a *App) runChatTurnWithImages(ctx context.Context, chatID int64, input string, images []model.ImageContent, emit func(core.ProgressEvent), overrideProvider, overrideModel string) (string, *core.TurnStats, error) {
 	// Per-chat turn serialisation (cron): a scheduled turn fires
 	// from the scheduler goroutine, outside PollStream's per-chat
 	// lock, so this lock — taken here, for every chat turn — is
@@ -601,8 +611,14 @@ func (a *App) runChatTurnWithImages(ctx context.Context, chatID int64, input str
 	// a --once turn restores the chat's effective route. The
 	// agent's own turn-start restore (core) covers the failover
 	// case in place; this covers the --once case, which only the
-	// App can see.
-	agent = a.applyTurnStartRoute(chatID, agent)
+	// App can see. An override turn (M-E5) skips this entirely:
+	// a pending --once belongs to the next interactive turn and
+	// a scheduled job must not consume it; the override is
+	// applied below, after the budget pre-flight.
+	overrideTurn := overrideProvider != ""
+	if !overrideTurn {
+		agent = a.applyTurnStartRoute(chatID, agent)
+	}
 	// M-D4: attribute mistake-ledger findings from this turn to
 	// the chat's live session, so the same finding in two chats
 	// (or two sessions of one chat) counts as distinct sources
@@ -638,9 +654,39 @@ func (a *App) runChatTurnWithImages(ctx context.Context, chatID int64, input str
 			u.TotalTokens += a.pendingSubagentTokens(chatID)
 			return a.Budget.Check(chatID, u.TotalTokens)
 		})
-		defer agent.SetTurnUsageLimitCheck(nil)
+		// Clear through the variable, not the value: an override
+		// turn replaces agent below, and the hook must come off
+		// whichever agent actually ran the turn.
+		defer func() { agent.SetTurnUsageLimitCheck(nil) }()
+	}
+	if overrideTurn {
+		// M-E5: pin this turn to the job's provider/model. This
+		// runs under the turn lock (no interleaving user turn can
+		// consume or observe the pin) and AFTER the budget
+		// pre-flight, so a budget refusal keeps its F-C7 outcome
+		// even if the override provider has since broken. A
+		// build failure is an explicit turn error — the job
+		// backs off; it never silently runs on the chat default.
+		pinned, err := a.applyTurnProviderOverride(chatID, overrideProvider, overrideModel)
+		if err != nil {
+			return "", nil, err
+		}
+		agent.SetTurnUsageLimitCheck(nil)
+		agent = pinned
+		if a.Budget != nil {
+			agent.SetTurnUsageLimitCheck(func(u model.Usage) error {
+				u.TotalTokens += a.pendingSubagentTokens(chatID)
+				return a.Budget.Check(chatID, u.TotalTokens)
+			})
+		}
 	}
 	providerName, modelName := a.chatProviderInfo(chatID)
+	if overrideTurn {
+		// The serving route names this turn (vision gate, stats
+		// fallback, budget attribution): the pin, not the chat's
+		// interactive route chatProviderInfo reports.
+		providerName, modelName = agent.ProviderName(), agent.ModelName()
+	}
 	// Vision gate (F-M2R-3): mark the run context with the chat's
 	// provider/model, so ground/screenshot refuse the capture on
 	// a model that cannot see images instead of returning an
@@ -679,6 +725,11 @@ func (a *App) runChatTurnWithImages(ctx context.Context, chatID int64, input str
 				GateDeniedCalls:  ev.GateDeniedCalls,
 				FallbackHops:     ev.FallbackHops,
 				ProviderUsage:    ev.ProviderUsage,
+				ServingUsage:     ev.ServingUsage,
+				ServingModels:    ev.ServingModels,
+				UsageSource:      ev.UsageSource,
+				EstimatedTokens:  ev.EstimatedTokens,
+				UsageDelta:       ev.UsageDelta,
 			}
 		}
 		if emit != nil {
@@ -711,6 +762,14 @@ func (a *App) runChatTurnWithImages(ctx context.Context, chatID int64, input str
 	} else {
 		reply, err = agent.RunWithEventHandlerWithImages(ctx, input, images, wrapped)
 	}
+	if overrideTurn {
+		// M-E5: restore the chat's effective route immediately,
+		// before anything else reads the session — the pin must
+		// not leak into /model, /compress or the next interactive
+		// turn. Stats were already captured from the turn's own
+		// event, so attribution keeps the pinned provider/model.
+		a.restoreChatRouteAfterOverride(chatID, agent)
+	}
 	// Post-turn sync: the agent may have restored its provider in
 	// place at turn start (failover restore) or switched mid-turn;
 	// sync the session's provider name from the live agent so the
@@ -720,18 +779,23 @@ func (a *App) runChatTurnWithImages(ctx context.Context, chatID int64, input str
 	// for chats WITHOUT an override: an override chat's model is
 	// the override's model (or its entry's), never the fallback
 	// provider's — syncing it would show the override provider
-	// with the wrong model.
-	if cs, csErr := a.chatSessionFor(chatID); csErr == nil && cs != nil {
-		a.chatsMu.Lock()
-		if cs.agent == agent {
-			cs.providerName = agent.ProviderName()
-			if cs.override == "" {
-				if m := agent.ModelName(); m != "" {
-					cs.modelName = m
+	// with the wrong model. An override turn skips the sync: its
+	// agent was just replaced by the restored route above (or a
+	// concurrent switch), and syncing from the pinned agent
+	// would name the pin as the chat's route.
+	if !overrideTurn {
+		if cs, csErr := a.chatSessionFor(chatID); csErr == nil && cs != nil {
+			a.chatsMu.Lock()
+			if cs.agent == agent {
+				cs.providerName = agent.ProviderName()
+				if cs.override == "" {
+					if m := agent.ModelName(); m != "" {
+						cs.modelName = m
+					}
 				}
 			}
+			a.chatsMu.Unlock()
 		}
-		a.chatsMu.Unlock()
 	}
 	if stats != nil {
 		// Subagent sweep (F-A5-7): charge finished tasks the
@@ -800,24 +864,88 @@ func (a *App) logTurnUsage(chatID int64, stats *core.TurnStats) {
 	if a == nil || a.Logger == nil || stats == nil {
 		return
 	}
-	a.Logger.Printf("app: chat %d: turn usage tokens=%d prompt=%d completion=%d cached=%d steps=%d latency=%s model=%s provider=%s",
-		chatID, stats.Tokens, stats.PromptTokens, stats.CompletionTokens, stats.CacheHitTokens, stats.Steps, stats.Duration, stats.Model, stats.Provider)
+	// M-F10: source + reconciliation ride the same line, so the
+	// log proves whether the charged numbers were measured by
+	// the provider or estimated, and by how much the heuristic
+	// would have differed (delta = provider - estimated).
+	source := stats.UsageSource
+	if source == "" {
+		source = "unknown"
+	}
+	// P2-3: list every serving model (step order) when the turn
+	// recorded them, so a multi-model auto turn is auditable
+	// from the log alone. Appended last: the line's prefix
+	// shape is unchanged for existing log readers.
+	models := ""
+	if len(stats.ServingModels) > 0 {
+		models = " models=" + strings.Join(stats.ServingModels, ",")
+	}
+	a.Logger.Printf("app: chat %d: turn usage tokens=%d prompt=%d completion=%d cached=%d steps=%d latency=%s model=%s provider=%s source=%s estimated=%d delta=%+d%s",
+		chatID, stats.Tokens, stats.PromptTokens, stats.CompletionTokens, stats.CacheHitTokens, stats.Steps, stats.Duration, stats.Model, stats.Provider, source, stats.EstimatedTokens, stats.UsageDelta, models)
 }
 
-// recordTurnUsage records a turn's spend in the budget. A turn
-// that switched providers records EACH leg under its own provider
-// (the TurnFinished event's ProviderUsage split), so the daily
-// per-model totals stay honest instead of lumping the whole turn
-// on the provider that answered last — and the day total still
-// sums exactly once, because the buckets partition the turn. The
-// serving provider's bucket carries the model the turn served
-// under and the turn's subagent tokens; a fallback leg's model is
-// its config entry's model (or the serving model when the config
-// cannot name one). A turn with no split records exactly as
-// before: the total under the serving provider/model.
+// recordTurnUsage records a turn's spend in the budget. The
+// charged numbers are the provider-reported counts where the
+// provider reported them (stats.UsageSource == "provider", M-F10);
+// the CountTokens estimate is charged only as the documented
+// fallback for a provider that reported no usage, and the turn
+// log's source/delta fields say which happened.
+//
+// Attribution is per (provider, serving model) step bucket
+// (P2-3): each step's usage records under the model that served
+// it, so a multi-step auto/or-free turn prices every step at its
+// own model's rate instead of the last step's. The remainder of
+// the turn total beyond the step buckets — subagent tokens and
+// side-channel calls folded into the total — records under the
+// serving provider/model with the subagent split, so the day
+// total still sums exactly once. Stats without step buckets
+// (hand-built) fall back to the per-provider split, then to the
+// single serving provider/model record, exactly as before.
 func (a *App) recordTurnUsage(chatID int64, stats *core.TurnStats) error {
 	if a == nil || a.Budget == nil || stats == nil {
 		return nil
+	}
+	if len(stats.ServingUsage) > 0 {
+		var errs []error
+		var bucketTotal, bucketPrompt, bucketCompletion, bucketCacheHit int
+		for _, bucket := range stats.ServingUsage {
+			bucketTotal += bucket.Usage.TotalTokens
+			bucketPrompt += bucket.Usage.PromptTokens
+			bucketCompletion += bucket.Usage.CompletionTokens
+			if bucket.Usage.CacheReported {
+				bucketCacheHit += bucket.Usage.CacheHit()
+			}
+			if err := a.Budget.RecordUsageForModel(chatID, bucket.Provider, bucket.Model, bucket.Usage, 0); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		// Remainder: subagent + side-channel tokens are in the
+		// turn total but in no step bucket. Record them under
+		// the serving provider/model (the subagent split rides
+		// here) so nothing is silently uncharged.
+		remainder := stats.Tokens - bucketTotal
+		if remainder > 0 || stats.SubagentTokens > 0 {
+			nonNeg := func(n int) int {
+				if n < 0 {
+					return 0
+				}
+				return n
+			}
+			if remainder < 0 {
+				remainder = 0
+			}
+			cacheHit := nonNeg(stats.CacheHitTokens - bucketCacheHit)
+			if err := a.Budget.RecordUsageForModel(chatID, stats.Provider, stats.Model, model.Usage{
+				PromptTokens:         nonNeg(stats.PromptTokens - bucketPrompt),
+				CompletionTokens:     nonNeg(stats.CompletionTokens - bucketCompletion),
+				TotalTokens:          remainder,
+				PromptCacheHitTokens: cacheHit,
+				CacheReported:        stats.CacheReported && cacheHit > 0,
+			}, stats.SubagentTokens); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		return errors.Join(errs...)
 	}
 	if len(stats.ProviderUsage) <= 1 {
 		return a.Budget.RecordUsageForModel(chatID, stats.Provider, stats.Model, model.Usage{
@@ -1108,7 +1236,22 @@ func (a *App) HandleStreamForChat(ctx context.Context, chatID int64, input strin
 // input attached to the user turn (vision). This is the path a
 // Telegram photo turn takes, via cmd/oriond's runTurnWithImages.
 func (a *App) HandleStreamForChatWithImages(ctx context.Context, chatID int64, input string, images []model.ImageContent, emit func(core.ProgressEvent)) (string, *core.TurnStats, error) {
-	return a.runChatTurnWithImages(ctx, chatID, input, images, emit)
+	return a.runChatTurnWithImages(ctx, chatID, input, images, emit, "", "")
+}
+
+// HandleStreamForChatWithProviderOverride runs one turn PINNED to
+// provider/model (M-E5, the cron per-job override path): the turn
+// runs on that provider/model under the chat's turn lock, usage is
+// attributed to it, and the chat's interactive route is restored
+// before the call returns — the pin never leaks into the chat
+// default, a pending --once is not consumed, and the daemon
+// fallback chain does NOT apply to the pinned turn (a failing
+// override provider fails the turn instead of silently spending
+// on a provider the job never named). An override that no longer
+// resolves (provider removed, key revoked) is an explicit error
+// before any provider call, never a silent default run.
+func (a *App) HandleStreamForChatWithProviderOverride(ctx context.Context, chatID int64, input string, emit func(core.ProgressEvent), provider, modelName string) (string, *core.TurnStats, error) {
+	return a.runChatTurnWithImages(ctx, chatID, input, nil, emit, provider, modelName)
 }
 
 // SwitchProviderForChat switches ONLY this chat's provider: it
@@ -1303,6 +1446,83 @@ func (a *App) applyTurnStartRoute(chatID int64, agent *core.Agent) *core.Agent {
 	return agent
 }
 
+// applyTurnProviderOverride rebuilds the chat's agent on the pinned
+// provider/model for one override turn (M-E5) and returns it. The
+// caller holds the chat's turn lock, so no interactive turn can
+// interleave and run on the pin. The rebuilt agent's fallback chain
+// is REMOVED — pin semantics: a failing override provider fails the
+// turn (the scheduler backs the job off) instead of failing over to
+// a provider the job never named. The session's displayed route
+// (providerName/modelName/provider instance) is restored to the
+// chat's effective route immediately, so /model and /compress
+// during the turn still name the interactive route, never the pin;
+// only the agent object runs pinned. onceActive is set as the
+// restore marker: restoreChatRouteAfterOverride clears it on
+// success, and if that restore fails the next turn's
+// applyTurnStartRoute retries it. A pending --once (cs.once) is
+// deliberately untouched.
+func (a *App) applyTurnProviderOverride(chatID int64, provider, modelName string) (*core.Agent, error) {
+	cs, err := a.chatSessionFor(chatID)
+	if err != nil {
+		return nil, err
+	}
+	a.chatsMu.Lock()
+	defer a.chatsMu.Unlock()
+	p, entry, key, err := a.resolveProviderPair(provider, modelName)
+	if err != nil {
+		return nil, fmt.Errorf("app: chat %d: cron provider override %s/%s: %w", chatID, provider, modelName, err)
+	}
+	home := cs.override
+	if home == "" {
+		home = a.defaultProviderName()
+	}
+	prevProvider, prevName, prevModel := cs.provider, cs.providerName, cs.modelName
+	if err := a.rebuildChatAgentLocked(cs, p, key, entry.Model, home); err != nil {
+		return nil, fmt.Errorf("app: chat %d: cron provider override %s/%s: build agent: %w", chatID, provider, modelName, err)
+	}
+	cs.agent.SetFallbackChain(nil)
+	cs.provider, cs.providerName, cs.modelName = prevProvider, prevName, prevModel
+	cs.onceActive = true
+	return cs.agent, nil
+}
+
+// restoreChatRouteAfterOverride rebuilds the chat's agent on its
+// effective route after an override turn (M-E5), so the pin ends
+// with the turn that named it. Only when the pinned agent is still
+// the live one — a concurrent /model switch during the turn wins
+// and is never clobbered. A restore failure keeps onceActive set
+// (the next turn retries through applyTurnStartRoute) and is
+// logged; the finished turn's outcome is unaffected either way.
+func (a *App) restoreChatRouteAfterOverride(chatID int64, pinned *core.Agent) {
+	cs, err := a.chatSessionFor(chatID)
+	if err != nil || cs == nil {
+		return
+	}
+	a.chatsMu.Lock()
+	defer a.chatsMu.Unlock()
+	if cs.agent != pinned {
+		return
+	}
+	provider, providerName, modelName, err := a.buildChatProviderLocked(cs)
+	if err != nil {
+		if a.Logger != nil {
+			a.Logger.Printf("app: chat %d: restore after cron override failed (%v); next turn will retry", chatID, err)
+		}
+		return
+	}
+	home := cs.override
+	if home == "" {
+		home = a.defaultProviderName()
+	}
+	if err := a.rebuildChatAgentLocked(cs, provider, providerName, modelName, home); err != nil {
+		if a.Logger != nil {
+			a.Logger.Printf("app: chat %d: restore after cron override failed to build (%v); next turn will retry", chatID, err)
+		}
+		return
+	}
+	cs.onceActive = false
+}
+
 // ExpensiveSwitchWarning reports whether switching from the
 // current provider/model to the target route is expensive enough
 // to warn about, and the warning text when it is. It fires only
@@ -1322,7 +1542,7 @@ func (a *App) ExpensiveSwitchWarning(currentProvider, currentModel, targetRoute 
 	if err != nil {
 		return false, ""
 	}
-	tbl := cost.DefaultTable()
+	tbl := a.currentPriceTable()
 	curPrice, curOK := tbl.PriceFor(currentProvider, currentModel)
 	tgtPrice, tgtOK := tbl.PriceFor(targetProvider, targetModel)
 	if !curOK || !tgtOK {

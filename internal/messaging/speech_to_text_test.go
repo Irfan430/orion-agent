@@ -106,7 +106,7 @@ func voiceGateway(t *testing.T, upd Update, fileBytes map[string][]byte, stt con
 	fake := &streamFake{updates: []Update{upd}, fileBytes: fileBytes}
 	srv := httptest.NewServer(fake)
 	t.Cleanup(srv.Close)
-	g, err := NewTelegramGateway(testToken, WithBaseURL(srv.URL), WithSpeechToText(stt))
+	g, err := NewTelegramGateway(testToken, WithBaseURL(srv.URL), WithSpeechToText(stt), WithAllowAll(time.Hour))
 	if err != nil {
 		t.Fatalf("NewTelegramGateway: %v", err)
 	}

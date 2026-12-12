@@ -10,7 +10,11 @@
 // anywhere: every tap re-reads the live state (current provider,
 // priced models, cost warning) from the app side, so a stale card
 // can never switch to a provider that has since been removed or
-// repriced.
+// repriced. Only configured providers are listed (ModelInfo
+// returns config.ConfiguredProviderNames, never every supported
+// provider): a stale card naming a provider that is no longer
+// configured is refused at tap time, at the provider, model and
+// confirm steps alike.
 //
 // The handler is messaging-owned (like the question transport):
 // the app side is a struct of small funcs (ModelPickerDeps) wired
@@ -54,6 +58,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -74,7 +79,8 @@ const modelPickerCallbackPrefix = "mdl:"
 // returns a wiring error for it.
 type ModelPickerDeps struct {
 	// ModelInfo returns the chat's current provider/model and
-	// the known provider names.
+	// the configured provider names (only providers actually
+	// added — see config.ConfiguredProviderNames).
 	ModelInfo func(chatID int64) (provider, model string, providers []string)
 	// ModelsFor returns the priced models for a provider (the
 	// cost table's list): the models the picker may offer.
@@ -203,15 +209,34 @@ type modelPickerChoice struct {
 }
 
 // modelPickerChoices builds the model buttons for provider from
-// the priced models: each model becomes its route, except a
-// slashed model id, which is offered only as the bare provider
-// route when it is the configured model — and skipped otherwise.
-// The current model is NOT filtered out: re-tapping it is a
-// harmless no-op switch, and hiding it would make the list lie
-// about what exists.
+// the priced models plus the provider's configured model: each
+// model becomes its route, except a slashed model id, which is
+// offered only as the bare provider route when it is the
+// configured model — and skipped otherwise. The configured model
+// is always offered when it has a route, priced or not: a custom
+// endpoint has no priced models at all, and a configured model
+// missing from the cost table must not make its provider's button
+// dead-end (the switch's cost gate still applies to it). The
+// current model is NOT filtered out: re-tapping it is a harmless
+// no-op switch, and hiding it would make the list lie about what
+// exists.
 func modelPickerChoices(provider string, models []string, configuredModel string, configuredOK bool) []modelPickerChoice {
+	labels := append([]string(nil), models...)
+	if configuredOK && strings.TrimSpace(configuredModel) != "" {
+		found := false
+		for _, m := range labels {
+			if m == configuredModel {
+				found = true
+				break
+			}
+		}
+		if !found {
+			labels = append(labels, configuredModel)
+			sort.Strings(labels)
+		}
+	}
 	var out []modelPickerChoice
-	for _, m := range models {
+	for _, m := range labels {
 		route := modelPickerRoute(provider, m, configuredModel, configuredOK)
 		if route == "" {
 			continue
@@ -282,9 +307,6 @@ func (p *ModelPicker) Show(ctx context.Context, gw tools.CallbackGateway, chatID
 		return fmt.Errorf("messaging: model picker: ModelInfo is not wired")
 	}
 	curProvider, curModel, providers := p.deps.ModelInfo(chatID)
-	if len(providers) == 0 {
-		return fmt.Errorf("messaging: model picker: no providers known")
-	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Current: %s / %s\n", curProvider, curModel)
 	if p.deps.Detail != nil {
@@ -294,7 +316,14 @@ func (p *ModelPicker) Show(ctx context.Context, gw tools.CallbackGateway, chatID
 			b.WriteString("\n")
 		}
 	}
-	b.WriteString("\nChoose a provider to switch to — then pick a model. A pricey switch asks for confirmation first.\nTip: /model <provider> still works typed; /model reset clears the override.")
+	if len(providers) == 0 {
+		// Empty state, not an error: the chat still runs on
+		// its current route, and Reset/Cancel below stay
+		// usable. Only the provider buttons are absent.
+		b.WriteString("\nNo providers are configured yet — add one in the config (an API key for a hosted provider, or a custom endpoint), then open /model again.\nTip: /model reset clears this chat's override.")
+	} else {
+		b.WriteString("\nChoose a provider to switch to — then pick a model. A pricey switch asks for confirmation first.\nTip: /model <provider> still works typed; /model reset clears the override.")
+	}
 	_, err := gw.SendKeyboard(ctx, chatID, b.String(), modelPickerProviderKeyboard(providers, curProvider, requesterID))
 	return err
 }
@@ -367,10 +396,50 @@ func (p *ModelPicker) HandleCallback(ctx context.Context, gw tools.CallbackGatew
 	return gw.AnswerCallback(ctx, q.CallbackID(), "Unknown button.")
 }
 
+// providerConfigured reports whether provider is in the chat's
+// configured-provider list, re-read live. A stale card (sent
+// before a provider was removed from config, or before the
+// picker listed configured providers only) names providers that
+// are no longer configured; its taps are refused, never acted
+// on. Picker routes are provider or provider/model only, so the
+// route's first segment is the provider to check — an alias
+// route never comes from the picker's own buttons and stays a
+// typed-/model form.
+func (p *ModelPicker) providerConfigured(chatID int64, provider string) bool {
+	_, _, providers := p.currentInfo(chatID)
+	for _, name := range providers {
+		if strings.EqualFold(name, provider) {
+			return true
+		}
+	}
+	return false
+}
+
+// refuseUnconfigured answers a stale tap naming a provider that
+// is not configured. The card is left as-is (toast only), so its
+// other buttons — Cancel, Reset, a still-configured provider —
+// keep working.
+func (p *ModelPicker) refuseUnconfigured(ctx context.Context, gw tools.CallbackGateway, q tools.CallbackQuery, provider string) error {
+	return gw.AnswerCallback(ctx, q.CallbackID(), truncateRunes(provider+" is not configured — open /model again to see the configured providers.", 200))
+}
+
+// routeProvider is the provider segment of a picker route
+// ("deepseek/deepseek-chat" -> "deepseek"; a bare provider route
+// is itself).
+func routeProvider(route string) string {
+	if i := strings.Index(route, "/"); i >= 0 {
+		return route[:i]
+	}
+	return route
+}
+
 // onProvider is the provider step: list the provider's models on
 // a fresh message and take the keyboard off the provider list.
 func (p *ModelPicker) onProvider(ctx context.Context, gw tools.CallbackGateway, q tools.CallbackQuery, chatID int64, tap modelPickerTap) error {
-	provider := tap.payload
+	provider := strings.ToLower(tap.payload)
+	if !p.providerConfigured(chatID, provider) {
+		return p.refuseUnconfigured(ctx, gw, q, provider)
+	}
 	if p.deps.ModelsFor == nil {
 		return gw.AnswerCallback(ctx, q.CallbackID(), "The model picker is not fully wired.")
 	}
@@ -398,6 +467,9 @@ func (p *ModelPicker) onProvider(ctx context.Context, gw tools.CallbackGateway, 
 // expensive one asks for confirmation on a fresh message.
 func (p *ModelPicker) onModel(ctx context.Context, gw tools.CallbackGateway, q tools.CallbackQuery, chatID int64, tap modelPickerTap) error {
 	route := tap.payload
+	if !p.providerConfigured(chatID, routeProvider(route)) {
+		return p.refuseUnconfigured(ctx, gw, q, routeProvider(route))
+	}
 	if p.deps.CostWarning == nil {
 		return gw.AnswerCallback(ctx, q.CallbackID(), "The model picker is not fully wired.")
 	}
@@ -427,6 +499,12 @@ func (p *ModelPicker) onModel(ctx context.Context, gw tools.CallbackGateway, q t
 // the tap. It is shared by the model step (cheap switch) and the
 // confirm step (expensive switch, already confirmed).
 func (p *ModelPicker) doSwitch(ctx context.Context, gw tools.CallbackGateway, q tools.CallbackQuery, chatID int64, route string) error {
+	// The confirm step reaches here without onModel's check, and
+	// the world may have changed since it: re-check configured
+	// at the switch itself.
+	if !p.providerConfigured(chatID, routeProvider(route)) {
+		return p.refuseUnconfigured(ctx, gw, q, routeProvider(route))
+	}
 	if p.deps.Switch == nil {
 		return gw.AnswerCallback(ctx, q.CallbackID(), "The model picker is not fully wired.")
 	}

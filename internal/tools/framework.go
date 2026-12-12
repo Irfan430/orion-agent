@@ -59,6 +59,13 @@ type ToolDeps struct {
 	FileRoots          []string
 	TrustedEgressCIDRs []string
 	PlanningStore      *PlanningStore
+	// CronOverrideValidator validates a cron job's optional
+	// per-job provider/model override against live config at
+	// schedule time (M-E5), injected by the app (this package
+	// does not import config). Nil means cron_schedule rejects
+	// an override fail-closed; jobs without an override are
+	// unaffected.
+	CronOverrideValidator CronOverrideValidator
 	// CaptureBudget is the shared computer-use budget
 	// (F-A23W2-14 / F-M2R-16): ground, screenshot and input in
 	// this registry charge it, and a child registry charges the
@@ -353,7 +360,7 @@ type ReplyInterceptor interface {
 // and handed to TransportAware tools. Fields are set by the
 // framework, never by tools. Gateway is the narrow callback
 // surface (never the concrete gateway type); OwnerID is the owner
-// (first allowlisted chat); LogPrefix is "orion" | "oriond" — the
+// (resolved owner); LogPrefix is "orion" | "oriond" — the
 // only per-binary difference. There is no DataDir field: no tool
 // needs it from the host (the planning store's data dir travels
 // with ToolDeps.PlanningStore instead — a ToolDeps.DataDir field

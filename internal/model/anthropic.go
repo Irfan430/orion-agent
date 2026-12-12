@@ -93,6 +93,7 @@ type anthropicRequest struct {
 }
 
 type anthropicResponse struct {
+	Model   string `json:"model"`
 	Content []struct {
 		Type  string          `json:"type"`
 		Text  string          `json:"text,omitempty"`
@@ -475,6 +476,7 @@ func (p *anthropicProvider) Chat(ctx context.Context, req ChatRequest) (*ChatRes
 		Message:      msg,
 		FinishReason: mapAnthropicStopReason(resp.StopReason),
 		Usage:        usage,
+		ServingModel: strings.TrimSpace(resp.Model),
 	}, nil
 }
 
@@ -541,6 +543,7 @@ func (p *anthropicProvider) Stream(ctx context.Context, req ChatRequest, fn func
 			return blocks[index]
 		}
 		inputTokens, outputTokens := 0, 0
+		servingModel := ""
 		cacheHit, cacheHitOK := 0, false
 		stopReason := ""
 		emitted := 0
@@ -586,6 +589,7 @@ func (p *anthropicProvider) Stream(ctx context.Context, req ChatRequest, fn func
 			case "message_start":
 				var ev struct {
 					Message struct {
+						Model string `json:"model"`
 						Usage struct {
 							InputTokens int `json:"input_tokens"`
 							// cache_read_input_tokens, when the
@@ -597,6 +601,7 @@ func (p *anthropicProvider) Stream(ctx context.Context, req ChatRequest, fn func
 					} `json:"message"`
 				}
 				if err := json.Unmarshal([]byte(data), &ev); err == nil {
+					servingModel = strings.TrimSpace(ev.Message.Model)
 					inputTokens = ev.Message.Usage.InputTokens
 					if ev.Message.Usage.CacheReadInputTokens != nil {
 						cacheHit = *ev.Message.Usage.CacheReadInputTokens
@@ -755,6 +760,7 @@ func (p *anthropicProvider) Stream(ctx context.Context, req ChatRequest, fn func
 			Message:      msg,
 			FinishReason: mapAnthropicStopReason(stopReason),
 			Usage:        usage,
+			ServingModel: servingModel,
 		}, nil
 	}
 	return nil, fmt.Errorf("anthropic: stream failed after %d attempts", maxAttempts)

@@ -5,9 +5,9 @@ subagents — built in Go, local-first, Linux/macOS first.
 
 > **Status: v0.2.0-rc25.** The Go core, agent loop, tools, memory, security,
 > Telegram gateway, CLI channel, subagents, skills, and CLI are fully
-> built and tested (2,360 tests total — 2,356 pass, 0 fail, 4 skip;
-> 25/25 packages; recount in the working tree after the
-> Audit 22 fix batch, the provider-auto context-window change, the cron tool, the behavior fix, the busy-input acknowledgement, the computer-use M3 input tool (2026-11-15) and the Audit 23 fix batch (2026-11-16) and the Audit 23 fix follow-up batch (2026-11-17) and the Audit 23 F-A23W2-9 element re-check (2026-11-17) and the provider-switching fallback chain (2026-11-19) and the M-A1 per-turn usage logging fix (2026-12-11) and the M-B1b config-show fallback_providers line (2026-12-11) and the M-B3b config-show budget lines (2026-12-11) the M-B4b config-show debug_pprof line (2026-12-11) and the M-C1 generic custom provider (2026-12-11) and the M-C2 live context-window detection (2026-12-11) and the M-C3 credential pool / rotation (2026-12-11) and the M-C4 Telegram reply streaming (2026-12-11) and the M-C6 session-persistent tool reveals (2026-12-11) and the M-C7 head+tail tool-result truncation (2026-12-11) and the M-C8 answer-from-search fetch budget (2026-12-11) and the M-C9a image generation tool (2026-12-11) and the TTS explicit toggle + Indic Bengali backend (2026-12-11) and the STT Groq Whisper voice input (2026-12-11) and the /budget off form + download-log token redaction (2026-12-11) and the unlimited-by-default daily budget + download build-path redaction pin (2026-12-11) and the M-D2 curated default skills (2026-12-12) and the M-D1 background-review loop (2026-12-12) and the M-D3 typed-memory backfill (2026-12-12) and the M-D4 repeated-mistake feedback loop (2026-12-12) — see CHANGELOG for the rc25 audit fixes).
+> built and tested (2,633 tests total — 2,629 pass, 0 fail, 4 skip;
+> 28/28 packages; recount in the working tree after the
+> Audit 22 fix batch, the provider-auto context-window change, the cron tool, the behavior fix, the busy-input acknowledgement, the computer-use M3 input tool (2026-11-15) and the Audit 23 fix batch (2026-11-16) and the Audit 23 fix follow-up batch (2026-11-17) and the Audit 23 F-A23W2-9 element re-check (2026-11-17) and the provider-switching fallback chain (2026-11-19) and the M-A1 per-turn usage logging fix (2026-12-11) and the M-B1b config-show fallback_providers line (2026-12-11) and the M-B3b config-show budget lines (2026-12-11) the M-B4b config-show debug_pprof line (2026-12-11) and the M-C1 generic custom provider (2026-12-11) and the M-C2 live context-window detection (2026-12-11) and the M-C3 credential pool / rotation (2026-12-11) and the M-C4 Telegram reply streaming (2026-12-11) and the M-C6 session-persistent tool reveals (2026-12-11) and the M-C7 head+tail tool-result truncation (2026-12-11) and the M-C8 answer-from-search fetch budget (2026-12-11) and the M-C9a image generation tool (2026-12-11) and the TTS explicit toggle + Indic Bengali backend (2026-12-11) and the STT Groq Whisper voice input (2026-12-11) and the /budget off form + download-log token redaction (2026-12-11) and the unlimited-by-default daily budget + download build-path redaction pin (2026-12-11) and the M-D2 curated default skills (2026-12-12) and the M-D1 background-review loop (2026-12-12) and the M-D3 typed-memory backfill (2026-12-12) and the M-D4 repeated-mistake feedback loop (2026-12-12) and the M-E2 input scroll+drag ops (2026-12-12) and the M-E3 input key chords (2026-12-12) and the M-E2/E3 review fix round 1 (2026-12-12) and the M-E3 review fix round 2 (2026-12-12) and the M-E7 multi-agent rooms (2026-12-12) and the M-E7 review fix round 1 (2026-12-12) and the M-E1 Discord channel adapter (2026-12-12) and the M-F4 cron_once one-shot jobs (2026-12-12) and the M-F7 per-job cron timezone (2026-12-12) and the M-F8 dedicated error log (2026-12-12) and the M-F8 review fix round 1 (2026-12-12) and the M-F6 screenshot Wayland backend chain (2026-12-12) and the M-F6 review fix rounds 1-2 (2026-12-12) and the M-F3 symlink denylist + M-F9 persistent approval cards (2026-12-12) and the P0 #9 Telegram auth fail-closed + explicit owner (2026-12-12) and the P0 #2/#6 file_edit truncation + CAS/lock data-loss fixes (2026-12-12) and the P0 #3 calculator unary-minus/power precedence fix (2026-12-12) and the P0 #5 MCP-delimiter follow-up (2026-12-12) — see CHANGELOG for the rc25 audit fixes).
 > The model can now delegate to subagents (`subagent_spawn` /
 > `list` / `result` / `stop`), and the footer token count is honest
 > (the 59k-token turn was a real prompt bloat — a stale news feed in
@@ -68,10 +68,13 @@ orion config set-api-key ...            # (no CLI setter for the token;
 #    set telegram_token in ~/.orion/config.json, or export
 #    ORION_TELEGRAM_TOKEN=<YOUR_TELEGRAM_BOT_TOKEN>)
 #    Also set telegram_allowed_chats in ~/.orion/config.json to your
-#    chat ID(s) — oriond, `orion telegram poll` and `orion daemon`
-#    refuse to start with an empty allowlist unless
+#    chat ID(s) and telegram_owner_id to your user ID — oriond,
+#    `orion telegram poll` and `orion daemon` refuse to start with
+#    an empty allowlist and no owner unless
 #    allow_all_telegram_chats=true is set explicitly (any chat could
-#    otherwise drive the agent). Send /whoami to the bot to learn
+#    otherwise drive the agent; the gateway itself fails closed).
+#    Without telegram_owner_id the owner falls back to the first
+#    telegram_allowed_chats entry. Send /whoami to the bot to learn
 #    your chat ID.
 orion telegram test                     # verify the token (getMe)
 orion telegram poll                     # start the gateway (foreground)
@@ -119,6 +122,19 @@ never trigger busy handling. If the running turn is waiting on a plan
 decision, interrupt degrades to queue so the plan card is not orphaned;
 if it is waiting on a question, the question card is visibly cancelled.
 
+`/model auto` selects server-side model selection: it resolves to the
+`or-free` aggregator cascade when or-free is actually set up (the
+default provider or in `fallback_providers`; its virtual `or-free`
+model cascades across live free models), else to OpenRouter's
+`openrouter/auto` model when openrouter carries an API key; with
+neither set up it is an honest error, never a guessed model (a user
+alias named `auto` still wins). `/model` explains which target
+`auto` resolves to, and the reply footer names the model(s) that
+actually served each turn — the concrete model behind the virtual
+route, as reported by the provider, listing every serving model on
+a multi-step turn. Usage is recorded per (provider, serving model)
+step bucket, so each step is priced at its own model's rate.
+
 # Run oriond as a service (systemd user unit, orion.service):
 ./install.sh --systemd                  # installs + enables + starts the unit
 systemctl --user status orion
@@ -131,9 +147,9 @@ fresh binaries in `bin/`.
 
 ## Tests
 
-25/25 packages, 2,360 tests total (2,356 passing, 0 failing, 4 skipped)
+28/28 packages, 2,633 tests total (2,629 passing, 0 failing, 4 skipped)
 (recount in the working tree after the Audit 22 fix batch, the
-provider-auto context-window change, the cron tool, the behavior fix, the busy-input acknowledgement, the computer-use M3 input tool, 2026-11-15, and the Audit 23 fix batch, 2026-11-16, and the Audit 23 fix follow-up batch, 2026-11-17, and the Audit 23 F-A23W2-9 element re-check, 2026-11-17, and the provider-switching fallback chain, 2026-11-19, and the M-A1 per-turn usage logging fix, 2026-12-11, and the M-B1b config-show fallback_providers line, 2026-12-11, and the M-B3b config-show budget lines, 2026-12-11, the M-B4b config-show debug_pprof line, 2026-12-11, and the M-C1 generic custom provider, 2026-12-11, and the M-C2 live context-window detection, 2026-12-11, and the M-C3 credential pool / rotation, 2026-12-11, and the M-C4 Telegram reply streaming, 2026-12-11, and the M-C6 session-persistent tool reveals, 2026-12-11, and the M-C7 head+tail tool-result truncation, 2026-12-11, and the M-C8 answer-from-search fetch budget, 2026-12-11, and the M-C9a image generation tool, 2026-12-11, and the TTS explicit toggle + Indic Bengali backend, 2026-12-11, and the M-C9d sandboxed code_exec tool, 2026-12-11, and the STT Groq Whisper voice input, 2026-12-11, and the /budget off form + download-log token redaction, 2026-12-11, and the unlimited-by-default daily budget + download build-path redaction pin, 2026-12-11, and the M-D2 curated default skills, 2026-12-12, and the M-D1 background-review loop, 2026-12-12, and the M-D3 typed-memory backfill, 2026-12-12, and the M-D4 repeated-mistake feedback loop, 2026-12-12; rc25 clean-clone baseline was 1,389 total / 1,385 passing).
+provider-auto context-window change, the cron tool, the behavior fix, the busy-input acknowledgement, the computer-use M3 input tool, 2026-11-15, and the Audit 23 fix batch, 2026-11-16, and the Audit 23 fix follow-up batch, 2026-11-17, and the Audit 23 F-A23W2-9 element re-check, 2026-11-17, and the provider-switching fallback chain, 2026-11-19, and the M-A1 per-turn usage logging fix, 2026-12-11, and the M-B1b config-show fallback_providers line, 2026-12-11, and the M-B3b config-show budget lines, 2026-12-11, the M-B4b config-show debug_pprof line, 2026-12-11, and the M-C1 generic custom provider, 2026-12-11, and the M-C2 live context-window detection, 2026-12-11, and the M-C3 credential pool / rotation, 2026-12-11, and the M-C4 Telegram reply streaming, 2026-12-11, and the M-C6 session-persistent tool reveals, 2026-12-11, and the M-C7 head+tail tool-result truncation, 2026-12-11, and the M-C8 answer-from-search fetch budget, 2026-12-11, and the M-C9a image generation tool, 2026-12-11, and the TTS explicit toggle + Indic Bengali backend, 2026-12-11, and the M-C9d sandboxed code_exec tool, 2026-12-11, and the STT Groq Whisper voice input, 2026-12-11, and the /budget off form + download-log token redaction, 2026-12-11, and the unlimited-by-default daily budget + download build-path redaction pin, 2026-12-11, and the M-D2 curated default skills, 2026-12-12, and the M-D1 background-review loop, 2026-12-12, and the M-D3 typed-memory backfill, 2026-12-12, and the M-D4 repeated-mistake feedback loop, 2026-12-12, and the M-E2 input scroll+drag ops, 2026-12-12, and the M-E3 input key chords, 2026-12-12, and the M-E2/E3 review fix round 1, 2026-12-12, and the M-E3 review fix round 2, 2026-12-12, and the M-E7 multi-agent rooms, 2026-12-12, and the M-E7 review fix round 1, 2026-12-12, and the M-E1 Discord channel adapter, 2026-12-12, and the M-F4 cron_once one-shot jobs, 2026-12-12, and the M-F7 per-job cron timezone, 2026-12-12, and the M-F8 dedicated error log, 2026-12-12, and the M-F8 review fix round 1, 2026-12-12, and the M-F6 screenshot Wayland backend chain, 2026-12-12, and the M-F6 review fix rounds 1-2, 2026-12-12, and the M-F3 symlink denylist + M-F9 persistent approval cards, 2026-12-12, and the P0 #9 Telegram auth fail-closed + explicit owner, 2026-12-12, and the P0 #2/#6 file_edit truncation + CAS/lock data-loss fixes, 2026-12-12, and the P0 #3 calculator unary-minus/power precedence fix, 2026-12-12, and the P0 #5 MCP-delimiter follow-up, 2026-12-12; rc25 clean-clone baseline was 1,389 total / 1,385 passing).
 Run the suite with
 `go test ./...` or `make test`.
 
@@ -214,8 +230,27 @@ Run the suite with
   // skips the model call entirely when a session holds nothing
   // durable. Every run is recorded in review/review-log.jsonl.
   //   "background_review": {"enabled": true, "token_budget": 4000, "min_turns": 3},
+  // Multi-agent rooms (OFF unless "enabled": true; CLI-only, no
+  // Telegram surface): `orion room create <id> --lead <provider>
+  // --peer <name>=<provider>` hosts durable lead/peer/router
+  // collaboration under <data_dir>/rooms (0600 metadata + JSONL
+  // transcript, per-room hard token budget, per-agent step cap,
+  // deterministic router, no tools, depth 1). `orion room say
+  // <id> "..."` runs a round; @mention a peer to route to them.
+  // A capped read-only memory snapshot is sent to every member's
+  // provider, including peers on other providers.
+  //   "rooms": {"enabled": true},
+  // Discord channel (OFF unless "enabled": true — see "Discord
+  // channel" below). Enabling requires token + a non-empty
+  // allowed_user_ids (snowflake ids as strings); config load
+  // refuses either omission. allowed_channel_ids optionally
+  // restricts channels. The token is masked in config show.
+  //   "discord": {"enabled": false, "token": "...",
+  //     "allowed_user_ids": ["222222222222222222"],
+  //     "allowed_channel_ids": []},
   "telegram_token": "",
   "telegram_allowed_chats": [],
+  "telegram_owner_id": 0,
   "data_dir": "~/.orion",
   "max_steps": 20,
   "timeout_seconds": 120,
@@ -361,6 +396,87 @@ curl http://127.0.0.1:6060/debug/pprof/heap
 go tool pprof http://127.0.0.1:6060/debug/pprof/heap
 ```
 
+### Localhost control UI
+
+`oriond` can serve a minimal control page (M-E6) — read-only
+status (bot, provider/model, uptime, polling health, budget
+today, skills count, recent turn-usage lines) and a redacted log
+tail. It is **off by default** and opt-in only:
+
+```json
+"control_ui": { "enabled": true, "port": 8787 }
+```
+
+- Binds **127.0.0.1 only** (same constant-host guard as the pprof
+  endpoint; a non-loopback `Host` header is refused, blocking DNS
+  rebinding). No config editing, no secret display: status and
+  log lines are secret-redacted before rendering.
+- The read surface is **unauthenticated**: while enabled, any
+  local account or process on the box can read the status page
+  and the redacted log tail (only restart requires the owner
+  token), so on a multi-user host enable it only if that local
+  visibility is acceptable — it is off by default.
+- The one mutating action, **restart**, takes the daemon's normal
+  exit-42 path and requires POST + the per-boot owner token
+  (printed once to the daemon log at startup, never served over
+  HTTP, dead at exit) + a CSRF token; cross-origin posts are
+  refused and repeated failures lock restart for the boot.
+- Assets are embedded in the binary (no CDN, works offline) under
+  a `default-src 'none'` CSP. Only `oriond` serves it — the CLI
+  loops have no exit-42 restart. `orion config show` prints the
+  `control_ui:` state line.
+
+## Discord channel (opt-in, off by default)
+
+Telegram is Orion's primary channel. Discord is an additional,
+allowlisted surface on the **same** turn pipeline — same slash
+commands, per-session isolation, daily budget, approval gate and
+reply redaction — served by `oriond` only, and only when
+`discord.enabled` is true. There is still no WhatsApp/Baileys
+support.
+
+Safety shape:
+
+- Only `discord.allowed_user_ids` may drive the agent; an empty
+  allowlist means nobody, and config load refuses to enable
+  Discord with one (or without a token). `allowed_channel_ids`,
+  when non-empty, further restricts which channels are answered.
+- Bot authors and the bot itself are always ignored. Guild
+  messages require an @mention of the bot; DMs do not.
+- Each (channel, user) pair is its own session with its own
+  budget and approval-rule scope.
+- Approval cards for Discord-origin gated tools appear on the
+  **owner's Telegram chat** — the Discord user cannot approve
+  their own gated tool calls, and with no Telegram owner they
+  are denied.
+- Replies are redacted, split at Discord's 2000-character limit,
+  and sent with mention parsing disabled (model output can never
+  ping @everyone). File delivery (`MEDIA:`), `cron_schedule`,
+  plan-mode cards and `ask_user_question` cards are
+  Telegram-only in v1 and refuse honestly on Discord instead of
+  failing silently.
+
+Owner enablement (one-time, in the Discord Developer Portal):
+
+1. Create an application, add a Bot, and copy its token into
+   `discord.token` in `~/.orion/config.json` (0600; never commit
+   it, `orion config show` masks it).
+2. Under Bot → Privileged Gateway Intents, enable **Message
+   Content Intent** (Orion requests only GUILD_MESSAGES,
+   DIRECT_MESSAGES and MESSAGE_CONTENT). Without it, guild
+   message content arrives empty.
+3. Invite the bot with the `bot` scope and View Channel / Send
+   Messages permissions, e.g.
+   `https://discord.com/oauth2/authorize?client_id=<app-id>&scope=bot&permissions=68608`.
+4. Enable Developer Mode in Discord (Settings → Advanced), then
+   right-click your user → Copy User ID into
+   `discord.allowed_user_ids` (ids are strings — JSON numbers
+   lose snowflake precision). Optionally copy channel ids into
+   `allowed_channel_ids`.
+5. Set `"enabled": true` and restart `oriond`. The log prints
+   `discord: connected as <bot>`; DM the bot, or @mention it in
+   a guild channel.
+
 ## Sending files (Telegram)
 
 When the user asks for a file, or the agent created one they should
@@ -419,15 +535,128 @@ With the sandbox **off**, the shell denylist's documented bypass
 classes are open (F-A23W2-16): the denylist is a static, string-level
 check — it cannot see a path that reaches a sensitive file through
 (1) an operand whose variable cannot be resolved statically
-(`cat $X/.orion/config.json` with `$X` unassigned), (2) a symlink
-alias (`ln -s ~/.orion /tmp/l; cat /tmp/l/config.json`), (3) a path
-built by string concatenation inside an interpreter, or (4) a file
-read through an already-open file descriptor (`cat <&3`). The
-sandbox was the only layer containing those four classes; with it
+(`cat $X/.orion/config.json` with `$X` unassigned, including a
+relative operand after `cd $X`/`popd`), (2) a path built by
+string concatenation inside an interpreter, or (3) a file read
+through an already-open file descriptor (`cat <&3`). Symlink
+aliases ARE resolved before the check (M-F3, including glued
+input redirection `cat <~/.orion/...`, glob/brace components
+(`[!...]` negation and `[[:alpha:]]` POSIX classes included),
+`cd`-relative, bare relative and `$PWD`/`$OLDPWD` targets
+(including parameter-expansion operator forms such as
+`${PWD:-/tmp}/...`, `${HOME:-/tmp}/...` and `${x%/*}/...`,
+checked on both branches, and `~+`/`~-`),
+statically-known assignment capture (for-loop list values,
+`set --`/`shift`/function-call positional parameters,
+conditional/subshell reassignment and if/else/case branch
+alternatives unioned, `getopts` OPTARG, assignment prefixes
+on function calls and before POSIX special builtins (they
+persist), word-splitting at the use site and into positional
+parameters (one positional per split field, empty fields
+from non-whitespace IFS delimiters included; an explicit
+tab/newline IFS, including `IFS=$'\t'` and an eval-assigned
+one, splits the same way; several possible IFS values split
+per alternative), `"$*"`/`"$@"` join capture (IFS-first-character
+separator, empty fields preserved),
+statically-known `eval` assignments (including eval code
+held in a variable, positional parameter or array element,
+quoted whitespace in the code preserved through every capture
+channel — plain/append assignment, `printf -v`, `read`,
+`set --`, function arguments, backtick/`$(...)` producer —
+and `eval --`),
+function bodies
+(normally or eval-defined, including definitions inside
+if/elif/for/while/until bodies and bash `time f()`
+definitions unioned with any prior definition, a
+conditional `unset -f`, and `unset` carrying both -f and
+-v keeping the function) re-checked at call
+time, trap actions, background compounds and coproc
+commands checked with the final state (a non-EXIT trap's
+assignments/eval effects also propagate into subsequent
+segments — `trap 'x=$HOME' DEBUG; cat $x/...`,
+`trap 'eval "$c"' ERR` — while an EXIT trap fires after
+them and does not propagate), bash nameref
+(`declare -n`) aliasing including deep chains, heredoc
+`read` capture,
+`printf -v` format suffixes, array assignment including
+explicit indices, command substitution with a static
+echo/printf/`pwd`/`eval` producer (producer whitespace,
+leading space included, preserved in plain, append and
+concatenated assignments and in backtick form; trailing
+newlines stripped as the shell strips them, glued
+backtick/quoted/literal producer concatenation,
+multi-argument `printf -v` (including its `--` flag
+terminator, as in `getopts --`, the glued `printf -vx` and
+array-element `printf -v x[1]` targets, and multi-argument
+eval-code building) and other arguments after a
+producer, a single unquoted backtick producer element
+splitting into successive array elements, whole-array copy
+(`b=("${a[@]}")`) preserving elements and indices,
+whole-array slice/substitution (`${a[@]:1}`,
+`${a[@]/tmp/etc}`) preserving the element sequence, scalar
+whole-array join (`b="${a[*]}"`) captured at assignment
+time, eval code copied through another variable, array
+element, positional parameter or for-loop variable,
+whole-array join through `read`/`mapfile`/a producer
+(`read b <<< "${a[*]}"`, `b=$(echo "${a[*]}")`), an
+`IFS=/` join separator preserved through trim/substring
+and `##*` trim uses, eval code through an operator-word/
+indirect/substring-length copy (`e="${u:-$c}"`,
+`n=c; e="${!n}"`, positional/special left-hand side,
+indirect-through-element/positional, subscript-expression
+element and indirect-assign forms included:
+`e="${1:-$c}"`, `e="${@:-$c}"`, `d=(c); e="${!d[0]}"`,
+`f(){ echo "${!1}"; }; e=$(f c)`, `d=(x c); i=1;
+e="${!d[i]}"`, `n=u; e="${!n:=$c}"` assigns through the
+indirect name, substring-length tail `${!d[0]:0:${#c}}`,
+empty-array keys default `d=(); e="${!d[@]:-$c}"`,
+nameref-to-array/element `declare -n r=d; e="${r[0]}"`,
+prefix/postfix subscript inc/dec and compound-assign
+(`+=`, `&=`, `|=`, …) side effects recorded for later
+uses in a subscript, slice, `$((...))`, `((...))` or
+`let` (`d=(x c); i=0; e="${!d[++i]}"`,
+`e="${d[i++]}"; f="${!d[i]}"`, `((i+=1)); f="${!d[i]}"`,
+including a trap-action copy `trap 'f="${!d[++i]}"'
+DEBUG; eval "$f"`, a parenthesized compound assign
+`if (( (i-=1)<9 ))`, a plain-element copy with a
+side-effect subscript `e="${d[++i]}"; eval "${!e}"`, a
+slice side effect in an array element `a=("${v:i++:1}")`,
+a trap action held in a variable, array element,
+`printf -v`/`read`/`mapfile` value or positional, or
+copying in two steps, old-style `$[i&=1]`, and a newline
+(or CRLF/line continuation) inside `((...))`/`$((...))`/
+`$[...]` treated as whitespace, `if (( (i-=1)` split
+across lines included, an empty-init for-header
+`for ((; i<2; i+=1))` with empty clauses in any position,
+space/tab before `]` in old-style `$[i+=1 ]`, and trap
+code-string shapes beyond the quoted assignment — unquoted
+`f=${!d[++i]}`, leading-space, `:; f=...`,
+`declare`/`export f=...`, `eval "${!d[++i]}"`, printf
+format-built `printf -v t 'f="%s"' '${!d[++i]}'` and
+explicit-index element `a=([0]='f=...')` — through those
+channels) and the nameref assign-operator side
+effect, through a subscript too (`declare -n r=u;
+e="${r:=$c}"; eval "$u"`, `e="${r[0]:=$c}"`) included), an `IFS=`-prefixed
+read and a function producer (`f(){ echo "$c"; }; e=$(f)`), leading-whitespace
+glued code, direct-`eval` quoted-first glued code and
+backtick-append eval-code building with the quote split
+across appends, herestring
+`read` and array-append split
+included), `$(pwd)`; a
+command past 64 KiB, or with command/process substitution
+nested past 16 levels, is
+refused fail-closed, bounding checker cost; likewise a
+command whose producer-continuation readings pass the
+64-reading bound (more than six producer-continuation
+boundaries in one command) is refused fail-closed), and statically-known in-command `ln -s`:
+`ln -s ~/.orion /tmp/l; cat
+/tmp/l/config.json` is refused), except a symlink swapped
+between check and exec (TOCTOU). The
+sandbox was the only layer containing those three classes; with it
 off, nothing else stops a shell command from reading
 `~/.orion/config.json` (Telegram token, API keys), `~/.ssh`, or
 `~/.gnupg`. An opted-out daemon therefore prints a LOUD startup
-warning naming all four classes, and every unsandboxed `shell_exec`
+warning naming all three classes, and every unsandboxed `shell_exec`
 is still logged per command. The limits are deliberate and
 documented in `internal/security/security.go` — the fix is the
 warning, not a wider denylist: re-enable the sandbox
@@ -530,14 +759,35 @@ change persists to `per_chat_daily_token_budget` in `config.json`
 `/usage` shows the chat's day: tokens today with the
 prompt/completion/subagent split, the daily budget (limit,
 remaining, UTC-midnight reset), and an **estimated USD cost**
-(`internal/cost`, price table v2026-11-13, effective 2026-11-13 —
-standard on-demand list prices, USD per 1M tokens). The figure is
-an estimate, labelled as such wherever it appears: cache hits,
+(`internal/cost` — standard on-demand list prices, USD per 1M
+tokens). At startup the daemon refreshes prices from OpenRouter's
+public model catalog (the provider that exposes pricing; a free
+keyless GET, off the turn path) and merges it over the dated
+built-in table (v2026-11-19, effective 2026-11-19), which remains
+the fallback for providers with no pricing endpoint and whenever
+the fetch fails. The refresh runs only when openrouter/or-free is
+actually in play (or-free default/fallback, or an openrouter API
+key) — a local-only config never egresses for prices — and can be
+disabled entirely with `"price_refresh": false` in `config.json`
+(or `ORION_PRICE_REFRESH=off`). Staleness is judged per priced
+bucket by its entry's own date: when a bucket's prices are more
+than 14 days old, `/usage` warns and names the bucket and date —
+a live refresh does not mask dated-only providers (DeepSeek,
+Anthropic, OpenAI). The
+figure is an estimate, labelled as such wherever it appears:
 peak/off-peak rates, batch and enterprise rates are not reflected.
 Each (provider, model) bucket is priced at its own model's rate, so
 a morning on `deepseek-chat` is never repriced at an afternoon
 switch to another model. A model with no price in the table reports
 its cost as "unknown", never $0.
+
+Token accounting charges **provider-reported usage** wherever the
+provider reports it; the `CountTokens` heuristic is only the
+fallback for a provider that reports no usage (and the footer then
+marks the count `(est.)`). Every turn log line carries the source
+plus a reconciliation — `source=provider|estimated|mixed
+estimated=<heuristic total> delta=<provider − estimated>` — so how
+far the heuristic would have been off is always visible.
 
 ## Sessions
 
@@ -580,6 +830,7 @@ is never deleted or modified by the migration.
 | `orion telegram test/poll` | Verify token / start gateway (turn-only — no slash commands; see above) |
 | `orion daemon` | Telegram polling daemon (turn-only — no slash commands; see above) |
 | `oriond` | Telegram polling daemon with the full slash-command framework (22-command `/` menu) |
+| `orion errors [--tail N] [--level error\|warn] [--component NAME] [--grep TEXT]` | Tail/filter the dedicated error log (`~/.orion/errors.log`: structured, secret-redacted, rotated 5 MiB × 4, on by default; opt out with `"error_log": {"disabled": true}`) |
 | `orion version` | Print version |
 
 ## Tools (all wired into the agent)
@@ -598,10 +849,20 @@ the answer), `todo_write`
 `task_update` (durable planning tasks, per chat),
 `enter_plan_mode` / `exit_plan_mode` (present a plan and work only
 after the user approves it / clear a pending plan), `cron_schedule` /
-`cron_list` / `cron_cancel` / `cron_enable` (recurring scheduled turns in this chat,
-5-field cron expressions, times UTC; cron_enable re-enables a disabled job), `screenshot` (capture the
+`cron_once` / `cron_list` / `cron_cancel` / `cron_enable` (scheduled turns in
+this chat: recurring 5-field cron expressions, UTC by default or in an
+optional per-job IANA timezone stored with the job (DST-correct: a
+spring-forward gap time fires at the first valid instant after the gap, a
+fall-back overlap time fires once at its first occurrence; cron_list shows
+the zone and next local time), plus one-shot
+cron_once jobs at an absolute or relative future time that fire once — late
+within a 1-hour grace window if the daemon was down, expiring after it — and
+then disappear, with a persisted pre-run claim so a crash cannot double-fire;
+cron_enable re-enables a disabled recurring job), `screenshot` (capture the
 desktop and return the image to the model; read-only, no input;
-refuses on sensitive windows and in unattended turns), `ground` (ground the screen: numbered-marker
+refuses on sensitive windows and in unattended turns; backend chain
+spectacle/grim/gnome-screenshot/scrot detected per session —
+`docs/screenshot-wayland.md`), `ground` (ground the screen: numbered-marker
 screenshot plus the exact name/role/bounding box of every interactive element; read-only; stale
 snapshots are refused), `input` (move the cursor, click, type or press a key on the desktop; gated as
 destructive; refuses on sensitive windows and in unattended turns), `image_generate`

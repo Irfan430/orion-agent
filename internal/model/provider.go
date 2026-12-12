@@ -739,7 +739,9 @@ func doStreamRequestPool(ctx context.Context, client *http.Client, method, url s
 
 // estimateUsage fills in only the usage fields the provider left at
 // zero, from a rough token estimate, and derives the total from the
-// (possibly estimated) components. A reported non-zero field is never
+// (possibly estimated) components. It stamps Usage.Source and
+// Usage.EstimatedTokens (M-F10): provider-reported counts are the
+// charged numbers, the heuristic is the documented fallback only. A reported non-zero field is never
 // overwritten: a provider that reports prompt tokens but no total
 // keeps its prompt count. Cache fields are normalised, never
 // invented: a reported hit above the prompt is clamped to the
@@ -748,11 +750,54 @@ func doStreamRequestPool(ctx context.Context, client *http.Client, method, url s
 // an estimated prompt with no cache data stays unreported, so a
 // fabricated estimate is never displayed as a measured 0 hits.
 func estimateUsage(req ChatRequest, msg Message, reported Usage) Usage {
-	if reported.PromptTokens == 0 {
-		reported.PromptTokens = CountTokens(joinContents(req.Messages))
+	// Source + reconciliation (M-F10): the heuristic total is
+	// always computed and kept on EstimatedTokens, but it only
+	// FILLS counts the provider left at zero — provider-reported
+	// numbers are charged verbatim, and Source says which
+	// happened so budgets, the footer and the turn log never
+	// present an estimate as a measurement.
+	estPrompt := CountTokens(joinContents(req.Messages))
+	estCompletion := CountTokens(msg.Content)
+	reported.EstimatedTokens = estPrompt + estCompletion
+	// Source classification (P3): `mixed` only when heuristic
+	// tokens actually fill a field. Two shapes estimated
+	// nothing and stay provider: prompt+completion reported with
+	// no total (the total is the arithmetic sum), and a split
+	// whose total equals prompt+completion with a legitimately
+	// zero side (Anthropic/Ollama construct total that way; a
+	// zero output count is a report, not a gap to fill).
+	// Asymmetric on purpose: a zero PROMPT is never a real
+	// report (the request had tokens), so it stays a gap the
+	// heuristic fills; a zero completion with total == prompt
+	// is a real zero-output report.
+	reportedSplit := reported.PromptTokens > 0 &&
+		(reported.CompletionTokens > 0 || reported.TotalTokens == reported.PromptTokens)
+	switch {
+	case reportedSplit:
+		reported.Source = UsageSourceProvider
+	case reported.PromptTokens == 0 && reported.CompletionTokens == 0 && reported.TotalTokens == 0:
+		reported.Source = UsageSourceEstimated
+	default:
+		filled := 0
+		if reported.PromptTokens == 0 {
+			filled += estPrompt
+		}
+		if reported.CompletionTokens == 0 {
+			filled += estCompletion
+		}
+		if filled > 0 {
+			reported.Source = UsageSourceMixed
+		} else {
+			reported.Source = UsageSourceProvider
+		}
 	}
-	if reported.CompletionTokens == 0 {
-		reported.CompletionTokens = CountTokens(msg.Content)
+	if !reportedSplit {
+		if reported.PromptTokens == 0 {
+			reported.PromptTokens = estPrompt
+		}
+		if reported.CompletionTokens == 0 {
+			reported.CompletionTokens = estCompletion
+		}
 	}
 	if reported.TotalTokens == 0 {
 		reported.TotalTokens = reported.PromptTokens + reported.CompletionTokens

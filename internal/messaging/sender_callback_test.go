@@ -37,17 +37,17 @@ func TestIsSenderAllowed(t *testing.T) {
 	if g.IsSenderAllowed(&TGUser{ID: 0}) {
 		t.Error("zero sender ID allowed")
 	}
-	// No allowlist at all: any sender passes (the open-gateway
-	// rule), but a nil sender still does not.
+	// No allowlist, no owner, no opt-in: every sender is refused
+	// (fail-closed, P0 #9), nil sender included.
 	open, err := NewTelegramGateway(testToken)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !open.IsSenderAllowed(&TGUser{ID: 12345}) {
-		t.Error("open gateway refused a sender")
+	if open.IsSenderAllowed(&TGUser{ID: 12345}) {
+		t.Error("gateway with no allowlist allowed a sender (fail-open)")
 	}
 	if open.IsSenderAllowed(nil) {
-		t.Error("open gateway allowed a nil sender")
+		t.Error("gateway with no allowlist allowed a nil sender")
 	}
 }
 

@@ -7,26 +7,46 @@
 // (F-M2R-6) — and it takes NO input: no click, no key, no window
 // control (plan §6.2 M1).
 //
-// Backends, in order (M0 verdict + M1 probes, all live on the laptop):
-//  1. spectacle — proven non-interactive, no portal dialog. This is
-//     the routine path and the only implemented backend in M1.
-//  2. portal ScreenCast / PipeWire — proven end-to-end by the M1 W2
-//     probe (granted node 92, BGRA 1920x1080 frames via the C
-//     consumer ~/orion-computer-use/m1/m1-pw-capture.c), but NOT
-//     implemented here: there is no usable CLI/GStreamer/ffmpeg
-//     shortcut on the stock install, so a ScreenCast backend needs
-//     a native PipeWire consumer — Go cgo against libpipewire, or a
-//     vendored C helper with a build story for a repo that is
-//     otherwise pure stdlib with zero external deps. That
-//     consumer-home decision is still open (flagged in the M1
-//     report); until it is made, the backend returns clean
-//     invalid_args "not supported yet" instead of a broken or
-//     faked capture. ScreenCast also costs the user a portal dialog
-//     click on EVERY new session (grants do not persist — M1 W1),
-//     so it could never be the routine path anyway: it belongs to
-//     live-stream/continuous capture, not single screenshots.
-//  3. KWin ScreenShot2 D-Bus — dead on this session (UnknownObject),
-//     deprioritised, not attempted.
+// Backends (M-F6): a session-aware chain of the desktop's own
+// non-interactive capture tools, tried in desktop-preferred order
+// with fall-through on probe AND capture failure — a backend that
+// is installed but cannot capture on this compositor (grim on KDE,
+// spectacle on GNOME) never dead-ends the tool while another works:
+//
+//  1. spectacle — KDE (Wayland + X11), proven non-interactive, no
+//     portal dialog (M0/M1 live probes). The routine path on KDE.
+//  2. grim — wlroots compositors (sway, Hyprland, …) via
+//     wlr-screencopy, Wayland only.
+//  3. gnome-screenshot — GNOME (Wayland + X11).
+//  4. scrot — X11 only; never run on Wayland (it would capture the
+//     XWayland root, not the desktop).
+//
+// Every backend writes a PNG into Orion's 0700 screenshot dir
+// (the raw file itself is backend-created, so its mode is the
+// process umask — the 0700 dir is what protects it; the finished
+// screenshot Orion writes is 0600) and feeds the SAME downstream
+// pipeline (raw-size + pixel bounds, crop, scale, format,
+// per-image cap) behind the SAME gates (approval class, unattended
+// refusal, sensitive-window check, shared capture budget) — the
+// chain changes how pixels are obtained, never what is allowed.
+// Capability is detected per call, never cached (plan §4.7-5);
+// when nothing usable is installed the error names the session,
+// the desktop, what was tried, and which package to install.
+//
+// NOT a backend: portal ScreenCast / PipeWire — proven end-to-end
+// by the M1 W2 probe (granted node 92, BGRA 1920x1080 frames via
+// the C consumer ~/orion-computer-use/m1/m1-pw-capture.c), but not
+// vendored: there is no usable CLI/GStreamer/ffmpeg shortcut on
+// the stock install, so it needs a native PipeWire consumer — Go
+// cgo against libpipewire, or a vendored C helper with a build
+// story for a repo that is otherwise pure stdlib with zero
+// external deps — and every ScreenCast session costs the user a
+// portal dialog click because grants do not persist (M1 W1), so
+// it could never be the routine single-screenshot path anyway; it
+// belongs to live-stream/continuous capture. The full limitation
+// and fallback guidance live in docs/screenshot-wayland.md. KWin
+// ScreenShot2 D-Bus was dead on the probed session
+// (UnknownObject) and is not attempted.
 //
 // Cursor: screenshots on this laptop do NOT render the pointer
 // (proven by the M1 W3 probe for both spectacle and PipeWire
@@ -40,8 +60,10 @@
 //   - a password-manager / bank / payment / OTP window focused or
 //     visible refuses the capture before anything is taken, and
 //     the refusal never names or stores the sensitive content;
-//   - screenshots stay local: files are 0600 in
-//     ~/.orion/screenshots/, auto-deleted after 24h, and never
+//   - screenshots stay local: finished files are 0600 in the
+//     0700 ~/.orion/screenshots/ dir (the backend-created raw
+//     file is umask inside that dir, removed after the call),
+//     auto-deleted after 24h, and never
 //     sent anywhere except inside the provider request that asked
 //     for them;
 //   - cron/unattended turns refuse outright (plan §11.3).
@@ -66,6 +88,7 @@ import (
 	"image/draw"
 	"image/jpeg"
 	"image/png"
+	"io"
 	"math/rand"
 	"os"
 	"os/exec"
@@ -73,7 +96,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/irfan/orion/internal/model"
 	"github.com/irfan/orion/internal/permissions"
@@ -109,6 +134,36 @@ const (
 	// even for kills, not only on clean returns. Finished
 	// screenshot-* files keep the 24 h retention.
 	screenshotRawRetention = time.Hour
+	// screenshotMaxRawBytes bounds the raw backend PNG's
+	// COMPRESSED size before decode (M-F6): 64 MiB is far above
+	// a real 4K PNG screenshot. Compressed size alone does not
+	// bound decode memory — a solid-colour 30000x30000 PNG is
+	// well under 1 MiB and decodes to ~900M pixels — so
+	// decodeCaptureImage also refuses above
+	// screenshotMaxRawPixels at DecodeConfig, before allocating
+	// (M-F6 review P2-2). The finished image is separately
+	// capped at MaxImageBytes.
+	screenshotMaxRawBytes = 64 << 20
+	// screenshotMaxRawPixels caps decoded pixels: 64M covers
+	// real multi-monitor captures (3x4K ≈ 25M, 8K ≈ 33M) while
+	// bounding the decode allocation to ~512 MiB worst case
+	// (64M px at 8 bytes/px for a 16-bit RGBA64 PNG).
+	screenshotMaxRawPixels = 64_000_000
+	// Exec bounds (M-F6 review P2-1), following the input/ground
+	// per-call context.WithTimeout pattern: a hanging backend
+	// probe or capture times out and falls through instead of
+	// blocking the tool, and no exec buffers unbounded output.
+	screenshotProbeTimeout   = 5 * time.Second
+	screenshotCaptureTimeout = 15 * time.Second
+	screenshotExecTimeout    = 5 * time.Second // xdotool / loginctl helpers
+	// screenshotMaxExecOutput caps each exec stream (stdout and
+	// stderr separately) in defaultExecCmd. 1 MiB is far above
+	// a --version line or a window-title list; a spewing binary
+	// is truncated, never buffered whole.
+	screenshotMaxExecOutput = 1 << 20
+	// screenshotMaxErrorOutput bounds backend output/error text
+	// embedded in an error returned to the model.
+	screenshotMaxErrorOutput = 512
 )
 
 // screenshotArgs is the tool's JSON arguments.
@@ -131,6 +186,7 @@ type region struct {
 // screenshotSummary is the JSON text returned with the image.
 type screenshotSummary struct {
 	Backend              string     `json:"backend"`
+	Session              string     `json:"session"` // wayland | x11
 	File                 string     `json:"file"`
 	Width                int        `json:"width"`
 	Height               int        `json:"height"`
@@ -163,9 +219,15 @@ type screenshotTool struct {
 	budget      *CaptureBudget
 	budgetOwner bool
 
+	// Per-exec timeouts (M-F6 review P2-1); fields so tests can
+	// shrink them. Defaults are the screenshot*Timeout consts.
+	probeTimeout   time.Duration
+	captureTimeout time.Duration
+
 	// Seams, overridable in tests. Defaults run the real backends.
 	execCmd      func(ctx context.Context, name string, args ...string) (string, error)
 	lookPath     func(name string) (string, error)
+	getenv       func(string) string
 	homeDir      func() (string, error)
 	now          func() time.Time
 	windowTitles func(ctx context.Context) ([]string, error)
@@ -188,11 +250,14 @@ func newScreenshotToolWithBudget(budget *CaptureBudget, owner bool) *screenshotT
 		budget = NewCaptureBudget()
 	}
 	t := &screenshotTool{
-		budget:      budget,
-		budgetOwner: owner,
-		lookPath:    exec.LookPath,
-		homeDir:     os.UserHomeDir,
-		now:         time.Now,
+		budget:         budget,
+		budgetOwner:    owner,
+		probeTimeout:   screenshotProbeTimeout,
+		captureTimeout: screenshotCaptureTimeout,
+		lookPath:       exec.LookPath,
+		getenv:         os.Getenv,
+		homeDir:        os.UserHomeDir,
+		now:            time.Now,
 	}
 	t.execCmd = defaultExecCmd
 	t.windowTitles = t.defaultWindowTitles
@@ -202,20 +267,75 @@ func newScreenshotToolWithBudget(budget *CaptureBudget, owner bool) *screenshotT
 	return t
 }
 
-// defaultExecCmd runs a command and returns its combined output.
+// defaultExecCmd runs a command and returns its combined output,
+// each stream capped at screenshotMaxExecOutput via the shell
+// tool's cappedWriter (M-F6 review P2-1): a spewing binary is
+// truncated with a marker, never buffered unboundedly. Separate
+// writers per stream, so each stream gets its own cap and stdout
+// is reported before stderr (cappedWriter itself is mutex-safe for
+// sharing; shell_exec shares one to preserve combined ordering).
+// Callers bound the runtime with
+// runBounded's per-call timeout; ctx cancellation kills the
+// whole process GROUP (the shell tool's guard, shell.go): bare
+// CommandContext kills only the direct child, then Run blocks
+// on pipe EOF until a pipe-holding grandchild exits — defeating
+// the timeout and orphaning the grandchild (M-F6 re-review P2).
+// WaitDelay bounds the pipe wait regardless.
 func defaultExecCmd(ctx context.Context, name string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
+	cmd.WaitDelay = 2 * time.Second
+	var stdoutBuf, stderrBuf bytes.Buffer
+	stdout := &cappedWriter{buf: &stdoutBuf, limit: screenshotMaxExecOutput}
+	stderr := &cappedWriter{buf: &stderrBuf, limit: screenshotMaxExecOutput}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 	err := cmd.Run()
-	return buf.String(), err
+	stdoutStr, stdoutExceeded, _ := stdout.snapshot()
+	stderrStr, stderrExceeded, _ := stderr.snapshot()
+	out := stdoutStr + stderrStr
+	if stdoutExceeded || stderrExceeded {
+		out += "\n[output truncated]"
+	}
+	return out, err
+}
+
+// runBounded runs one exec under a per-call timeout, the
+// input/ground pattern (context.WithTimeout per call): a hanging
+// probe, capture or helper is cut off at timeout and reported as
+// a timeout, so the backend chain can fall through instead of
+// blocking on a broken binary (M-F6 review P2-1).
+func (t *screenshotTool) runBounded(ctx context.Context, timeout time.Duration, name string, args ...string) (string, error) {
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	out, err := t.execCmd(cctx, name, args...)
+	if err != nil && ctx.Err() == nil && errors.Is(cctx.Err(), context.DeadlineExceeded) {
+		return out, fmt.Errorf("%s timed out after %v: %w", name, timeout, err)
+	}
+	return out, err
+}
+
+// truncateForError bounds backend output/error text embedded in
+// an error returned to the model (M-F6 review P2-1): verbatim
+// stderr from a spewing binary must not flood the context.
+func truncateForError(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= screenshotMaxErrorOutput {
+		return s
+	}
+	return s[:screenshotMaxErrorOutput] + "… [truncated]"
 }
 
 func (t *screenshotTool) Name() string { return "screenshot" }
 
 func (t *screenshotTool) Description() string {
-	return "Take a screenshot of the desktop and return it as an image the model can see, with a JSON summary (focused window, numeric cursor position, file). Read-only on the desktop: it takes no input and changes nothing on screen. DISCLOSURE: the captured image is sent to the model provider (data leaves this machine) — this call is gated and needs approval. The pointer is NOT visible in the screenshot image on this machine — use the numeric cursor position in the JSON, never look for the pointer in the picture. Refuses when a password manager, bank/payment app or one-time-code dialog is focused or visible, and never runs in unattended (cron) turns. Backends: spectacle (routine, no dialog); portal ScreenCast is not supported yet."
+	return "Take a screenshot of the desktop and return it as an image the model can see, with a JSON summary (focused window, numeric cursor position, file). Read-only on the desktop: it takes no input and changes nothing on screen. DISCLOSURE: the captured image is sent to the model provider (data leaves this machine) — this call is gated and needs approval. The pointer is NOT visible in the screenshot image on this machine — use the numeric cursor position in the JSON, never look for the pointer in the picture. Refuses when a password manager, bank/payment app or one-time-code dialog is focused or visible, and never runs in unattended (cron) turns. Backends: the desktop's own capture tool, detected per call — spectacle (KDE), grim (wlroots Wayland), gnome-screenshot (GNOME), scrot (X11) — with fall-through when one cannot capture on this compositor; portal ScreenCast/PipeWire is not supported yet (it needs a portal dialog click per session)."
 }
 
 func (t *screenshotTool) Definition() model.ToolDefinition {
@@ -353,19 +473,24 @@ func (t *screenshotTool) executeResult(ctx context.Context, args json.RawMessage
 		}
 	}
 
-	// Backend probe at Execute start, never cached (plan §4.7-5):
-	// spectacle must be present (LookPath) and runnable (a
-	// --version smoke call). Its absence is a clean error with
-	// install guidance, not a stub.
-	spectaclePath, err := t.lookPath("spectacle")
-	if err != nil || spectaclePath == "" {
-		return t.screenCastNotSupported("spectacle is not installed (no screenshot backend on this machine)")
-	}
-	if _, err := t.execCmd(ctx, "spectacle", "--version"); err != nil {
-		return t.screenCastNotSupported("spectacle is installed but does not run (--version failed: " + err.Error() + ")")
-	}
-	if os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
+	// Capability detection at Execute start, never cached (plan
+	// §4.7-5, M-F6): resolve the session, then filter the chain
+	// to installed backends (LookPath only — no process spawned
+	// yet). The --version probes run lazily inside the capture
+	// chain, after the rate, sensitive-window and lock gates
+	// below, one backend at a time in try-order (M-F6 review
+	// P2-1): a hanging or broken non-preferred binary is never
+	// probed when the preferred backend captures, and a denied
+	// call spawns nothing. Nothing installed is a clean error
+	// naming the session, the desktop, what was tried and what
+	// to install — never a stub capture.
+	session := t.sessionKind()
+	if session == "" {
 		return failed("no graphical session available: neither DISPLAY nor WAYLAND_DISPLAY is set")
+	}
+	candidates, tried := t.installedBackends(session)
+	if len(candidates) == 0 {
+		return t.noBackendError(session, tried)
 	}
 
 	// Rate limits (plan §4.1): min 1s between captures, max 15
@@ -408,7 +533,14 @@ func (t *screenshotTool) executeResult(ctx context.Context, args json.RawMessage
 		return failed("the screen is locked (or the display is off): unlock it and ask again — I will not retry on my own")
 	}
 
-	// Capture with spectacle (background, no notify, no dialog).
+	// Capture through the chain, in order, probing lazily and
+	// falling through on probe, capture or decode failure
+	// (M-F6): a backend that probes fine can still be unable to
+	// capture on this compositor (grim needs wlr-screencopy;
+	// spectacle is KDE's tool). One budget charge (above) covers
+	// the whole chain — fall-through is one capture, not
+	// several. Every attempt writes the same raw path, removed
+	// on return and swept by pruneOld after a kill.
 	dir, err := t.screenshotDir()
 	if err != nil {
 		return failed("cannot resolve the screenshot directory: %v", err)
@@ -419,22 +551,28 @@ func (t *screenshotTool) executeResult(ctx context.Context, args json.RawMessage
 	t.pruneOld(dir)
 	stamp := t.now().UTC().Format("20060102-150405")
 	rawPath := filepath.Join(dir, fmt.Sprintf("capture-%s-%d.png", stamp, rand.Intn(100000)))
-	out, err := t.execCmd(ctx, "spectacle", "-b", "-n", "-o", rawPath)
-	if err != nil {
-		return failed("spectacle failed: %v (output: %s)", err, strings.TrimSpace(out))
-	}
 	defer os.Remove(rawPath)
-	raw, err := os.ReadFile(rawPath)
-	if err != nil || len(raw) == 0 {
-		return failed("spectacle produced no image file at %s", rawPath)
+	backend, img, captureErr := t.captureWithChain(ctx, candidates, tried, rawPath)
+	if captureErr != nil {
+		// Every installed backend failed its probe: that is the
+		// no-usable-backend capability error, not an execution
+		// failure — same honest invalid_args as nothing installed.
+		// Unlike nothing-installed (which errors before the
+		// budget gate), this path has already been charged at
+		// checkRateLimit and is not refunded — disclosed in
+		// docs/screenshot-wayland.md (M-F6 re-review P3).
+		var noUsable *noUsableBackendError
+		if errors.As(captureErr, &noUsable) {
+			return t.noBackendError(session, noUsable.tried)
+		}
+		return failed("%v", captureErr)
 	}
 
-	// Decode, crop, scale, encode to the requested format, shrinking
-	// until the image fits the per-image cap.
-	img, _, err := image.Decode(bytes.NewReader(raw))
-	if err != nil {
-		return failed("cannot decode the captured image: %v", err)
-	}
+	// Crop, scale, encode to the requested format, shrinking
+	// until the image fits the per-image cap. (Decode already
+	// happened in the chain, under the raw-size and pixel caps,
+	// so a garbage capture could fall through to the next
+	// backend instead of dying here.)
 	bounds := img.Bounds()
 	if a.Region != nil {
 		r := a.Region
@@ -478,7 +616,7 @@ func (t *screenshotTool) executeResult(ctx context.Context, args json.RawMessage
 		return failed("captured image is %d bytes even after shrinking, over the %d-byte cap", len(encoded), MaxImageBytes)
 	}
 
-	// Store the final file 0600; the raw spectacle PNG is removed
+	// Store the final file 0600; the raw backend PNG is removed
 	// by the deferred cleanup above on a clean return, and by the
 	// prune sweep (1 h raw retention) on the next capture if this
 	// process is killed first (F-M2R-33).
@@ -494,7 +632,8 @@ func (t *screenshotTool) executeResult(ctx context.Context, args json.RawMessage
 	// Focused window + numeric cursor position (best effort: the
 	// capture stands even when xdotool cannot answer).
 	summary := screenshotSummary{
-		Backend:              "spectacle",
+		Backend:              backend,
+		Session:              session,
 		File:                 finalPath,
 		Width:                img.Bounds().Dx(),
 		Height:               img.Bounds().Dy(),
@@ -520,15 +659,286 @@ func (t *screenshotTool) executeResult(ctx context.Context, args json.RawMessage
 	}, nil
 }
 
-// screenCastNotSupported is the ScreenCast backend: clean
-// invalid_args, never a faked capture. See the package comment for
-// why (no stock PipeWire consumer; per-session dialog; the
-// consumer-home decision is still open).
-func (t *screenshotTool) screenCastNotSupported(reason string) (ToolResult, error) {
+// --- capture backend chain (M-F6) ---
+
+// captureBackend is one desktop capture tool. sessions lists the
+// session kinds it can capture ("wayland", "x11"); probeArgs is a
+// harmless smoke call proving the binary runs (nil = LookPath
+// only, for tools with no reliable --version); captureArgs builds
+// the non-interactive capture command writing a PNG to path;
+// install is the package name in the no-backend guidance.
+type captureBackend struct {
+	name        string
+	sessions    []string
+	probeArgs   []string
+	captureArgs func(path string) []string
+	install     string
+}
+
+// captureBackends is the full chain in default order. The desktop
+// hint (XDG_CURRENT_DESKTOP) promotes its own tool to the front
+// in orderedBackends; the rest keep this order as fall-through.
+var captureBackends = []captureBackend{
+	{
+		name: "spectacle", sessions: []string{"wayland", "x11"},
+		probeArgs:   []string{"--version"},
+		captureArgs: func(p string) []string { return []string{"-b", "-n", "-o", p} },
+		install:     "spectacle (KDE)",
+	},
+	{
+		name: "grim", sessions: []string{"wayland"},
+		// No probeArgs: grim has no --version; LookPath plus
+		// capture fall-through is the honest check.
+		captureArgs: func(p string) []string { return []string{"-t", "png", p} },
+		install:     "grim (wlroots: sway/Hyprland)",
+	},
+	{
+		name: "gnome-screenshot", sessions: []string{"wayland", "x11"},
+		probeArgs:   []string{"--version"},
+		captureArgs: func(p string) []string { return []string{"-f", p} },
+		install:     "gnome-screenshot (GNOME)",
+	},
+	{
+		name: "scrot", sessions: []string{"x11"},
+		probeArgs:   []string{"--version"},
+		captureArgs: func(p string) []string { return []string{p} },
+		install:     "scrot (X11)",
+	},
+}
+
+// sessionKind resolves the graphical session from the
+// environment: "wayland" when WAYLAND_DISPLAY is set (even with
+// DISPLAY also set — that DISPLAY is XWayland, and X11-only tools
+// must not capture its root), else "x11" when DISPLAY is set,
+// else "" (no graphical session).
+func (t *screenshotTool) sessionKind() string {
+	if t.getenv("WAYLAND_DISPLAY") != "" {
+		return "wayland"
+	}
+	if t.getenv("DISPLAY") != "" {
+		return "x11"
+	}
+	return ""
+}
+
+// orderedBackends returns the chain filtered to session, with the
+// current desktop's own tool first (KDE→spectacle, GNOME→
+// gnome-screenshot, sway/Hyprland→grim). XDG_CURRENT_DESKTOP is a
+// colon-separated list, matched case-insensitively by substring.
+func (t *screenshotTool) orderedBackends(session string) []captureBackend {
+	desktop := strings.ToLower(t.getenv("XDG_CURRENT_DESKTOP"))
+	preferred := ""
+	switch {
+	case strings.Contains(desktop, "kde") || strings.Contains(desktop, "plasma"):
+		preferred = "spectacle"
+	case strings.Contains(desktop, "gnome"):
+		preferred = "gnome-screenshot"
+	case strings.Contains(desktop, "sway") || strings.Contains(desktop, "hyprland") || strings.Contains(desktop, "wlroots"):
+		preferred = "grim"
+	}
+	var out []captureBackend
+	for _, b := range captureBackends {
+		if b.name == preferred && backendSupports(b, session) {
+			out = append(out, b)
+		}
+	}
+	for _, b := range captureBackends {
+		if b.name != preferred && backendSupports(b, session) {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+func backendSupports(b captureBackend, session string) bool {
+	for _, s := range b.sessions {
+		if s == session {
+			return true
+		}
+	}
+	return false
+}
+
+// installedBackends filters the session's chain to backends
+// present on PATH (LookPath only — it spawns nothing, so it is
+// safe before the gates). It returns the candidates in try-order
+// and a human-readable tried list of the absent ones for the
+// no-backend error. Whether an installed backend actually RUNS
+// is probed lazily inside captureWithChain (M-F6 review P2-1).
+func (t *screenshotTool) installedBackends(session string) (candidates []captureBackend, tried []string) {
+	for _, b := range t.orderedBackends(session) {
+		path, err := t.lookPath(b.name)
+		if err != nil || path == "" {
+			tried = append(tried, b.name+" (not installed)")
+			continue
+		}
+		candidates = append(candidates, b)
+	}
+	return candidates, tried
+}
+
+// noUsableBackendError reports that every installed backend
+// failed its lazy probe: the caller maps it to the same honest
+// invalid_args no-backend error as nothing-installed, with the
+// full tried list (absent + probe failures).
+type noUsableBackendError struct{ tried []string }
+
+func (e *noUsableBackendError) Error() string {
+	return "no screenshot backend runs: tried " + strings.Join(e.tried, ", ")
+}
+
+// captureWithChain tries each candidate in order — probe (where
+// the tool supports one), capture, bounded read, capped decode —
+// until one produces a usable image. Probing is LAZY, in chain
+// order (M-F6 review P2-1): a later backend is never probed when
+// an earlier one captures, so a hanging/broken non-preferred
+// binary cannot block a working capture, and every probe/capture
+// exec runs under its own timeout with capped output. A failure
+// (probe, exec, missing/empty/garbage file) falls through to the
+// next backend; an oversized raw file or over-pixel-cap image is
+// refused outright (not a compositor mismatch another backend
+// would fix, and decoding it is the memory risk the bounds exist
+// to stop). When every candidate fails at probe stage the error
+// is *noUsableBackendError; otherwise the aggregated error names
+// each failure with backend output truncated.
+func (t *screenshotTool) captureWithChain(ctx context.Context, candidates []captureBackend, notInstalled []string, rawPath string) (backend string, img image.Image, err error) {
+	var failures []string
+	reachedCapture := false
+	for _, b := range candidates {
+		if b.probeArgs != nil {
+			if _, probeErr := t.runBounded(ctx, t.probeTimeout, b.name, b.probeArgs...); probeErr != nil {
+				failures = append(failures, b.name+" (installed but does not run: "+truncateForError(probeErr.Error())+")")
+				continue
+			}
+		}
+		reachedCapture = true
+		_ = os.Remove(rawPath) // never read a previous attempt's file
+		out, execErr := t.runBounded(ctx, t.captureTimeout, b.name, b.captureArgs(rawPath)...)
+		if execErr != nil {
+			failures = append(failures, fmt.Sprintf("%s failed: %s (output: %s)", b.name, truncateForError(execErr.Error()), truncateForError(out)))
+			continue
+		}
+		data, readErr := readRawCapture(rawPath)
+		if errors.Is(readErr, errScreenshotRawTooLarge) {
+			return "", nil, fmt.Errorf("%s produced a raw capture too large to decode safely: %v: refusing", b.name, readErr)
+		}
+		if readErr != nil || len(data) == 0 {
+			failures = append(failures, b.name+" produced no readable image file")
+			continue
+		}
+		decoded, decErr := decodeCaptureImage(data)
+		if errors.Is(decErr, errScreenshotDimensionsTooLarge) {
+			return "", nil, fmt.Errorf("%s produced a capture too large to decode safely: %v: refusing", b.name, decErr)
+		}
+		if decErr != nil {
+			failures = append(failures, b.name+" produced an undecodable image file: "+truncateForError(decErr.Error()))
+			continue
+		}
+		return b.name, decoded, nil
+	}
+	if !reachedCapture {
+		return "", nil, &noUsableBackendError{tried: append(notInstalled, failures...)}
+	}
+	return "", nil, fmt.Errorf("every screenshot backend failed on this %s session: %s", t.sessionKind(), strings.Join(append(notInstalled, failures...), "; "))
+}
+
+// errScreenshotRawTooLarge marks a raw capture over the
+// compressed-size bound; errScreenshotDimensionsTooLarge marks
+// one over the pixel cap. Both are refused outright, never
+// fallen through (see captureWithChain).
+var (
+	errScreenshotRawTooLarge        = errors.New("raw capture over the size bound")
+	errScreenshotDimensionsTooLarge = errors.New("capture dimensions over the pixel bound")
+)
+
+// readRawCapture reads the backend's raw file under the
+// compressed-size bound. The Stat is a fast refusal; the read
+// itself is bounded with io.LimitReader at bound+1, so a file
+// that grows between Stat and read (TOCTOU) is still refused
+// instead of allocated whole (M-F6 review P2-2).
+func readRawCapture(path string) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.Size() > screenshotMaxRawBytes {
+		return nil, fmt.Errorf("%w: %d bytes (cap %d bytes)", errScreenshotRawTooLarge, info.Size(), screenshotMaxRawBytes)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, screenshotMaxRawBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > screenshotMaxRawBytes {
+		return nil, fmt.Errorf("%w: more than %d bytes (cap %d bytes)", errScreenshotRawTooLarge, screenshotMaxRawBytes, screenshotMaxRawBytes)
+	}
+	return data, nil
+}
+
+// decodeCaptureImage decodes a raw capture under the pixel cap:
+// DecodeConfig first, refusing dimensions whose pixel count
+// would allocate unboundedly, only then image.Decode (M-F6
+// review P2-2). A garbage/truncated file is a plain decode
+// error, which the chain falls through on.
+func decodeCaptureImage(raw []byte) (image.Image, error) {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 {
+		return nil, fmt.Errorf("invalid capture dimensions %dx%d", cfg.Width, cfg.Height)
+	}
+	if pixels := int64(cfg.Width) * int64(cfg.Height); pixels > screenshotMaxRawPixels {
+		return nil, fmt.Errorf("%w: %dx%d is %d pixels (cap %d pixels)", errScreenshotDimensionsTooLarge, cfg.Width, cfg.Height, pixels, screenshotMaxRawPixels)
+	}
+	img, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	return img, nil
+}
+
+// noBackendError is the honest capability error when no backend
+// is usable: clean invalid_args, never a faked capture. It names
+// the session and desktop, what was tried, which package to
+// install for this desktop, and the PipeWire/ScreenCast
+// limitation (see docs/screenshot-wayland.md for the full story:
+// no stock PipeWire consumer, per-session portal dialog).
+func (t *screenshotTool) noBackendError(session string, tried []string) (ToolResult, error) {
+	desktop := sanitiseDesktop(t.getenv("XDG_CURRENT_DESKTOP"))
+	if desktop == "" {
+		desktop = "unknown desktop"
+	}
+	var installs []string
+	for _, b := range t.orderedBackends(session) {
+		installs = append(installs, b.install)
+	}
 	return ToolResult{}, &ToolError{
 		Tool: t.Name(), Kind: "invalid_args",
-		Err: fmt.Errorf("screencast backend is not supported yet: %s. The PipeWire consumer was proven by the M1 probe (~/orion-computer-use/m1/m1-pw-capture.c on the laptop) but is not vendored into Orion yet — the consumer home (Go cgo vs a small C helper) is still undecided, and every ScreenCast session costs the user a portal dialog click because grants do not persist, so routine screenshots use spectacle instead", reason),
+		Err: fmt.Errorf("no screenshot backend is available on this %s session (%s): tried %s. Install your desktop's capture tool — %s — and ask again. The portal ScreenCast/PipeWire backend is not supported yet: the PipeWire consumer was proven by the M1 probe but is not vendored into Orion (it needs a native consumer in a zero-dependency repo), and every ScreenCast session costs a portal dialog click because grants do not persist, so routine screenshots use the desktop's own tool instead (docs/screenshot-wayland.md)",
+			session, desktop, strings.Join(tried, ", "), strings.Join(installs, ", ")),
 	}
+}
+
+// sanitiseDesktop bounds the XDG_CURRENT_DESKTOP value echoed
+// into the no-backend error: truncated, control characters
+// replaced — local env, but never verbatim-unbounded into model
+// context (M-F6 review P3).
+func sanitiseDesktop(s string) string {
+	runes := []rune(s)
+	if len(runes) > 64 {
+		runes = append(runes[:64], '…')
+	}
+	return strings.Map(func(r rune) rune {
+		if unicode.IsPrint(r) {
+			return r
+		}
+		return '?'
+	}, string(runes))
 }
 
 // checkRateLimit enforces the min-interval (per tool instance)
@@ -637,7 +1047,7 @@ func (t *screenshotTool) pruneOld(dir string) {
 // them; a successful enumeration with no titled windows returns an
 // empty (non-nil) slice.
 func (t *screenshotTool) defaultWindowTitles(ctx context.Context) ([]string, error) {
-	out, err := t.execCmd(ctx, "xdotool", "search", "--onlyvisible", "--name", ".*", "getwindowname", "%@")
+	out, err := t.runBounded(ctx, screenshotExecTimeout, "xdotool", "search", "--onlyvisible", "--name", ".*", "getwindowname", "%@")
 	if err != nil {
 		return nil, err
 	}
@@ -653,7 +1063,7 @@ func (t *screenshotTool) defaultWindowTitles(ctx context.Context) ([]string, err
 // defaultActiveWindow returns the focused window's title, or ""
 // when there is none / xdotool cannot answer.
 func (t *screenshotTool) defaultActiveWindow(ctx context.Context) (string, error) {
-	out, err := t.execCmd(ctx, "xdotool", "getactivewindow", "getwindowname", "%@")
+	out, err := t.runBounded(ctx, screenshotExecTimeout, "xdotool", "getactivewindow", "getwindowname", "%@")
 	if err != nil {
 		return "", err
 	}
@@ -664,7 +1074,7 @@ func (t *screenshotTool) defaultActiveWindow(ctx context.Context) (string, error
 // getmouselocation ("x:960 y:540 screen:0 ..."). ok is false when
 // xdotool is missing or its output cannot be parsed.
 func (t *screenshotTool) defaultCursor(ctx context.Context) (cursorPos, bool) {
-	out, err := t.execCmd(ctx, "xdotool", "getmouselocation")
+	out, err := t.runBounded(ctx, screenshotExecTimeout, "xdotool", "getmouselocation")
 	if err != nil {
 		return cursorPos{}, false
 	}
@@ -691,11 +1101,11 @@ func (t *screenshotTool) defaultCursor(ctx context.Context) (cursorPos, bool) {
 // spectacle failure instead. A locked screen is never silently
 // captured as a black image and handed to the model as content.
 func (t *screenshotTool) defaultScreenLocked(ctx context.Context) (bool, bool) {
-	session := os.Getenv("XDG_SESSION_ID")
+	session := t.getenv("XDG_SESSION_ID")
 	if session == "" {
 		return false, false
 	}
-	out, err := t.execCmd(ctx, "loginctl", "show-session", "--value", "-p", "LockedHint", session)
+	out, err := t.runBounded(ctx, screenshotExecTimeout, "loginctl", "show-session", "--value", "-p", "LockedHint", session)
 	if err != nil {
 		return false, false
 	}

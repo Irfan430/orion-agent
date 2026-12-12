@@ -98,9 +98,10 @@ func (c Class) String() string {
 
 // destructiveTools are the tools that mutate the machine (or, for
 // subagent_spawn, delegate to a child agent that can mutate it).
-// input is here because click/type/key can activate, close or
-// submit things (its move op alone would be Safe, but one tool
-// carries one class — the max over its ops; see input.go).
+// input is here because click/scroll/drag/type/key can
+// activate, close, drop or submit things (its move op alone
+// would be Safe, but one tool carries one class — the max
+// over its ops; see input.go).
 var destructiveTools = map[string]bool{
 	"shell_exec":     true,
 	"file_write":     true,
@@ -126,7 +127,8 @@ var destructiveTools = map[string]bool{
 }
 
 // networkTools are the tools that move data off the machine or fetch
-// remote content. cron_schedule is here too (Audit 23 F-A23W2-15):
+// remote content. cron_schedule and cron_once (M-F4) are here too
+// (Audit 23 F-A23W2-15):
 // it creates no network traffic itself, but a scheduled job is a
 // persistent recurring agent turn, so creating one needs approval
 // like a network call — the model must not commit the user to
@@ -140,6 +142,7 @@ var destructiveTools = map[string]bool{
 // it needs approval like any other network tool (and the child
 // registry excludes it entirely — a subagent must never spend).
 var networkTools = map[string]bool{
+	"cron_once":      true,
 	"cron_schedule":  true,
 	"web_fetch":      true,
 	"web_search":     true,
@@ -369,7 +372,7 @@ func UnattendedFrom(ctx context.Context) bool {
 // ApprovalRequest is one gated tool call waiting on the user.
 type ApprovalRequest struct {
 	// ID is the opaque pending-request ID the callback data carries
-	// (16 hex chars of randomness, never sequential).
+	// (32 hex chars / 128 bits of randomness, never sequential).
 	ID string
 	// ChatID is the chat the prompt goes to; SenderID is the user
 	// whose turn triggered the call (only they — or the owner —
@@ -379,12 +382,22 @@ type ApprovalRequest struct {
 	// Tool and Arguments are the call as the model made it.
 	Tool      string
 	Arguments string
+	// Restored is true for a card restored from the pending-card
+	// store after a restart (M-F9): Arguments is empty (never
+	// persisted — it can carry secrets) and StoredSummary carries
+	// the redacted summary. Resolving it records the decision; it
+	// does not run the tool (the waiting turn is gone).
+	Restored      bool
+	StoredSummary string
 }
 
 // Summary renders the call for the approval prompt: the tool class
 // plus the human-meaningful argument (command, path, URL, query),
 // truncated and secret-redacted, never the raw JSON.
 func (r ApprovalRequest) Summary() string {
+	if r.StoredSummary != "" {
+		return r.StoredSummary
+	}
 	return RequestSummary(r.Tool, r.Arguments)
 }
 
@@ -415,6 +428,20 @@ func RequestSummary(tool, argsJSON string) string {
 		return fmt.Sprintf("%s (%s)", tool, class)
 	}
 	return fmt.Sprintf("%s (%s): %s", tool, class, detail)
+}
+
+// persistedSummary is the summary written to the pending-card
+// store. Unlike RequestSummary (the live prompt, shown once to
+// the owner), it never falls back to the raw arguments: for a
+// tool with no summary argument only "tool (class)" is persisted,
+// so an unpatterned secret in the arguments cannot sit in the
+// store file (review fix round 1, M-F9 P3).
+func persistedSummary(tool, argsJSON string) string {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(argsJSON), &raw); err != nil || summaryArg(tool, raw) == "" {
+		return fmt.Sprintf("%s (%s)", tool, Classify(tool))
+	}
+	return RequestSummary(tool, argsJSON)
 }
 
 // summaryArg picks the human-meaningful argument for a tool.
@@ -480,6 +507,9 @@ type pendingRequest struct {
 	// under the gate mutex as part of settling, so a stopped
 	// timer can never fire after the request is answered.
 	timer *time.Timer
+	// expiresAt bounds Resolve (M-F9): a tap after the card's
+	// expiry is refused even if it races the timer.
+	expiresAt time.Time
 	// settled is true once exactly one of Resolve, the timer
 	// branch or the cancellation branch has claimed the
 	// request. It is read and written only under the gate
@@ -552,6 +582,93 @@ type Gate struct {
 	// classify can never deadlock against a caller holding mu).
 	toolClasses   map[string]Class
 	toolClassesMu sync.RWMutex
+	// cardStore, when set via SetPendingCardStore, persists
+	// pending approval cards across restart (M-F9).
+	cardStore *PendingCardStore
+}
+
+// SetPendingCardStore installs the pending-card store and restores
+// any approval cards left pending by a previous process: each is
+// re-registered as pending (Restored, original expiry, timer armed
+// for the remaining window) so a tap on the pre-restart card still
+// resolves exactly once. Restoring is audit-logged per card.
+func (g *Gate) SetPendingCardStore(store *PendingCardStore) {
+	if g == nil || store == nil {
+		return
+	}
+	g.mu.Lock()
+	g.cardStore = store
+	if g.pending == nil {
+		g.pending = map[string]*pendingRequest{}
+	}
+	g.mu.Unlock()
+	for _, c := range store.List("approval") {
+		req := ApprovalRequest{ID: c.ID, ChatID: c.ChatID, SenderID: c.SenderID, Tool: c.Tool,
+			Restored: true, StoredSummary: c.Summary}
+		pr := &pendingRequest{req: req, ch: make(chan pendingResult, 1), expiresAt: c.ExpiresAt}
+		g.mu.Lock()
+		if _, exists := g.pending[c.ID]; exists {
+			g.mu.Unlock()
+			continue
+		}
+		g.pending[c.ID] = pr
+		g.mu.Unlock()
+		remaining := time.Until(c.ExpiresAt)
+		timer := time.AfterFunc(remaining, func() {
+			if g.settle(pr, nil) {
+				g.forgetCard(c.ID)
+				store.Audit("pending_card_expire", "approval "+c.ID+" tool "+c.Tool)
+				if hook := g.onExpireHook(); hook != nil {
+					hook(req)
+				}
+			}
+		})
+		g.mu.Lock()
+		pr.timer = timer
+		g.mu.Unlock()
+		store.Audit("pending_card_restore", "approval "+c.ID+" tool "+c.Tool)
+		g.logf("restored pending approval %s tool %q chat %d (expires %s)", c.ID, c.Tool, c.ChatID, c.ExpiresAt.Format(time.RFC3339))
+	}
+}
+
+// PendingCardStore returns the installed card store, or nil. The
+// messaging wiring shares it with the question registry so both
+// card kinds live in one signed store.
+func (g *Gate) PendingCardStore() *PendingCardStore {
+	if g == nil {
+		return nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.cardStore
+}
+
+// NoteCardMessage records the sent card's message ID in the store
+// (so a restored card's expiry edit can address it).
+func (g *Gate) NoteCardMessage(id string, msgID int64) {
+	store := g.PendingCardStore()
+	if store == nil {
+		return
+	}
+	if c, ok := store.Get(id); ok {
+		c.MsgID = msgID
+		if err := store.Put(c); err != nil {
+			g.logf("approval request %s: persist card message id failed: %v", id, err)
+		}
+	}
+}
+
+// forgetCard removes a settled card from the store (no-op
+// without one). A save failure is logged, never swallowed: the
+// card is deleted in memory and the store retries/flushes on the
+// next save, but until one succeeds an answered card could
+// reappear after a restart (review fix round 1, M-F9 P3).
+func (g *Gate) forgetCard(id string) {
+	if store := g.PendingCardStore(); store != nil {
+		if err := store.Remove(id); err != nil {
+			g.logf("approval request %s: remove pending card failed (will retry on next save): %v", id, err)
+		}
+	}
 }
 
 // NewGate builds a gate over rules (may be nil: no standing rules)
@@ -863,13 +980,25 @@ func (g *Gate) Check(ctx context.Context, tool, args string) (bool, string) {
 	if g.pending == nil {
 		g.pending = map[string]*pendingRequest{}
 	}
-	pr := &pendingRequest{req: req, ch: make(chan pendingResult, 1)}
-	g.pending[req.ID] = pr
 	timeout := g.timeout
 	if timeout <= 0 {
 		timeout = DefaultTimeout
 	}
+	pr := &pendingRequest{req: req, ch: make(chan pendingResult, 1), expiresAt: time.Now().Add(timeout)}
+	g.pending[req.ID] = pr
+	store := g.cardStore
 	g.mu.Unlock()
+	if store != nil {
+		// Persist the card (redacted summary only, never the raw
+		// arguments) so it survives a restart (M-F9). A store
+		// failure is logged, not fatal: persistence is an
+		// availability feature, the gate itself still holds.
+		card := PendingCard{Kind: "approval", ID: req.ID, ChatID: req.ChatID, SenderID: req.SenderID,
+			Tool: tool, Summary: persistedSummary(tool, args), CreatedAt: time.Now(), ExpiresAt: pr.expiresAt}
+		if err := store.Put(card); err != nil {
+			g.logf("approval request %s: persist pending card failed: %v", req.ID, err)
+		}
+	}
 
 	if err := g.prompter(ctx, req); err != nil {
 		g.removePending(req.ID)
@@ -900,6 +1029,7 @@ func (g *Gate) Check(ctx context.Context, tool, args string) (bool, string) {
 		// the cancellation branch won instead — the turn is
 		// over either way, so the denial below is correct.)
 		if g.settle(pr, nil) {
+			g.forgetCard(req.ID)
 			if hook := g.onExpireHook(); hook != nil {
 				hook(req)
 			}
@@ -914,6 +1044,7 @@ func (g *Gate) Check(ctx context.Context, tool, args string) (bool, string) {
 		// a tap landing as the turn is cancelled wins over
 		// the cancellation when Resolve already settled it.
 		if g.settle(pr, nil) {
+			g.forgetCard(req.ID)
 			if hook := g.onExpireHook(); hook != nil {
 				hook(req)
 			}
@@ -1068,6 +1199,19 @@ func (g *Gate) Resolve(id string, approved bool, persist *Action) bool {
 		g.mu.Unlock()
 		return false
 	}
+	if pr.req.Restored && !pr.expiresAt.IsZero() && time.Now().After(pr.expiresAt) {
+		// Restored cards only: for a live card the Check timer is
+		// the expiry authority (it owns the onExpire hook), and a
+		// Resolve racing it must keep the single-winner settle.
+		// Expired card (M-F9): refuse the tap, settle so the
+		// waiting Check (if any) denies, and drop the record.
+		won := g.settleLocked(pr, nil)
+		g.mu.Unlock()
+		if won {
+			g.forgetCard(id)
+		}
+		return false
+	}
 	// Record the outcome under the mutex BEFORE delivering it:
 	// a timer/cancel branch racing this Resolve re-checks the
 	// recorded outcome (see resolvedOutcome) and honours the
@@ -1078,9 +1222,27 @@ func (g *Gate) Resolve(id string, approved bool, persist *Action) bool {
 	// will deny.
 	res := pendingResult{approved: approved, persist: persist}
 	won := g.settleLocked(pr, &res)
+	restored := pr.req.Restored
+	req := pr.req
 	g.mu.Unlock()
 	if !won {
 		return false
+	}
+	g.forgetCard(id)
+	if store := g.PendingCardStore(); store != nil {
+		store.Audit("pending_card_resolve", "approval "+id+" tool "+req.Tool)
+	}
+	if restored && persist != nil && g.rules != nil {
+		// No Check is waiting to applyResult a restored card, so
+		// an Always/Never tap persists its rule here. The rule is
+		// per-tool/per-chat only; the denylist still guards every
+		// future call in Check, so this cannot approve a
+		// denylisted command.
+		if req.ChatID != 0 {
+			_ = g.rules.SetForChat(req.ChatID, req.Tool, *persist)
+		} else {
+			_ = g.rules.Set(req.Tool, *persist)
+		}
 	}
 	select {
 	case pr.ch <- res:
@@ -1096,8 +1258,9 @@ func (g *Gate) removePending(id string) {
 		return
 	}
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	delete(g.pending, id)
+	g.mu.Unlock()
+	g.forgetCard(id)
 }
 
 // isDenylistedCommand reports whether args (a JSON-object arguments

@@ -272,7 +272,7 @@ func (s *replyStreamer) finish(finalText string) bool {
 	}
 	for _, chunk := range chunks[1:] {
 		if err := s.g.sendMessageOnce(s.ctx, s.chatID, chunk); err != nil {
-			s.g.logf("telegram stream: follow-up chunk send failed: %v", err)
+			s.g.logf("telegram stream: follow-up chunk send to chat %d failed: %v", s.chatID, err)
 			break
 		}
 	}
@@ -300,7 +300,7 @@ func (s *replyStreamer) finishError(note string) bool {
 	}
 	// Not streamed (below the first-flush gate) or the final edit
 	// failed: one whole message carrying partial + note.
-	_ = s.g.SendMessage(s.ctx, s.chatID, text)
+	s.g.sendFinalReply(s.ctx, s.chatID, "error reply", text)
 	return true
 }
 
@@ -321,6 +321,6 @@ func (s *replyStreamer) finishStopped() {
 		text = partial + "\n\n" + text
 	}
 	if !s.finish(text) {
-		_ = s.g.SendMessage(s.ctx, s.chatID, text)
+		s.g.sendFinalReply(s.ctx, s.chatID, "stopped reply", text)
 	}
 }

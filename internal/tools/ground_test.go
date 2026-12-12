@@ -104,7 +104,12 @@ func newFakeGroundEnv(t *testing.T) *fakeGroundEnv {
 	shot := tool.shot
 	shot.homeDir = func() (string, error) { return home, nil }
 	shot.now = func() time.Time { return env.clock }
-	shot.lookPath = func(name string) (string, error) { return "/usr/bin/" + name, nil }
+	shot.lookPath = func(name string) (string, error) { // spectacle-only fake desktop (M-F6 chain)
+		if name == "spectacle" {
+			return "/usr/bin/spectacle", nil
+		}
+		return "", os.ErrNotExist
+	}
 	shot.execCmd = func(ctx context.Context, name string, args ...string) (string, error) {
 		if name == "spectacle" && len(args) == 1 && args[0] == "--version" {
 			return "spectacle 6.6.5\n", nil

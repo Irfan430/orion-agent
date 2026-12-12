@@ -35,6 +35,7 @@ package cost
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 
@@ -54,22 +55,61 @@ const (
 
 // Price is one model's rate card: USD per 1,000,000 tokens.
 // CacheHitPerMillion is the USD per 1M prompt tokens served from
-// the provider's prompt cache; 0 means the table carries no
-// cache-hit rate for this model, and Estimate then prices every
-// prompt token at the (cache-miss) input rate — never a discount
-// the table does not know.
+// the provider's prompt cache. CacheHitKnown distinguishes a
+// known $0 cache-read rate (the catalog said "0" — cache reads
+// really are free) from no rate at all: without a known rate,
+// Estimate prices every prompt token at the (cache-miss) input
+// rate — never a discount the table does not know.
 type Price struct {
 	InputPerMillion    float64 // USD per 1M prompt tokens (cache miss)
 	OutputPerMillion   float64 // USD per 1M completion tokens
-	CacheHitPerMillion float64 // USD per 1M cached prompt tokens (0 = unknown)
+	CacheHitPerMillion float64 // USD per 1M cached prompt tokens
+	CacheHitKnown      bool    // CacheHitPerMillion is a real rate (may be $0)
 }
 
 // Table is a versioned price table: provider -> model -> Price.
-// The zero Table has no entries; use DefaultTable.
+// The zero Table has no entries; use DefaultTable. entryDates
+// carries each entry's own effective date (YYYY-MM-DD): a merged
+// live+dated table's entries have different ages per provider —
+// OpenRouter's are as fresh as the last fetch, DeepSeek's are as
+// old as the dated snapshot — and the staleness warning judges
+// each priced bucket by its entry's date, never by the merged
+// table's headline date (P2-2). An entry with no recorded date
+// falls back to the table's Effective date.
 type Table struct {
-	Version   string
-	Effective string // YYYY-MM-DD the prices were checked
-	entries   map[string]map[string]Price
+	Version    string
+	Effective  string // YYYY-MM-DD the prices were checked
+	entries    map[string]map[string]Price
+	entryDates map[string]map[string]string
+}
+
+// setEntry installs one price with its effective date.
+func (t *Table) setEntry(provider, modelName string, pr Price, date string) {
+	if t.entries == nil {
+		t.entries = map[string]map[string]Price{}
+	}
+	if t.entryDates == nil {
+		t.entryDates = map[string]map[string]string{}
+	}
+	if t.entries[provider] == nil {
+		t.entries[provider] = map[string]Price{}
+	}
+	if t.entryDates[provider] == nil {
+		t.entryDates[provider] = map[string]string{}
+	}
+	t.entries[provider][modelName] = pr
+	t.entryDates[provider][modelName] = date
+}
+
+// entryDate returns the effective date recorded for one entry,
+// falling back to the table's headline date.
+func (t *Table) entryDate(provider, modelName string) string {
+	if byModel, ok := t.entryDates[provider]; ok {
+		if d := strings.TrimSpace(byModel[modelName]); d != "" {
+			return d
+		}
+	}
+	return t.Effective
 }
 
 // DefaultTable returns the versioned price table Orion ships.
@@ -80,10 +120,9 @@ func DefaultTable() *Table {
 	add := func(provider, modelName string, in, out, cacheHit float64) {
 		p := strings.ToLower(strings.TrimSpace(provider))
 		m := strings.ToLower(strings.TrimSpace(modelName))
-		if t.entries[p] == nil {
-			t.entries[p] = map[string]Price{}
-		}
-		t.entries[p][m] = Price{InputPerMillion: in, OutputPerMillion: out, CacheHitPerMillion: cacheHit}
+		// A non-zero cacheHit in the dated table is a checked
+		// rate; 0 means the rate card carried none (unknown).
+		t.setEntry(p, m, Price{InputPerMillion: in, OutputPerMillion: out, CacheHitPerMillion: cacheHit, CacheHitKnown: cacheHit > 0}, TableEffective)
 	}
 	// DeepSeek (api-docs.deepseek.com rate card, via the
 	// widely-reported list prices checked 2026-11-13; deepseek-chat
@@ -177,17 +216,24 @@ func (t *Table) Models(provider string) []string {
 // different provider key, e.g. an OpenAI-compatible gateway serving
 // deepseek-chat), then the ollama free fallback for local models.
 func (t *Table) PriceFor(provider, modelName string) (Price, bool) {
+	pr, _, ok := t.lookup(provider, modelName)
+	return pr, ok
+}
+
+// lookup is PriceFor plus the matched entry's effective date (""
+// for the ollama free fallback, which never goes stale).
+func (t *Table) lookup(provider, modelName string) (Price, string, bool) {
 	if t == nil {
-		return Price{}, false
+		return Price{}, "", false
 	}
 	p := strings.ToLower(strings.TrimSpace(provider))
 	m := strings.ToLower(strings.TrimSpace(modelName))
 	if p == "" || m == "" {
-		return Price{}, false
+		return Price{}, "", false
 	}
 	if byModel, ok := t.entries[p]; ok {
 		if pr, ok := byModel[m]; ok {
-			return pr, true
+			return pr, t.entryDate(p, m), true
 		}
 	}
 	// Model-only fallback: the same model served under another
@@ -200,14 +246,14 @@ func (t *Table) PriceFor(provider, modelName string) (Price, bool) {
 	sort.Strings(providers)
 	for _, k := range providers {
 		if pr, ok := t.entries[k][m]; ok {
-			return pr, true
+			return pr, t.entryDate(k, m), true
 		}
 	}
 	// Local inference is free whatever the model is called.
 	if p == "ollama" {
-		return Price{}, true
+		return Price{}, "", true
 	}
-	return Price{}, false
+	return Price{}, "", false
 }
 
 // Estimate prices usage at the (provider, model) rate card: prompt
@@ -236,6 +282,13 @@ func (t *Table) Estimate(provider, modelName string, u model.Usage, subagentToke
 	if !ok {
 		return 0, false
 	}
+	// A non-finite rate is malformed data, never a price: the
+	// estimate is unknown, not $NaN (P3).
+	for _, rate := range []float64{pr.InputPerMillion, pr.OutputPerMillion, pr.CacheHitPerMillion} {
+		if math.IsNaN(rate) || math.IsInf(rate, 0) || rate < 0 {
+			return 0, false
+		}
+	}
 	const perMillion = 1_000_000.0
 	// The cache split is trusted only when the provider reported
 	// it (CacheReported): a hit count without a report is not a
@@ -247,7 +300,10 @@ func (t *Table) Estimate(provider, modelName string, u model.Usage, subagentToke
 		hit = u.CacheHit()
 	}
 	hitRate := pr.InputPerMillion
-	if pr.CacheHitPerMillion > 0 {
+	if pr.CacheHitKnown || pr.CacheHitPerMillion > 0 {
+		// A known $0 cache-read rate prices hits at $0; the
+		// > 0 arm keeps hand-built tables (rate set, flag
+		// unset) pricing as before.
 		hitRate = pr.CacheHitPerMillion
 	}
 	usd := float64(hit)*hitRate/perMillion +

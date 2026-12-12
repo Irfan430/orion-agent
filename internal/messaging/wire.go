@@ -99,6 +99,18 @@ func WireTelegram(reg *tools.Registry, gw *TelegramGateway, gate *permissions.Ga
 		return fmt.Errorf("messaging: WireTelegram: nil approval cards")
 	}
 	questions := NewQuestionRegistry(ownerID)
+	// M-F9: share the gate's pending-card store with the question
+	// registry (restoring pre-restart question cards), and re-track
+	// restored approval cards so their expiry edit can address them.
+	if store := gate.PendingCardStore(); store != nil {
+		questions.SetPendingCardStore(store)
+		for _, c := range store.List("approval") {
+			if c.MsgID != 0 {
+				cards.Note(c.ID, c.MsgID)
+			}
+		}
+	}
+	cards.SetOnNote(gate.NoteCardMessage)
 	handler := questionCallbackHandler{questions: questions, logPrefix: logPrefix}
 	// Validate-then-install (F-A21-7): collect every callback
 	// prefix this call would register — "ask:" for the question

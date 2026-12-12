@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/irfan/orion/internal/core"
 	"github.com/irfan/orion/internal/model"
@@ -21,7 +22,7 @@ var visionJPEG = []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 
 // fixed (provider, model) for vision decisions.
 func visionGateway(t *testing.T, srv *httptest.Server, provider, modelName string) *TelegramGateway {
 	t.Helper()
-	g, err := NewTelegramGateway(testToken, WithBaseURL(srv.URL),
+	g, err := NewTelegramGateway(testToken, WithBaseURL(srv.URL), WithAllowAll(time.Hour),
 		WithModelInfo(func(chatID int64) (string, string) { return provider, modelName }))
 	if err != nil {
 		t.Fatalf("NewTelegramGateway: %v", err)

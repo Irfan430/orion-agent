@@ -79,6 +79,8 @@ func main() {
 		err = cmdSubagent(ctx, os.Args[2:])
 	case "agents":
 		err = cmdAgents(ctx, os.Args[2:])
+	case "room":
+		err = cmdRoom(ctx, os.Args[2:])
 	case "telegram":
 		err = cmdTelegram(ctx, os.Args[2:])
 	case "daemon":
@@ -89,12 +91,14 @@ func main() {
 		err = cmdReview(ctx, os.Args[2:])
 	case "backup":
 		err = cmdBackup(os.Args[2:])
+	case "errors":
+		err = cmdErrors(os.Args[2:])
 	case "version", "--version", "-v":
 		if len(os.Args) > 2 {
 			fmt.Fprintf(os.Stderr, "version: takes no arguments\n")
 			os.Exit(2)
 		}
-		fmt.Printf("orion %s (go, model-agnostic, telegram-only)\n", version.String())
+		fmt.Printf("orion %s (go, model-agnostic, telegram + opt-in discord)\n", version.String())
 	case "help", "--help", "-h":
 		if len(os.Args) > 2 {
 			fmt.Fprintf(os.Stderr, "help: takes no arguments (try: orion <command> --help)\n")
@@ -225,6 +229,7 @@ Usage:
   orion skills search <query>
   orion subagent run "brief"  run a brief as a managed child agent
   orion agents                list subagent tasks (same view as /agents)
+  orion room create|list|say|transcript   multi-agent rooms (opt-in, CLI-only)
   orion telegram test         verify the Telegram bot token (getMe)
   orion telegram poll         start the Telegram gateway (polling)
   orion daemon                run Telegram polling until interrupted
@@ -236,6 +241,8 @@ Usage:
   orion review apply <id>     approve a pending proposal
   orion review reject <id>    reject a pending proposal
   orion backup                snapshot ~/.orion (newest 7 kept)
+  orion errors [--tail N] [--level error|warn] [--component NAME] [--grep TEXT]
+                              tail the dedicated error log (~/.orion/errors.log)
   orion version               print version
 `, version.Version)
 }
@@ -461,6 +468,16 @@ func cmdConfig(args []string) error {
 		}
 		fmt.Printf("provider base_url: %s\n", active.BaseURL)
 		fmt.Printf("telegram_token:  %s\n", maskSecret(cfg.TelegramToken))
+		// P0 #9: who the owner is and where that came from —
+		// explicit telegram_owner_id, the first-allowlist-entry
+		// fallback, or nobody (owner-only ops refused for all).
+		if cfg.TelegramOwnerID > 0 {
+			fmt.Printf("telegram_owner_id: %d (explicit)\n", cfg.TelegramOwnerID)
+		} else if ownerID := messaging.ResolveOwnerID(0, cfg.TelegramAllowedChats); ownerID != 0 {
+			fmt.Printf("telegram_owner_id: (unset; owner %d via first telegram_allowed_chats entry)\n", ownerID)
+		} else {
+			fmt.Printf("telegram_owner_id: (unset; no owner)\n")
+		}
 		fmt.Printf("max_steps:       %d\n", cfg.MaxSteps)
 		fmt.Printf("timeout_seconds: %d\n", cfg.TimeoutSeconds)
 		// M-B3b: the budget fields, as configured. 0 is a real
@@ -487,6 +504,12 @@ func cmdConfig(args []string) error {
 			fmt.Printf("debug_pprof: enabled (port %d)\n", cfg.DebugPprofPort())
 		} else {
 			fmt.Printf("debug_pprof: (disabled)\n")
+		}
+		// M-E6: the localhost control UI state, same style.
+		if cfg.ControlUI.Enabled {
+			fmt.Printf("control_ui: enabled (port %d, 127.0.0.1 only)\n", cfg.ControlUIPort())
+		} else {
+			fmt.Printf("control_ui: (disabled)\n")
 		}
 		// M-C9a (P2-8a): image generation state, as configured.
 		// Absent means the image_generate tool is gated off — say
@@ -532,6 +555,17 @@ func cmdConfig(args []string) error {
 			}
 			fmt.Printf("speech_to_text: %s model=%s language=%s api_key=%s\n", state, s.Model, s.Language, maskSecret(s.APIKey))
 		}
+		// M-E1 (P2-13): discord channel state. Allowlist sizes
+		// print; the token is masked, never printed.
+		if s := cfg.DiscordSettings(); !s.Configured {
+			fmt.Printf("discord: disabled (not configured)\n")
+		} else {
+			state := "disabled"
+			if s.Enabled {
+				state = "enabled"
+			}
+			fmt.Printf("discord: %s allowed_users=%d allowed_channels=%d token=%s\n", state, len(s.AllowedUserIDs), len(s.AllowedChannelIDs), maskSecret(s.Token))
+		}
 		// P2-10: background-review state. The budget/min-turns
 		// print even while disabled, so the owner can see what
 		// flipping "enabled": true would turn on.
@@ -544,6 +578,12 @@ func cmdConfig(args []string) error {
 			}
 			fmt.Printf("background_review: %s token_budget=%d min_turns=%d\n", state, s.TokenBudget, s.MinTurns)
 		}
+		// M-E7: multi-agent rooms state (opt-in, CLI-only).
+		if cfg.RoomsEnabled() {
+			fmt.Printf("rooms: enabled (CLI-only, no Telegram surface)\n")
+		} else {
+			fmt.Printf("rooms: disabled (opt in with \"rooms\": {\"enabled\": true})\n")
+		}
 		// M-C9c (P2-8c): browser tool state, as configured.
 		// Absent means the browser tool is gated off. Only the
 		// binary choice and sandbox opt-in print.
@@ -555,6 +595,12 @@ func cmdConfig(args []string) error {
 				binary = "auto"
 			}
 			fmt.Printf("browser: binary=%s no_sandbox=%v\n", binary, noSandbox)
+		}
+		// M-F8: dedicated error log state (on by default).
+		if s := cfg.ErrorLogSettings(); s.Enabled {
+			fmt.Printf("error_log: enabled path=%s max_bytes=%d max_files=%d\n", filepath.Join(cfg.DataDir, "errors.log"), s.MaxBytes, s.MaxFiles)
+		} else {
+			fmt.Printf("error_log: disabled (errors go to stderr/journal only)\n")
 		}
 		fmt.Printf("sandbox_enabled: %v\n", cfg.Sandbox.Enabled)
 		fmt.Printf("sandbox_root:    %s\n", cfg.Sandbox.Root)
@@ -1046,7 +1092,7 @@ func cmdTelegram(ctx context.Context, args []string) error {
 			return fmt.Errorf("telegram: no token configured (set ORION_TELEGRAM_TOKEN or config telegram_token)")
 		}
 		applyTelegramBaseURL()
-		gw, err := messaging.NewTelegramGateway(cfg.TelegramToken, messaging.WithAllowedChats(cfg.TelegramAllowedChats...))
+		gw, err := messaging.NewTelegramGateway(cfg.TelegramToken, messaging.WithAllowedChats(cfg.TelegramAllowedChats...), messaging.WithOwnerID(messaging.ResolveOwnerID(cfg.TelegramOwnerID, cfg.TelegramAllowedChats)))
 		if err != nil {
 			return err
 		}
@@ -1098,7 +1144,7 @@ func cmdTelegram(ctx context.Context, args []string) error {
 		// An empty allowlist refuses startup (see
 		// messaging.CheckTelegramAllowlist): polling with no
 		// allowlist would let any Telegram chat drive the agent.
-		if err := messaging.CheckTelegramAllowlist(a.Config.TelegramAllowedChats, a.Config.AllowAllTelegramChats); err != nil {
+		if err := messaging.CheckTelegramAllowlist(a.Config.TelegramAllowedChats, messaging.ResolveOwnerID(a.Config.TelegramOwnerID, a.Config.TelegramAllowedChats), a.Config.AllowAllTelegramChats); err != nil {
 			return err
 		}
 		// F-A6-3: the gate is wired before polling starts, and
@@ -1188,7 +1234,7 @@ Run Telegram polling until interrupted. Takes no arguments.
 	// An empty allowlist refuses startup (see
 	// messaging.CheckTelegramAllowlist): polling with no allowlist
 	// would let any Telegram chat drive the agent.
-	if err := messaging.CheckTelegramAllowlist(a.Config.TelegramAllowedChats, a.Config.AllowAllTelegramChats); err != nil {
+	if err := messaging.CheckTelegramAllowlist(a.Config.TelegramAllowedChats, messaging.ResolveOwnerID(a.Config.TelegramOwnerID, a.Config.TelegramAllowedChats), a.Config.AllowAllTelegramChats); err != nil {
 		return err
 	}
 	// F-A6-3: the permission gate is wired before polling
@@ -1251,9 +1297,10 @@ func startDebugEndpoint(a *app.App) *debug.Server {
 // cmd/oriond's buildCommandEnv, so the env stays valid even before
 // wireGate installs the gate; a dispatch before the gate exists
 // replies that rules are unavailable instead of guessing. The
-// owner is the first allowlisted chat, as in wireGate.
+// owner is ResolveOwnerID (explicit telegram_owner_id, else
+// first positive allowlisted chat), as in wireGate.
 func newRulesCommandEnv(a *app.App) *messaging.CommandEnv {
-	ownerID := messaging.OwnerIDFromAllowlist(a.Config.TelegramAllowedChats)
+	ownerID := messaging.ResolveOwnerID(a.Config.TelegramOwnerID, a.Config.TelegramAllowedChats)
 	return &messaging.CommandEnv{
 		OwnerID: ownerID,
 		IsOwner: func(chatID int64) bool {
@@ -1439,11 +1486,18 @@ func pollTelegram(a *app.App, gw *messaging.TelegramGateway, ctx context.Context
 func newTelegramGateway(a *app.App) (*messaging.TelegramGateway, error) {
 	gwOpts := []messaging.GatewayOption{
 		messaging.WithAllowedChats(a.Config.TelegramAllowedChats...),
-		// Polling-health notes and dropped-chat IDs go to stderr,
-		// where the rest of the CLI's lifecycle logging goes.
-		messaging.WithLogger(func(format string, args ...any) {
-			fmt.Fprintf(os.Stderr, "orion: "+format+"\n", args...)
-		}),
+		// Owner (P0 #9): explicit telegram_owner_id wins, else
+		// first positive allowlist entry. The owner passes the
+		// gateway checks even with an empty allowlist; everyone
+		// else fails closed.
+		messaging.WithOwnerID(messaging.ResolveOwnerID(a.Config.TelegramOwnerID, a.Config.TelegramAllowedChats)),
+		// Polling-health notes and dropped-chat IDs go through
+		// the app logger: stderr as before, plus the error-log
+		// tee (M-F8 review P2-2).
+		messaging.WithLogger(a.Logf),
+		// Decided-watermark persistence, same as oriond: decided
+		// updates must not replay after a restart.
+		messaging.WithOffsetPersistence(a.Config.DataDir),
 		// Media delivery: the agent's MEDIA: tags send files from
 		// anywhere on the machine (denylist-only by default, or
 		// media_allow_dirs when set) to the chat.
@@ -1492,13 +1546,14 @@ func newTelegramGateway(a *app.App) (*messaging.TelegramGateway, error) {
 // edit it in place) and the expiry hook, and installs the callback
 // handler that resolves taps. It returns the gate and the card
 // tracker; a nil gate is never returned on success, so callers can
-// assert the loop is gated. The owner is the first allowlisted
-// chat (see messaging.OwnerIDFromAllowlist): daemon-wide decisions
+// assert the loop is gated. The owner is ResolveOwnerID (explicit
+// telegram_owner_id, else first positive allowlisted chat):
+// daemon-wide decisions
 // are owner-only in oriond, and here the owner is the only
 // approver besides the requester.
 func wireGate(a *app.App, gw *messaging.TelegramGateway) (*permissions.Gate, *messaging.ApprovalCards, error) {
 	cards := messaging.NewApprovalCards()
-	ownerID := messaging.OwnerIDFromAllowlist(a.Config.TelegramAllowedChats)
+	ownerID := messaging.ResolveOwnerID(a.Config.TelegramOwnerID, a.Config.TelegramAllowedChats)
 	gate, err := a.NewPermissionGate(messaging.ApprovalPrompter(gw, cards, "orion"))
 	if err != nil {
 		return nil, nil, err
@@ -1515,7 +1570,11 @@ func wireGate(a *app.App, gw *messaging.TelegramGateway) (*permissions.Gate, *me
 	// only in memory, so a restart voids every card sent before it.
 	fmt.Fprintf(os.Stderr, "orion: note: approval/question cards from before this restart are void (pending approvals and questions do not survive a restart); tapping one answers that the request is no longer pending\n")
 	if ownerID != 0 {
-		fmt.Fprintf(os.Stderr, "orion: owner chat %d (first telegram_allowed_chats entry)\n", ownerID)
+		if a.Config.TelegramOwnerID > 0 {
+			fmt.Fprintf(os.Stderr, "orion: owner chat %d (telegram_owner_id)\n", ownerID)
+		} else {
+			fmt.Fprintf(os.Stderr, "orion: owner chat %d (first telegram_allowed_chats entry)\n", ownerID)
+		}
 	}
 	// Daily budget threshold alert (F-A18-11, rc24): same
 	// delivery as oriond — when a chat's usage today reaches

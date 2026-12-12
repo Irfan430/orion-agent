@@ -15,9 +15,10 @@
 //     flocked load-modify-save, symlink refusal — the exact
 //     todo/task/plans pattern), so a daemon restart reloads them
 //     with no extra work. In-memory buckets (no data dir) keep a
-//     per-bucket copy, like todos. There is no per-chat timezone
-//     anywhere in the codebase, so all times are stored and shown
-//     in UTC and the tools say so.
+//     per-bucket copy, like todos. Times are stored in UTC;
+//     a job may carry an IANA timezone (M-F7, below) in which
+//     its expression is interpreted, and jobs without one are
+//     UTC exactly as before.
 //   - Ownership: the chat comes from the turn context, exactly as
 //     for plans — a job is created in the caller's bucket, and
 //     list/cancel resolve the same bucket, so chat B physically
@@ -29,7 +30,7 @@
 //     scheduling and cancelling are OWNER-ONLY (F-C9): any
 //     allowlisted member could otherwise commit the chat to 20
 //     recurring agent turns or cancel the owner's jobs. The
-//     owner is the first allowlisted chat (the same owner the
+//     owner is the resolved owner (the same owner the
 //     TransportAware tools already receive as ToolHost.OwnerID,
 //     and the same chat-or-sender rule as CommandEnv.isOwner):
 //     in a group the sender must be the owner; in a private
@@ -67,6 +68,28 @@
 //     failure, never a minutely re-fire until midnight. Safe tools
 //     still run freely in a scheduled turn, exactly as they do
 //     interactively.
+//   - Per-job provider/model override (M-E5): cron_schedule
+//     accepts optional provider/model args. The override is
+//     VALIDATED AT SCHEDULE TIME through the app-injected
+//     CronOverrideValidator (ToolDeps): the provider must exist
+//     in config and be buildable (key present), the model is
+//     non-empty and bounded, and a provider-only override stores
+//     the model it resolved to — so an invalid override fails
+//     when scheduled, never first at 3am. With no validator
+//     wired, an override fails closed rather than being stored
+//     unvalidated. Only the provider/model NAMES are stored
+//     (never keys or base URLs); cron_list shows the override.
+//     At fire time the turn is PINNED to the override: the
+//     daemon fallback chain does not apply (see
+//     App.HandleStreamForChatWithProviderOverride), so a failing
+//     override provider fails the job (backoff/disable) instead
+//     of silently spending on a provider the job never named,
+//     and usage is attributed to the actual provider/model. The
+//     override never changes the chat's interactive route. A
+//     provider removed from config after scheduling fails the
+//     turn explicitly (never a silent default run) and
+//     cron_enable re-validates before resuming a disabled job.
+//     Jobs without an override are byte-compatible with before.
 //   - Safety: a job that fails repeatedly backs off exponentially
 //     (1, 2, 4, 8, 16 minutes) and is DISABLED after 5 consecutive
 //     failures, so the backoff never grows past 16 minutes — never
@@ -90,6 +113,51 @@
 //     only oriond does) is created but WARNS in its confirmation
 //     that it will not fire until oriond runs, instead of
 //     returning a bare success that silently never delivers.
+//   - One-shot jobs (M-F4, cron_once): a single scheduled turn
+//     at an absolute (RFC3339) or relative ("in 2h30m") future
+//     time, reusing this scheduler and the unattended path —
+//     same approval class, owner rule, caps, and per-job
+//     provider/model override (M-E5) as cron_schedule. A
+//     one-shot fires exactly once and then disappears from the
+//     job list, whatever the outcome (ok, error, stopped, or
+//     budget-exceeded — there is no retry or backoff). Missed
+//     while the daemon was down, it fires late within a 1-hour
+//     grace window (cronOnceGrace); past the grace it EXPIRES:
+//     never run, left listed disabled with an "expired" result
+//     so the owner can see the reminder was missed, removable
+//     with cron_cancel and not re-enableable (its moment has
+//     passed — schedule a new cron_once). Fire is idempotent
+//     (at-most-once): the claim (ClaimedAt) is persisted BEFORE
+//     the turn runs, so a crash between fire and outcome record
+//     can never double-fire — a claimed one-shot found on a
+//     later tick is disabled with a "not re-fired" result
+//     instead of running again. The trade-off is explicit: a
+//     crash after the claim but before the turn starts loses
+//     that one run rather than risking a duplicate.
+//   - Per-job timezone (M-F7): cron_schedule and cron_once
+//     accept an optional IANA timezone (e.g. "Asia/Singapore",
+//     "America/New_York"), validated at schedule time (an
+//     unknown zone, and "Local" — host-dependent, not IANA —
+//     are rejected; a hand-edited invalid zone is quarantined
+//     at load) and stored with the job, so each chat's jobs can
+//     carry that chat's zone. A recurring expression is then
+//     wall-clock time in that zone and the next run is computed
+//     DST-correctly; cron_list shows the zone and the next run
+//     in local time alongside the UTC instant. No timezone (or
+//     explicit "UTC") is the legacy behaviour, byte-identical
+//     on disk. DST policy, explicit: a wall time in the
+//     spring-forward GAP (it does not exist) fires at the first
+//     valid instant after the gap (02:30 on gap day fires at
+//     03:00 local); a wall time in the fall-back OVERLAP (it
+//     occurs twice) fires ONCE, at its first occurrence —
+//     scheduling during the second pass for a later overlap
+//     wall time therefore lands tomorrow, never a second fire
+//     the same day. For cron_once, `at` may be a naive local
+//     time ("2026-12-13T09:00:00") interpreted in the job's
+//     timezone under the same DST policy; without a timezone a
+//     naive `at` is ambiguous and rejected. The tzdata database
+//     is embedded (time/tzdata) so zone resolution does not
+//     depend on the host having one installed.
 //   - Missed runs: a run missed by more than 10 minutes (the
 //     daemon was down at the scheduled time) is SKIPPED, not run
 //     late — a "remind me at 9am" job firing at 6pm after a day
@@ -159,6 +227,12 @@ import (
 	"time"
 	"unicode/utf8"
 
+	// Embedded tzdata (M-F7): IANA zone resolution for per-job
+	// timezones must not depend on the host having a tzdata
+	// package installed (a minimal container or a stripped
+	// laptop install would otherwise reject every zone).
+	_ "time/tzdata"
+
 	"github.com/irfan/orion/internal/model"
 	"github.com/irfan/orion/internal/permissions"
 	"github.com/irfan/orion/internal/security"
@@ -218,10 +292,25 @@ const (
 	// skipped instead of run (see the header: missed runs are
 	// skipped, not run late).
 	cronMissedWindow = 10 * time.Minute
+	// cronOnceGrace is how late a one-shot job (M-F4) may fire
+	// after its scheduled time before it expires instead. It
+	// is longer than the recurring missed window on purpose: a
+	// recurring job skipped once fires again on its next slot,
+	// but a one-shot reminder missed by an 11-minute restart
+	// would be lost entirely — firing up to an hour late is
+	// still useful, firing a day late is not.
+	cronOnceGrace = time.Hour
 	// cronMaxPromptRunes bounds one job's prompt.
 	cronMaxPromptRunes = 2000
 	// cronMaxJobIDRunes bounds a job id argument.
 	cronMaxJobIDRunes = 64
+	// cronMaxProviderRunes / cronMaxModelRunes bound a per-job
+	// provider/model override (M-E5). Provider names are short
+	// config keys; model ids can be long vendor paths but never
+	// hundreds of characters. The bounds keep a hand-edited or
+	// model-invented override from bloating the job record.
+	cronMaxProviderRunes = 64
+	cronMaxModelRunes    = 200
 	// cronDefaultTick is the scheduler's scan interval. Jobs
 	// fire at minute granularity, so 30s keeps the worst firing
 	// delay under a minute without busy-scanning.
@@ -491,11 +580,169 @@ func nextRunAfter(expr string, after time.Time) (time.Time, error) {
 	return s.nextAfter(after)
 }
 
+// cronMaxTimezoneRunes bounds a stored IANA zone name; the
+// longest real names are well under this.
+const cronMaxTimezoneRunes = 64
+
+// parseCronTimezone validates an IANA timezone name (M-F7) and
+// returns its location and the canonical name to store. An empty
+// name and explicit "UTC" both mean the legacy UTC behaviour and
+// store as "" (byte-identical with pre-timezone jobs). "Local"
+// is rejected: it is the host's zone, not an IANA name, so a job
+// carrying it would silently change meaning if the daemon moved
+// hosts.
+func parseCronTimezone(name string) (loc *time.Location, stored string, err error) {
+	name = strings.TrimSpace(name)
+	if name == "" || name == "UTC" {
+		return time.UTC, "", nil
+	}
+	if utf8.RuneCountInString(name) > cronMaxTimezoneRunes {
+		return nil, "", fmt.Errorf("timezone %q is too long (max %d characters)", name, cronMaxTimezoneRunes)
+	}
+	if name == "Local" {
+		return nil, "", fmt.Errorf("timezone %q is not an IANA timezone name: use a zone like \"Asia/Singapore\" or \"America/New_York\" (or omit timezone for UTC)", name)
+	}
+	for _, r := range name {
+		if r <= ' ' || r == 0x7f {
+			return nil, "", fmt.Errorf("timezone %q must not contain whitespace or control characters (want an IANA name like \"Asia/Singapore\")", name)
+		}
+	}
+	loc, err = time.LoadLocation(name)
+	if err != nil {
+		return nil, "", fmt.Errorf("timezone %q is not a known IANA timezone (want e.g. \"Asia/Singapore\" or \"America/New_York\")", name)
+	}
+	return loc, loc.String(), nil
+}
+
+// jobLocation resolves a stored job's timezone (M-F7). A loaded
+// job's zone already passed validation; an error here means the
+// record is corrupt and the caller must not guess a zone.
+func (j *CronJob) jobLocation() (*time.Location, error) {
+	loc, _, err := parseCronTimezone(j.Timezone)
+	return loc, err
+}
+
+// sameWallClock reports whether t's wall-clock reading in its
+// own location equals the naive wall time (carried in a UTC
+// container).
+func sameWallClock(t, wall time.Time) bool {
+	return t.Year() == wall.Year() && t.Month() == wall.Month() && t.Day() == wall.Day() &&
+		t.Hour() == wall.Hour() && t.Minute() == wall.Minute() && t.Second() == wall.Second()
+}
+
+// resolveWallTime maps a naive wall-clock time (carried in a UTC
+// container) to the instant it denotes in loc, under the M-F7
+// DST policy: an ambiguous wall time (fall-back overlap) maps to
+// its FIRST occurrence; a nonexistent wall time (spring-forward
+// gap) maps to the first valid instant after the gap (the
+// transition instant itself, e.g. 03:00 local). Go's time.Date
+// deliberately does not guarantee either choice, so the mapping
+// is computed from the zone offsets around the wall time: every
+// offset the zone uses near it yields a candidate instant, a
+// candidate is real when its wall reading matches, and when no
+// candidate matches the wall time is in a gap whose end is the
+// offset-transition instant between the bracketing candidates.
+func resolveWallTime(loc *time.Location, wall time.Time) time.Time {
+	offsets := map[int]bool{}
+	for _, d := range []time.Duration{-48 * time.Hour, -24 * time.Hour, 0, 24 * time.Hour, 48 * time.Hour} {
+		_, off := wall.Add(d).In(loc).Zone()
+		offsets[off] = true
+	}
+	var earliest time.Time
+	var lo, hi time.Time // bracketing guesses for the gap search
+	for off := range offsets {
+		cand := wall.Add(-time.Duration(off) * time.Second)
+		if lo.IsZero() || cand.Before(lo) {
+			lo = cand
+		}
+		if hi.IsZero() || cand.After(hi) {
+			hi = cand
+		}
+		if sameWallClock(cand.In(loc), wall) && (earliest.IsZero() || cand.Before(earliest)) {
+			earliest = cand
+		}
+	}
+	if !earliest.IsZero() {
+		return earliest
+	}
+	// Gap: the transition instant lies between the guesses.
+	// Binary-search the first instant carrying the new offset;
+	// that instant's wall reading is the first valid local time
+	// after the gap.
+	_, loOff := lo.In(loc).Zone()
+	if _, hiOff := hi.In(loc).Zone(); hiOff == loOff {
+		// No transition between the guesses (should not happen
+		// for a real gap): fall back to Go's normalisation
+		// rather than inventing an instant.
+		return time.Date(wall.Year(), wall.Month(), wall.Day(), wall.Hour(), wall.Minute(), wall.Second(), 0, loc)
+	}
+	for hi.Sub(lo) > time.Second {
+		mid := lo.Add(hi.Sub(lo) / 2)
+		if _, off := mid.In(loc).Zone(); off == loOff {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	return hi
+}
+
+// nextAfterLoc returns the next instant strictly after `after`
+// whose wall-clock reading in loc matches the schedule (M-F7).
+// The search runs in naive wall time (the existing field-jump
+// nextAfter over a UTC container) and each candidate wall time
+// is mapped to an instant by resolveWallTime, so the DST gap /
+// overlap policy lives in exactly one place. A candidate whose
+// instant is not after `after` — scheduling during the second
+// pass of an overlap, whose first occurrence has passed — is
+// skipped to the next wall candidate, which is what makes an
+// overlap wall time fire once, at its first occurrence. UTC is
+// the plain nextAfter, unchanged.
+func (s *cronSchedule) nextAfterLoc(after time.Time, loc *time.Location) (time.Time, error) {
+	if loc == nil || loc == time.UTC {
+		return s.nextAfter(after)
+	}
+	local := after.In(loc)
+	wallAfter := time.Date(local.Year(), local.Month(), local.Day(), local.Hour(), local.Minute(), local.Second(), 0, time.UTC)
+	limit := wallAfter.AddDate(cronSearchYears, 0, 1)
+	candidate, err := s.nextAfter(wallAfter)
+	if err != nil {
+		return time.Time{}, err
+	}
+	for {
+		if candidate.After(limit) {
+			return time.Time{}, fmt.Errorf("cron expression has no run in the next %d years", cronSearchYears)
+		}
+		if instant := resolveWallTime(loc, candidate); instant.After(after) {
+			return instant, nil
+		}
+		candidate, err = s.nextAfter(candidate)
+		if err != nil {
+			return time.Time{}, err
+		}
+	}
+}
+
+// nextRunAfterTZ parses expr and returns its next run strictly
+// after `after`, interpreting the expression in the named zone
+// (M-F7; "" is UTC).
+func nextRunAfterTZ(expr string, after time.Time, timezone string) (time.Time, error) {
+	s, err := parseCronExpression(expr)
+	if err != nil {
+		return time.Time{}, err
+	}
+	loc, _, err := parseCronTimezone(timezone)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return s.nextAfterLoc(after, loc)
+}
+
 // ---------------------------------------------------------------- job + store
 
-// CronJob is one scheduled job. Times are RFC3339 UTC: the
-// codebase has no per-chat timezone, so UTC is the stored and
-// displayed timezone (see the header). LastResult is a short
+// CronJob is one scheduled job. Times are stored as RFC3339
+// UTC instants; the optional Timezone (M-F7) is the zone the
+// expression is interpreted in (see the header). LastResult is a short
 // human-readable outcome of the last run/skip ("ok", "error: ...",
 // "skipped: ...", "disabled after 5 consecutive failures: ...",
 // "budget-exceeded: ..." — the chat's daily token budget was
@@ -504,7 +751,7 @@ type CronJob struct {
 	ID                  string `json:"id"`
 	ChatID              int64  `json:"chat_id"`
 	Requester           int64  `json:"requester"`
-	Expression          string `json:"expression"`
+	Expression          string `json:"expression,omitempty"`
 	Prompt              string `json:"prompt"`
 	CreatedAt           string `json:"created_at"`
 	NextRun             string `json:"next_run"`
@@ -512,6 +759,67 @@ type CronJob struct {
 	LastResult          string `json:"last_result,omitempty"`
 	ConsecutiveFailures int    `json:"consecutive_failures"`
 	Disabled            bool   `json:"disabled"`
+	// Provider/Model are the optional per-job override (M-E5):
+	// both set (validated at schedule time, model resolved) or
+	// both empty (the chat's effective route). Names only —
+	// never a key or base URL. omitempty keeps pre-override
+	// jobs byte-identical on disk.
+	Provider string `json:"provider,omitempty"`
+	Model    string `json:"model,omitempty"`
+	// OneShot marks a cron_once job (M-F4): no Expression,
+	// NextRun is its single fire time, and it is removed after
+	// firing. ClaimedAt is the persisted pre-run claim that
+	// makes the fire idempotent (see the header); it is only
+	// ever set on a one-shot. omitempty keeps recurring jobs
+	// byte-identical on disk.
+	OneShot   bool   `json:"one_shot,omitempty"`
+	ClaimedAt string `json:"claimed_at,omitempty"`
+	// Timezone is the optional IANA zone the expression (or a
+	// naive one-shot `at`) is interpreted in (M-F7). Empty is
+	// UTC, the legacy behaviour; omitempty keeps pre-timezone
+	// jobs byte-identical on disk.
+	Timezone string `json:"timezone,omitempty"`
+}
+
+// CronOverrideValidator validates a requested per-job
+// provider/model override against live config at schedule time
+// (M-E5) and returns the canonical pair to store: the provider
+// key and the exact model (a provider-only request resolves the
+// entry's model). The app injects it through ToolDeps because
+// this package does not import config; it must reject a provider
+// that is unknown, unconfigured or unbuildable (e.g. no API key)
+// and must never return or name secret material.
+type CronOverrideValidator func(provider, model string) (string, string, error)
+
+// cronOverrideShapeError checks the override pair's SHAPE (no
+// config knowledge): both set or both empty, bounded, and free
+// of whitespace/control characters. It is the schedule-time
+// check before the validator and the load-time quarantine check
+// for hand-edited files, so the two can never drift.
+func cronOverrideShapeError(provider, model string) error {
+	if (provider == "") != (model == "") {
+		return fmt.Errorf("provider and model override must be set together (got provider %q, model %q)", provider, model)
+	}
+	if provider == "" {
+		return nil
+	}
+	if n := utf8.RuneCountInString(provider); n > cronMaxProviderRunes {
+		return fmt.Errorf("provider override is too long (%d runes, max %d)", n, cronMaxProviderRunes)
+	}
+	if n := utf8.RuneCountInString(model); n > cronMaxModelRunes {
+		return fmt.Errorf("model override is too long (%d runes, max %d)", n, cronMaxModelRunes)
+	}
+	for _, r := range provider {
+		if r <= ' ' || r == 0x7f {
+			return fmt.Errorf("provider override %q must not contain whitespace or control characters", provider)
+		}
+	}
+	for _, r := range model {
+		if r <= ' ' || r == 0x7f {
+			return fmt.Errorf("model override %q must not contain whitespace or control characters", model)
+		}
+	}
+	return nil
 }
 
 // nextRunTime parses the job's NextRun. A job that fails this
@@ -757,12 +1065,33 @@ func validateCronJobs(raw []*CronJob, chatID int64) *cronJobsDoc {
 		case seen[j.ID]:
 			reason = fmt.Sprintf("duplicate job id %q", j.ID)
 		default:
-			if _, err := parseCronExpression(j.Expression); err != nil {
-				reason = fmt.Sprintf("invalid expression: %v", err)
+			if j.OneShot && j.Expression != "" {
+				reason = "one-shot job must not carry a cron expression"
+			} else if !j.OneShot && j.ClaimedAt != "" {
+				reason = "recurring job must not carry a one-shot claim (claimed_at)"
+			} else if j.ClaimedAt != "" {
+				if _, err := time.Parse(time.RFC3339, j.ClaimedAt); err != nil {
+					reason = fmt.Sprintf("unparsable claimed time %q: %v", j.ClaimedAt, err)
+				}
+			}
+			if reason == "" && !j.OneShot {
+				if _, err := parseCronExpression(j.Expression); err != nil {
+					reason = fmt.Sprintf("invalid expression: %v", err)
+				}
+			}
+			if reason == "" && j.Timezone != "" {
+				if _, _, err := parseCronTimezone(j.Timezone); err != nil {
+					reason = "invalid timezone: " + err.Error()
+				}
+			}
+			if reason != "" {
+				// fall through to entry append below
 			} else if strings.TrimSpace(j.Prompt) == "" {
 				reason = "empty prompt"
 			} else if n := utf8.RuneCountInString(j.Prompt); n > cronMaxPromptRunes {
 				reason = fmt.Sprintf("prompt is too long (%d runes, max %d)", n, cronMaxPromptRunes)
+			} else if err := cronOverrideShapeError(j.Provider, j.Model); err != nil {
+				reason = "invalid provider/model override: " + err.Error()
 			} else if _, err := j.nextRunTime(); err != nil {
 				reason = err.Error()
 			} else if j.ConsecutiveFailures < 0 {
@@ -942,21 +1271,40 @@ func (s *PlanningStore) cronBuckets() []cronBucket {
 // replies). Times are UTC; the field documents that.
 type cronJobSummary struct {
 	ID                  string `json:"id"`
-	Expression          string `json:"expression"`
+	Expression          string `json:"expression,omitempty"`
+	OneShot             bool   `json:"one_shot,omitempty"`
+	ClaimedAt           string `json:"claimed_at,omitempty"`
+	Timezone            string `json:"timezone,omitempty"`
+	NextRunLocal        string `json:"next_run_local,omitempty"`
 	Prompt              string `json:"prompt"`
 	NextRun             string `json:"next_run_utc"`
 	LastRun             string `json:"last_run_utc,omitempty"`
 	LastResult          string `json:"last_result,omitempty"`
 	ConsecutiveFailures int    `json:"consecutive_failures"`
 	Disabled            bool   `json:"disabled"`
+	Provider            string `json:"provider,omitempty"`
+	Model               string `json:"model,omitempty"`
 }
 
 func summarizeCronJob(j *CronJob) cronJobSummary {
-	return cronJobSummary{
-		ID: j.ID, Expression: j.Expression, Prompt: j.Prompt,
+	sum := cronJobSummary{
+		ID: j.ID, Expression: j.Expression, OneShot: j.OneShot, ClaimedAt: j.ClaimedAt, Prompt: j.Prompt,
 		NextRun: j.NextRun, LastRun: j.LastRun, LastResult: j.LastResult,
 		ConsecutiveFailures: j.ConsecutiveFailures, Disabled: j.Disabled,
+		Provider: j.Provider, Model: j.Model, Timezone: j.Timezone,
 	}
+	// M-F7: a zoned job also shows its next run as local wall
+	// time (with offset), so the owner reads the time they
+	// scheduled, not only the UTC instant. A legacy UTC job
+	// gains no field — its summary is unchanged.
+	if j.Timezone != "" {
+		if loc, err := j.jobLocation(); err == nil {
+			if next, err := j.nextRunTime(); err == nil {
+				sum.NextRunLocal = next.In(loc).Format(time.RFC3339)
+			}
+		}
+	}
+	return sum
 }
 
 // cronQuarantinedSummary is the wire shape of one quarantined
@@ -967,7 +1315,10 @@ func summarizeCronJob(j *CronJob) cronJobSummary {
 type cronQuarantinedSummary struct {
 	ID         string `json:"id"`
 	Expression string `json:"expression,omitempty"`
+	Timezone   string `json:"timezone,omitempty"`
 	Prompt     string `json:"prompt,omitempty"`
+	Provider   string `json:"provider,omitempty"`
+	Model      string `json:"model,omitempty"`
 	Reason     string `json:"reason"`
 	Corrupt    bool   `json:"corrupt"`
 }
@@ -977,7 +1328,10 @@ func summarizeCronQuarantinedJob(q cronQuarantinedJob) cronQuarantinedSummary {
 	if q.job != nil {
 		s.ID = q.job.ID
 		s.Expression = q.job.Expression
+		s.Timezone = q.job.Timezone
 		s.Prompt = q.job.Prompt
+		s.Provider = q.job.Provider
+		s.Model = q.job.Model
 	}
 	return s
 }
@@ -999,7 +1353,7 @@ func encodeCronJob(tool string, v any) (string, error) {
 // negative and never equal a sender's user id), and anyone
 // allowlisted may schedule there. In a group, only the owner
 // may commit the chat to recurring agent turns or cancel its
-// jobs: the owner is the first allowlisted chat, the same
+// jobs: the owner is the resolved owner, the same
 // chat-or-sender rule as messaging.CommandEnv.isOwner, and no
 // owner configured (ownerID 0) refuses everyone — fail closed.
 // The error names the rule, so the model (and the user reading
@@ -1031,7 +1385,15 @@ func cronRequireOwner(tool string, ownerID, chatID, senderID int64) error {
 // argument, so cur advances at least a minute per iteration and
 // must pass the window limit.
 func (s *cronSchedule) minGapWithin(from time.Time) (gap time.Duration, ok bool) {
-	prev, err := s.nextAfter(from)
+	return s.minGapWithinLoc(from, time.UTC)
+}
+
+// minGapWithinLoc is minGapWithin in the job's timezone (M-F7):
+// gaps are measured between real instants, so a schedule that
+// is 5 minutes apart in wall time across a DST transition is
+// judged by the time that actually elapses.
+func (s *cronSchedule) minGapWithinLoc(from time.Time, loc *time.Location) (gap time.Duration, ok bool) {
+	prev, err := s.nextAfterLoc(from, loc)
 	if err != nil {
 		return 0, false
 	}
@@ -1040,7 +1402,7 @@ func (s *cronSchedule) minGapWithin(from time.Time) (gap time.Duration, ok bool)
 	var min time.Duration
 	seen := false
 	for {
-		next, err := s.nextAfter(cur)
+		next, err := s.nextAfterLoc(cur, loc)
 		if err != nil {
 			break
 		}
@@ -1138,7 +1500,7 @@ func (s *PlanningStore) cronSchedulerPresent() bool {
 
 type cronScheduleTool struct {
 	store *PlanningStore
-	// ownerID is the bot owner (first allowlisted chat),
+	// ownerID is the bot owner (resolved owner),
 	// installed by InstallTransport (F-C9). 0 means "no owner
 	// known": group scheduling then refuses everyone (fail
 	// closed); private chats are unaffected (see
@@ -1152,6 +1514,17 @@ type cronScheduleTool struct {
 	// live store in when it builds the permission gate; a
 	// hand-built registry without a gate simply has none.
 	rules *permissions.RuleStore
+	// validateOverride, when set (ToolDeps.CronOverrideValidator),
+	// validates a requested per-job provider/model override
+	// against live config at schedule time (M-E5). Nil means an
+	// override request fails closed: never store one unvalidated.
+	validateOverride CronOverrideValidator
+	// once selects the cron_once surface (M-F4) over
+	// cron_schedule: same tool type, same guards and store,
+	// different name/schema and a single fire time instead of
+	// an expression. One implementation, so the two surfaces
+	// can never drift on owner/cap/override/warning rules.
+	once bool
 }
 
 // setRuleStore installs the rule store consulted for the
@@ -1189,12 +1562,14 @@ func SetCronScheduleRuleStore(reg *Registry, store *permissions.RuleStore) {
 	if reg == nil || store == nil {
 		return
 	}
-	t, ok := reg.Get("cron_schedule")
-	if !ok {
-		return
-	}
-	if s, ok := t.(interface{ setRuleStore(*permissions.RuleStore) }); ok {
-		s.setRuleStore(store)
+	for _, name := range []string{"cron_schedule", "cron_once"} {
+		t, ok := reg.Get(name)
+		if !ok {
+			continue
+		}
+		if s, ok := t.(interface{ setRuleStore(*permissions.RuleStore) }); ok {
+			s.setRuleStore(store)
+		}
 	}
 }
 
@@ -1264,21 +1639,50 @@ func (t *cronScheduleTool) unattendedAllowWarning(chatID int64) []string {
 	return warned
 }
 
-func (t *cronScheduleTool) Name() string { return "cron_schedule" }
+func (t *cronScheduleTool) Name() string {
+	if t.once {
+		return "cron_once"
+	}
+	return "cron_schedule"
+}
 
 func (t *cronScheduleTool) Description() string {
-	return "Schedule a recurring agent turn: run a prompt on a cron expression (5 fields: minute hour day-of-month month day-of-week, UTC). The job runs in this chat until cancelled; the scheduled turn is unattended, so persisted \"always allow\" rules never apply to it and a destructive or network action inside it is denied promptly instead of running. In group chats only the bot owner can schedule. A new job must fire at most every 5 minutes, and the daemon holds at most 200 jobs across all chats (20 per chat). Returns the job id and the next run (UTC). Times are UTC — Orion has no per-chat timezone. Telegram only: needs a chat in the run context."
+	if t.once {
+		return "Schedule a ONE-SHOT agent turn: run a prompt once at a future time — either at (RFC3339, e.g. \"2026-12-13T09:00:00Z\" or with an offset like +08:00) or in (a duration from now, e.g. \"2h30m\") — then the job disappears. Times are UTC unless the offset or the optional timezone (IANA name, e.g. \"Asia/Singapore\") says otherwise; with a timezone, at may be a naive local time like \"2026-12-13T09:00:00\". If the daemon is down at the fire time, the job fires late within a 1-hour grace window and expires (never runs, stays listed disabled) after that. The scheduled turn is unattended, so persisted \"always allow\" rules never apply to it and a destructive or network action inside it is denied promptly instead of running. In group chats only the bot owner can schedule. Optional provider/model args pin this job to a configured provider/model (validated now; no fallback if it fails). Returns the job id and the fire time (UTC). Telegram only: needs a chat in the run context."
+	}
+	return "Schedule a recurring agent turn: run a prompt on a cron expression (5 fields: minute hour day-of-month month day-of-week, UTC). The job runs in this chat until cancelled; the scheduled turn is unattended, so persisted \"always allow\" rules never apply to it and a destructive or network action inside it is denied promptly instead of running. In group chats only the bot owner can schedule. A new job must fire at most every 5 minutes, and the daemon holds at most 200 jobs across all chats (20 per chat). Optional provider/model args pin this job to a configured provider/model (validated now, not at fire time; no fallback to other providers if it fails; the chat's own model is unchanged). Returns the job id and the next run. Times are UTC by default; pass timezone (an IANA name like \"Asia/Singapore\" or \"America/New_York\") to interpret the expression as wall-clock time in that zone, DST-correctly (a spring-forward gap time fires at the first valid instant after the gap; a fall-back overlap time fires once, at its first occurrence). Telegram only: needs a chat in the run context."
 }
 
 func (t *cronScheduleTool) Definition() model.ToolDefinition {
+	if t.once {
+		return model.ToolDefinition{
+			Name:        t.Name(),
+			Description: t.Description(),
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"at":       map[string]any{"type": "string", "description": "Absolute fire time, RFC3339 with offset, e.g. \"2026-12-13T09:00:00Z\" or \"2026-12-13T17:00:00+08:00\". Must be in the future. Set exactly one of at / in."},
+					"in":       map[string]any{"type": "string", "description": "Relative fire time: a duration from now, e.g. \"45m\", \"2h30m\", \"24h\". Must be positive. Set exactly one of at / in."},
+					"prompt":   map[string]any{"type": "string", "description": "The prompt the agent runs on the one scheduled turn (max 2000 characters)."},
+					"timezone": map[string]any{"type": "string", "description": "Optional IANA timezone (e.g. \"Asia/Singapore\", \"America/New_York\") for a naive at time; stored with the job. Omit for UTC."},
+					"provider": map[string]any{"type": "string", "description": "Optional: pin this job to a configured provider. Validated at schedule time; an unknown or unconfigured provider is rejected now. Omit to run on the chat's current provider/model."},
+					"model":    map[string]any{"type": "string", "description": "Optional: model for the pinned provider (requires provider). Omit to use that provider's configured model. The job is pinned: if this provider/model fails, the job fails — it never falls back to another provider."},
+				},
+				"required": []string{"prompt"},
+			},
+		}
+	}
 	return model.ToolDefinition{
 		Name:        t.Name(),
 		Description: t.Description(),
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"expression": map[string]any{"type": "string", "description": "5-field cron expression, e.g. \"0 9 * * 1-5\" (weekdays 09:00 UTC). Supports *, lists (1,2), ranges (1-5), steps (*/15, 1-30/5). Month/day names and @-shorthands are not supported. Minimum interval is 5 minutes: a schedule that fires more often (e.g. \"* * * * *\") is rejected."},
+				"expression": map[string]any{"type": "string", "description": "5-field cron expression, e.g. \"0 9 * * 1-5\" (weekdays 09:00 in the job timezone, UTC by default). Supports *, lists (1,2), ranges (1-5), steps (*/15, 1-30/5). Month/day names and @-shorthands are not supported. Minimum interval is 5 minutes: a schedule that fires more often (e.g. \"* * * * *\") is rejected."},
 				"prompt":     map[string]any{"type": "string", "description": "The prompt the agent runs on each scheduled turn (max 2000 characters)."},
+				"timezone":   map[string]any{"type": "string", "description": "Optional IANA timezone (e.g. \"Asia/Singapore\", \"America/New_York\") the expression is wall-clock time in, stored with the job and applied DST-correctly. Omit for UTC."},
+				"provider":   map[string]any{"type": "string", "description": "Optional: pin this job to a configured provider (e.g. \"deepseek\", \"openai\", \"ollama\"). Validated at schedule time; an unknown or unconfigured provider is rejected now. Omit to run on the chat's current provider/model."},
+				"model":      map[string]any{"type": "string", "description": "Optional: model for the pinned provider (requires provider). Omit to use that provider's configured model. The job is pinned: if this provider/model fails, the job fails and backs off — it never falls back to another provider."},
 			},
 			"required": []string{"expression", "prompt"},
 		},
@@ -1301,7 +1705,59 @@ func (t *cronScheduleTool) RiskClass() permissions.Class { return permissions.Cl
 
 type cronScheduleArgs struct {
 	Expression string `json:"expression"`
+	At         string `json:"at"`
+	In         string `json:"in"`
 	Prompt     string `json:"prompt"`
+	Provider   string `json:"provider"`
+	Model      string `json:"model"`
+	Timezone   string `json:"timezone"`
+}
+
+// parseCronOnceTime resolves a cron_once fire time (M-F4) from
+// exactly one of at (absolute RFC3339) / in (relative duration),
+// validated strictly in the future and at most 5 years out (the
+// same horizon the recurring next-run search uses).
+func parseCronOnceTime(at, in string, now time.Time, loc *time.Location) (time.Time, error) {
+	at, in = strings.TrimSpace(at), strings.TrimSpace(in)
+	if (at == "") == (in == "") {
+		return time.Time{}, fmt.Errorf("set exactly one of at (absolute RFC3339 time) or in (duration from now, e.g. \"2h30m\")")
+	}
+	var fire time.Time
+	if at != "" {
+		if parsed, err := time.Parse(time.RFC3339, at); err == nil {
+			fire = parsed.UTC()
+		} else if loc != nil && loc != time.UTC {
+			// M-F7: a naive local time in the job's timezone,
+			// under the same DST gap/overlap policy as a
+			// recurring expression.
+			var naive time.Time
+			var naiveErr error
+			for _, layout := range []string{"2006-01-02T15:04:05", "2006-01-02T15:04"} {
+				if naive, naiveErr = time.Parse(layout, at); naiveErr == nil {
+					break
+				}
+			}
+			if naiveErr != nil {
+				return time.Time{}, fmt.Errorf("at %q is not an RFC3339 time or a naive local time in timezone %s (want e.g. \"2026-12-13T09:00:00Z\", \"2026-12-13T17:00:00+08:00\", or \"2026-12-13T09:00:00\" with timezone set)", at, loc)
+			}
+			fire = resolveWallTime(loc, naive).UTC()
+		} else {
+			return time.Time{}, fmt.Errorf("at %q is not an RFC3339 time (want e.g. \"2026-12-13T09:00:00Z\" or \"2026-12-13T17:00:00+08:00\"; a naive local time needs timezone set): %v", at, err)
+		}
+	} else {
+		d, err := time.ParseDuration(in)
+		if err != nil {
+			return time.Time{}, fmt.Errorf("in %q is not a duration (want e.g. \"45m\", \"2h30m\", \"24h\"): %v", in, err)
+		}
+		fire = now.Add(d)
+	}
+	if !fire.After(now) {
+		return time.Time{}, fmt.Errorf("fire time %s must be in the future (now is %s UTC)", fire.Format(time.RFC3339), now.Format(time.RFC3339))
+	}
+	if fire.After(now.AddDate(cronSearchYears, 0, 0)) {
+		return time.Time{}, fmt.Errorf("fire time %s is too far in the future (at most %d years out)", fire.Format(time.RFC3339), cronSearchYears)
+	}
+	return fire, nil
 }
 
 func (t *cronScheduleTool) Execute(ctx context.Context, args json.RawMessage) (string, error) {
@@ -1312,13 +1768,40 @@ func (t *cronScheduleTool) Execute(ctx context.Context, args json.RawMessage) (s
 	invalid := func(format string, v ...any) (string, error) {
 		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: fmt.Errorf(format, v...)}
 	}
-	expr := strings.TrimSpace(a.Expression)
-	if expr == "" {
-		return invalid("expression must not be empty")
-	}
-	sched, err := parseCronExpression(expr)
+	now := time.Now().UTC()
+	// M-F7: validate the optional IANA timezone at schedule
+	// time — an invalid zone fails here, never at fire time.
+	loc, storedZone, err := parseCronTimezone(a.Timezone)
 	if err != nil {
 		return invalid("%v", err)
+	}
+	expr := strings.TrimSpace(a.Expression)
+	var sched *cronSchedule
+	var fireAt time.Time
+	if t.once {
+		// M-F4: cron_once takes a single fire time, never an
+		// expression — accepting both would leave which one
+		// governs ambiguous.
+		if expr != "" {
+			return invalid("cron_once does not take an expression: set at (absolute RFC3339) or in (duration from now) for the single fire time, or use cron_schedule for a recurring job")
+		}
+		parsed, err := parseCronOnceTime(a.At, a.In, now, loc)
+		if err != nil {
+			return invalid("%v", err)
+		}
+		fireAt = parsed
+	} else {
+		if strings.TrimSpace(a.At) != "" || strings.TrimSpace(a.In) != "" {
+			return invalid("cron_schedule does not take at/in: use expression for a recurring job, or cron_once for a single fire time")
+		}
+		if expr == "" {
+			return invalid("expression must not be empty")
+		}
+		parsed, err := parseCronExpression(expr)
+		if err != nil {
+			return invalid("%v", err)
+		}
+		sched = parsed
 	}
 	prompt := strings.TrimSpace(a.Prompt)
 	if prompt == "" {
@@ -1329,31 +1812,86 @@ func (t *cronScheduleTool) Execute(ctx context.Context, args json.RawMessage) (s
 	}
 	chatID, senderID, ok := permissions.ApprovalContextFrom(ctx)
 	if !ok || chatID == 0 {
-		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: errors.New("cron_schedule needs a Telegram chat: this run has no chat in its context (a scheduled turn has nowhere to deliver its reply)")}
+		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: errors.New(t.Name() + " needs a Telegram chat: this run has no chat in its context (a scheduled turn has nowhere to deliver its reply)")}
+	}
+	// M-E1: a Discord session id is synthetic — the scheduler
+	// delivers through Telegram, which cannot address it, so a
+	// job scheduled from Discord would fire into the void.
+	// Refuse at schedule time with the reason, never store a
+	// job whose reply cannot arrive.
+	if permissions.IsDiscordSessionID(chatID) {
+		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: errors.New(t.Name() + " is not available from Discord yet: scheduled replies are delivered on Telegram, which cannot address a Discord session — schedule this from Telegram instead")}
 	}
 	if senderID == 0 {
-		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: errors.New("cron_schedule needs a sender: this run has no sender in its context")}
+		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: errors.New(t.Name() + " needs a sender: this run has no sender in its context")}
 	}
 	// F-C9: in a group chat only the owner may schedule.
 	if err := cronRequireOwner(t.Name(), t.ownerID, chatID, senderID); err != nil {
 		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: err}
 	}
-	if t.store == nil {
-		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: errors.New("cron_schedule: no planning store configured")}
+	// M-E5: validate the optional per-job provider/model override
+	// NOW, at schedule time — shape first (bounded, no whitespace,
+	// model requires provider), then against live config through
+	// the injected validator, which returns the canonical pair to
+	// store (a provider-only request stores the model it resolved
+	// to). An invalid override is rejected here and no job is
+	// stored; with no validator wired it fails closed rather than
+	// storing an unvalidated pin. This runs after the owner check
+	// so a non-owner group member cannot probe which providers
+	// are configured or keyed.
+	overrideProvider, overrideModel := strings.TrimSpace(a.Provider), strings.TrimSpace(a.Model)
+	if overrideProvider == "" && overrideModel != "" {
+		return invalid("model override requires a provider: set provider (a configured provider name) together with model, or omit both to run on the chat's current provider/model")
 	}
-	now := time.Now().UTC()
+	if overrideProvider != "" {
+		// Shape-check the requested pair; an empty model is fine
+		// here (the validator resolves it), so check a placeholder
+		// pair only for the provider half, then the real model.
+		if err := cronOverrideShapeError(overrideProvider, "model"); err != nil {
+			return invalid("%v", err)
+		}
+		if overrideModel != "" {
+			if err := cronOverrideShapeError(overrideProvider, overrideModel); err != nil {
+				return invalid("%v", err)
+			}
+		}
+		if t.validateOverride == nil {
+			return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: errors.New(t.Name() + ": provider/model override is not available in this process (no config validator wired); schedule without provider/model or run under oriond")}
+		}
+		p, m, err := t.validateOverride(overrideProvider, overrideModel)
+		if err != nil {
+			return invalid("invalid provider/model override: %v", err)
+		}
+		// The stored pair must itself pass the shape check (the
+		// validator is trusted, but the record's invariants are
+		// this package's to keep — a resolved model over the
+		// bound is rejected, not stored).
+		if err := cronOverrideShapeError(p, m); err != nil {
+			return invalid("invalid provider/model override: %v", err)
+		}
+		overrideProvider, overrideModel = p, m
+	}
+	if t.store == nil {
+		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: errors.New(t.Name() + ": no planning store configured")}
+	}
 	// F-C10: reject a sub-minimum-interval schedule at creation
 	// — never silently coarsen it into something the user did
 	// not ask for. The floor in the message is formatted from
 	// cronMinInterval (P2-D R2), never a literal, so the message
 	// cannot lie if the constant ever changes.
-	if gap, ok := sched.minGapWithin(now); ok && gap < cronMinInterval {
-		minMinutes := int(cronMinInterval.Minutes())
-		return invalid("cron expression %q fires every %s at its fastest, below the minimum interval of %d minutes for new jobs; use an expression that fires at most every %d minutes", expr, gap, minMinutes, minMinutes)
-	}
-	next, err := nextRunAfter(expr, now)
-	if err != nil {
-		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: err}
+	var next time.Time
+	if t.once {
+		next = fireAt
+	} else {
+		if gap, ok := sched.minGapWithinLoc(now, loc); ok && gap < cronMinInterval {
+			minMinutes := int(cronMinInterval.Minutes())
+			return invalid("cron expression %q fires every %s at its fastest, below the minimum interval of %d minutes for new jobs; use an expression that fires at most every %d minutes", expr, gap, minMinutes, minMinutes)
+		}
+		parsed, err := sched.nextAfterLoc(now, loc)
+		if err != nil {
+			return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: err}
+		}
+		next = parsed
 	}
 	dir, key := t.store.resolveBucket(ctx)
 	// F-C27: the file lock is taken BEFORE the store mutex.
@@ -1420,9 +1958,11 @@ func (t *cronScheduleTool) Execute(ctx context.Context, args json.RawMessage) (s
 		}
 		job := &CronJob{
 			ID: id, ChatID: chatID, Requester: senderID,
-			Expression: expr, Prompt: prompt,
+			Expression: expr, OneShot: t.once, Prompt: prompt,
 			CreatedAt: now.Format(time.RFC3339),
 			NextRun:   next.Format(time.RFC3339),
+			Provider:  overrideProvider, Model: overrideModel,
+			Timezone: storedZone,
 		}
 		doc.append(job)
 		if err := saveCronJobs(t.store, dir, key, doc); err != nil {
@@ -1436,16 +1976,25 @@ func (t *cronScheduleTool) Execute(ctx context.Context, args json.RawMessage) (s
 	// F-C16: state the concrete consequence, not just "UTC": the
 	// job's first run in UTC, and how to convert it — an SGT user
 	// writing `0 9 * * *` gets a 17:00 local run, and "Times are
-	// UTC" alone never says so. The worked example names no
-	// timezone for this chat: Orion has no per-chat timezone
-	// anywhere (no timezone source exists in the run context —
-	// Telegram exposes only a language code, and no per-chat or
-	// per-user timezone is stored), so the note gives the
-	// conversion rule instead of a local time. A per-chat
-	// timezone (store one per chat, convert at schedule and at
-	// fire time, migrate existing jobs) is a feature, not a fix,
-	// and is deliberately not built here.
-	note := fmt.Sprintf("Times are UTC (Orion has no per-chat timezone): this job first runs %s. A UTC time is not your local time — add your UTC offset to convert (09:00 UTC is 17:00 at UTC+8, 10:00 at UTC+1, 01:00 at UTC-8). The scheduled turn is unattended: persisted \"always allow\" rules never apply to it, and a destructive or network action inside it is denied promptly instead of running.", next.Format(time.RFC3339))
+	// UTC" alone never says so. With no timezone set on the job
+	// (M-F7), the note gives the conversion rule and says how to
+	// set one; with one set, it names the zone and both the
+	// local and UTC first run instead.
+	var note string
+	if t.once && storedZone != "" {
+		note = fmt.Sprintf("One-shot job: it fires once at %s local (%s, %s UTC) and then disappears from cron_list, whatever the outcome — there is no retry. If the daemon is down at the fire time it fires late within a %s grace window; past that it expires without running and stays listed disabled so you can see it was missed. The scheduled turn is unattended: persisted \"always allow\" rules never apply to it, and a destructive or network action inside it is denied promptly instead of running.", next.In(loc).Format(time.RFC3339), storedZone, next.Format(time.RFC3339), cronOnceGrace)
+	} else if t.once {
+		note = fmt.Sprintf("One-shot job: it fires once at %s (UTC) and then disappears from cron_list, whatever the outcome — there is no retry. If the daemon is down at the fire time it fires late within a %s grace window; past that it expires without running and stays listed disabled so you can see it was missed. The scheduled turn is unattended: persisted \"always allow\" rules never apply to it, and a destructive or network action inside it is denied promptly instead of running.", next.Format(time.RFC3339), cronOnceGrace)
+	} else if storedZone != "" {
+		note = fmt.Sprintf("Timezone %s: the expression is wall-clock time in %s and is stored with the job; this job first runs %s local (%s UTC). DST policy: a spring-forward gap time fires at the first valid instant after the gap, and a fall-back overlap time fires once at its first occurrence. The scheduled turn is unattended: persisted \"always allow\" rules never apply to it, and a destructive or network action inside it is denied promptly instead of running.", storedZone, storedZone, next.In(loc).Format(time.RFC3339), next.Format(time.RFC3339))
+	} else {
+		note = fmt.Sprintf("Times are UTC (no timezone set on this job — pass timezone, an IANA name like \"Asia/Singapore\", to schedule in local time): this job first runs %s. A UTC time is not your local time — add your UTC offset to convert (09:00 UTC is 17:00 at UTC+8, 10:00 at UTC+1, 01:00 at UTC-8). The scheduled turn is unattended: persisted \"always allow\" rules never apply to it, and a destructive or network action inside it is denied promptly instead of running.", next.Format(time.RFC3339))
+	}
+	if overrideProvider != "" {
+		// M-E5: state the pin plainly — validated now, no
+		// fallback chain at fire time, chat route unchanged.
+		note += fmt.Sprintf(" This job is pinned to provider %q model %q (validated against config now): if that provider/model fails, the job fails — it never falls back to another provider, and this chat's own provider/model is unchanged.", overrideProvider, overrideModel)
+	}
 	if quarantined := doc.quarantined(); len(quarantined) > 0 {
 		// Surface the corruption the schedule just worked
 		// around: the new job is fine, but the chat still
@@ -1469,11 +2018,19 @@ func (t *cronScheduleTool) Execute(ctx context.Context, args json.RawMessage) (s
 		// surprises them. The rules themselves are untouched:
 		// they still apply to interactive turns, and the owner
 		// can delete them with the /rules command.
-		note += fmt.Sprintf(" Warning: this chat has persisted \"always allow\" rules for %s — those rules are ignored in scheduled turns, so if this job needs one of those tools it will be denied every run and the job will back off and be disabled after 5 consecutive failures.", strings.Join(warned, ", "))
+		consequence := "it will be denied every run and the job will back off and be disabled after 5 consecutive failures"
+		if t.once {
+			consequence = "it will be denied on this job's only run"
+		}
+		note += fmt.Sprintf(" Warning: this chat has persisted \"always allow\" rules for %s — those rules are ignored in scheduled turns, so if this job needs one of those tools %s.", strings.Join(warned, ", "), consequence)
+	}
+	effectiveZone := storedZone
+	if effectiveZone == "" {
+		effectiveZone = "UTC"
 	}
 	return encodeCronJob(t.Name(), map[string]any{
 		"job":      summarizeCronJob(job),
-		"timezone": "UTC",
+		"timezone": effectiveZone,
 		"note":     note,
 	})
 }
@@ -1485,7 +2042,7 @@ type cronListTool struct{ store *PlanningStore }
 func (t *cronListTool) Name() string { return "cron_list" }
 
 func (t *cronListTool) Description() string {
-	return "List this chat's scheduled cron jobs (id, expression, prompt, next run, last outcome, failure count, disabled flag). Only this chat's jobs are ever listed. Jobs that failed validation are listed separately under \"quarantined\" as corrupt, with the reason they never run; remove one with cron_cancel. Any allowlisted member may list (read-only); in group chats only the bot owner can schedule or cancel. Times are UTC. Telegram only: needs a chat in the run context."
+	return "List this chat's scheduled cron jobs (id, expression, prompt, next run, last outcome, failure count, disabled flag, provider/model when the job is pinned to an override, one_shot:true for a cron_once job, which has no expression and disappears after firing, and timezone + next_run_local for a job with an IANA timezone set). Only this chat's jobs are ever listed. Jobs that failed validation are listed separately under \"quarantined\" as corrupt, with the reason they never run; remove one with cron_cancel. Any allowlisted member may list (read-only); in group chats only the bot owner can schedule or cancel. next_run_utc is always UTC; a zoned job also shows next_run_local. Telegram only: needs a chat in the run context."
 }
 
 func (t *cronListTool) Definition() model.ToolDefinition {
@@ -1555,7 +2112,7 @@ func (t *cronListTool) Execute(ctx context.Context, args json.RawMessage) (strin
 type cronCancelTool struct {
 	store   *PlanningStore
 	stopJob func(jobID string) bool
-	// ownerID is the bot owner (first allowlisted chat),
+	// ownerID is the bot owner (resolved owner),
 	// installed by InstallTransport (F-C9) — same meaning as
 	// on cronScheduleTool.
 	ownerID int64
@@ -1723,10 +2280,17 @@ func (t *cronCancelTool) Execute(ctx context.Context, args json.RawMessage) (str
 // check in groups, the same chat-context requirement.
 type cronEnableTool struct {
 	store *PlanningStore
-	// ownerID is the bot owner (first allowlisted chat),
+	// ownerID is the bot owner (resolved owner),
 	// installed by InstallTransport (F-C9) — same meaning as
 	// on cronScheduleTool.
 	ownerID int64
+	// validateOverride re-validates a disabled job's pinned
+	// provider/model against live config before resuming it
+	// (M-E5): a provider removed since scheduling must fail
+	// here, not at the next fire. Nil (hand-built registry)
+	// skips the check — the job was validated when scheduled
+	// and fire time still fails explicitly.
+	validateOverride CronOverrideValidator
 }
 
 // InstallTransport records the owner id for the group-chat
@@ -1814,13 +2378,29 @@ func (t *cronEnableTool) Execute(ctx context.Context, args json.RawMessage) (str
 		if j.ID != id {
 			continue
 		}
+		if j.Disabled && j.OneShot {
+			// M-F4: a disabled one-shot expired or was claimed
+			// before a crash — its moment has passed, so there
+			// is no schedule to resume. A new cron_once is the
+			// honest path, never a silent re-fire.
+			return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: fmt.Errorf("job %q is a one-shot job that already expired or was claimed; it cannot be re-enabled — schedule a new one with cron_once, or remove it with cron_cancel", id)}
+		}
 		if !j.Disabled {
 			// Already enabled: a no-op success, not an
 			// error — the desired end state already holds,
 			// and the job is untouched.
 			return encodeCronJob(t.Name(), map[string]any{"enabled": true, "job_id": id, "was_disabled": false, "job": summarizeCronJob(j)})
 		}
-		next, err := nextRunAfter(j.Expression, now)
+		if j.Provider != "" && t.validateOverride != nil {
+			// M-E5: re-validate the pin before resuming — the
+			// provider may have been removed from config (or
+			// its key revoked) since the job was scheduled or
+			// disabled. Failure leaves the job disabled.
+			if _, _, err := t.validateOverride(j.Provider, j.Model); err != nil {
+				return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: fmt.Errorf("job %q is pinned to provider %q model %q, which no longer validates: %v — fix the provider config or cancel and re-schedule the job; it stays disabled", id, j.Provider, j.Model, err)}
+			}
+		}
+		next, err := nextRunAfterTZ(j.Expression, now, j.Timezone)
 		if err != nil {
 			// Unreachable for a loaded job (load validation
 			// quarantines invalid expressions), but a job
@@ -1854,7 +2434,14 @@ func init() {
 		if store == nil {
 			store = NewPlanningStore("")
 		}
-		return &cronScheduleTool{store: store}, nil
+		return &cronScheduleTool{store: store, validateOverride: deps.CronOverrideValidator}, nil
+	})
+	RegisterFactory("cron_once", func(deps ToolDeps) (Tool, error) {
+		store := deps.PlanningStore
+		if store == nil {
+			store = NewPlanningStore("")
+		}
+		return &cronScheduleTool{store: store, once: true, validateOverride: deps.CronOverrideValidator}, nil
 	})
 	RegisterFactory("cron_list", func(deps ToolDeps) (Tool, error) {
 		store := deps.PlanningStore
@@ -1875,7 +2462,7 @@ func init() {
 		if store == nil {
 			store = NewPlanningStore("")
 		}
-		return &cronEnableTool{store: store}, nil
+		return &cronEnableTool{store: store, validateOverride: deps.CronOverrideValidator}, nil
 	})
 }
 
@@ -2257,6 +2844,9 @@ type cronOutcome struct {
 	lastRes  string
 	failures int
 	disabled bool
+	// remove deletes the job instead of updating it (M-F4: a
+	// fired one-shot disappears whatever the outcome).
+	remove bool
 }
 
 // ProcessDue fires every job due at `now` (UTC) across all
@@ -2492,7 +3082,7 @@ func (s *CronScheduler) processChat(ctx context.Context, b cronBucket, now time.
 			// A job cancelled between the tick's load and
 			// the claim is simply gone — skipping it is
 			// correct, not an error.
-			if err := s.claimJob(ctx, b, j, nextAfter); err != nil {
+			if err := s.claimJob(ctx, b, j, at, nextAfter); err != nil {
 				if errors.Is(err, errCronJobGone) {
 					continue
 				}
@@ -2500,7 +3090,13 @@ func (s *CronScheduler) processChat(ctx context.Context, b cronBucket, now time.
 				claimErrs = append(claimErrs, err)
 				continue
 			}
-			outcomes = append(outcomes, *s.runJob(ctx, j, at, nextAfter, runner, b.chatID))
+			oc := s.runJob(ctx, j, at, nextAfter, runner, b.chatID)
+			if j.OneShot {
+				// M-F4: fired once — the job disappears
+				// whatever the outcome; no retry, no backoff.
+				oc.remove = true
+			}
+			outcomes = append(outcomes, *oc)
 		}
 	}
 	var applyErr error
@@ -2531,12 +3127,18 @@ func cronDueAt(j *CronJob, at time.Time) bool {
 	if j.Disabled {
 		return false
 	}
+	if j.OneShot && j.ClaimedAt != "" {
+		return false // claimed before a crash: never re-fired (M-F4)
+	}
 	next, err := j.nextRunTime()
 	if err != nil {
 		return false
 	}
 	if next.After(at) {
 		return false
+	}
+	if j.OneShot {
+		return at.Sub(next) <= cronOnceGrace
 	}
 	return at.Sub(next) <= cronMissedWindow
 }
@@ -2571,6 +3173,30 @@ func (s *CronScheduler) classifyCronJob(j *CronJob, at time.Time, chatID int64) 
 	if next.After(at) {
 		return cronJobNotDue, time.Time{}, nil
 	}
+	if j.OneShot {
+		// M-F4 one-shot policy (see the header): a claimed job
+		// is never re-fired; within the grace window it fires
+		// late; past it, it expires disabled and listed.
+		if j.ClaimedAt != "" {
+			return cronJobMissed, next, &cronOutcome{
+				jobID:    j.ID,
+				nextRun:  next,
+				lastRes:  fmt.Sprintf("not re-fired: one-shot job was claimed at %s but its outcome was never recorded (daemon crash or shutdown mid-turn); disabled to avoid a duplicate run — schedule a new cron_once if it is still needed", j.ClaimedAt),
+				failures: j.ConsecutiveFailures,
+				disabled: true,
+			}
+		}
+		if at.Sub(next) > cronOnceGrace {
+			return cronJobMissed, next, &cronOutcome{
+				jobID:    j.ID,
+				nextRun:  next,
+				lastRes:  fmt.Sprintf("expired: one-shot job scheduled for %s was missed by %s, past the %s grace window (daemon was down or busy); it did not run", next.Format(time.RFC3339), at.Sub(next).Round(time.Second), cronOnceGrace),
+				failures: j.ConsecutiveFailures,
+				disabled: true,
+			}
+		}
+		return cronJobDue, next, nil
+	}
 	sched, err := parseCronExpression(j.Expression)
 	if err != nil {
 		// Unreachable for a loaded job (load validation
@@ -2579,7 +3205,12 @@ func (s *CronScheduler) classifyCronJob(j *CronJob, at time.Time, chatID int64) 
 		s.logf("chat %d: skipping job %q: invalid expression: %v", chatID, j.ID, err)
 		return cronJobNotDue, time.Time{}, nil
 	}
-	nextAfter, err := sched.nextAfter(at)
+	loc, err := j.jobLocation()
+	if err != nil {
+		s.logf("chat %d: skipping job %q: %v", chatID, j.ID, err)
+		return cronJobNotDue, time.Time{}, nil
+	}
+	nextAfter, err := sched.nextAfterLoc(at, loc)
 	if err != nil {
 		s.logf("chat %d: skipping job %q: %v", chatID, j.ID, err)
 		return cronJobNotDue, time.Time{}, nil
@@ -2604,7 +3235,8 @@ func (s *CronScheduler) classifyCronJob(j *CronJob, at time.Time, chatID int64) 
 var errCronJobGone = errors.New("cron: job no longer exists")
 
 // claimJob persists the advance of job j's NextRun to nextAfter
-// BEFORE its turn runs (F-C4). The slot is consumed on disk
+// BEFORE its turn runs (F-C4); for a one-shot (M-F4) it persists
+// ClaimedAt instead, which is that job's consumed slot. The slot is consumed on disk
 // before any token is spent or any reply is sent: a daemon crash
 // or restart mid-turn finds NextRun already in the future and
 // cannot re-fire the same slot, and the missed window is judged
@@ -2615,7 +3247,7 @@ var errCronJobGone = errors.New("cron: job no longer exists")
 // claimed NextRun with the run's real outcome (same value on
 // success, backed off on failure) — the claim never changes what
 // a normal run records, it only makes the slot crash-safe.
-func (s *CronScheduler) claimJob(ctx context.Context, b cronBucket, j *CronJob, nextAfter time.Time) error {
+func (s *CronScheduler) claimJob(ctx context.Context, b cronBucket, j *CronJob, at, nextAfter time.Time) error {
 	// F-C27: file lock before the store mutex, as in
 	// cron_schedule — a contended claim held s.mu across the
 	// lockState retry loop and blocked every other chat's
@@ -2636,7 +3268,20 @@ func (s *CronScheduler) claimJob(ctx context.Context, b cronBucket, j *CronJob, 
 	found := false
 	for _, jj := range doc.validJobs() {
 		if jj.ID == j.ID {
-			jj.NextRun = nextAfter.Format(time.RFC3339)
+			if jj.Disabled || (jj.OneShot && jj.ClaimedAt != "") {
+				// Cancelled/disabled or already claimed by
+				// another tick since the load: running it
+				// would double-fire (M-F4 idempotent fire).
+				return errCronJobGone
+			}
+			if jj.OneShot {
+				// The claim IS the consumed slot: persisted
+				// before the turn, it makes any later tick
+				// disable the job instead of re-firing it.
+				jj.ClaimedAt = at.Format(time.RFC3339)
+			} else {
+				jj.NextRun = nextAfter.Format(time.RFC3339)
+			}
 			found = true
 		}
 	}
@@ -2667,7 +3312,11 @@ func (s *CronScheduler) retryOutcomesAsFailures(ctx context.Context, b cronBucke
 	s.logf("chat %d: outcome save failed for %d job(s): %v — retrying once with the failure counted", b.chatID, len(outcomes), saveErr)
 	retry := make([]cronOutcome, 0, len(outcomes))
 	for _, oc := range outcomes {
-		if oc.lastRun.IsZero() {
+		if oc.lastRun.IsZero() || oc.remove {
+			// A missed skip is not a run, and a fired one-shot
+			// is removed either way (M-F4): retry unchanged,
+			// no failure counted. If the retry also fails the
+			// persisted claim still prevents a re-fire.
 			retry = append(retry, oc)
 			continue
 		}
@@ -2823,7 +3472,9 @@ func (s *CronScheduler) runJob(ctx context.Context, j *CronJob, at time.Time, ne
 	// via nextBudgetRun below).
 	outcomeNextRun := nextAfter
 	if sched, serr := parseCronExpression(j.Expression); serr == nil {
-		outcomeNextRun = sched.nextRunAfterOutcome(nextAfter, doneAt)
+		if loc, lerr := j.jobLocation(); lerr == nil {
+			outcomeNextRun = sched.nextRunAfterOutcomeLoc(nextAfter, doneAt, loc)
+		}
 	}
 	// A deliberate stop (F-C5) is not a failure: the slot is
 	// consumed and the failure count is untouched. The check
@@ -2952,10 +3603,14 @@ func nextUTCMidnight(at time.Time) time.Time {
 // schedule that cannot fire again within the search window
 // keeps nextAfter rather than failing the outcome.
 func (s *cronSchedule) nextRunAfterOutcome(nextAfter, doneAt time.Time) time.Time {
+	return s.nextRunAfterOutcomeLoc(nextAfter, doneAt, time.UTC)
+}
+
+func (s *cronSchedule) nextRunAfterOutcomeLoc(nextAfter, doneAt time.Time, loc *time.Location) time.Time {
 	if nextAfter.After(doneAt) {
 		return nextAfter
 	}
-	next, err := s.nextAfter(doneAt)
+	next, err := s.nextAfterLoc(doneAt, loc)
 	if err != nil {
 		return nextAfter
 	}
@@ -3021,9 +3676,15 @@ func (s *CronScheduler) applyOutcomes(ctx context.Context, b cronBucket, outcome
 	}
 	jobs := doc.validJobs()
 	changed := false
+	removeIDs := map[string]bool{}
 	for _, j := range jobs {
 		oc, ok := byID[j.ID]
 		if !ok {
+			continue
+		}
+		if oc.remove {
+			removeIDs[j.ID] = true
+			changed = true
 			continue
 		}
 		changed = true
@@ -3044,6 +3705,21 @@ func (s *CronScheduler) applyOutcomes(ctx context.Context, b cronBucket, outcome
 		j.LastResult = security.RedactSecrets(oc.lastRes)
 		j.ConsecutiveFailures = oc.failures
 		j.Disabled = oc.disabled
+	}
+	if len(removeIDs) > 0 {
+		// M-F4: drop fired one-shots. Only the valid entry is
+		// removed; a quarantined entry (which can never share
+		// a valid job's id without being the duplicate) stays.
+		kept := doc.entries[:0]
+		removed := map[string]bool{}
+		for _, e := range doc.entries {
+			if e.reason == "" && e.job != nil && removeIDs[e.job.ID] && !removed[e.job.ID] {
+				removed[e.job.ID] = true
+				continue
+			}
+			kept = append(kept, e)
+		}
+		doc.entries = kept
 	}
 	if !changed {
 		return nil

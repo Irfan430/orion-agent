@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/irfan/orion/internal/controlui"
 	"github.com/irfan/orion/internal/debug"
 	"github.com/irfan/orion/internal/sandbox"
 )
@@ -207,9 +208,25 @@ type Config struct {
 	// from any other chat before the handler runs: without it, anyone
 	// who discovers the bot username could run the OS agent (including
 	// shell_exec). When empty, the daemon refuses to start polling
-	// unless AllowAllTelegramChats is set — an empty allowlist must
-	// never silently mean "everyone".
+	// unless TelegramOwnerID is set (owner-only) or
+	// AllowAllTelegramChats is set — an empty allowlist must never
+	// silently mean "everyone" (the gateway itself also fails
+	// closed, P0 #9).
 	TelegramAllowedChats []int64 `json:"telegram_allowed_chats"`
+	// TelegramOwnerID is the explicit owner Telegram USER ID
+	// (positive; in a private chat it equals the chat ID). The
+	// owner alone may run daemon-wide operations (/restart,
+	// /budget, /rules, approval taps for others). Set it so
+	// ownership is a named fact: reordering TelegramAllowedChats
+	// can then never silently transfer it. When unset (0), the
+	// owner falls back to the first positive TelegramAllowedChats
+	// entry (backward compatibility with existing configs); when
+	// both are empty there is no owner and owner-only operations
+	// are refused for everyone. The owner always passes the
+	// gateway's chat/sender checks, so telegram_owner_id alone
+	// (empty allowlist) is a complete fail-closed configuration.
+	// See messaging.ResolveOwnerID.
+	TelegramOwnerID int64 `json:"telegram_owner_id"`
 	// AllowAllTelegramChats explicitly permits ANY Telegram chat to
 	// drive the agent even when TelegramAllowedChats is empty.
 	// Default false. Only set this to true if you really mean it:
@@ -289,6 +306,16 @@ type Config struct {
 	// /footer off). A per-chat override in the session store wins
 	// over this default.
 	TelegramFooter *bool `json:"telegram_footer,omitempty"`
+
+	// PriceRefresh, when set false, opts out of the daemon-startup
+	// live price refresh (M-F2): no request is made to
+	// openrouter.ai and /usage prices from the dated built-in
+	// table (with its staleness warning). Nil (the default) means
+	// the refresh runs — but only when openrouter/or-free is
+	// actually in play (see ShouldRefreshPrices); a local-only
+	// config never egresses for prices. ORION_PRICE_REFRESH=off
+	// is the env form of the opt-out.
+	PriceRefresh *bool `json:"price_refresh,omitempty"`
 
 	// Sandbox configures sandbox mode for shell_exec (user+mount
 	// namespace chroot; see internal/sandbox). Enabled by default:
@@ -371,6 +398,26 @@ type Config struct {
 	// spends model tokens, so it is opt-in config, never a
 	// surprise. See BackgroundReviewConfig.
 	BackgroundReview *BackgroundReviewConfig `json:"background_review,omitempty"`
+
+	// Rooms configures multi-agent rooms (M-E7, P2-19): durable
+	// CLI collaboration surfaces where configured provider/model
+	// personas work under a lead/peer/router protocol with a
+	// per-room token budget. OFF unless the section sets
+	// "enabled": true — rooms spend model tokens across several
+	// personas, so they are opt-in config, never a surprise, and
+	// there is no Telegram surface. See RoomsConfig.
+	Rooms *RoomsConfig `json:"rooms,omitempty"`
+
+	// Discord configures the opt-in Discord channel (M-E1,
+	// P2-13). Nil (absent — the default) or enabled=false means
+	// OFF: oriond opens no Discord connection at all. Telegram
+	// stays the primary channel; Discord is an additional
+	// allowlisted surface on the same turn pipeline (same
+	// session isolation, budget, approval gate and redaction).
+	// There is deliberately still no WhatsApp/Baileys support.
+	// See DiscordConfig.
+	Discord *DiscordConfig `json:"discord,omitempty"`
+
 	// fileSecrets snapshots the secrets as loaded from the config
 	// file, before environment overrides are applied. envSecrets
 	// records the values the environment supplied. Save restores the
@@ -393,6 +440,59 @@ type Config struct {
 	// config, no secret, and no application data. See
 	// internal/debug.
 	Debug DebugConfig `json:"debug"`
+
+	// ControlUI configures the minimal localhost control UI
+	// (M-E6, P2-18). Disabled by default: the daemon listens on
+	// nothing extra unless the operator opts in. When enabled it
+	// binds 127.0.0.1 only, serves read-only redacted status/log
+	// tail, and its one mutating action (restart, exit-42 path)
+	// requires a per-boot owner token + CSRF token. The read
+	// surface is unauthenticated — any local account/process can
+	// read it while enabled — so take care on multi-user hosts;
+	// that is why it stays off unless explicitly enabled. See
+	// internal/controlui.
+	ControlUI ControlUIConfig `json:"control_ui"`
+
+	// ErrorLog configures the dedicated error log (M-F8, P3-9):
+	// error/warn lines from the app logger tee'd to
+	// <data_dir>/errors.log (0600, structured, redacted, rotated).
+	// ON by default — absent section means enabled with default
+	// bounds; opt out with {"error_log": {"disabled": true}}.
+	// stderr/journald logging is unaffected either way.
+	ErrorLog *ErrorLogConfig `json:"error_log,omitempty"`
+}
+
+// ErrorLogConfig is the error_log section (M-F8). MaxBytes bounds
+// each file (0 = 5 MiB default) and MaxFiles the total file count
+// including the current one (0 = 4 default).
+type ErrorLogConfig struct {
+	Disabled bool  `json:"disabled,omitempty"`
+	MaxBytes int64 `json:"max_bytes,omitempty"`
+	MaxFiles int   `json:"max_files,omitempty"`
+}
+
+// ErrorLogSettings is the resolved error-log configuration.
+type ErrorLogSettings struct {
+	Enabled  bool
+	MaxBytes int64
+	MaxFiles int
+}
+
+// ErrorLogSettings resolves defaults: enabled unless explicitly
+// disabled, 5 MiB per file, 4 files total.
+func (c *Config) ErrorLogSettings() ErrorLogSettings {
+	s := ErrorLogSettings{Enabled: true, MaxBytes: 5 << 20, MaxFiles: 4}
+	if c == nil || c.ErrorLog == nil {
+		return s
+	}
+	s.Enabled = !c.ErrorLog.Disabled
+	if c.ErrorLog.MaxBytes > 0 {
+		s.MaxBytes = c.ErrorLog.MaxBytes
+	}
+	if c.ErrorLog.MaxFiles > 0 {
+		s.MaxFiles = c.ErrorLog.MaxFiles
+	}
+	return s
 }
 
 // ImageGenerationConfig is the image_generate tool's configuration
@@ -766,12 +866,118 @@ func (c *Config) BackgroundReviewSettings() BackgroundReviewSettings {
 	return s
 }
 
+// RoomsConfig is the multi-agent rooms configuration (M-E7; see
+// internal/room). Enabled is the on/off switch: absent block =
+// OFF, absent field = OFF, {"enabled": true} = on. Room definitions
+// themselves (members, budgets) live in the room store under
+// <data_dir>/rooms, created via `orion room create` — config only
+// gates the feature.
+type RoomsConfig struct {
+	Enabled bool `json:"enabled,omitempty"`
+}
+
+// RoomsEnabled reports whether multi-agent rooms are opted in.
+func (c *Config) RoomsEnabled() bool {
+	return c != nil && c.Rooms != nil && c.Rooms.Enabled
+}
+
+// DiscordConfig is the Discord channel configuration (M-E1,
+// P2-13).
+//
+// Enabled is the on/off switch: absent block = OFF, absent field
+// = OFF, {"enabled": true} = on. Enabling requires Token and a
+// non-empty AllowedUserIDs — Validate refuses both omissions at
+// load, so an enabled-but-open Discord can never start (the
+// telegram_allowed_chats rule, one channel over). The token lives
+// only in this section (config file is 0600; config show masks
+// it, logs never see it) and there is no environment override:
+// one home for the secret, nothing for Save to leak back to disk.
+//
+// AllowedUserIDs / AllowedChannelIDs are Discord snowflakes as
+// STRINGS (JSON numbers lose integer precision above 2^53, and
+// snowflakes are ~2^60). AllowedUserIDs is the fail-closed
+// boundary: only these users may drive the agent, in DMs and in
+// guild channels (guild messages additionally require an
+// @mention of the bot). AllowedChannelIDs, when non-empty,
+// further restricts which channels (DM or guild) are answered;
+// empty means any channel an allowlisted user speaks in. Bot
+// authors and the bot itself are always ignored.
+type DiscordConfig struct {
+	Enabled           bool     `json:"enabled,omitempty"`
+	Token             string   `json:"token,omitempty"`
+	AllowedUserIDs    []string `json:"allowed_user_ids,omitempty"`
+	AllowedChannelIDs []string `json:"allowed_channel_ids,omitempty"`
+}
+
+// discordSnowflakePattern bounds a Discord id: decimal digits
+// only. Real snowflakes are 17-20 digits today; the lower bound
+// stays loose so a future shorter id is a config edit, not a code
+// change, while names ("general") and pasted mentions are still
+// rejected at load with the field named.
+var discordSnowflakePattern = regexp.MustCompile(`^[0-9]{5,20}$`)
+
+// DiscordSettings is the resolved discord configuration:
+// Configured reports whether the section is present at all
+// (config show distinguishes "not configured" from an explicit
+// OFF); Enabled is the toggle. Token is carried for the
+// gateway's use only — it is never printed.
+type DiscordSettings struct {
+	Configured        bool
+	Enabled           bool
+	Token             string
+	AllowedUserIDs    []string
+	AllowedChannelIDs []string
+}
+
+// DiscordSettings resolves the discord settings from the config.
+// Absent section: Configured and Enabled are both false. Present
+// section: Enabled is the explicit toggle (absent field = false)
+// and the allowlists are trimmed and de-duplicated. Validate has
+// already rejected a malformed section at load.
+func (c *Config) DiscordSettings() DiscordSettings {
+	if c == nil || c.Discord == nil {
+		return DiscordSettings{}
+	}
+	d := c.Discord
+	return DiscordSettings{
+		Configured:        true,
+		Enabled:           d.Enabled,
+		Token:             strings.TrimSpace(d.Token),
+		AllowedUserIDs:    dedupeStrings(d.AllowedUserIDs),
+		AllowedChannelIDs: dedupeStrings(d.AllowedChannelIDs),
+	}
+}
+
+// dedupeStrings trims, drops empties and de-duplicates, keeping
+// first-seen order.
+func dedupeStrings(in []string) []string {
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, v := range in {
+		v = strings.TrimSpace(v)
+		if v == "" || seen[v] {
+			continue
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	return out
+}
+
 // DebugConfig is the debug/pprof endpoint configuration (see
 // Config.Debug). PprofEnabled opts in; PprofPort is the TCP port
 // (0 means the 6060 default — see Config.DebugPprofPort).
 type DebugConfig struct {
 	PprofEnabled bool `json:"pprof_enabled"`
 	PprofPort    int  `json:"pprof_port"`
+}
+
+// ControlUIConfig is the localhost control UI configuration (see
+// Config.ControlUI). Enabled opts in; Port is the TCP port on
+// 127.0.0.1 (0 means the 8787 default — see Config.ControlUIPort).
+type ControlUIConfig struct {
+	Enabled bool `json:"enabled"`
+	Port    int  `json:"port"`
 }
 
 // MediaDeliveryConfig configures Telegram file delivery (MEDIA: tags
@@ -949,7 +1155,7 @@ func (c *Config) SandboxDisabledWarning() string {
 	if c.Sandbox.Enabled {
 		return ""
 	}
-	return "WARNING: sandbox is OFF (sandbox.enabled=false, or ORION_SANDBOX=off) — shell_exec runs unconfined, and the shell denylist's documented bypass classes are now UNCONTAINED: (1) an operand whose variable cannot be resolved statically (cat $X/.orion/config.json with $X unassigned); (2) a symlink alias (ln -s ~/.orion /tmp/l; cat /tmp/l/config.json); (3) a path built by string concatenation inside an interpreter; (4) a file read through an already-open file descriptor (cat <&3). The denylist cannot see any of these, and with the sandbox off nothing else stops them — a shell command can read ~/.orion/config.json (Telegram token, API keys), ~/.ssh, and ~/.gnupg. Re-enable the sandbox (sandbox.enabled=true, remove ORION_SANDBOX=off) to confine shell_exec again. See \"Sandbox (shell_exec)\" in README.md and SECURITY.md."
+	return "WARNING: sandbox is OFF (sandbox.enabled=false, or ORION_SANDBOX=off) — shell_exec runs unconfined, and the shell denylist's documented bypass classes are now UNCONTAINED: (1) an operand whose variable cannot be resolved statically (cat $X/.orion/config.json with $X unassigned, including a relative operand after cd $X/popd); (2) a path built by string concatenation inside an interpreter; (3) a file read through an already-open file descriptor (cat <&3). Symlink aliases are resolved by the denylist (M-F3, including glued input redirection, glob/brace components, cd-relative and $PWD/$OLDPWD targets, parameter-expansion operator forms (${PWD:-/tmp}/..., checked on both branches), statically-known assignment capture (for-loop list values, set --/shift/function-call positional parameters, conditional/subshell and if/else/case branch reassignment unioned, getopts OPTARG, function-call and special-builtin assignment prefixes, word-splitting at the use site and into positional parameters (empty fields from non-whitespace IFS delimiters and explicit tab/newline IFS, eval-assigned included), \"$*\"/\"$@\" join capture with empty fields preserved, statically-known eval assignments (including eval code held in a variable, positional parameter or array element with quoted whitespace preserved through every capture channel, eval -- included), function bodies re-checked at call time (including definitions inside if/elif/for/while/until bodies and bash time f() definitions unioned with any prior definition, conditional unset -f, and unset carrying both -f and -v keeping the function), trap/background/coproc deferred code, bash nameref (declare -n) aliasing including deep chains, heredoc read capture, printf -v format suffixes, array assignment including explicit indices, static echo/printf/pwd/eval command-substitution producer output with whitespace preserved in append/concat assignments (glued backtick/quoted producer concatenation, multi-argument printf -v including its -- terminator, the glued printf -vx and array-element printf -v x[1] targets and multi-argument eval-code building, and other arguments after a producer, single unquoted backtick array element split, whole-array copy (b=(\"${a[@]}\")) preserving elements and indices, whole-array slice/substitution (${a[@]:1}, ${a[@]/tmp/etc}) preserving the element sequence, scalar whole-array join (b=\"${a[*]}\") captured at assignment time, eval code copied through another variable, array element, positional parameter or for-loop variable, whole-array join through read/mapfile/a producer (read b <<< \"${a[*]}\", b=$(echo \"${a[*]}\")), an IFS=/ join separator preserved through trim/substring and ##* trim uses, eval code through an operator-word/indirect/substring-length copy (e=\"${u:-$c}\", n=c; e=\"${!n}\", positional/special left-hand side and indirect-through-element/positional forms included: e=\"${1:-$c}\", e=\"${@:-$c}\", d=(c); e=\"${!d[0]}\", f(){ echo \"${!1}\"; }; e=$(f c), subscript-expression element d=(x c); i=1; e=\"${!d[i]}\", indirect assign n=u; e=\"${!n:=$c}\" assigns through the indirect name, substring-length tail ${!d[0]:0:${#c}}, empty-array keys default d=(); e=\"${!d[@]:-$c}\", nameref-to-array/element declare -n r=d; e=\"${r[0]}\", prefix/postfix subscript inc/dec and compound-assign (+=, &=, |=, ...) side effects recorded in a subscript, slice, $((...)), ((...)) or let (d=(x c); i=0; e=\"${!d[++i]}\", ((i+=1)); f=\"${!d[i]}\", trap-action copy trap 'f=\"${!d[++i]}\"' DEBUG; eval \"$f\", a parenthesized compound assign if (( (i-=1)<9 )), a plain-element copy with a side-effect subscript e=\"${d[++i]}\"; eval \"${!e}\", a slice side effect in an array element a=(\"${v:i++:1}\"), a trap action held in a variable, array element, printf -v/read/mapfile value or positional, or copying in two steps, old-style $[i&=1], a newline (or CRLF/line continuation) inside ((...))/$((...))/$[...] treated as whitespace, an empty-init for-header for ((; i<2; i+=1)) with empty clauses in any position, space/tab before ] in old-style $[i+=1 ], and trap code-string shapes beyond the quoted assignment (unquoted f=${!d[++i]}, leading-space, :; f=..., declare/export f=..., eval \"${!d[++i]}\", printf format-built printf -v t 'f=\"%s\"' '${!d[++i]}' and explicit-index element a=([0]='f=...')) through those channels), nameref assign side effect through a subscript too (declare -n r=u; e=\"${r:=$c}\"; eval \"$u\", e=\"${r[0]:=$c}\") and non-EXIT trap assignment/eval propagation (trap 'x=$HOME' DEBUG; cat $x/..., EXIT traps do not propagate) included), an IFS=-prefixed read and a function producer (f(){ echo \"$c\"; }; e=$(f)), leading-whitespace glued code, direct-eval quoted-first glued code and backtick-append eval-code building with the quote split across appends, herestring read and array-append forms included), $(pwd); commands past 64 KiB or with substitution nesting past 16 levels refused fail-closed) and in-command ln -s), except a symlink swapped between check and exec (TOCTOU). The denylist cannot see the three classes above, and with the sandbox off nothing else stops them — a shell command can read ~/.orion/config.json (Telegram token, API keys), ~/.ssh, and ~/.gnupg. Re-enable the sandbox (sandbox.enabled=true, remove ORION_SANDBOX=off) to confine shell_exec again. See \"Sandbox (shell_exec)\" in README.md and SECURITY.md."
 }
 
 // DebugPprofPort returns the effective pprof port (F-A3-2): the
@@ -960,6 +1166,15 @@ func (c *Config) DebugPprofPort() int {
 		return debug.DefaultPprofPort
 	}
 	return c.Debug.PprofPort
+}
+
+// ControlUIPort returns the effective control UI port (M-E6): the
+// configured port, or controlui.DefaultPort (8787) when unset (0).
+func (c *Config) ControlUIPort() int {
+	if c.ControlUI.Port == 0 {
+		return controlui.DefaultPort
+	}
+	return c.ControlUI.Port
 }
 
 // DefaultPath returns the default config file path
@@ -983,6 +1198,17 @@ func DefaultPath() (string, error) {
 // default (active) provider is checked for a model and an API key: the
 // other entries are spares and may legitimately be key-less until used.
 func (c *Config) Validate() error {
+	// M-F8: error-log bounds — 0 means default; absurd values are
+	// typos (a 10-byte file rotates every line, a 1 TiB cap defeats
+	// rotation), rejected rather than clamped like the caps below.
+	if c.ErrorLog != nil {
+		if mb := c.ErrorLog.MaxBytes; mb != 0 && (mb < 4096 || mb > 64<<20) {
+			return fmt.Errorf("config: error_log.max_bytes must be 0 (default) or between 4096 and %d", 64<<20)
+		}
+		if mf := c.ErrorLog.MaxFiles; mf != 0 && (mf < 1 || mf > 16) {
+			return errors.New("config: error_log.max_files must be 0 (default) or between 1 and 16")
+		}
+	}
 	if c.MaxSteps < 1 || c.MaxSteps > 200 {
 		return errors.New("config: max_steps must be between 1 and 200")
 	}
@@ -1033,6 +1259,16 @@ func (c *Config) Validate() error {
 	// asked for.
 	if c.Debug.PprofPort < 0 || c.Debug.PprofPort > 65535 {
 		return errors.New("config: debug.pprof_port must be between 0 and 65535 (0 means the 6060 default)")
+	}
+	// M-E6: same rule for the control UI port, plus the two
+	// loopback endpoints must not claim the same effective port
+	// when both are enabled — that bind failure would otherwise
+	// surface only as a startup warning.
+	if c.ControlUI.Port < 0 || c.ControlUI.Port > 65535 {
+		return errors.New("config: control_ui.port must be between 0 and 65535 (0 means the 8787 default)")
+	}
+	if c.ControlUI.Enabled && c.Debug.PprofEnabled && c.ControlUIPort() == c.DebugPprofPort() {
+		return errors.New("config: control_ui.port must differ from debug.pprof_port when both are enabled")
 	}
 	if strings.TrimSpace(c.DataDir) == "" {
 		return errors.New("config: data_dir must not be empty")
@@ -1176,6 +1412,13 @@ func (c *Config) Validate() error {
 			return errors.New("config: telegram_allowed_chats must not contain 0 (not a valid chat id)")
 		}
 	}
+	// The owner is a Telegram user: positive ID only. A negative
+	// (group) or otherwise invalid owner ID is a misconfiguration
+	// that would silently leave owner-only operations unreachable,
+	// so refuse it at load instead of guessing.
+	if c.TelegramOwnerID < 0 {
+		return errors.New("config: telegram_owner_id must be a positive Telegram user id (0 means unset: fall back to the first telegram_allowed_chats entry)")
+	}
 	if err := c.Sandbox.Validate(); err != nil {
 		return err
 	}
@@ -1301,6 +1544,36 @@ func (c *Config) Validate() error {
 		}
 		if stt.Enabled && strings.TrimSpace(stt.BaseURL) == "" && strings.TrimSpace(stt.APIKey) == "" {
 			return errors.New("config: speech_to_text is enabled but speech_to_text.api_key is empty (the Groq endpoint needs a key; set api_key, point speech_to_text.base_url at a keyless endpoint, or set \"enabled\": false)")
+		}
+	}
+	// Discord (M-E1, P2-13): absent/disabled means OFF, and a
+	// staged section (token + allowlists, enabled=false) is
+	// valid so the owner can flip one field. Shape errors are
+	// rejected even while disabled — a snowflake typo found at
+	// enable time is a bot that silently ignores its owner.
+	// Enabling without a token, or with an empty user
+	// allowlist, is refused outright: empty must never mean
+	// everyone (the CheckTelegramAllowlist rule). The token
+	// value is never echoed in an error.
+	if dc := c.Discord; dc != nil {
+		if tok := dc.Token; tok != strings.TrimSpace(tok) || strings.ContainsAny(tok, " \t\r\n") {
+			return errors.New("config: discord.token must not contain whitespace")
+		}
+		for _, id := range dc.AllowedUserIDs {
+			if !discordSnowflakePattern.MatchString(strings.TrimSpace(id)) {
+				return fmt.Errorf("config: discord.allowed_user_ids entry %q is not a Discord snowflake id (digits only, as a string; enable Developer Mode in Discord and Copy User ID)", id)
+			}
+		}
+		for _, id := range dc.AllowedChannelIDs {
+			if !discordSnowflakePattern.MatchString(strings.TrimSpace(id)) {
+				return fmt.Errorf("config: discord.allowed_channel_ids entry %q is not a Discord snowflake id (digits only, as a string; enable Developer Mode in Discord and Copy Channel ID)", id)
+			}
+		}
+		if dc.Enabled && strings.TrimSpace(dc.Token) == "" {
+			return errors.New("config: discord is enabled but discord.token is empty (create the bot in the Discord Developer Portal and put its token here, or set \"enabled\": false)")
+		}
+		if dc.Enabled && len(dedupeStrings(dc.AllowedUserIDs)) == 0 {
+			return errors.New("config: discord is enabled but discord.allowed_user_ids is empty — an empty allowlist must never mean everyone; list the Discord user ids that may drive the agent")
 		}
 	}
 	// Browser (P2-8c): absent means OFF. A present section enables
@@ -1543,6 +1816,16 @@ func (c *Config) applyEnv() {
 	if v := os.Getenv("ORION_SANDBOX_ROOT"); v != "" {
 		c.Sandbox.Root = v
 	}
+	if v := os.Getenv("ORION_PRICE_REFRESH"); v != "" {
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "on", "true", "1", "yes":
+			on := true
+			c.PriceRefresh = &on
+		case "off", "false", "0", "no":
+			off := false
+			c.PriceRefresh = &off
+		}
+	}
 }
 
 // Save writes the config as indented JSON, creating parent dirs.
@@ -1681,10 +1964,178 @@ func (c *Config) FallbackChain() []string {
 	return chain
 }
 
+// orFreeInPlay reports whether the or-free aggregator is actually
+// set up: it is the default provider or listed in the fallback
+// chain (P2-1). Mere presence of an "or-free" entry proves
+// nothing — defaultConfig pre-populates one and Load merges the
+// file over it, so every loaded config carries the entry whether
+// or not the operator runs the aggregator. The default/fallback
+// placement is the operator's own statement that it runs.
+func (c *Config) orFreeInPlay() bool {
+	if c == nil {
+		return false
+	}
+	for _, name := range c.FallbackChain() {
+		if name == "or-free" {
+			return true
+		}
+	}
+	return false
+}
+
+// openRouterInPlay reports whether OpenRouter is actually set up:
+// its entry carries an API key (P2-1). Like or-free, the entry
+// itself always exists in a merged config; the key is the setup.
+func (c *Config) openRouterInPlay() bool {
+	if c == nil {
+		return false
+	}
+	entry, ok := c.providerEntry("openrouter")
+	return ok && entry.HasAPIKey()
+}
+
+// ConfiguredProviderNames returns the providers the operator
+// actually added, sorted — the /model picker's list. It is NOT
+// KnownProviderNames (every supported provider) and NOT the keys
+// of Providers: defaultConfig pre-populates an entry for every
+// known provider but custom and Load merges the file over them,
+// so a loaded config carries entries the operator never added.
+// What counts as added, per provider:
+//
+//   - openai/deepseek/anthropic/openrouter: an API key is
+//     configured (api_key or api_keys, incl. an env-supplied key
+//     Load applied). The key is the setup (cf. openRouterInPlay);
+//     a keyless entry cannot be switched to — the switch build
+//     rejects it — so listing it would offer a dead button.
+//   - custom: a complete entry (base_url and model set; Validate
+//     enforces both). Custom has no shipped default entry, so a
+//     complete one exists only because the operator added it.
+//   - ollama/or-free (keyless local): the provider is the default
+//     or in the fallback chain (cf. orFreeInPlay — placement is
+//     the operator's statement it runs), or its entry differs
+//     from the shipped default (its own base_url/model, or a
+//     key), which only an operator edit produces. An entry
+//     identical to the shipped default is indistinguishable from
+//     the merged default and is not listed; a typed /model route
+//     to it still resolves exactly as before.
+//
+// The default provider is always listed when its entry exists,
+// even if it would fail the checks above (a hand-built or
+// unvalidated config): it is what chats run on, and the picker
+// must be able to mark it current. Validate already refuses a
+// keyless key-requiring default at load, so in a running daemon
+// this changes nothing.
+func (c *Config) ConfiguredProviderNames() []string {
+	if c == nil {
+		return nil
+	}
+	var names []string
+	for _, name := range KnownProviderNames() {
+		if c.providerConfigured(name) {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// ConfiguredModel returns provider's effective configured model:
+// the entry's own model, else the top-level model (the same
+// fallback ResolveRoute applies). The entry lookup is
+// case-insensitive (providerEntry), like everywhere else provider
+// names are resolved: the picker asks for the lowercase name
+// ConfiguredProviderNames listed, but the config file may spell
+// the key "Custom" or "OpenAI", and a direct map lookup would
+// miss it and dead-end the picker. ok is false when the provider
+// has no entry or no model is configured at either level. A
+// whitespace-only model counts as unset at both levels.
+func (c *Config) ConfiguredModel(provider string) (string, bool) {
+	if c == nil {
+		return "", false
+	}
+	entry, ok := c.providerEntry(provider)
+	if !ok {
+		return "", false
+	}
+	if model := strings.TrimSpace(entry.Model); model != "" {
+		return model, true
+	}
+	model := strings.TrimSpace(c.Model)
+	return model, model != ""
+}
+
+// providerConfigured reports whether name counts as added under
+// ConfiguredProviderNames' rules.
+func (c *Config) providerConfigured(name string) bool {
+	entry, ok := c.providerEntry(name)
+	if !ok {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(c.DefaultProvider), name) {
+		return true
+	}
+	switch {
+	case providerNeedsAPIKey(name):
+		return entry.HasAPIKey()
+	case name == "custom":
+		return strings.TrimSpace(entry.BaseURL) != "" && strings.TrimSpace(entry.Model) != ""
+	default: // ollama, or-free: keyless local providers
+		for _, chained := range c.FallbackChain() {
+			if chained == name {
+				return true
+			}
+		}
+		if entry.HasAPIKey() {
+			return true
+		}
+		def := defaultConfig("").Providers[name]
+		return strings.TrimSpace(entry.BaseURL) != def.BaseURL ||
+			strings.TrimSpace(entry.Model) != def.Model
+	}
+}
+
+// autoTarget resolves the `auto` route's target under the P2-1
+// gate: the or-free aggregator cascade when or-free is in play,
+// else OpenRouter's server-side auto model when openrouter has a
+// key, else ok=false (auto is unavailable — an honest error at
+// the call site, never a guessed model or a dial to an aggregator
+// nobody started).
+func (c *Config) autoTarget() (provider, modelName string, ok bool) {
+	if c.orFreeInPlay() {
+		return "or-free", "or-free", true
+	}
+	if c.openRouterInPlay() {
+		return "openrouter", "openrouter/auto", true
+	}
+	return "", "", false
+}
+
+// ShouldRefreshPrices reports whether the daemon should fetch
+// live pricing at startup (M-F2, P2-4): only when openrouter or
+// or-free is actually in play (the same gate as the auto route —
+// a local-only Ollama config never egresses to openrouter.ai for
+// prices) and the operator has not opted out with
+// "price_refresh": false (or ORION_PRICE_REFRESH=off).
+func (c *Config) ShouldRefreshPrices() bool {
+	if c == nil {
+		return false
+	}
+	if c.PriceRefresh != nil && !*c.PriceRefresh {
+		return false
+	}
+	return c.orFreeInPlay() || c.openRouterInPlay()
+}
+
 // ResolveRoute resolves a /model route to a (provider, model) pair:
-// an exact alias first, then a "provider/model" route, then a bare
-// provider name (whose model is the entry's model, else the global
-// model). The provider is returned as its canonical lowercase key.
+// an exact alias first, then the `auto` route (M-F1: server-side
+// model selection — the or-free aggregator cascade when or-free is
+// the default provider or in the fallback chain, else OpenRouter's
+// openrouter/auto model when openrouter has an API key; a user alias named
+// "auto" still wins, since aliases resolve first), then a
+// "provider/model" route ("openrouter/auto" and "or-free/auto" are
+// the explicit auto forms; any other provider refuses `auto`
+// rather than guessing a model), then a bare provider name (whose
+// model is the entry's model, else the global model). The provider
+// is returned as its canonical lowercase key.
 // Resolution is exact-match only — deliberately no fuzzy
 // family-matching (Hermes picks a "best" versioned model when a
 // bare family name matches several; Orion refuses to guess which
@@ -1711,6 +2162,21 @@ func (c *Config) ResolveRoute(route string) (provider, modelName string, err err
 			break
 		}
 	}
+	// The `auto` route (M-F1): server-side selection. The or-free
+	// aggregator IS an auto route — its virtual "or-free" model
+	// cascades across the live free pool server-side — so it wins
+	// when it is actually set up (default provider or fallback
+	// chain, P2-1: the merged config always carries an or-free
+	// entry, so presence alone proves nothing); otherwise
+	// OpenRouter's own auto model is used when openrouter carries
+	// an API key. With neither, auto is an honest error, never a
+	// guessed model.
+	if strings.EqualFold(route, "auto") {
+		if provider, modelName, ok := c.autoTarget(); ok {
+			return provider, modelName, nil
+		}
+		return "", "", errors.New("config: auto route unavailable (make or-free the default provider or a fallback, or set an openrouter API key, for server-side model selection — or name a provider/model explicitly)")
+	}
 	providerPart, modelPart := route, ""
 	if i := strings.Index(route, "/"); i >= 0 {
 		providerPart, modelPart = route[:i], route[i+1:]
@@ -1732,6 +2198,18 @@ func (c *Config) ResolveRoute(route string) (provider, modelName string, err err
 		return "", "", fmt.Errorf("config: provider %q is not configured (supported providers: %s)", provider, strings.Join(KnownProviderNames(), ", "))
 	}
 	modelName = strings.TrimSpace(modelPart)
+	// Explicit auto form ("openrouter/auto", "or-free/auto"): only
+	// providers with a real server-side auto model accept it.
+	if strings.EqualFold(modelName, "auto") {
+		switch provider {
+		case "or-free":
+			return provider, "or-free", nil
+		case "openrouter":
+			return provider, "openrouter/auto", nil
+		default:
+			return "", "", fmt.Errorf("config: provider %q has no server-side auto model (auto is available via the or-free aggregator or openrouter/auto; name a model explicitly for %s)", provider, provider)
+		}
+	}
 	if modelName == "" {
 		modelName = strings.TrimSpace(entry.Model)
 		if modelName == "" {
@@ -1740,6 +2218,64 @@ func (c *Config) ResolveRoute(route string) (provider, modelName string, err err
 	}
 	if modelName == "" {
 		return "", "", fmt.Errorf("config: provider %q has no model configured (set providers.%s.model or the top-level model)", provider, provider)
+	}
+	return provider, modelName, nil
+}
+
+// AutoRouteExplanation explains, in one line, what `/model auto`
+// resolves to under this config and why (M-F1): the route choice is
+// stated, not hidden — which backend does the server-side
+// selection, and that the reply footer names the model that
+// actually served each turn. It never consults the network.
+func (c *Config) AutoRouteExplanation() string {
+	if provider, _, ok := c.autoTarget(); ok {
+		if provider == "or-free" {
+			return "Auto route: /model auto -> or-free/or-free (the local aggregator cascades across live free models server-side, tool-capable first, with cooldown + retry; the footer names the model that actually served each turn)"
+		}
+		return "Auto route: /model auto -> openrouter/openrouter/auto (OpenRouter picks the model server-side; the footer names the model that actually served each turn)"
+	}
+	return "Auto route: /model auto is unavailable (make or-free the default provider or a fallback, or set an openrouter API key, for server-side model selection)"
+}
+
+// ResolveProviderModel resolves an explicit (provider, model) pair —
+// the cron per-job override form (M-E5) — to the canonical provider
+// key and the model that would actually run. Unlike ResolveRoute it
+// takes the pair separately, so a model id containing "/" (the
+// OpenRouter vendor/model form) survives intact instead of being
+// parsed as a route. An empty model resolves to the entry's model,
+// else the global model (the same fallback ResolveRoute uses), so a
+// provider-only override still names an exact model. The provider
+// must be known AND configured, and a key-requiring provider with no
+// key configured is rejected here: a job pinned to it could never
+// run, so it must fail at schedule time, not at fire time. No
+// network is consulted and no secret is ever named in an error.
+func (c *Config) ResolveProviderModel(provider, modelName string) (string, string, error) {
+	if c == nil {
+		return "", "", errors.New("config: no config loaded")
+	}
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	if provider == "" {
+		return "", "", errors.New("config: empty provider")
+	}
+	if !KnownProvider(provider) {
+		return "", "", fmt.Errorf("config: unknown provider %q (supported providers: %s)", provider, strings.Join(KnownProviderNames(), ", "))
+	}
+	entry, ok := c.providerEntry(provider)
+	if !ok {
+		return "", "", fmt.Errorf("config: provider %q is not configured (supported providers: %s)", provider, strings.Join(KnownProviderNames(), ", "))
+	}
+	modelName = strings.TrimSpace(modelName)
+	if modelName == "" {
+		modelName = strings.TrimSpace(entry.Model)
+		if modelName == "" {
+			modelName = strings.TrimSpace(c.Model)
+		}
+	}
+	if modelName == "" {
+		return "", "", fmt.Errorf("config: provider %q has no model configured (set providers.%s.model or the top-level model)", provider, provider)
+	}
+	if providerNeedsAPIKey(provider) && !entry.HasAPIKey() {
+		return "", "", fmt.Errorf("config: provider %q requires an API key (set providers.%s.api_key or api_keys, or ORION_API_KEY)", provider, provider)
 	}
 	return provider, modelName, nil
 }

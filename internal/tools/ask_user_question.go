@@ -184,6 +184,12 @@ func (t *askUserQuestionTool) Execute(ctx context.Context, args json.RawMessage)
 			timeout = MaxQuestionTimeout
 		}
 	}
+	// M-E1: question cards are Telegram-only in v1; a Discord
+	// session cannot be addressed there. Fail cleanly instead
+	// of blocking the turn on an undeliverable question.
+	if chatID, _, ok := permissions.ApprovalContextFrom(ctx); ok && permissions.IsDiscordSessionID(chatID) {
+		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: errors.New("ask_user_question is not available from Discord yet: question cards are Telegram-only — ask the user in your reply text instead")}
+	}
 	if t.ask == nil {
 		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: errors.New("ask_user_question is not available here: no question transport is configured (it needs a Telegram chat)")}
 	}

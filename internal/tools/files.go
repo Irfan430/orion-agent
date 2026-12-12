@@ -15,6 +15,7 @@ package tools
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,6 +24,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -256,9 +258,7 @@ func verifyParentDir(dir string, roots []string) error {
 
 // verifyWrittenFile re-opens a just-written file (O_NOFOLLOW, on
 // the caller's unresolved path) and confirms its true path is the
-// confined path, so a parent swapped during the write is caught
-// and the misplaced file can be removed instead of left in the
-// wrong directory.
+// confined path, so a parent swapped during the write is caught.
 func verifyWrittenFile(path, confined string) error {
 	f, err := openNoFollow(path)
 	if err != nil {
@@ -266,6 +266,181 @@ func verifyWrittenFile(path, confined string) error {
 	}
 	defer f.Close()
 	return verifyFdPath(f, confined)
+}
+
+// verifyWrittenFileKept is the post-write check both write tools
+// run. On failure the written file is LEFT IN PLACE, never removed
+// (P0 #6): by the time verification runs the rename has already
+// committed, so the file at path is the only copy of the new
+// content (for file_edit, of the edited file at all) — deleting it
+// on a verification error turns a recoverable misplacement or a
+// transient check failure into outright data loss, and if another
+// writer replaced the file after the rename, the delete would
+// destroy their version instead. The error says the file was kept
+// so the caller can inspect/recover it.
+func verifyWrittenFileKept(path, confined string) error {
+	if err := verifyWrittenFile(path, confined); err != nil {
+		return fmt.Errorf("cannot verify %q after write; the written file was left in place for recovery, not deleted: %w", confined, err)
+	}
+	return nil
+}
+
+// errFileChanged reports that a write target changed between the
+// moment a tool based its write on it and the moment just before
+// the atomic rename (P0 #6). The write is refused rather than
+// silently overwriting the intervening change; the caller can
+// re-read and retry.
+var errFileChanged = errors.New("file changed since it was read; retry")
+
+// Per-path write locks (P0 #6): file_write and file_edit are
+// read-modify-write operations, and two of them running
+// concurrently on the same path (parallel tool calls, subagents)
+// would each base their write on the same stale content and the
+// last rename would silently discard the other's change. A lock
+// keyed by the confined path serializes writers of one file
+// within this process for the whole read-check-write-verify
+// sequence; writers of different files never block each other.
+// The lock alone cannot stop an external process, which is what
+// the pre-rename guards below (content-hash CAS for file_edit,
+// target-identity check for file_write) are for.
+type filePathLockEntry struct {
+	sem  chan struct{}
+	refs int
+}
+
+var filePathLocks = struct {
+	sync.Mutex
+	entries map[string]*filePathLockEntry
+}{entries: make(map[string]*filePathLockEntry)}
+
+// lockFilePath acquires the write lock for key (a confined path),
+// waiting until it is free or ctx is done. The returned function
+// releases it and is safe to call more than once. A ctx that is
+// already done never acquires, even when the lock is free: both
+// select cases are ready then and Go chooses at random, so ctx is
+// re-checked after acquiring and the token handed straight back —
+// a cancelled file_write/file_edit must not proceed to rename.
+func lockFilePath(ctx context.Context, key string) (func(), error) {
+	filePathLocks.Lock()
+	e := filePathLocks.entries[key]
+	if e == nil {
+		e = &filePathLockEntry{sem: make(chan struct{}, 1)}
+		e.sem <- struct{}{}
+		filePathLocks.entries[key] = e
+	}
+	e.refs++
+	filePathLocks.Unlock()
+
+	releaseRef := func() {
+		filePathLocks.Lock()
+		e.refs--
+		if e.refs == 0 {
+			delete(filePathLocks.entries, key)
+		}
+		filePathLocks.Unlock()
+	}
+	select {
+	case <-e.sem:
+	case <-ctx.Done():
+		releaseRef()
+		return nil, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		e.sem <- struct{}{}
+		releaseRef()
+		return nil, err
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			e.sem <- struct{}{}
+			releaseRef()
+		})
+	}, nil
+}
+
+// editContentGuard returns the pre-rename CAS check for file_edit:
+// the file at orig must still hold exactly the bytes the edit was
+// computed from (SHA-256 compared). An external modification, a
+// replacement, a symlink/hardlink swap, or growth past the read
+// cap between the edit's read and its rename all fail the guard,
+// so the rename never silently overwrites a change the edit never
+// saw. It runs inside atomicWriteFileGuarded immediately before
+// the rename, keeping the unguarded window to the rename itself.
+func editContentGuard(ctx context.Context, orig, confined string, original []byte) func() error {
+	want := sha256.Sum256(original)
+	return func() error {
+		// Fast-fail a swap to a symlink/non-regular file: opening
+		// a writer-less fifo would otherwise stall the guard (and
+		// the path lock) until the read timeout.
+		if linfo, err := os.Lstat(orig); err != nil || !linfo.Mode().IsRegular() {
+			return errFileChanged
+		}
+		cur, info, err := readFileBounded(ctx, orig, confined)
+		if err != nil {
+			return fmt.Errorf("%w: %v", errFileChanged, err)
+		}
+		if len(cur) > maxFileRead || int64(len(cur)) != info.Size() || sha256.Sum256(cur) != want {
+			return errFileChanged
+		}
+		return nil
+	}
+}
+
+// writeTargetState is the identity of a file_write target captured
+// before the write, for the pre-rename guard: file_write is an
+// unconditional overwrite of the target as it was when the tool
+// started, but a target created or replaced by someone else while
+// the write was in flight must not be silently clobbered.
+type writeTargetState struct {
+	exists bool
+	dev    uint64
+	ino    uint64
+	size   int64
+	mod    time.Time
+	mode   os.FileMode
+}
+
+func captureWriteTarget(orig string) (writeTargetState, error) {
+	info, err := os.Lstat(orig)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return writeTargetState{}, nil
+		}
+		return writeTargetState{}, err
+	}
+	st := writeTargetState{exists: true, size: info.Size(), mod: info.ModTime(), mode: info.Mode()}
+	if sys, ok := info.Sys().(*syscall.Stat_t); ok {
+		st.dev = uint64(sys.Dev)
+		st.ino = uint64(sys.Ino)
+	}
+	return st, nil
+}
+
+// guard returns the pre-rename check for file_write: the target
+// must still be exactly the file (or absence) captured earlier —
+// same device/inode, size, mtime and mode. An intervening
+// creation or replacement fails it, as does an in-place
+// modification that changes size, mtime or mode. Residual: this
+// is an identity check, not a content hash (file_write has no
+// base content to hash), so a same-size in-place rewrite that
+// leaves the mtime unchanged — restored after the rewrite, or
+// landing within the same mtime tick — passes the guard and is
+// overwritten. Closing that would mean hashing the target's
+// content at capture and again pre-rename; until then the guard
+// narrows, but does not eliminate, the external-writer window.
+func (s writeTargetState) guard(orig string) func() error {
+	return func() error {
+		cur, err := captureWriteTarget(orig)
+		if err != nil {
+			return fmt.Errorf("%w: %v", errFileChanged, err)
+		}
+		if cur.exists != s.exists || cur.dev != s.dev || cur.ino != s.ino ||
+			cur.size != s.size || !cur.mod.Equal(s.mod) || cur.mode != s.mode {
+			return errFileChanged
+		}
+		return nil
+	}
 }
 
 // absClean returns the absolute, cleaned form of a user-supplied
@@ -377,6 +552,18 @@ func confinePath(p string, roots []string) (string, error) {
 // crash mid-write never leaves a torn file. The temp file is created
 // in the same directory (same filesystem) with the given permissions.
 func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+	return atomicWriteFileGuarded(path, data, perm, nil)
+}
+
+// atomicWriteFileGuarded is atomicWriteFile with a pre-rename guard
+// (P0 #6): guard, when non-nil, runs after the temp file is fully
+// written and fsynced, immediately before the rename. If it fails,
+// the temp file is removed, the target is left untouched, and the
+// guard's error is returned — the compare-and-swap half of the
+// file tools' lost-update protection, checked as late as possible
+// so the window an external change can slip through is only the
+// rename itself.
+func atomicWriteFileGuarded(path string, data []byte, perm os.FileMode, guard func() error) error {
 	dir := filepath.Dir(path)
 	f, err := os.CreateTemp(dir, ".orion-*")
 	if err != nil {
@@ -400,6 +587,12 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 	if err := f.Close(); err != nil {
 		_ = os.Remove(tmp)
 		return err
+	}
+	if guard != nil {
+		if err := guard(); err != nil {
+			_ = os.Remove(tmp)
+			return err
+		}
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
@@ -577,11 +770,25 @@ func (t *fileWriteTool) Execute(ctx context.Context, args json.RawMessage) (stri
 	if err := ctx.Err(); err != nil {
 		return "", &ToolError{Tool: t.Name(), Kind: "timeout", Err: err}
 	}
+	// Serialize writers of this path within the process for the
+	// whole check-write-verify sequence (P0 #6, see lockFilePath).
+	unlock, err := lockFilePath(ctx, path)
+	if err != nil {
+		return "", &ToolError{Tool: t.Name(), Kind: "timeout", Err: err}
+	}
+	defer unlock()
 	// Refuse an existing symlink or directory before writing: the
 	// rename below would replace a symlink itself, but refusing
 	// outright closes the swap window before any write happens.
 	if err := checkWriteTarget(orig); err != nil {
 		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: err}
+	}
+	// Capture the target's identity now; the pre-rename guard
+	// refuses the write if someone else creates/replaces/modifies
+	// the target while this write is in flight (P0 #6).
+	targetState, err := captureWriteTarget(orig)
+	if err != nil {
+		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: fmt.Errorf("cannot stat %q: %w", path, err)}
 	}
 	if dir := filepath.Dir(orig); dir != "" && dir != "." {
 		// Re-check the parent's confinement immediately before
@@ -596,16 +803,16 @@ func (t *fileWriteTool) Execute(ctx context.Context, args json.RawMessage) (stri
 		}
 	}
 	// Atomic write, 0600: agent-written files are not world-readable.
-	if err := atomicWriteFile(orig, []byte(a.Content), 0o600); err != nil {
+	if err := atomicWriteFileGuarded(orig, []byte(a.Content), 0o600, targetState.guard(orig)); err != nil {
 		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: fmt.Errorf("cannot write %q: %w", path, err)}
 	}
 	// Post-write verification: re-open the result (O_NOFOLLOW) and
 	// confirm it landed at the confined path. A parent swapped
-	// during the write is caught here; the misplaced file is
-	// removed rather than left in the wrong directory.
-	if err := verifyWrittenFile(orig, path); err != nil {
-		_ = os.Remove(orig)
-		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: fmt.Errorf("cannot verify %q after write: %w", path, err)}
+	// during the write is caught here; the written file is left
+	// in place for recovery, never deleted (P0 #6, see
+	// verifyWrittenFileKept).
+	if err := verifyWrittenFileKept(orig, path); err != nil {
+		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: err}
 	}
 	return fmt.Sprintf("wrote %d bytes to %s", len(a.Content), path), nil
 }
@@ -669,6 +876,16 @@ func (t *fileEditTool) Execute(ctx context.Context, args json.RawMessage) (strin
 	if err := ctx.Err(); err != nil {
 		return "", &ToolError{Tool: t.Name(), Kind: "timeout", Err: err}
 	}
+	// Serialize writers of this path within the process for the
+	// whole read-edit-write-verify sequence (P0 #6, see
+	// lockFilePath): a concurrent edit of the same file waits and
+	// then re-reads the updated content instead of overwriting it
+	// from a stale base.
+	unlock, err := lockFilePath(ctx, path)
+	if err != nil {
+		return "", &ToolError{Tool: t.Name(), Kind: "timeout", Err: err}
+	}
+	defer unlock()
 	// Fail fast on symlinks and non-regular files (fifo/socket/
 	// device): the safe open below would block on a writer-less
 	// fifo until the read timeout. This is only a fast path — the
@@ -703,8 +920,23 @@ func (t *fileEditTool) Execute(ctx context.Context, args json.RawMessage) (strin
 		// on read; only regular files are editable here.
 		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: fmt.Errorf("path %q is not a regular file", path)}
 	}
-	if info.Size() > maxFileRead {
+	// The cap check must cover the bytes actually read, not only
+	// the fstat size taken before the read (P0 #2): a file under
+	// the cap at fstat that grows past it during the read comes
+	// back as a truncated maxFileRead+1 buffer, and editing that
+	// buffer would write it back over the file, silently losing
+	// every byte past the cap. readFileBounded reads one byte
+	// past the cap precisely so this is detectable.
+	if info.Size() > maxFileRead || len(data) > maxFileRead {
 		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: fmt.Errorf("file %q is over the 1MB limit", path)}
+	}
+	// A regular file whose read returns a different byte count
+	// than its fstat size changed while it was being read (grew
+	// or shrank mid-read): data is a torn snapshot, and writing
+	// an edit of it back would lose the concurrent change.
+	// Refuse and let the caller retry on a stable file.
+	if int64(len(data)) != info.Size() {
+		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: fmt.Errorf("file %q changed while being read; retry the edit", path)}
 	}
 	content := string(data)
 	count := strings.Count(content, a.OldText)
@@ -729,17 +961,19 @@ func (t *fileEditTool) Execute(ctx context.Context, args json.RawMessage) (strin
 	if err := checkWriteTarget(orig); err != nil {
 		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: err}
 	}
-	if err := atomicWriteFile(orig, []byte(updated), info.Mode().Perm()); err != nil {
+	// The content-hash guard runs immediately before the rename:
+	// if the file changed since the read above (external writer),
+	// the edit is refused instead of silently overwriting that
+	// change (P0 #6).
+	if err := atomicWriteFileGuarded(orig, []byte(updated), info.Mode().Perm(), editContentGuard(ctx, orig, path, data)); err != nil {
 		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: fmt.Errorf("cannot write %q: %w", path, err)}
 	}
 	// Post-write verification, as in file_write: a parent swapped
-	// during the write is caught here and the misplaced file is
-	// removed. (The original content is already replaced at this
-	// point when the check fails — the same failure mode as a
-	// crash mid-rename — but nothing is left in the wrong place.)
-	if err := verifyWrittenFile(orig, path); err != nil {
-		_ = os.Remove(orig)
-		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: fmt.Errorf("cannot verify %q after write: %w", path, err)}
+	// during the write is caught here, and the edited file is
+	// left in place for recovery, never deleted (P0 #6, see
+	// verifyWrittenFileKept).
+	if err := verifyWrittenFileKept(orig, path); err != nil {
+		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: err}
 	}
 	return fmt.Sprintf("edited %s: replaced 1 occurrence (%d bytes -> %d bytes)", path, len(content), len(updated)), nil
 }

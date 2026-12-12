@@ -62,7 +62,14 @@ func newFakeScreenshotEnv(t *testing.T) *fakeScreenshotEnv {
 	tool := env.tool
 	tool.homeDir = func() (string, error) { return home, nil }
 	tool.now = func() time.Time { return env.clock }
-	tool.lookPath = func(name string) (string, error) { return "/usr/bin/" + name, nil }
+	// This fake desktop has spectacle only (M-F6 chain: other
+	// backends must report absent, not silently "present").
+	tool.lookPath = func(name string) (string, error) {
+		if name == "spectacle" {
+			return "/usr/bin/spectacle", nil
+		}
+		return "", os.ErrNotExist
+	}
 	tool.execCmd = func(ctx context.Context, name string, args ...string) (string, error) {
 		if name == "spectacle" && len(args) == 1 && args[0] == "--version" {
 			return "spectacle 6.6.5\n", nil

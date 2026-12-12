@@ -42,8 +42,12 @@ internal/memory  FileStore: JSON file, atomic writes, facts + 200-msg
                Also typed memories (~/.orion/memories/*.md) with
                recall v2, drift verification, and session extraction.
 internal/messaging Telegram gateway (Bot API over HTTP, long polling)
-               + CLI channel. Telegram ONLY — no WhatsApp/Baileys.
-               Both channels call app.Handle -> same agent, same memory.
+               + Discord adapter (opt-in, OFF by default, M-E1:
+               REST + hand-rolled gateway WebSocket, allowlist +
+               mention-or-DM, per-(channel,user) sessions on the
+               same TurnFunc; approvals route to the Telegram
+               owner) + CLI channel. No WhatsApp/Baileys.
+               All channels call app.Handle -> same agent, same memory.
                22 slash commands, per-chat session store
                (sessions.json), sender check + owner tier.
 internal/model   Provider interface {Chat, Stream} + providers:

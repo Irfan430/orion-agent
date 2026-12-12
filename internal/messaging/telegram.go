@@ -1,7 +1,9 @@
 // Package messaging provides Orion's messaging channels.
 //
-// Telegram is the only remote messaging channel. There is deliberately no
-// WhatsApp / Baileys support in this package.
+// Telegram is the primary remote messaging channel; Discord is an
+// opt-in second channel (M-E1, off by default — see discord.go).
+// There is deliberately no WhatsApp / Baileys support in this
+// package.
 //
 // The Telegram gateway talks to the Bot API over plain HTTP with no
 // external dependencies, so it can be tested against an httptest server
@@ -21,6 +23,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -477,10 +480,13 @@ type CallbackHandler func(ctx context.Context, q TGCallbackQuery) error
 // mutex. A gateway is created with NewTelegramGateway; the token is never
 // logged.
 //
-// Sender authorisation: when an allowlist is set (WithAllowedChats),
-// Poll drops messages from any other chat before the handler runs.
-// Anyone who discovers the bot username could otherwise drive the OS
-// agent, including its shell tool.
+// Sender authorisation: Poll drops messages from any chat that is
+// neither allowlisted (WithAllowedChats) nor the owner's private
+// chat (WithOwnerID) before the handler runs — and with no allowlist
+// and no owner it drops every chat (fail-closed, P0 #9; the only
+// exception is the explicit time-boxed allow-all opt-in). Anyone who
+// discovers the bot username could otherwise drive the OS agent,
+// including its shell tool.
 //
 // The allowlist is ALSO the sender allowlist (P1-O4): a message is
 // accepted only when its SENDER's user ID is allowlisted, not merely
@@ -490,8 +496,7 @@ type CallbackHandler func(ctx context.Context, q TGCallbackQuery) error
 // members' messages are dropped even though the group itself is
 // allowlisted. A message with no sender (channel posts, anonymous
 // admins) is dropped: there is nobody to authorise. See
-// IsSenderAllowed; IsChatAllowed is unchanged (another worker owns
-// it) and still runs first.
+// IsSenderAllowed; IsChatAllowed runs first.
 type TelegramGateway struct {
 	token   string
 	baseURL string
@@ -511,6 +516,12 @@ type TelegramGateway struct {
 	// pollHTTPTimeout). A field, not a constant read, so tests can
 	// shrink it without waiting out a real 45s deadline.
 	pollTimeout time.Duration
+	// rateLimitSleep waits out a 429 retry_after. Nil means a real
+	// context-cancellable timer; tests substitute a recorder so a
+	// 45s flood wait can be asserted without sleeping it. It guards
+	// both the send-path retry in call and the poll loop's backoff
+	// wait, so both waits share one seam and one cancellation rule.
+	rateLimitSleep func(ctx context.Context, d time.Duration) error
 	// pollWatchdogInterval is this gateway's watchdog (default
 	// pollWatchdogInterval). A field so tests can shrink it.
 	pollWatchdogInterval time.Duration
@@ -545,6 +556,44 @@ type TelegramGateway struct {
 	pollRebuilding bool
 	offset         int64
 	mu             sync.Mutex
+	// offsetPath, when set by WithOffsetPersistence, is the
+	// data-dir file the decided watermark is persisted to on
+	// every advance and reloaded from at construction, so a
+	// restart resumes past decided updates instead of replaying
+	// them (the /restart double-restart, live 2026-12-12: the
+	// offset was in-memory only, exit-42 raced the confirming
+	// getUpdates, Telegram re-delivered the /restart update to
+	// the new process, and it restarted again). offsetPersistMu
+	// serialises the file writes; offsetPersisted is the last
+	// value known durable, so a stale concurrent advance can
+	// never write the file backwards. offsetPersistFailed makes
+	// the persist-failure log fire once per outage, not per
+	// advance. offsetLoadErr records a corrupt/unreadable state
+	// file at construction (offset starts at 0, replay-safe);
+	// PollStream logs it at start, when a logger is installed.
+	offsetPath          string
+	offsetPersistMu     sync.Mutex
+	offsetPersisted     int64
+	offsetPersistFailed bool
+	// offsetPersistDirty records that the last persist failed, so
+	// the next advance retries even when neither the watermark
+	// nor the decided-ahead set changed since.
+	offsetPersistDirty bool
+	offsetLoadErr      error
+	// offsetAhead is the persisted decided-ahead set: update ids
+	// already decided but still behind an earlier in-flight
+	// update, so the watermark cannot pass them yet. It persists
+	// alongside the watermark (lines after the first in
+	// OffsetStateFileName) and seeds PollStream's decided set on
+	// the next start, so a /restart confirmed behind a slow turn
+	// still cannot replay. Entries leave only when the watermark
+	// passes them. Guarded by offsetPersistMu.
+	offsetAhead map[int64]bool
+	// pollConfirm is the running PollStream's markDecided,
+	// installed for the loop's lifetime so ConfirmCurrentUpdate
+	// (the /restart path) can decide+persist its own update
+	// before triggering the restart. Guarded by mu.
+	pollConfirm func(id int64) error
 	// updatesFilterSent records whether a getUpdates call has
 	// already carried allowedUpdates (F-A16-2). It is set only
 	// after a fetch SUCCEEDS: a failed fetch may never have
@@ -567,8 +616,20 @@ type TelegramGateway struct {
 	// poller, so no second fetcher can observe the un-advanced
 	// offset mid-batch.
 	fetchMu sync.Mutex
-	// allowedChats is nil when no allowlist is set (all chats pass).
+	// allowedChats is nil/empty when no allowlist is set. That is
+	// FAIL-CLOSED (P0 #9): only the owner (ownerID, when set) and
+	// the explicit time-boxed allow-all opt-in pass; every other
+	// chat is refused. An empty allowlist must never silently mean
+	// "everyone" at the enforcement point, even if a caller forgets
+	// the startup CheckTelegramAllowlist guard.
 	allowedChats map[int64]bool
+	// ownerID is the resolved owner user ID (WithOwnerID; see
+	// ResolveOwnerID): explicit telegram_owner_id when configured,
+	// else the first positive telegram_allowed_chats entry. 0 means
+	// no owner. The owner always passes IsChatAllowed (their
+	// private chat ID equals their user ID) and IsSenderAllowed,
+	// even when the allowlist is empty or does not list them.
+	ownerID int64
 	// allowAll is set by WithAllowAll when the operator explicitly
 	// opted into allowing every chat (P2-O5). With no allowlist the
 	// opt-in allows all chats — but only inside allowAllWindow from
@@ -762,6 +823,22 @@ func (g *TelegramGateway) logf(format string, args ...any) {
 	g.logger(format, args...)
 }
 
+// sendFinalReply sends a user-visible final reply (the turn's
+// answer, an apology, or an honest cannot-process note) and logs
+// any failure with the chat id and the transport error — never the
+// message content. These sends used to discard the error (_ =),
+// so a lost final reply left no trace anywhere (P0 #10). There is
+// deliberately no retry here: SendMessage has no idempotency key
+// and splits long text into chunks, so a blind re-send could
+// duplicate chunks that already landed; rate-limit handling
+// belongs in the send path itself. A failed send still never
+// fails the turn or polling.
+func (g *TelegramGateway) sendFinalReply(ctx context.Context, chatID int64, what, text string) {
+	if err := g.SendMessage(ctx, chatID, text); err != nil {
+		g.logf("telegram poll: %s to chat %d failed: %v", what, chatID, err)
+	}
+}
+
 // logReceivedUpdate records one update GetUpdates returned: its id,
 // its kind, and the sender/chat ids. Message text and callback data
 // are NEVER logged (the text is user/model content; the data holds a
@@ -792,9 +869,10 @@ func (g *TelegramGateway) logReceivedUpdate(upd Update) {
 }
 
 // WithAllowedChats restricts Poll to messages from the given chat IDs
-// (private chats are positive, groups negative). With no IDs the option
-// is a no-op; with at least one, every other chat is dropped before the
-// handler runs. Use config.TelegramAllowedChats to drive this.
+// (private chats are positive, groups negative). With no (or only zero)
+// IDs the allowlist stays empty and IsChatAllowed fails closed (P0 #9):
+// only the owner and the explicit allow-all opt-in pass. Use
+// config.TelegramAllowedChats to drive this.
 func WithAllowedChats(ids ...int64) GatewayOption {
 	return func(g *TelegramGateway) {
 		if len(ids) == 0 {
@@ -807,6 +885,21 @@ func WithAllowedChats(ids ...int64) GatewayOption {
 			if id != 0 {
 				g.allowedChats[id] = true
 			}
+		}
+	}
+}
+
+// WithOwnerID records the resolved owner user ID on the gateway
+// (see ResolveOwnerID). The owner passes IsChatAllowed and
+// IsSenderAllowed even when the allowlist is empty or does not list
+// them, so an explicit telegram_owner_id alone is a complete,
+// fail-closed configuration: owner in, everyone else out. A
+// non-positive ID is ignored (no owner): a group chat ID can never
+// be the owner.
+func WithOwnerID(id int64) GatewayOption {
+	return func(g *TelegramGateway) {
+		if id > 0 {
+			g.ownerID = id
 		}
 	}
 }
@@ -968,31 +1061,42 @@ func persistAllowAllDeadline(path string, deadline time.Time) error {
 }
 
 // IsChatAllowed reports whether chatID may drive the agent through this
-// gateway. With no allowlist set, every chat is allowed. That is the
-// per-chat enforcement only: the daemon entry points refuse to start
-// polling with an empty allowlist at all (see CheckTelegramAllowlist),
-// so a gateway with no allowlist should only ever exist in tests or
-// behind an explicit allow-all opt-in.
+// gateway. FAIL-CLOSED (P0 #9): a chat passes only when it is
+// allowlisted, or it is the owner's private chat (chat ID == owner
+// user ID), or the explicit allow-all opt-in window is open. An
+// empty/missing allowlist with no owner and no opt-in refuses EVERY
+// chat — the daemon entry points also refuse to start polling in
+// that state (see CheckTelegramAllowlist), but enforcement here must
+// not depend on every caller remembering that guard. Chat ID 0 is
+// never a real chat and is always refused.
 //
 // TIME-BOX (P2-O5): the allow-all opt-in (WithAllowAll) is enforced
 // here and nowhere else. Inside the window every chat passes; once
-// it elapses every chat is refused, including chats that were
-// allowed a moment earlier. The expiry is logged once (via the
-// gateway logger, when set) so the daemon log shows why the bot
-// went silent instead of failing silently.
+// it elapses every non-allowlisted, non-owner chat is refused,
+// including chats that were allowed a moment earlier. The expiry is
+// logged once (via the gateway logger, when set) so the daemon log
+// shows why the bot went silent instead of failing silently. When
+// an allowlist is set it wins over the opt-in: a non-listed,
+// non-owner chat is refused even inside the window.
 func (g *TelegramGateway) IsChatAllowed(chatID int64) bool {
+	if chatID == 0 {
+		return false
+	}
+	if g.ownerID != 0 && chatID == g.ownerID {
+		return true
+	}
 	if len(g.allowedChats) > 0 {
 		return g.allowedChats[chatID]
 	}
 	if !g.allowAll {
-		return true
+		return false
 	}
 	if g.allowAllSince.IsZero() {
-		// Hand-built gateway with no start time recorded: there is
-		// no window to measure, so nothing to expire. Gateways
-		// built by NewTelegramGateway always set the start time
-		// through WithAllowAll.
-		return true
+		// No window start recorded: there is no window to
+		// measure, so fail closed rather than open forever.
+		// Gateways built by NewTelegramGateway always set the
+		// start time through WithAllowAll/WithAllowAllPersisted.
+		return false
 	}
 	window := g.allowAllWindow
 	if window <= 0 {
@@ -1017,43 +1121,64 @@ func (g *TelegramGateway) IsChatAllowed(chatID int64) bool {
 // user ID equals the chat ID, so existing configs are unaffected),
 // and a group chat's allowlisting must never authorise every member
 // of the group. A nil sender (channel posts, anonymous admins) is
-// never allowed — there is nobody to authorise.
-//
-// When no allowlist is set, IsChatAllowed's own rule decides: a
-// gateway with no allowlist and no allow-all opt-in allows
-// everyone (tests and the explicit opt-in path); with the allow-all
-// opt-in, the window still applies. A nil sender is refused even
-// then.
+// never allowed — there is nobody to authorise. The owner always
+// passes (so the owner can drive the bot from an allowlisted group
+// even when not personally listed). Otherwise IsChatAllowed's rule
+// decides, which fails closed when no allowlist is set (P0 #9) and
+// applies the allow-all window when opted in.
 func (g *TelegramGateway) IsSenderAllowed(from *TGUser) bool {
 	if from == nil || from.ID == 0 {
 		return false
+	}
+	if g.ownerID != 0 && from.ID == g.ownerID {
+		return true
 	}
 	if len(g.allowedChats) > 0 {
 		return g.allowedChats[from.ID]
 	}
 	// No allowlist: mirror the chat decision (allow-all window
-	// included) so the two checks can never disagree about an
-	// open gateway.
+	// included, fail-closed otherwise) so the two checks can
+	// never disagree about an open gateway.
 	return g.IsChatAllowed(from.ID)
 }
 
 // OwnerIDFromAllowlist derives the owner user ID from the Telegram
-// allowlist: the FIRST entry is the owner. The owner is the
-// operator who installed the bot; their private chat ID is their
-// user ID, and the allowlist is ordered with the owner first by
-// convention (the daemon logs the derivation at startup so a
-// mis-ordered list is visible). There is deliberately no config
-// field for the owner: the allowlist already names them, and a
-// second source of truth would drift. An empty allowlist has no
-// owner (0): daemon-wide operations are then refused for everyone
-// until an allowlist exists.
+// allowlist for configs with no explicit telegram_owner_id: the
+// FIRST POSITIVE entry is the owner (backward compatibility — the
+// live setup lists the owner first). Zero entries and negative
+// group chat IDs are skipped: the owner is a user, and a group
+// "owner" would silently leave owner-only operations unreachable
+// (they compare sender IDs). An allowlist with no positive entry
+// has no owner (0): owner-only operations are then refused for
+// everyone. Prefer ResolveOwnerID, which honours an explicit
+// telegram_owner_id so reordering the allowlist can never silently
+// transfer ownership.
 func OwnerIDFromAllowlist(allowedChats []int64) int64 {
 	for _, id := range allowedChats {
-		if id != 0 {
+		if id > 0 {
 			return id
 		}
 	}
 	return 0
+}
+
+// ResolveOwnerID resolves the owner user ID from config: an explicit
+// telegram_owner_id (positive) always wins, so ownership is a named
+// fact, not a list-position convention. When it is unset (0) the
+// owner falls back to OwnerIDFromAllowlist — but only from an
+// explicitly configured, non-empty allowlist; an empty allowlist
+// with no explicit owner has no owner (0) and owner-only operations
+// are refused for everyone. A negative explicit ID is invalid
+// (config validation rejects it); here it fails closed to no owner
+// rather than falling back to a guess.
+func ResolveOwnerID(explicitOwnerID int64, allowedChats []int64) int64 {
+	if explicitOwnerID > 0 {
+		return explicitOwnerID
+	}
+	if explicitOwnerID < 0 {
+		return 0
+	}
+	return OwnerIDFromAllowlist(allowedChats)
 }
 
 // SetCallbackHandler installs the handler for callback-query
@@ -1133,18 +1258,26 @@ func SenderIDFromContext(ctx context.Context) (int64, bool) {
 
 // CheckTelegramAllowlist enforces the daemon startup rule for the
 // Telegram allowlist: polling may start only when at least one chat
-// is allowlisted, or when allowAll was explicitly opted into. An
-// empty allowlist with allowAll false is an error, because with no
-// allowlist any Telegram chat could drive the agent (including
-// shell_exec). The error tells the operator how to find their chat
-// ID and how to fix the config; every polling entry point
-// (oriond, `orion telegram poll`, `orion daemon`) reports it and
-// exits non-zero.
-func CheckTelegramAllowlist(allowedChats []int64, allowAll bool) error {
-	if len(allowedChats) > 0 || allowAll {
+// is allowlisted, an explicit owner is configured (owner-only,
+// fail-closed for everyone else), or allowAll was explicitly opted
+// into. An empty allowlist with no owner and allowAll false is an
+// error, because any Telegram chat could otherwise drive the agent
+// (including shell_exec). Zero entries do not count as an allowlist
+// (0 is never a real chat). The error tells the operator how to
+// find their chat ID and how to fix the config; every polling entry
+// point (oriond, `orion telegram poll`, `orion daemon`) reports it
+// and exits non-zero. IsChatAllowed enforces the same rule at the
+// gateway, so this guard is defense in depth, not the only line.
+func CheckTelegramAllowlist(allowedChats []int64, ownerID int64, allowAll bool) error {
+	if ownerID > 0 || allowAll {
 		return nil
 	}
-	return errors.New("refusing to start Telegram polling: telegram_allowed_chats is empty, so ANY Telegram chat could drive the agent (including shell_exec); set telegram_allowed_chats in config.json to your chat ID(s), or set allow_all_telegram_chats=true only if you really mean to allow every chat — to find your chat ID, start the daemon once with allow_all_telegram_chats=true and send /whoami to the bot, or check the daemon log for the dropped-chat ID logged when a non-allowlisted chat messages the bot while it is polling")
+	for _, id := range allowedChats {
+		if id != 0 {
+			return nil
+		}
+	}
+	return errors.New("refusing to start Telegram polling: telegram_allowed_chats is empty and no telegram_owner_id is set, so ANY Telegram chat could drive the agent (including shell_exec); set telegram_allowed_chats in config.json to your chat ID(s) (and telegram_owner_id to your user ID), or set allow_all_telegram_chats=true only if you really mean to allow every chat — to find your chat ID, start the daemon once with allow_all_telegram_chats=true and send /whoami to the bot, or check the daemon log for the dropped-chat ID logged when a non-allowlisted chat messages the bot while it is polling")
 }
 
 // NewTelegramGateway creates a TelegramGateway for the given bot token.
@@ -1192,6 +1325,204 @@ func (g *TelegramGateway) Offset() int64 {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.offset
+}
+
+// OffsetStateFileName is the file in the data dir that records the
+// decided getUpdates watermark (the next update_id to request, the
+// first decimal line, 0600; any following lines are decided-ahead
+// update ids the watermark cannot pass yet), written atomically on
+// every advance when
+// WithOffsetPersistence is set. It is the offset's memory across
+// restarts: without it the offset starts at 0 and Telegram
+// re-delivers every update it never saw confirmed — including a
+// /restart update whose process exited before the confirming poll
+// (the 2026-12-12 double-restart).
+const OffsetStateFileName = "telegram-offset"
+
+// Loader caps for the offset state file: a legitimate file is one
+// watermark line plus the decided-ahead ids stuck behind an
+// in-flight update — small. Anything past these caps is tampered
+// or torn beyond trust and loads as corrupt (offset 0, replay-safe)
+// instead of being read into memory unbounded.
+const (
+	maxOffsetStateBytes = 256 << 10
+	maxOffsetAhead      = 16384
+)
+
+var errOffsetStateTooLarge = errors.New("messaging: telegram offset state file too large")
+
+// readOffsetStateFile reads the offset state file with a hard size
+// cap (see maxOffsetStateBytes).
+func readOffsetStateFile(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxOffsetStateBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > maxOffsetStateBytes {
+		return nil, errOffsetStateTooLarge
+	}
+	return raw, nil
+}
+
+// truncateOffsetStateEcho bounds the raw file content echoed in a
+// corrupt-state log line, so a tampered file cannot flood the log.
+func truncateOffsetStateEcho(raw []byte) string {
+	s := strings.TrimSpace(string(raw))
+	if len(s) > 128 {
+		return s[:128] + "…"
+	}
+	return s
+}
+
+// WithOffsetPersistence persists the decided watermark in the data
+// dir (see OffsetStateFileName) and reloads it at construction:
+//
+//   - file present and valid: polling resumes at the recorded
+//     watermark. The first getUpdates carries it, confirming every
+//     decided update server-side; none of them replays. Updates
+//     that were in flight (undecided) at exit sit at or above the
+//     watermark and are re-delivered — at-least-once for normal
+//     turns is preserved, because the watermark only ever passes
+//     the longest contiguous run of decided updates (F-A8-2).
+//   - file missing: first start, offset 0; the file is created on
+//     the first advance.
+//   - file corrupt or unreadable: offset 0 (replay-safe — updates
+//     may repeat, none is skipped) and PollStream logs the file
+//     name at start. A torn write cannot produce this: writes are
+//     atomic (temp file + fsync + rename + dir sync).
+//
+// With an empty dataDir this is a no-op (in-memory offset only),
+// for hand-built gateways and tests. The daemon wires it in both
+// Telegram entrypoints; the single-instance flock means only one
+// poller ever writes the file.
+func WithOffsetPersistence(dataDir string) GatewayOption {
+	return func(g *TelegramGateway) {
+		if strings.TrimSpace(dataDir) == "" {
+			return
+		}
+		path := filepath.Join(dataDir, OffsetStateFileName)
+		g.offsetPath = path
+		raw, err := readOffsetStateFile(path)
+		switch {
+		case err == nil:
+			lines := strings.Fields(string(raw))
+			if len(lines) == 0 {
+				g.offsetLoadErr = fmt.Errorf("messaging: telegram offset state %q is corrupt (empty); starting at offset 0, decided updates may replay once (delete the file if this repeats)", path)
+				return
+			}
+			v, perr := strconv.ParseInt(lines[0], 10, 64)
+			if perr != nil || v < 0 {
+				g.offsetLoadErr = fmt.Errorf("messaging: telegram offset state %q is corrupt (%q); starting at offset 0, decided updates may replay once (delete the file if this repeats)", path, truncateOffsetStateEcho(raw))
+				return
+			}
+			if len(lines)-1 > maxOffsetAhead {
+				g.offsetLoadErr = fmt.Errorf("messaging: telegram offset state %q is corrupt (%d decided-ahead ids, cap %d); starting at offset 0, decided updates may replay once (delete the file if this repeats)", path, len(lines)-1, maxOffsetAhead)
+				return
+			}
+			ahead := map[int64]bool{}
+			for _, line := range lines[1:] {
+				id, perr := strconv.ParseInt(line, 10, 64)
+				if perr != nil || id < v {
+					g.offsetLoadErr = fmt.Errorf("messaging: telegram offset state %q is corrupt (%q); starting at offset 0, decided updates may replay once (delete the file if this repeats)", path, truncateOffsetStateEcho(raw))
+					return
+				}
+				ahead[id] = true
+			}
+			g.offset = v
+			g.offsetPersisted = v
+			g.offsetAhead = ahead
+		case os.IsNotExist(err):
+			// First start: offset 0, file created on first advance.
+		case errors.Is(err, errOffsetStateTooLarge):
+			g.offsetLoadErr = fmt.Errorf("messaging: telegram offset state %q is corrupt (over %d bytes); starting at offset 0, decided updates may replay once (delete the file if this repeats)", path, maxOffsetStateBytes)
+		default:
+			g.offsetLoadErr = fmt.Errorf("messaging: telegram offset state %q could not be read (%v); starting at offset 0, decided updates may replay once", path, err)
+		}
+	}
+}
+
+// persistOffset atomically writes the watermark (one decimal line,
+// 0600): the same temp-file + fsync + rename + dir-sync idiom as
+// the allow-all and session stores, so a crash mid-write can never
+// leave a torn file behind.
+func persistOffset(path string, offset int64, ahead []int64) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("messaging: create telegram offset state dir %q: %w", dir, err)
+	}
+	var b strings.Builder
+	b.WriteString(strconv.FormatInt(offset, 10) + "\n")
+	for _, id := range ahead {
+		b.WriteString(strconv.FormatInt(id, 10) + "\n")
+	}
+	data := []byte(b.String())
+	tmp, err := os.CreateTemp(dir, ".telegram-offset-*.tmp")
+	if err != nil {
+		return fmt.Errorf("messaging: create temp telegram offset state file: %w", err)
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("messaging: chmod temp telegram offset state file: %w", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("messaging: write temp telegram offset state file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("messaging: sync temp telegram offset state file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("messaging: close temp telegram offset state file: %w", err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return fmt.Errorf("messaging: rename temp telegram offset state file: %w", err)
+	}
+	if err := syncSessionDir(dir); err != nil {
+		return fmt.Errorf("messaging: sync telegram offset state dir %q: %w", dir, err)
+	}
+	return nil
+}
+
+// ConfirmCurrentUpdate marks the Telegram update carried by ctx
+// (see core.WithUpdateID) decided and persists the watermark past
+// it, synchronously. It exists for /restart: the command confirms
+// its own update BEFORE triggering the restart, so the exit-42
+// path can no longer race markDecided/the confirming poll and
+// Telegram never re-delivers the /restart update to the new
+// process (exactly-once effect; the 2026-12-12 double-restart).
+// The contiguous-run rule still applies to the watermark: if an
+// earlier update is still in flight it stays behind that update,
+// and this update persists in the decided-ahead set instead (see
+// offsetAhead), seeding the next PollStream's decided set — so
+// even behind a slow turn the /restart update is never
+// re-dispatched after the restart, while the slow turn itself
+// replays at-least-once.
+//
+// A ctx carrying no update id (Discord, CLI, tests) is a no-op:
+// there is no Telegram update to confirm. An update id with no
+// PollStream running is an error — confirming blind could skip
+// undecided earlier updates. A persistence failure is returned so
+// the caller can refuse the restart rather than risk a replay.
+func (g *TelegramGateway) ConfirmCurrentUpdate(ctx context.Context) error {
+	id := core.UpdateIDFromContext(ctx)
+	if id == 0 {
+		return nil
+	}
+	g.mu.Lock()
+	confirm := g.pollConfirm
+	g.mu.Unlock()
+	if confirm == nil {
+		return fmt.Errorf("messaging: cannot confirm telegram update %d: no poller is running", id)
+	}
+	return confirm(id)
 }
 
 // --- getUpdates poll recovery (live incident 2026-11-15 01:28–01:36) ---
@@ -1562,19 +1893,110 @@ type apiResponse struct {
 	Description string          `json:"description"`
 	ErrorCode   int             `json:"error_code"`
 	Result      json.RawMessage `json:"result"`
+	// Parameters carries flood-control detail on a 429:
+	// retry_after is the number of seconds Telegram requires the
+	// client to wait before repeating the request (P0 #4). It was
+	// previously dropped, so sends were lost on the first 429 and
+	// the poll loop retried on its generic 1-5s backoff, hammering
+	// Telegram inside the flood wait.
+	Parameters *struct {
+		RetryAfter int `json:"retry_after"`
+	} `json:"parameters"`
 }
 
-// call performs one Bot API call and returns the decoded result payload.
-// method is the Bot API method name (e.g. "getMe"). query holds URL query
-// parameters for GET calls; body, when non-nil, is JSON-encoded and sent
-// as a POST. All errors are wrapped with the method name.
+// Rate-limit (429) retry bounds (P0 #4), mirroring the Discord
+// gateway's restWithRetry: a bounded number of attempts, each wait
+// honouring Telegram's retry_after up to a sane cap. The poll loop
+// caps a single wait higher (it loops anyway, so a longer flood wait
+// is honoured across iterations while PollHealth stays truthful and
+// shutdown stays prompt); a send-path caller is blocked for the
+// whole wait, so its per-wait cap is lower and its context bounds
+// the total.
+const (
+	telegramMaxRateLimitAttempts = 4
+	telegramRateLimitMaxWait     = 60 * time.Second
+	telegramPollRateLimitMaxWait = 5 * time.Minute
+	// telegramRateLimitDefaultWait applies when a 429 carries no
+	// retry_after (a proxy or a trimmed error body): wait at least
+	// this long instead of retrying instantly.
+	telegramRateLimitDefaultWait = time.Second
+	// telegramMaxRetryAfter clamps a server-supplied retry_after
+	// before it is converted to time.Duration: an absurd value
+	// (buggy or hostile server/proxy) would overflow int64
+	// nanoseconds in seconds*time.Second and wrap, possibly
+	// negative, defeating the per-wait caps above. Real flood
+	// waits are far below a day, and every wait is capped well
+	// under this anyway — the clamp only keeps the reported
+	// RetryAfter sane.
+	telegramMaxRetryAfter = 24 * time.Hour
+)
+
+// sleepRateLimit waits d, returning early with the context's error
+// when ctx is cancelled. Tests substitute g.rateLimitSleep.
+func (g *TelegramGateway) sleepRateLimit(ctx context.Context, d time.Duration) error {
+	if g.rateLimitSleep != nil {
+		return g.rateLimitSleep(ctx, d)
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// call performs one Bot API call and returns the decoded result
+// payload, retrying flood control (HTTP 429) after Telegram's
+// retry_after (P0 #4). A 429 means the request was NOT processed,
+// so repeating it cannot duplicate a message or an edit — dropping
+// it instead lost replies outright. Two methods are exempt:
+// getUpdates, whose retry cadence belongs to PollStream (poll
+// health, watchdog, fatal-error handling all observe each failed
+// attempt), and sendChatAction, a best-effort typing indicator the
+// typing ticker re-sends every few seconds — blocking it on a flood
+// wait helps nothing. Every other method (sendMessage, edits,
+// answerCallbackQuery, getMe, setMyCommands, getFile, ...) retries
+// up to telegramMaxRateLimitAttempts total attempts; the final 429
+// is returned carrying its retry_after for the caller.
+func (g *TelegramGateway) call(ctx context.Context, method string, query url.Values, body any) (json.RawMessage, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var lastErr error
+	for attempt := 0; attempt < telegramMaxRateLimitAttempts; attempt++ {
+		result, err := g.callOnce(ctx, method, query, body)
+		if err == nil {
+			return result, nil
+		}
+		lastErr = err
+		var apiErr *apiError
+		if method == "getUpdates" || method == "sendChatAction" ||
+			!errors.As(err, &apiErr) || !apiErr.isRateLimited() ||
+			attempt == telegramMaxRateLimitAttempts-1 {
+			return nil, err
+		}
+		wait := apiErr.rateLimitWait(telegramRateLimitMaxWait)
+		g.logf("telegram %s: rate limited (429), retrying in %s (attempt %d/%d)", method, wait, attempt+2, telegramMaxRateLimitAttempts)
+		if err := g.sleepRateLimit(ctx, wait); err != nil {
+			return nil, fmt.Errorf("messaging: telegram %s: waiting out rate limit: %w", method, err)
+		}
+	}
+	return nil, lastErr
+}
+
+// callOnce performs a single Bot API attempt. method is the Bot API
+// method name (e.g. "getMe"). query holds URL query parameters for
+// GET calls; body, when non-nil, is JSON-encoded and sent as a POST.
+// All errors are wrapped with the method name.
 //
 // Token safety: every error that can carry the token (notably the
 // *url.Error from client.Do, which embeds the request URL) leaves this
 // function wrapped by g.redact. Only that wrapped error is safe to log;
 // the raw error underneath it still contains the token (see
 // redactedError).
-func (g *TelegramGateway) call(ctx context.Context, method string, query url.Values, body any) (json.RawMessage, error) {
+func (g *TelegramGateway) callOnce(ctx context.Context, method string, query url.Values, body any) (json.RawMessage, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1639,33 +2061,100 @@ func (g *TelegramGateway) call(ctx context.Context, method string, query url.Val
 		return nil, fmt.Errorf("messaging: telegram %s: read response: %w", method, err)
 	}
 
+	result, err := parseAPIResponse(method, resp, data)
+	if err != nil {
+		return nil, g.redact(err)
+	}
+	return result, nil
+}
+
+// parseAPIResponse decodes one Bot API response, shared by
+// callOnce and the multipart media upload so both classify
+// failures identically. A nil error means an otherwise-successful
+// response (HTTP 200 and "ok": true); the media caller checks its
+// upload writer error only then, because a server that rejects
+// early (e.g. 429 without draining a large upload) kills the
+// writer with a closed-pipe error that must not mask the real
+// response error. A non-OK response returns an apiError carrying
+// retry_after; an undecodable 429 (an HTML error page from a
+// proxy in front of the Bot API) synthesizes that apiError from
+// the status and Retry-After header instead of returning the
+// decode error, so flood control is still retried. Other
+// undecodable bodies keep the decode error. Callers wrap the
+// returned error in g.redact.
+func parseAPIResponse(method string, resp *http.Response, data []byte) (json.RawMessage, error) {
 	var env apiResponse
 	if err := json.Unmarshal(data, &env); err != nil {
+		if resp.StatusCode == http.StatusTooManyRequests {
+			return nil, fmt.Errorf("messaging: telegram %s: %w", method, apiErrorFromResponse(method, resp, &apiResponse{}, data))
+		}
 		return nil, fmt.Errorf("messaging: telegram %s: decode response (HTTP %d): %w", method, resp.StatusCode, err)
 	}
 	if resp.StatusCode != http.StatusOK || !env.OK {
-		desc := env.Description
-		if desc == "" {
-			desc = strings.TrimSpace(string(data))
-			if desc == "" {
-				desc = http.StatusText(resp.StatusCode)
-			}
-		}
-		// Cap the description: the raw-body fallback above can be up
-		// to the 10 MiB read cap, and an uncapped body would land in
-		// the returned error (and from there in stderr, logs, or a
-		// reply sent back to the chat). The message shape is
-		// unchanged — apiError formats exactly like the old
-		// fmt.Errorf calls did.
-		apiErr := &apiError{
-			Method:      method,
-			StatusCode:  resp.StatusCode,
-			Code:        env.ErrorCode,
-			Description: truncateErrorDescription(desc),
-		}
-		return nil, g.redact(fmt.Errorf("messaging: telegram %s: %w", method, apiErr))
+		return nil, fmt.Errorf("messaging: telegram %s: %w", method, apiErrorFromResponse(method, resp, &env, data))
 	}
 	return env.Result, nil
+}
+
+// apiErrorFromResponse builds the apiError for a failed Bot API
+// response, shared by callOnce and the multipart media upload so
+// both parse retry_after identically. The description is capped:
+// the raw-body fallback can be up to the 10 MiB read cap, and an
+// uncapped body would land in the returned error (and from there in
+// stderr, logs, or a reply sent back to the chat).
+func apiErrorFromResponse(method string, resp *http.Response, env *apiResponse, data []byte) *apiError {
+	desc := env.Description
+	if desc == "" {
+		desc = strings.TrimSpace(string(data))
+		if desc == "" {
+			desc = http.StatusText(resp.StatusCode)
+		}
+	}
+	apiErr := &apiError{
+		Method:      method,
+		StatusCode:  resp.StatusCode,
+		Code:        env.ErrorCode,
+		Description: truncateErrorDescription(desc),
+	}
+	if env.Parameters != nil && env.Parameters.RetryAfter > 0 {
+		apiErr.RetryAfter = clampRetryAfterSeconds(int64(env.Parameters.RetryAfter))
+	} else {
+		// Fallback for a 429 whose body carried no parameters
+		// (e.g. a proxy in front of the Bot API).
+		apiErr.RetryAfter = retryAfterFromHeader(resp.Header.Get("Retry-After"))
+	}
+	return apiErr
+}
+
+// clampRetryAfterSeconds converts a retry_after in seconds to a
+// Duration, clamped to telegramMaxRetryAfter BEFORE the
+// multiplication so a huge value cannot overflow and wrap.
+func clampRetryAfterSeconds(secs int64) time.Duration {
+	if secs <= 0 {
+		return 0
+	}
+	if secs > int64(telegramMaxRetryAfter/time.Second) {
+		return telegramMaxRetryAfter
+	}
+	return time.Duration(secs) * time.Second
+}
+
+// retryAfterFromHeader parses a Retry-After header (seconds,
+// possibly fractional) with the same clamp; an absent, unparsable,
+// or non-positive header yields 0. The !(secs > 0) check also
+// rejects NaN, and +Inf lands on the clamp.
+func retryAfterFromHeader(hdr string) time.Duration {
+	if hdr == "" {
+		return 0
+	}
+	secs, err := strconv.ParseFloat(hdr, 64)
+	if err != nil || !(secs > 0) {
+		return 0
+	}
+	if secs > float64(telegramMaxRetryAfter/time.Second) {
+		return telegramMaxRetryAfter
+	}
+	return time.Duration(secs * float64(time.Second))
 }
 
 // apiError is a Bot API error: either a non-2xx HTTP status, a
@@ -1682,13 +2171,42 @@ type apiError struct {
 	StatusCode  int
 	Code        int
 	Description string
+	// RetryAfter is Telegram's parameters.retry_after on a 429
+	// (0 when the response carried none).
+	RetryAfter time.Duration
 }
 
 func (e *apiError) Error() string {
+	msg := fmt.Sprintf("HTTP %d: %s", e.StatusCode, e.Description)
 	if e.Code != 0 {
-		return fmt.Sprintf("HTTP %d, error %d: %s", e.StatusCode, e.Code, e.Description)
+		msg = fmt.Sprintf("HTTP %d, error %d: %s", e.StatusCode, e.Code, e.Description)
 	}
-	return fmt.Sprintf("HTTP %d: %s", e.StatusCode, e.Description)
+	if e.RetryAfter > 0 {
+		msg += fmt.Sprintf(" (retry after %s)", e.RetryAfter)
+	}
+	return msg
+}
+
+// isRateLimited reports whether this error is flood control: a 429
+// by Telegram error_code or by HTTP status (a proxy 429 may carry
+// no error_code).
+func (e *apiError) isRateLimited() bool {
+	return e.Code == http.StatusTooManyRequests || e.StatusCode == http.StatusTooManyRequests
+}
+
+// rateLimitWait is how long to wait before repeating a rate-limited
+// request: Telegram's retry_after, a default when none was given,
+// capped at maxWait so a huge flood wait cannot park a caller (or
+// the poll loop's health reporting) indefinitely.
+func (e *apiError) rateLimitWait(maxWait time.Duration) time.Duration {
+	wait := e.RetryAfter
+	if wait <= 0 {
+		wait = telegramRateLimitDefaultWait
+	}
+	if wait > maxWait {
+		wait = maxWait
+	}
+	return wait
 }
 
 // isFatalForPoll reports whether this error can never heal by
@@ -1703,6 +2221,35 @@ func (e *apiError) isFatalForPoll() bool {
 		}
 	}
 	return false
+}
+
+// isParseEntitiesError reports whether err is Telegram's 400
+// "can't parse entities" rejection of a parse_mode message (an
+// unescaped or truncated entity, an unsupported tag). It is the one
+// send/edit failure that is safe to retry as plain text: Telegram
+// rejected the message outright, so nothing was delivered and the
+// retry cannot duplicate it. Every other error — including a
+// non-400 carrying similar text — must surface without a retry,
+// because the original may have been accepted.
+func isParseEntitiesError(err error) bool {
+	var apiErr *apiError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	code := apiErr.Code
+	if code == 0 {
+		code = apiErr.StatusCode
+	}
+	if code != http.StatusBadRequest {
+		return false
+	}
+	return strings.Contains(strings.ToLower(apiErr.Description), "parse entities")
+}
+
+// logParseFallback records a plain-text retry. Only the (redacted)
+// error is logged, never the message text.
+func logParseFallback(method string, err error) {
+	fmt.Fprintf(os.Stderr, "messaging: telegram %s: parse entities failed, retrying as plain text: %v\n", method, err)
 }
 
 // maxErrorDescriptionRunes caps an error description taken from a Bot
@@ -1781,8 +2328,18 @@ func (g *TelegramGateway) sendMessageOnce(ctx context.Context, chatID int64, tex
 // message's id, so the caller can edit it in place later. Unlike
 // SendMessage it does not split: card HTML is already capped at 4000
 // runes by TerminalCard.Render.
+//
+// If Telegram rejects the markup (400 "can't parse entities"), the
+// message is resent exactly once as plain text — same text, no
+// parse_mode — so a rendering bug degrades formatting instead of
+// losing the message. No other error is retried.
 func (g *TelegramGateway) SendMessageHTML(ctx context.Context, chatID int64, htmlText string) (int64, error) {
-	return g.sendMessageRaw(ctx, chatID, htmlText, "HTML")
+	id, err := g.sendMessageRaw(ctx, chatID, htmlText, "HTML")
+	if err != nil && isParseEntitiesError(err) {
+		logParseFallback("sendMessage", err)
+		return g.sendMessageRaw(ctx, chatID, htmlText, "")
+	}
+	return id, err
 }
 
 // SendMessageReturningID sends one plain-text message to chatID and
@@ -1926,6 +2483,20 @@ type ApprovalCards struct {
 	// ever returns a real card (msgID != 0); Peek reports the
 	// tracked message id without removing it.
 	pending map[string]bool
+	// onNote, when set, records the sent card's message ID in the
+	// pending-card store (M-F9).
+	onNote func(id string, msgID int64)
+}
+
+// SetOnNote installs the card-message recorder (WireTelegram wires
+// it to the gate's pending-card store).
+func (c *ApprovalCards) SetOnNote(fn func(id string, msgID int64)) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.onNote = fn
 }
 
 // NewApprovalCards returns an empty card tracker.
@@ -1968,6 +2539,12 @@ func (c *ApprovalCards) Note(id string, msgID int64) {
 	}
 	c.m[id] = msgID
 	delete(c.pending, id)
+	onNote := c.onNote
+	c.mu.Unlock()
+	if onNote != nil {
+		onNote(id, msgID)
+	}
+	c.mu.Lock()
 }
 
 // Peek returns the tracked message id for id without removing it:
@@ -2029,6 +2606,20 @@ func ApprovalPromptText(req permissions.ApprovalRequest) string {
 // prompt. A send failure is returned so the gate can treat the
 // prompt as undelivered.
 func ApprovalPrompter(gw *TelegramGateway, cards *ApprovalCards, logPrefix string) permissions.Prompter {
+	return ApprovalPrompterRouted(gw, cards, 0, logPrefix)
+}
+
+// ApprovalPrompterRouted is ApprovalPrompter plus Discord-origin
+// routing (M-E1): a gated tool in a Discord turn carries a
+// synthetic Discord chat id (permissions.IsDiscordSessionID),
+// which Telegram cannot address. The card goes to the OWNER's
+// Telegram chat instead — the identical gate, the identical card,
+// an approver who is unambiguously the operator — and the card
+// text names the Discord origin. With no owner configured the
+// prompter fails, so the gate denies: Discord can never become an
+// approval-free path around the gate. Telegram-origin requests
+// are unchanged.
+func ApprovalPrompterRouted(gw *TelegramGateway, cards *ApprovalCards, ownerID int64, logPrefix string) permissions.Prompter {
 	// Capture stderr once, here: the prompter runs on turn
 	// goroutines, and reading the os.Stderr global on every
 	// prompt races with any test (or embedder) that swaps it
@@ -2038,6 +2629,15 @@ func ApprovalPrompter(gw *TelegramGateway, cards *ApprovalCards, logPrefix strin
 	// production; only the read moves to setup time.
 	stderr := os.Stderr
 	return func(ctx context.Context, req permissions.ApprovalRequest) error {
+		targetChat := req.ChatID
+		text := ApprovalPromptText(req)
+		if permissions.IsDiscordSessionID(req.ChatID) {
+			if ownerID == 0 {
+				return fmt.Errorf("approval requested from Discord but no Telegram owner is configured to approve it")
+			}
+			targetChat = ownerID
+			text += "\n\nOrigin: Discord (approve here on Telegram; the Discord user cannot approve their own gated tool calls)."
+		}
 		// Note BEFORE sending (F-A20-11): the request is tracked
 		// from the moment its send starts, so a card is never
 		// observable in the outbox before the tracker knows it.
@@ -2045,7 +2645,7 @@ func ApprovalPrompter(gw *TelegramGateway, cards *ApprovalCards, logPrefix strin
 		// Take the card before Note ran and see (0, false) for
 		// a card that really existed.
 		cards.NotePending(req.ID)
-		msgID, err := gw.SendMessageWithKeyboard(ctx, req.ChatID, ApprovalPromptText(req), ApprovalKeyboard(req.ID))
+		msgID, err := gw.SendMessageWithKeyboard(ctx, targetChat, text, ApprovalKeyboard(req.ID))
 		if err == nil {
 			cards.Note(req.ID, msgID)
 			fmt.Fprintf(stderr, "%s: approval prompt: tool %q request %s chat %d card %d\n", logPrefix, req.Tool, req.ID, req.ChatID, msgID)
@@ -2067,6 +2667,15 @@ func ApprovalPrompter(gw *TelegramGateway, cards *ApprovalCards, logPrefix strin
 // cancelled, which is exactly why the request expired.
 // Best-effort: a failed edit is logged, never fatal.
 func InstallApprovalExpiry(gate *permissions.Gate, gw *TelegramGateway, cards *ApprovalCards, logPrefix string) {
+	InstallApprovalExpiryRouted(gate, gw, cards, 0, logPrefix)
+}
+
+// InstallApprovalExpiryRouted is InstallApprovalExpiry plus the
+// Discord-origin routing of ApprovalPrompterRouted: a Discord
+// request's card lives on the owner's Telegram chat, so the
+// expiry edit must address that chat, not the synthetic Discord
+// session id.
+func InstallApprovalExpiryRouted(gate *permissions.Gate, gw *TelegramGateway, cards *ApprovalCards, ownerID int64, logPrefix string) {
 	// Capture stderr once, here: the hook and its edit goroutine
 	// run on background goroutines, and reading the os.Stderr
 	// global there races with any test (or embedder) that swaps
@@ -2088,7 +2697,11 @@ func InstallApprovalExpiry(gate *permissions.Gate, gw *TelegramGateway, cards *A
 			// Log an edit failure: a failed expiry edit (e.g.
 			// message deleted) must leave a trace instead of
 			// being swallowed.
-			if err := gw.EditMessageTextMarkup(ctx, req.ChatID, msgID, "⚠️ Approval request: ⏰ Expired — no answer within the approval window. Send the request again to retry.", InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{}}); err != nil {
+			targetChat := req.ChatID
+			if permissions.IsDiscordSessionID(req.ChatID) && ownerID != 0 {
+				targetChat = ownerID
+			}
+			if err := gw.EditMessageTextMarkup(ctx, targetChat, msgID, "⚠️ Approval request: ⏰ Expired — no answer within the approval window. Send the request again to retry.", InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{}}); err != nil {
 				fmt.Fprintf(stderr, "%s: approval expired: request %s card %d edit failed: %v\n", logPrefix, req.ID, msgID, err)
 			}
 		}()
@@ -2159,6 +2772,17 @@ func HandleApprovalCallback(ctx context.Context, gw *TelegramGateway, gate *perm
 	case "never":
 		deny := permissions.ActionDeny
 		persist, approved, outcome = &deny, false, "⛔ Denied — I won't ask again for this tool in this chat."
+	}
+	if req.Restored {
+		// M-F9: the waiting turn died with the old process —
+		// resolving records the decision (and any Always/Never
+		// rule); nothing runs now.
+		switch decision {
+		case "approve":
+			outcome = "✅ Approved — recorded. The bot restarted since this was asked, so nothing ran; send the request again to run it."
+		case "always":
+			outcome = "✅ Approved — recorded, and I won't ask again for this tool in this chat. The bot restarted since this was asked, so nothing ran; send the request again to run it."
+		}
 	}
 	if !gate.Resolve(id, approved, persist) {
 		// Same toast as the not-pending branch: the resolve
@@ -2241,7 +2865,9 @@ func (g *TelegramGateway) SendChatAction(ctx context.Context, chatID int64, acti
 // EditMessageText edits messageID in chatID in place with new HTML
 // text. Telegram's "message is not modified" error (the new text is
 // identical to the current text) is treated as success: it must not
-// fail the turn.
+// fail the turn. A 400 "can't parse entities" rejection is retried
+// exactly once as plain text (see SendMessageHTML); no other error
+// is retried.
 func (g *TelegramGateway) EditMessageText(ctx context.Context, chatID, messageID int64, htmlText string) error {
 	_, err := g.call(ctx, "editMessageText", nil, struct {
 		ChatID    int64  `json:"chat_id"`
@@ -2251,6 +2877,10 @@ func (g *TelegramGateway) EditMessageText(ctx context.Context, chatID, messageID
 	}{ChatID: chatID, MessageID: messageID, Text: htmlText, ParseMode: "HTML"})
 	if err != nil && strings.Contains(err.Error(), "message is not modified") {
 		return nil
+	}
+	if err != nil && isParseEntitiesError(err) {
+		logParseFallback("editMessageText", err)
+		return g.EditMessageTextPlain(ctx, chatID, messageID, htmlText)
 	}
 	return err
 }
@@ -2263,8 +2893,9 @@ func (g *TelegramGateway) EditMessageText(ctx context.Context, chatID, messageID
 // and a tap on them (answered only with a transient "expired"
 // toast) looks exactly like a broken button (the rc8 incident:
 // the user tapped Approve on a card whose request had already
-// timed out). The "message is not modified" tolerance applies
-// exactly as in EditMessageText.
+// timed out). The "message is not modified" tolerance and the
+// one-shot plain-text parse fallback apply exactly as in
+// EditMessageText.
 func (g *TelegramGateway) EditMessageTextMarkup(ctx context.Context, chatID, messageID int64, htmlText string, markup InlineKeyboardMarkup) error {
 	_, err := g.call(ctx, "editMessageText", nil, struct {
 		ChatID      int64                `json:"chat_id"`
@@ -2275,6 +2906,20 @@ func (g *TelegramGateway) EditMessageTextMarkup(ctx context.Context, chatID, mes
 	}{ChatID: chatID, MessageID: messageID, Text: htmlText, ParseMode: "HTML", ReplyMarkup: markup})
 	if err != nil && strings.Contains(err.Error(), "message is not modified") {
 		return nil
+	}
+	if err != nil && isParseEntitiesError(err) {
+		// Plain-text retry, exactly once, markup preserved: dropping
+		// the reply_markup would leave the old keyboard in place.
+		logParseFallback("editMessageText", err)
+		_, err = g.call(ctx, "editMessageText", nil, struct {
+			ChatID      int64                `json:"chat_id"`
+			MessageID   int64                `json:"message_id"`
+			Text        string               `json:"text"`
+			ReplyMarkup InlineKeyboardMarkup `json:"reply_markup"`
+		}{ChatID: chatID, MessageID: messageID, Text: htmlText, ReplyMarkup: markup})
+		if err != nil && strings.Contains(err.Error(), "message is not modified") {
+			return nil
+		}
 	}
 	return err
 }
@@ -2453,13 +3098,97 @@ func (g *TelegramGateway) fetchUpdatesLocked(ctx context.Context) ([]Update, err
 
 // advanceOffsetTo moves the offset to next when next is ahead of it.
 // The offset only ever moves forward: a stale or duplicate advance
-// is a no-op. It is the single place the offset changes.
-func (g *TelegramGateway) advanceOffsetTo(next int64) {
+// is a no-op. It is the single place the offset changes. When
+// offset persistence is configured (WithOffsetPersistence) the new
+// watermark is written durably before this returns — synchronously,
+// so a caller that must not replay (the /restart confirm) can rely
+// on it — and a write failure is returned (and logged once per
+// outage). The in-memory offset still advances on a write failure:
+// polling must not stall on a broken disk, and the next advance
+// retries the persist with the newer value. Concurrent advances
+// serialise on offsetPersistMu and a value at or below the last
+// durable one is skipped, so the file never moves backwards.
+func (g *TelegramGateway) advanceOffsetTo(next int64) error {
+	return g.advanceOffsetToAhead(next, nil)
+}
+
+// advanceOffsetToAhead is advanceOffsetTo plus decided-ahead ids
+// (decided updates the watermark cannot pass yet, from
+// PollStream's markDecided): they merge into the persisted
+// decided-ahead set — union, never replace, so a concurrent
+// snapshot cannot drop another handler's decided id — and leave
+// the set only when the watermark passes them.
+func (g *TelegramGateway) advanceOffsetToAhead(next int64, ahead []int64) error {
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	if next > g.offset {
 		g.offset = next
+	} else {
+		next = g.offset
 	}
+	path := g.offsetPath
+	g.mu.Unlock()
+	if path == "" {
+		return nil
+	}
+	g.offsetPersistMu.Lock()
+	defer g.offsetPersistMu.Unlock()
+	// Re-lift next now that the persist lock is held: the lift
+	// above raced every concurrent advance, so a stale caller can
+	// arrive here with next below a watermark another advance has
+	// already confirmed and persisted (102) — and the ahead-merge
+	// or the dirty-retry flag below would still mark the write
+	// changed and persist the stale lower value over it, reopening
+	// the /restart replay. next must therefore be re-lifted to
+	// max(next, g.offset, g.offsetPersisted) inside the lock, and
+	// the ahead merge/prune below uses the re-lifted value.
+	// Lock order offsetPersistMu -> mu: no path takes mu and then
+	// offsetPersistMu (ConfirmCurrentUpdate drops mu before calling
+	// the confirm hook; markDecided drops confirmMu before calling
+	// here), so this cannot deadlock.
+	g.mu.Lock()
+	if g.offset > next {
+		next = g.offset
+	}
+	g.mu.Unlock()
+	if g.offsetPersisted > next {
+		next = g.offsetPersisted
+	}
+	if g.offsetAhead == nil {
+		g.offsetAhead = map[int64]bool{}
+	}
+	changed := next > g.offsetPersisted || g.offsetPersistDirty
+	for _, id := range ahead {
+		if id >= next && !g.offsetAhead[id] {
+			g.offsetAhead[id] = true
+			changed = true
+		}
+	}
+	for id := range g.offsetAhead {
+		if id < next {
+			delete(g.offsetAhead, id)
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	ids := make([]int64, 0, len(g.offsetAhead))
+	for id := range g.offsetAhead {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	if err := persistOffset(path, next, ids); err != nil {
+		g.offsetPersistDirty = true
+		if !g.offsetPersistFailed {
+			g.offsetPersistFailed = true
+			g.logf("telegram offset could not be persisted (%v); decided updates may replay after a restart until this is fixed", err)
+		}
+		return err
+	}
+	g.offsetPersisted = next
+	g.offsetPersistFailed = false
+	g.offsetPersistDirty = false
+	return nil
 }
 
 // advanceOffset moves the offset past every update in updates (to
@@ -2477,7 +3206,7 @@ func (g *TelegramGateway) advanceOffset(updates []Update) {
 			maxID = u.UpdateID
 		}
 	}
-	g.advanceOffsetTo(maxID + 1)
+	_ = g.advanceOffsetTo(maxID + 1) // persist failure already logged; GetUpdates stays best-effort
 }
 
 // GetUpdates long-polls for new updates (timeout=30s on the server side,
@@ -2681,37 +3410,55 @@ func (g *TelegramGateway) downloadFile(ctx context.Context, fileID string, maxBy
 		return nil, "", errors.New("messaging: telegram getFile: empty file_path")
 	}
 	endpoint := fmt.Sprintf("%s/file/bot%s/%s", g.baseURL, url.PathEscape(g.token), strings.TrimPrefix(file.FilePath, "/"))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		// Safe to log: g.redact returns the token-free wrapper; the
-		// raw err embeds the endpoint (and the token) and must never
-		// be logged (STT review minor 1 — PollStream logs download
-		// errors verbatim).
-		return nil, "", g.redact(fmt.Errorf("messaging: telegram download %s: %w", kind, err))
-	}
 	client := g.client
 	if client == nil {
 		client = http.DefaultClient
 	}
-	resp, err := client.Do(req)
-	if err != nil {
-		// Safe to log: g.redact returns the token-free wrapper. The
-		// raw *url.Error embeds the request URL — /file/bot<token>/…
-		// — and must never be logged or unwrapped for logging.
-		return nil, "", g.redact(fmt.Errorf("messaging: telegram download %s: %w", kind, err))
+	// The file GET is not a Bot API envelope call, but it can still
+	// be flood-controlled: retry a 429 after its Retry-After header
+	// (P0 #4) instead of failing the photo/voice download outright.
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			// Safe to log: g.redact returns the token-free wrapper; the
+			// raw err embeds the endpoint (and the token) and must never
+			// be logged (STT review minor 1 — PollStream logs download
+			// errors verbatim).
+			return nil, "", g.redact(fmt.Errorf("messaging: telegram download %s: %w", kind, err))
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			// Safe to log: g.redact returns the token-free wrapper. The
+			// raw *url.Error embeds the request URL — /file/bot<token>/…
+			// — and must never be logged or unwrapped for logging.
+			return nil, "", g.redact(fmt.Errorf("messaging: telegram download %s: %w", kind, err))
+		}
+		if resp.StatusCode == http.StatusTooManyRequests && attempt < telegramMaxRateLimitAttempts-1 {
+			apiErr := &apiError{Method: "download", StatusCode: resp.StatusCode}
+			apiErr.RetryAfter = retryAfterFromHeader(resp.Header.Get("Retry-After"))
+			resp.Body.Close()
+			wait := apiErr.rateLimitWait(telegramRateLimitMaxWait)
+			g.logf("telegram download %s: rate limited (429), retrying in %s (attempt %d/%d)", kind, wait, attempt+2, telegramMaxRateLimitAttempts)
+			if err := g.sleepRateLimit(ctx, wait); err != nil {
+				return nil, "", fmt.Errorf("messaging: telegram download %s: waiting out rate limit: %w", kind, err)
+			}
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			status := resp.StatusCode
+			resp.Body.Close()
+			return nil, "", fmt.Errorf("messaging: telegram download %s: HTTP %d", kind, status)
+		}
+		data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+		resp.Body.Close()
+		if err != nil {
+			return nil, "", fmt.Errorf("messaging: telegram download %s: read response: %w", kind, err)
+		}
+		if int64(len(data)) > maxBytes {
+			return nil, "", tooLarge
+		}
+		return data, file.FilePath, nil
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, "", fmt.Errorf("messaging: telegram download %s: HTTP %d", kind, resp.StatusCode)
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
-	if err != nil {
-		return nil, "", fmt.Errorf("messaging: telegram download %s: read response: %w", kind, err)
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, "", tooLarge
-	}
-	return data, file.FilePath, nil
 }
 
 func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) error {
@@ -2814,15 +3561,48 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 	//     tight re-fetch loop. This is the at-least-once price,
 	//     and it is bounded: at most one extra getUpdates per
 	//     second per stuck turn.
-	//   - The offset is in-memory, so on daemon restart it
-	//     starts from 0 and Telegram re-delivers everything
-	//     unconfirmed within its 24h window. A re-delivered
-	//     turn that had already completed before the crash is
-	//     confirmed again only after its re-run completes —
-	//     same semantics as above, no special case.
+	//   - The watermark is persisted on every advance when
+	//     WithOffsetPersistence is set (the daemon always sets
+	//     it) and reloaded at construction, so on daemon restart
+	//     polling resumes past every decided update: completed
+	//     turns and commands do not replay, and a /restart update
+	//     — confirmed before the restart is triggered, see
+	//     ConfirmCurrentUpdate — cannot restart the daemon a
+	//     second time (live 2026-12-12, when the offset was
+	//     in-memory only and exit-42 raced the confirming poll).
+	//     Only undecided (in-flight at exit) updates re-deliver,
+	//     per the at-least-once semantics above. Without
+	//     persistence (hand-built gateways) the offset starts at
+	//     0 and Telegram re-delivers everything unconfirmed
+	//     within its 24h window, as before.
 	var confirmMu sync.Mutex
 	nextConfirm := g.Offset()
 	decided := make(map[int64]bool)
+	// Seed with the persisted decided-ahead set: updates decided
+	// before the last exit but stuck behind an in-flight earlier
+	// update (a /restart behind a slow turn) must be recognised
+	// as decided when Telegram re-delivers them, never
+	// re-dispatched. The watermark passes them once the earlier
+	// update decides.
+	g.offsetPersistMu.Lock()
+	for id := range g.offsetAhead {
+		if id >= nextConfirm {
+			decided[id] = true
+		}
+	}
+	g.offsetPersistMu.Unlock()
+	// The loader accepts a decided-ahead id equal to the watermark,
+	// so seeding can leave nextConfirm sitting ON a decided id.
+	// Consume the contiguous decided run now: the dispatch skip
+	// for a decided update makes no progress and never calls
+	// markDecided, so without this a batch containing only those
+	// decided updates would re-fetch every second forever.
+	if decided[nextConfirm] {
+		for decided[nextConfirm] {
+			nextConfirm++
+		}
+		_ = g.advanceOffsetTo(nextConfirm) // persist failure already logged
+	}
 	inFlight := make(map[int64]bool)
 	// logged tracks update ids whose "received update" line was
 	// already emitted (F-A23-POLL). The watermark only advances
@@ -2864,7 +3644,7 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 	// offset the batch being processed was fetched with (see
 	// below): an id below that offset can never be returned
 	// again, by this batch or any later one.
-	markDecided := func(id int64) {
+	markDecided := func(id int64) error {
 		confirmMu.Lock()
 		decided[id] = true
 		delete(inFlight, id)
@@ -2872,9 +3652,35 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 			nextConfirm++
 		}
 		next := nextConfirm
+		// Decided ids the watermark cannot pass yet persist as
+		// decided-ahead, so a /restart confirmed behind a slow
+		// turn cannot replay after the restart either.
+		var ahead []int64
+		for d := range decided {
+			if d >= next {
+				ahead = append(ahead, d)
+			}
+		}
 		confirmMu.Unlock()
-		g.advanceOffsetTo(next)
+		err := g.advanceOffsetToAhead(next, ahead)
 		notifyCompleted()
+		return err
+	}
+	// Install markDecided as the gateway's confirm hook for this
+	// loop's lifetime, so ConfirmCurrentUpdate (the /restart path)
+	// can decide+persist its update before triggering the restart.
+	// Cleared on return: a confirm after the loop stops must fail
+	// loudly rather than skip undecided earlier updates.
+	g.mu.Lock()
+	g.pollConfirm = markDecided
+	g.mu.Unlock()
+	defer func() {
+		g.mu.Lock()
+		g.pollConfirm = nil
+		g.mu.Unlock()
+	}()
+	if g.offsetLoadErr != nil {
+		g.logf("%v", g.offsetLoadErr)
 	}
 	// isDecided reports whether update id already finished (or
 	// was deliberately dropped/skipped) but is still waiting
@@ -2945,6 +3751,14 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 			}
 			if jumped {
 				nextConfirm = firstID
+				// The jump can land nextConfirm on a seeded
+				// decided id; consume the contiguous decided
+				// run for the same liveness reason as at
+				// seeding (the dispatch skip makes no
+				// progress on its own).
+				for decided[nextConfirm] {
+					nextConfirm++
+				}
 			}
 		}
 		next := nextConfirm
@@ -2957,7 +3771,7 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 		// unconfirmed update id) while a turn is in-flight,
 		// instead of leaving it at its pre-batch value.
 		if jumped {
-			g.advanceOffsetTo(next)
+			_ = g.advanceOffsetTo(next) // persist failure already logged
 		}
 	}
 
@@ -2979,7 +3793,7 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 		lock.Lock()
 		defer lock.Unlock()
 		g.logf("telegram poll: %s from chat %d answered with cannot-process reply (no %s support)", kind, upd.Message.Chat.ID, kind)
-		_ = g.SendMessage(ctx, upd.Message.Chat.ID, cannotProcessMediaMessage(kind))
+		g.sendFinalReply(ctx, upd.Message.Chat.ID, "cannot-process reply", cannotProcessMediaMessage(kind))
 	}
 
 	// handleTurn runs one turn for an update: the body shared by the
@@ -3016,7 +3830,7 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 				}
 				// Best effort: a failed apology must not kill polling.
 				if panicStream == nil || !panicStream.finishError(msg) {
-					_ = g.SendMessage(ctx, upd.Message.Chat.ID, msg)
+					g.sendFinalReply(ctx, upd.Message.Chat.ID, "panic apology", msg)
 				}
 			}
 		}()
@@ -3265,11 +4079,11 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 				case <-typingDone:
 					return
 				case <-ticker.C:
-					_ = g.SendChatAction(ctx, chatID, "typing")
+					_ = g.SendChatAction(ctx, chatID, "typing") // best-effort indicator; a failure is cosmetic and the next tick retries
 				}
 			}
 		}()
-		_ = g.SendChatAction(ctx, chatID, "typing")
+		_ = g.SendChatAction(ctx, chatID, "typing") // best-effort indicator; a failure is cosmetic and the next tick retries
 
 		// The handler runs with the sender in its context (P1-O4):
 		// the turn handler reads it for the owner tier and the
@@ -3328,7 +4142,7 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 				// and the plain apology goes out whole, as
 				// before streaming (P2-3).
 				if !stream.finishError(msg) {
-					_ = g.SendMessage(ctx, chatID, msg)
+					g.sendFinalReply(ctx, chatID, "error reply", msg)
 				}
 				return
 			}
@@ -3352,7 +4166,7 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 			// final edit failed, the whole reply as a new
 			// message, exactly as before streaming (P2-3).
 			if !stream.finish(reply) {
-				_ = g.SendMessage(ctx, chatID, reply)
+				g.sendFinalReply(ctx, chatID, "final reply", reply)
 			}
 		}
 
@@ -3454,7 +4268,7 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 			lock.Lock()
 			defer lock.Unlock()
 			g.logf("telegram poll: photo from chat %d answered with cannot-see reply (model has no vision support)", chatID)
-			_ = g.SendMessage(ctx, chatID, CannotSeeImagesMessage)
+			g.sendFinalReply(ctx, chatID, "cannot-see reply", CannotSeeImagesMessage)
 			return
 		}
 		// Telegram sends the largest size last.
@@ -3470,7 +4284,7 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 			lock := chatLock(chatID)
 			lock.Lock()
 			defer lock.Unlock()
-			_ = g.SendMessage(ctx, chatID, msg)
+			g.sendFinalReply(ctx, chatID, "photo reply", msg)
 			return
 		}
 		mime := model.SniffImageMIME(data)
@@ -3482,7 +4296,7 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 			lock := chatLock(chatID)
 			lock.Lock()
 			defer lock.Unlock()
-			_ = g.SendMessage(ctx, chatID, PhotoDownloadFailedMessage)
+			g.sendFinalReply(ctx, chatID, "photo reply", PhotoDownloadFailedMessage)
 			return
 		}
 		text := strings.TrimSpace(upd.Message.Caption)
@@ -3525,7 +4339,7 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 			lock := chatLock(chatID)
 			lock.Lock()
 			defer lock.Unlock()
-			_ = g.SendMessage(ctx, chatID, msg)
+			g.sendFinalReply(ctx, chatID, "voice reply", msg)
 		}
 		// Refuse oversized audio on Telegram's own metadata,
 		// before any download or paid upload.
@@ -3586,7 +4400,7 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 		defer func() {
 			if r := recover(); r != nil {
 				g.logf("telegram poll: callback handler panicked: %v", r)
-				_ = g.AnswerCallbackQuery(ctx, q.ID, "Sorry, that tap failed.")
+				_ = g.AnswerCallbackQuery(ctx, q.ID, "Sorry, that tap failed.") // best-effort toast; the failure itself is logged above
 			}
 		}()
 		senderID := int64(0)
@@ -3596,12 +4410,12 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 		cbCtx := WithSenderID(ctx, senderID)
 		h := g.callbackHandlerFor()
 		if h == nil {
-			_ = g.AnswerCallbackQuery(ctx, q.ID, "This button is not handled right now.")
+			_ = g.AnswerCallbackQuery(ctx, q.ID, "This button is not handled right now.") // best-effort toast/spinner-clear
 			return
 		}
 		if err := h(cbCtx, q); err != nil {
 			g.logf("telegram poll: callback handler error: %v", err)
-			_ = g.AnswerCallbackQuery(ctx, q.ID, "Sorry, that tap failed.")
+			_ = g.AnswerCallbackQuery(ctx, q.ID, "Sorry, that tap failed.") // best-effort toast; the failure itself is logged above
 		}
 	}
 
@@ -3690,8 +4504,24 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 			// completely silent in the daemon log — the process
 			// looks alive while polling is down. The error is
 			// safe to log: call() redacts the token.
+			//
+			// Flood control (429, P0 #4) waits Telegram's
+			// retry_after instead of the generic backoff: retrying
+			// inside the flood wait only earns another 429. The
+			// single wait is capped (telegramPollRateLimitMaxWait);
+			// a longer flood wait is honoured across loop
+			// iterations, each re-waiting the capped chunk, so
+			// PollHealth keeps reporting InBackoff and shutdown
+			// stays prompt. The offset never moved, so no update
+			// is lost across the wait.
+			wait := backoff
+			if errors.As(err, &apiErr) && apiErr.isRateLimited() {
+				if rlWait := apiErr.rateLimitWait(telegramPollRateLimitMaxWait); rlWait > wait {
+					wait = rlWait
+				}
+			}
 			consecutiveFailures++
-			g.logf("telegram poll: transient getUpdates error (attempt %d, retry in %s): %v", consecutiveFailures, backoff, err)
+			g.logf("telegram poll: transient getUpdates error (attempt %d, retry in %s): %v", consecutiveFailures, wait, err)
 			// Deterministic recovery from a black-holed pooled
 			// connection (live incident 2026-11-15): on the 3rd
 			// CONSECUTIVE getUpdates TIMEOUT — timeout-class error
@@ -3708,13 +4538,11 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 				g.resetPollTimeouts()
 			}
 			g.setPollBackoff(true)
-			select {
-			case <-ctx.Done():
-				g.setPollBackoff(false)
-				return nil
-			case <-time.After(backoff):
-			}
+			sleepErr := g.sleepRateLimit(ctx, wait)
 			g.setPollBackoff(false)
+			if sleepErr != nil {
+				return nil
+			}
 			backoff *= 2
 			if backoff > maxBackoff {
 				backoff = maxBackoff

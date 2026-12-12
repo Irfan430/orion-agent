@@ -118,9 +118,14 @@ func (a *App) HandleStream(ctx context.Context, input string, emit func(core.Pro
 				// MemoriesUsed comes from the TurnFinished event
 				// (the agent counts typed memories injected this
 				// turn); the footer renders it when non-zero.
-				MemoriesUsed:  ev.MemoriesUsed,
-				FallbackHops:  ev.FallbackHops,
-				ProviderUsage: ev.ProviderUsage,
+				MemoriesUsed:    ev.MemoriesUsed,
+				FallbackHops:    ev.FallbackHops,
+				ProviderUsage:   ev.ProviderUsage,
+				ServingUsage:    ev.ServingUsage,
+				ServingModels:   ev.ServingModels,
+				UsageSource:     ev.UsageSource,
+				EstimatedTokens: ev.EstimatedTokens,
+				UsageDelta:      ev.UsageDelta,
 			}
 		}
 		if emit != nil {
@@ -178,6 +183,73 @@ func (a *App) resolveProvider(route string) (model.Provider, config.ProviderConf
 		return nil, config.ProviderConfig{}, "", fmt.Errorf("app: provider %q is not configured (supported providers: %s)", name, strings.Join(config.KnownProviderNames(), ", "))
 	}
 	return a.buildProviderEntry(entry, key, modelName)
+}
+
+// resolveProviderPair is resolveProvider for an explicit
+// (provider, model) pair — the cron per-job override form (M-E5),
+// where the model id may itself contain "/" and must not be parsed
+// as a route. Validation is config.ResolveProviderModel (known,
+// configured, key present, model resolved) plus an actual provider
+// build, so a pair that returns here can run; a pair that cannot
+// fails here, before any turn starts on it.
+func (a *App) resolveProviderPair(provider, modelName string) (model.Provider, config.ProviderConfig, string, error) {
+	if a == nil || a.Config == nil {
+		return nil, config.ProviderConfig{}, "", errors.New("app: no config loaded")
+	}
+	name, resolvedModel, err := a.Config.ResolveProviderModel(provider, modelName)
+	if err != nil {
+		return nil, config.ProviderConfig{}, "", err
+	}
+	entry, key, found := a.lookupProviderEntry(name)
+	if !found {
+		return nil, config.ProviderConfig{}, "", fmt.Errorf("app: provider %q is not configured (supported providers: %s)", name, strings.Join(config.KnownProviderNames(), ", "))
+	}
+	return a.buildProviderEntry(entry, key, resolvedModel)
+}
+
+// cronOverrideValidator builds the schedule-time validator the app
+// injects into cron_schedule/cron_enable through ToolDeps (M-E5).
+// It closes over the live config pointer, so a provider switch that
+// mutates config is seen by later validations. Validation resolves
+// the pair AND builds the provider (discarded): schedule time must
+// reject everything fire time would reject for config reasons —
+// unknown/unconfigured provider, missing key, unbuildable entry —
+// while never consulting the network or returning secret material.
+func cronOverrideValidator(cfg *config.Config) tools.CronOverrideValidator {
+	return func(provider, modelName string) (string, string, error) {
+		if cfg == nil {
+			return "", "", errors.New("app: no config loaded")
+		}
+		name, resolvedModel, err := cfg.ResolveProviderModel(provider, modelName)
+		if err != nil {
+			return "", "", err
+		}
+		var entry config.ProviderConfig
+		found := false
+		for k, p := range cfg.Providers {
+			if strings.EqualFold(k, name) {
+				entry, found = p, true
+				break
+			}
+		}
+		if !found {
+			return "", "", fmt.Errorf("app: provider %q is not configured (supported providers: %s)", name, strings.Join(config.KnownProviderNames(), ", "))
+		}
+		if strings.TrimSpace(entry.Name) == "" {
+			entry.Name = name
+		}
+		entry.Model = resolvedModel
+		if _, err := model.NewProvider(model.ProviderConfig{
+			Name:    entry.Name,
+			APIKey:  entry.APIKey,
+			APIKeys: entry.APIKeys,
+			BaseURL: entry.BaseURL,
+			Model:   entry.Model,
+		}); err != nil {
+			return "", "", fmt.Errorf("app: provider %q: %w", name, err)
+		}
+		return name, resolvedModel, nil
+	}
 }
 
 // lookupProviderEntry resolves a provider name to its config entry
@@ -238,16 +310,17 @@ func (a *App) applyFallbackWiring(agent *core.Agent) {
 	agent.SetFallbackChain(a.fallbackChain)
 }
 
-// ModelDetail renders the /model detail block: the alias map and
-// the fallback chain, one line each. It is daemon-wide (aliases
-// and the chain do not vary per chat). Empty when there are no
-// aliases and no chain beyond the default — a single-provider
-// daemon shows nothing extra.
+// ModelDetail renders the /model detail block: the auto-route
+// explanation (M-F1, always — the route choice is stated, not
+// hidden), the alias map and the fallback chain, one line each.
+// It is daemon-wide (aliases and the chain do not vary per chat).
 func (a *App) ModelDetail() string {
 	if a == nil || a.Config == nil {
 		return ""
 	}
-	var lines []string
+	// The auto route choice is always explained (M-F1): what
+	// /model auto resolves to under this config, stated up front.
+	lines := []string{a.Config.AutoRouteExplanation()}
 	if len(a.Config.ProviderAliases) > 0 {
 		aliases := make([]string, 0, len(a.Config.ProviderAliases))
 		for alias, target := range a.Config.ProviderAliases {
@@ -467,6 +540,44 @@ func (a *App) StatusLine() string {
 	return b.String()
 }
 
+// currentPriceTable returns the table /usage and the switch-cost
+// warning price from: the live-merged table once RefreshPrices
+// has succeeded, else the dated built-in table (M-F2).
+func (a *App) currentPriceTable() *cost.Table {
+	if a != nil {
+		a.priceMu.RLock()
+		tbl := a.priceTable
+		a.priceMu.RUnlock()
+		if tbl != nil {
+			return tbl
+		}
+	}
+	return cost.DefaultTable()
+}
+
+// RefreshPrices fetches live pricing from the provider catalog
+// that exposes it (OpenRouter's public /models; url "" = the real
+// catalog, tests pass a fake endpoint) and merges it over the
+// dated table, installing the result for /usage and switch-cost
+// warnings (M-F2). It is a free keyless GET — never a paid call —
+// and the caller runs it off the turn path (daemon startup, only
+// when Config.ShouldRefreshPrices gates it in: openrouter/or-free
+// in play and no price_refresh opt-out, P2-4). A failure changes
+// nothing: the dated table stays in force and /usage's staleness
+// warning covers it. Providers with no pricing endpoint keep
+// their dated entries via the merge.
+func (a *App) RefreshPrices(ctx context.Context, client cost.HTTPDoer, url string) error {
+	live, err := cost.FetchOpenRouterTable(ctx, client, url, time.Now())
+	if err != nil {
+		return err
+	}
+	merged := cost.DefaultTable().Merged(live)
+	a.priceMu.Lock()
+	a.priceTable = merged
+	a.priceMu.Unlock()
+	return nil
+}
+
 // UsageLineForChat renders the per-chat, per-day usage block for
 // /usage: tokens consumed TODAY by this chat (with the
 // prompt/completion/subagent split), the estimated USD cost of
@@ -514,7 +625,7 @@ func (a *App) UsageLineForChat(chatID int64) string {
 	}
 	fmt.Fprintf(&b, "Tokens today (this chat): %s (%s + %s completion, incl. %s subagent)\n",
 		formatThousands(du.Total), promptPart, formatThousands(du.Completion), formatThousands(du.Subagent))
-	tbl := cost.DefaultTable()
+	tbl := a.currentPriceTable()
 	// Per-model pricing (F-A5-P2-18): the budget keeps the day's
 	// split per (provider, model), and each model's tokens are
 	// priced at that model's own rate — a morning on
@@ -530,6 +641,25 @@ func (a *App) UsageLineForChat(chatID int64) string {
 	} else {
 		fmt.Fprintf(&b, "Est. cost today (this chat): unknown (no price for %s/%s in price table v%s effective %s)\n",
 			providerName, modelName, tbl.Version, tbl.Effective)
+	}
+	// Staleness (M-F2, P2-2): judged per priced bucket by its
+	// entry's own date — a live refresh freshens OpenRouter
+	// buckets but a dated-only provider bucket (DeepSeek,
+	// Anthropic, OpenAI) still warns instead of hiding behind
+	// the merged table's fresh headline date.
+	buckets := make([]cost.PriceBucket, 0, len(byModel))
+	for key := range byModel {
+		prov, mod := key.Provider, key.Model
+		if prov == "" && mod == "" {
+			prov, mod = providerName, modelName
+		}
+		buckets = append(buckets, cost.PriceBucket{Provider: prov, Model: mod})
+	}
+	if len(buckets) == 0 {
+		buckets = append(buckets, cost.PriceBucket{Provider: providerName, Model: modelName})
+	}
+	if warning := tbl.StalenessWarning(time.Now(), buckets...); warning != "" {
+		b.WriteString(warning + "\n")
 	}
 	if limit := a.Budget.Limit(); limit <= 0 {
 		b.WriteString("Daily token budget: unlimited")

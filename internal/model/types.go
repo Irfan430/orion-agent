@@ -119,6 +119,60 @@ type Usage struct {
 	PromptCacheHitTokens  int  `json:"prompt_cache_hit_tokens,omitempty"`
 	PromptCacheMissTokens int  `json:"prompt_cache_miss_tokens,omitempty"`
 	CacheReported         bool `json:"cache_reported,omitempty"`
+	// Source says where the counts came from (M-F10):
+	// UsageSourceProvider when the provider reported them (the
+	// numbers budgets charge), UsageSourceEstimated when it
+	// reported none and the CountTokens heuristic filled them
+	// (the documented fallback), UsageSourceMixed when only
+	// some fields were reported. Empty on hand-built usages
+	// that never passed a provider client.
+	Source string `json:"source,omitempty"`
+	// EstimatedTokens is the CountTokens heuristic total for
+	// the same call, kept even when the provider reported real
+	// counts so the turn log can reconcile provider vs
+	// estimated (delta = reported - estimated). It is never
+	// charged when Source is provider.
+	EstimatedTokens int `json:"estimated_tokens,omitempty"`
+}
+
+// Usage sources (M-F10): provider-reported counts are what
+// budgets charge; the heuristic is only the fallback for a
+// provider that reports no usage.
+const (
+	UsageSourceProvider  = "provider"
+	UsageSourceEstimated = "estimated"
+	UsageSourceMixed     = "mixed"
+)
+
+// CombineUsageSource folds two usage sources into one: identical
+// sources keep, empty yields to the other, anything else is
+// mixed (part of the turn was measured, part estimated).
+func CombineUsageSource(a, b string) string {
+	if a == "" {
+		return b
+	}
+	if b == "" || a == b {
+		return a
+	}
+	return UsageSourceMixed
+}
+
+// Add accumulates o into u: counts, cache split, estimated
+// total and source. CacheReported sticks once any part reported
+// a split. This is the one accumulation rule every meter (turn,
+// per-provider bucket, side channel) shares, so no field can be
+// silently dropped by one path and kept by another.
+func (u *Usage) Add(o Usage) {
+	u.PromptTokens += o.PromptTokens
+	u.CompletionTokens += o.CompletionTokens
+	u.TotalTokens += o.TotalTokens
+	u.PromptCacheHitTokens += o.PromptCacheHitTokens
+	u.PromptCacheMissTokens += o.PromptCacheMissTokens
+	if o.CacheReported {
+		u.CacheReported = true
+	}
+	u.EstimatedTokens += o.EstimatedTokens
+	u.Source = CombineUsageSource(u.Source, o.Source)
 }
 
 // CacheHit returns the cache-hit prompt tokens, clamped into
@@ -178,6 +232,15 @@ type ChatResponse struct {
 	Message      Message `json:"message"`
 	FinishReason string  `json:"finish_reason"` // stop, tool_calls, length, error
 	Usage        Usage   `json:"usage"`
+	// ServingModel is the model id the provider reports actually
+	// serving this response (the wire "model" field), when it
+	// reports one. It differs from the configured model exactly
+	// where selection happens server-side (M-F1: the or-free
+	// aggregator's cascade, OpenRouter's openrouter/auto), so the
+	// footer can name the real model instead of the virtual route.
+	// Empty when the provider reports none — callers fall back to
+	// the configured model, exactly as before.
+	ServingModel string `json:"serving_model,omitempty"`
 }
 
 // Provider is the interface every LLM provider must implement.

@@ -257,23 +257,26 @@ func (t *codeExecTool) Execute(ctx context.Context, args json.RawMessage) (strin
 		}
 	}
 
+	stdoutStr, stdoutExceeded, stdoutTotal := stdout.snapshot()
+	stderrStr, stderrExceeded, stderrTotal := stderr.snapshot()
+
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("exit_code: %d\n", exitCode))
 	sb.WriteString("stdout:\n")
-	sb.WriteString(stdoutBuf.String())
-	if stdoutBuf.Len() > 0 && !strings.HasSuffix(stdoutBuf.String(), "\n") {
+	sb.WriteString(stdoutStr)
+	if len(stdoutStr) > 0 && !strings.HasSuffix(stdoutStr, "\n") {
 		sb.WriteString("\n")
 	}
-	if stdout.exceeded {
-		sb.WriteString(fmt.Sprintf("[truncated] (stdout exceeded %d bytes; total stdout was %d bytes)\n", maxCodeExecOutput, stdout.total))
+	if stdoutExceeded {
+		sb.WriteString(fmt.Sprintf("[truncated] (stdout exceeded %d bytes; total stdout was %d bytes)\n", maxCodeExecOutput, stdoutTotal))
 	}
 	sb.WriteString("stderr:\n")
-	sb.WriteString(stderrBuf.String())
-	if stderrBuf.Len() > 0 && !strings.HasSuffix(stderrBuf.String(), "\n") {
+	sb.WriteString(stderrStr)
+	if len(stderrStr) > 0 && !strings.HasSuffix(stderrStr, "\n") {
 		sb.WriteString("\n")
 	}
-	if stderr.exceeded {
-		sb.WriteString(fmt.Sprintf("[truncated] (stderr exceeded %d bytes; total stderr was %d bytes)\n", maxCodeExecOutput, stderr.total))
+	if stderrExceeded {
+		sb.WriteString(fmt.Sprintf("[truncated] (stderr exceeded %d bytes; total stderr was %d bytes)\n", maxCodeExecOutput, stderrTotal))
 	}
 	return strings.TrimRight(sb.String(), "\n"), nil
 }

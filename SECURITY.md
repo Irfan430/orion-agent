@@ -72,28 +72,177 @@ registries.
 ### What the denylist cannot see (open when the sandbox is off)
 
 F-A23W2-16. The denylist is a static, string-level check over the
-command text; it has four documented bypass classes
+command text; it has three documented bypass classes
 (`internal/security/security.go`, "Deliberate limits (documented,
 not oversights)"), and the sandbox is the only layer that contains
 them:
 
 1. **Unresolvable variable** — an operand whose variable cannot be
    resolved statically (`cat $X/.orion/config.json` with `$X`
-   unassigned); the denylist cannot prove where it points.
-2. **Symlink alias** — symlinks are not resolved
-   (`ln -s ~/.orion /tmp/l; cat /tmp/l/config.json` names no
-   sensitive path literally).
-3. **String concatenation inside an interpreter** — a path built
+   unassigned, including a bare relative operand after an
+   unresolvable `cd $X`/`popd`); the denylist cannot prove where
+   it points.
+2. **String concatenation inside an interpreter** — a path built
    dynamically in Python/Node/etc. never appears as a literal
    operand.
-4. **File-descriptor read** — a shell that reads the file without
+3. **File-descriptor read** — a shell that reads the file without
    naming it (`cat <&3` after an earlier open).
 
-With the sandbox on, the chroot contains all four: the sensitive
+Symlink aliases are resolved before the sensitive-path check
+(M-F3, reads and write targets, including chained/relative/
+intermediate links, non-existent tails, glued input redirection
+`cat <~/.orion/...`, glob/brace components checked on every
+match (`[!...]` negation and `[[:alpha:]]` POSIX classes
+included), `cd`-relative, bare relative and `$PWD`/`$OLDPWD`
+targets resolved against the statically-known working
+directories — including parameter-expansion operator forms
+(`${PWD:-/tmp}/...`, `${HOME:-/tmp}/...`, `${x:+...}`,
+`${x%pat}`, nested and bash forms, checked on both branches;
+a malformed or over-bound expansion of a known variable is
+refused) and `~+`/`~-`, statically-known assignment capture
+(for-loop list values, `set --`/`shift`/function-call
+positional parameters, conditional (`&&`/`||`), subshell and
+if/elif/else/case branch reassignment unioned instead of
+replaced, `getopts` OPTARG capture, assignment prefixes on
+function calls and before POSIX special builtins (they
+persist in dash, unlike a prefix before a regular command),
+word-splitting at the use site (a quoted expansion does not
+split) and into positional parameters (`set -- $x` and
+function calls assign one positional per split field, empty
+fields from leading/doubled non-whitespace IFS delimiters
+included so indices do not shift; a trailing delimiter makes
+no extra field, and `read`/array capture split the same way;
+an explicit tab/newline IFS, including `IFS=$'\t'` and an
+eval-assigned one (`eval 'IFS=$t'` with a tab in `t`), and a
+literal tab/newline in a quoted captured value split the
+same way; several possible IFS values split per
+alternative), `"$*"`/`"$@"` join capture (the
+IFS-first-character separator, space when IFS is unset,
+none when empty, empty fields preserved, so re-splitting
+the joined value indexes its fields),
+assignments/positionals from a statically-known `eval`
+string (including eval code held in a variable, with quoted
+whitespace in the code preserved), function bodies (normally or eval-defined, including
+definitions inside if/elif/for/while/until bodies and bash
+`time f()` definitions, unioned with any prior definition,
+a conditional `unset -f` keeping the prior body possible,
+and `unset` carrying both -f and -v keeping the function
+and the variable) re-checked at each call
+site with call-time state, trap actions, background
+compounds and coproc commands checked with the final state
+(a non-EXIT trap's assignments/eval effects also propagate
+into subsequent segments — `trap 'x=$HOME' DEBUG;
+cat $x/...`, `trap 'eval "$c"' ERR` — while an EXIT trap
+fires after them and does not propagate),
+bash nameref (`declare -n ref=x`) aliasing in both
+directions including deep chains (resolved, or failing
+closed past the chain bound),
+heredoc/herestring `read`
+capture including `while read` loops and process-substitution
+producers, `printf -v` format suffixes, array assignment
+including explicit indices, and
+command substitution with a static echo/printf/`pwd`/`eval`
+producer (producer whitespace, leading space included,
+preserved in plain, append and concatenated assignments —
+glued backtick/quoted/literal producer concatenation,
+multi-argument `printf -v` (including its `--` flag
+terminator, as in `getopts --`, the glued `printf -vx` and
+array-element `printf -v x[1]` targets, and multi-argument
+eval-code building) and other arguments after a
+producer, a single unquoted backtick producer element
+splitting into successive array elements, whole-array copy
+(`b=("${a[@]}")`) preserving elements and indices,
+whole-array slice/substitution (`${a[@]:1}`,
+`${a[@]/tmp/etc}`) preserving the element sequence, scalar
+whole-array join (`b="${a[*]}"`) captured at assignment
+time, eval code copied through another variable, array
+element, positional parameter or for-loop variable,
+whole-array join through `read`/`mapfile`/a producer
+(`read b <<< "${a[*]}"`, `b=$(echo "${a[*]}")`), an
+`IFS=/` join separator preserved through trim/substring
+and `##*` trim uses, eval code through an operator-word/
+indirect/substring-length copy (`e="${u:-$c}"`,
+`n=c; e="${!n}"`, positional/special left-hand side,
+indirect-through-element/positional, subscript-expression
+element and indirect-assign forms included:
+`e="${1:-$c}"`, `e="${@:-$c}"`, `d=(c); e="${!d[0]}"`,
+`f(){ echo "${!1}"; }; e=$(f c)`, `d=(x c); i=1;
+e="${!d[i]}"`, `n=u; e="${!n:=$c}"` assigns through the
+indirect name, substring-length tail `${!d[0]:0:${#c}}`,
+empty-array keys default `d=(); e="${!d[@]:-$c}"`,
+nameref-to-array/element `declare -n r=d; e="${r[0]}"`,
+prefix/postfix subscript inc/dec and compound-assign
+(`+=`, `&=`, `|=`, …) side effects recorded for later
+uses in a subscript, slice, `$((...))`, `((...))` or
+`let` (`d=(x c); i=0; e="${!d[++i]}"`,
+`e="${d[i++]}"; f="${!d[i]}"`, `((i+=1)); f="${!d[i]}"`,
+including a trap-action copy `trap 'f="${!d[++i]}"'
+DEBUG; eval "$f"`, a parenthesized compound assign
+`if (( (i-=1)<9 ))`, a plain-element copy with a
+side-effect subscript `e="${d[++i]}"; eval "${!e}"`, a
+slice side effect in an array element `a=("${v:i++:1}")`,
+a trap action held in a variable, array element,
+`printf -v`/`read`/`mapfile` value or positional, or
+copying in two steps, old-style `$[i&=1]`, and a newline
+(or CRLF/line continuation) inside `((...))`/`$((...))`/
+`$[...]` treated as whitespace, `if (( (i-=1)` split
+across lines included, an empty-init for-header
+`for ((; i<2; i+=1))` with empty clauses in any position,
+space/tab before `]` in old-style `$[i+=1 ]`, and trap
+code-string shapes beyond the quoted assignment — unquoted
+`f=${!d[++i]}`, leading-space, `:; f=...`,
+`declare`/`export f=...`, `eval "${!d[++i]}"`, printf
+format-built `printf -v t 'f="%s"' '${!d[++i]}'` and
+explicit-index element `a=([0]='f=...')` — through those
+channels) and the nameref assign-operator side
+effect, through a subscript too (`declare -n r=u;
+e="${r:=$c}"; eval "$u"`, `e="${r[0]:=$c}"`) included), an `IFS=`-prefixed
+read and a function producer (`f(){ echo "$c"; }; e=$(f)`), leading-whitespace
+glued code, direct-`eval` quoted-first glued code and
+backtick-append eval-code building with the quote split
+across appends, herestring
+`read` and array-append split
+included — and
+in backtick form, trailing newlines stripped as the shell
+strips them; eval code held in a variable, positional
+parameter or array element keeps its quoted whitespace
+through every capture channel, `eval --` included); a value read from a file or the terminal, an
+unknown `eval` argument, and `getopts` with no known
+positionals stay in the unresolvable-variable class, and
+read capture past 512 distinct heredoc lines fails closed) — and statically-known
+in-command `ln -s` targets), so
+`ln -s ~/.orion /tmp/l; cat /tmp/l/config.json` is refused; only a
+symlink swapped between check and exec (TOCTOU), or created
+through an unresolvable path, remains, contained by the sandbox
+when it is on. Glob expansion, the possible-cwd union and
+the captured possible-values union are bounded, and
+overflowing any of them is refused (fail-closed) for the
+affected operands, not waved through; the same holds for
+the 64-reading producer-continuation bound — a command
+with more than six producer-continuation boundaries is
+refused fail-closed. Checker cost is
+bounded by the 64 KiB command cap (heredoc body lines are
+checked as segments and read capture itself is capped at
+512 distinct lines, above; a pathological command with very
+many branch definitions can still take seconds within the
+bound, superlinear in the number of definitions), and
+command/process substitution nesting past 16 levels is
+refused fail-closed up front (nested producer substitution
+otherwise re-derives every deeper level at every ancestor:
+a depth-100 nest took minutes before this bound, and is
+refused in microseconds with it; no realistic command nests
+substitutions that deep), so a
+command past 64 KiB —
+the same cap `code_exec` applies to its code — is refused
+fail-closed instead of being checked for tens of seconds.
+No realistic agent command approaches that bound; a larger
+script belongs in a file written with the file tools.
+
+With the sandbox on, the chroot contains all three: the sensitive
 paths are simply not inside it. With the sandbox off, a shell
 command can read `~/.orion/config.json` (Telegram token, API keys),
 `~/.ssh`, and `~/.gnupg` through any of them. The opt-out therefore
-prints a LOUD startup warning naming all four classes
+prints a LOUD startup warning naming all three classes
 (`Config.SandboxDisabledWarning`, printed by oriond and by `orion
 daemon`, `orion telegram poll`, `orion run`, and `orion chat`) — the
 warning is deliberate and the limits stay as documented; re-enable
@@ -475,10 +624,14 @@ key file is an error, never silently replaced).
   and logs the dropped chat's ID so an operator who has not
   allowlisted themselves yet can find it in the daemon log. When
   the list is empty, the daemon refuses to start polling at all
-  unless `allow_all_telegram_chats=true` is set explicitly in
-  config — an empty allowlist must never silently mean "everyone".
-  Set the allowlist (send `/whoami` to the bot to learn your chat
-  ID) before exposing the bot.
+  unless `telegram_owner_id` is set (owner-only) or
+  `allow_all_telegram_chats=true` is set explicitly in config —
+  an empty allowlist must never silently mean "everyone". The
+  gateway itself also fails closed (`IsChatAllowed`/
+  `IsSenderAllowed` refuse every non-owner chat when no allowlist
+  is configured, P0 #9), so enforcement does not depend on the
+  startup guard alone. Set the allowlist (send `/whoami` to the
+  bot to learn your chat ID) before exposing the bot.
 - Gateway errors never leak the bot token: `*url.Error` embeds the
   request URL (which contains the token), so errors are wrapped in
   a redacting error type (`[redacted]` in `Error()`; `Unwrap()` is
@@ -538,11 +691,17 @@ The gateway checks the **sender**, not just the chat:
 callbacks, and a message from a non-allowlisted sender is dropped
 before the handler (and the agent, and its tools) ever sees it; the
 dropped chat's ID is logged so the operator can find it. The **owner**
-is the first entry of `telegram_allowed_chats` (no separate config
-field); daemon-wide operations are owner-only — `/restart` refuses
-non-owners — and approval taps are accepted only from the requesting
-sender or the owner. If the allowlist is empty there is no owner and
-owner-only operations are refused for everyone. `allow_all_telegram_chats`
+is the explicit `telegram_owner_id` when set (recommended, so
+reordering the allowlist can never silently transfer ownership);
+when unset it falls back to the first positive entry of
+`telegram_allowed_chats` for backward compatibility, and the
+startup log names which source was used. Daemon-wide operations
+are owner-only — `/restart` refuses non-owners — and approval taps
+are accepted only from the requesting sender or the owner. The
+owner always passes the gateway checks, so `telegram_owner_id`
+alone (empty allowlist) is a complete fail-closed configuration.
+If neither is set there is no owner and owner-only operations are
+refused for everyone. `allow_all_telegram_chats`
 is a first-time-setup opt-in only: it auto-disables 10 minutes after
 daemon start, with a loud startup warning, and must never be left on
 in a running deployment.

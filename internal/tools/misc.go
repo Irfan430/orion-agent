@@ -94,9 +94,14 @@ func formatNumber(v float64) string {
 // Grammar:
 //   expr   := term (('+'|'-') term)*
 //   term   := factor (('*'|'/'|'%') factor)*
-//   factor := unary ('^' factor)?        // right-associative power
-//   unary  := '-' unary | primary
+//   factor := ('-'|'+') factor | power   // unary sign binds looser than '^'
+//   power  := primary ('^' factor)?      // right-associative power
 //   primary:= number | constant | func '(' expr ')' | '(' expr ')'
+//
+// The sign sits above power, so -2^2 is -(2^2) = -4 (the mathematical
+// convention), while (-2)^2 = 4 via the parenthesised primary. The
+// exponent is a factor, so a signed exponent still parses (2^-2) and
+// chained powers stay right-associative (2^3^2 = 2^(3^2) = 512).
 
 type calcTokenKind int
 
@@ -283,8 +288,31 @@ func (p *calcParser) parseTerm() (float64, error) {
 	}
 }
 
+// parseFactor handles the unary sign. It recurses into itself (not
+// straight to a primary), so the sign applies to the whole power
+// expression below it: -2^2 = -(2^2).
 func (p *calcParser) parseFactor() (float64, error) {
-	base, err := p.parseUnary()
+	if t := p.peek(); t.kind == tokOp && t.text == "-" {
+		p.next()
+		v, err := p.parseFactor()
+		if err != nil {
+			return 0, err
+		}
+		return -v, nil
+	}
+	if t := p.peek(); t.kind == tokOp && t.text == "+" {
+		p.next()
+		return p.parseFactor()
+	}
+	return p.parsePower()
+}
+
+// parsePower handles '^'. The base is a primary only — a sign in
+// front of it was already claimed by parseFactor — and the exponent
+// is a factor, which keeps powers right-associative (2^3^2 = 2^(3^2))
+// and allows a signed exponent (2^-2, 2^-2^2 = 2^(-(2^2))).
+func (p *calcParser) parsePower() (float64, error) {
+	base, err := p.parsePrimary()
 	if err != nil {
 		return 0, err
 	}
@@ -297,22 +325,6 @@ func (p *calcParser) parseFactor() (float64, error) {
 		return math.Pow(base, exp), nil
 	}
 	return base, nil
-}
-
-func (p *calcParser) parseUnary() (float64, error) {
-	if t := p.peek(); t.kind == tokOp && t.text == "-" {
-		p.next()
-		v, err := p.parseUnary()
-		if err != nil {
-			return 0, err
-		}
-		return -v, nil
-	}
-	if t := p.peek(); t.kind == tokOp && t.text == "+" {
-		p.next()
-		return p.parseUnary()
-	}
-	return p.parsePrimary()
 }
 
 func (p *calcParser) parsePrimary() (float64, error) {

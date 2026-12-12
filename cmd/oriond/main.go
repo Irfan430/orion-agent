@@ -17,6 +17,7 @@ import (
 	"github.com/irfan/orion/internal/backup"
 	"github.com/irfan/orion/internal/budget"
 	"github.com/irfan/orion/internal/config"
+	"github.com/irfan/orion/internal/controlui"
 	"github.com/irfan/orion/internal/core"
 	"github.com/irfan/orion/internal/cost"
 	"github.com/irfan/orion/internal/debug"
@@ -84,6 +85,14 @@ Environment:
   ORION_TELEGRAM_BASE_URL override the Telegram Bot API endpoint
                           (default https://api.telegram.org); for
                           self-hosted Bot API servers and local tests
+  ORION_DISCORD_API_BASE_URL / ORION_DISCORD_GATEWAY_URL
+                          override the Discord REST/gateway endpoints
+                          (only read when discord.enabled is true);
+                          for local fake-Discord tests
+  ORION_PRICE_REFRESH     off disables the startup live price
+                          refresh (same as "price_refresh": false;
+                          the refresh only runs when openrouter
+                          or or-free is in play anyway)
 `, version.Version)
 }
 
@@ -104,7 +113,7 @@ func run(args []string) int {
 				fmt.Fprintln(os.Stderr, "oriond: --version takes no arguments")
 				return 2
 			}
-			fmt.Printf("oriond %s (go, model-agnostic, telegram-only)\n", version.String())
+			fmt.Printf("oriond %s (go, model-agnostic, telegram + opt-in discord)\n", version.String())
 			return 0
 		case "--restore":
 			// F-A17-13: restore runs BEFORE the app starts, so no
@@ -270,6 +279,28 @@ func run(args []string) int {
 	}
 	defer lockFile.Close()
 
+	// M-F2 (P2-4): refresh prices from the live catalog in the
+	// background (free keyless GET, bounded) — only when
+	// openrouter/or-free is actually in play and the operator
+	// has not opted out ("price_refresh": false /
+	// ORION_PRICE_REFRESH=off), so a local-only config never
+	// egresses to openrouter.ai at startup. It runs AFTER the
+	// single-instance flock, so a doomed second instance makes
+	// no request either. A failure keeps the dated table, and
+	// /usage warns per bucket when prices are stale — startup
+	// never waits on it.
+	if a.Config.ShouldRefreshPrices() {
+		go func() {
+			fetchCtx, fetchCancel := context.WithTimeout(ctx, 15*time.Second)
+			defer fetchCancel()
+			if err := a.RefreshPrices(fetchCtx, nil, ""); err != nil {
+				fmt.Fprintf(os.Stderr, "oriond: live price refresh failed, dated price table stays in force: %v\n", err)
+			} else {
+				fmt.Fprintln(os.Stderr, "oriond: live price table refreshed from the OpenRouter catalog")
+			}
+		}()
+	}
+
 	if a.Config.TelegramToken == "" {
 		fmt.Fprintln(os.Stderr, "oriond: no telegram token configured (set ORION_TELEGRAM_TOKEN or config telegram_token)")
 		return 1
@@ -296,14 +327,23 @@ func run(args []string) int {
 	}
 	gwOpts := []messaging.GatewayOption{
 		messaging.WithAllowedChats(a.Config.TelegramAllowedChats...),
+		// Owner (P0 #9): explicit telegram_owner_id wins, else
+		// first positive allowlist entry. The owner passes the
+		// gateway checks even with an empty allowlist; everyone
+		// else fails closed.
+		messaging.WithOwnerID(messaging.ResolveOwnerID(a.Config.TelegramOwnerID, a.Config.TelegramAllowedChats)),
 		// Polling-health notes (transient getUpdates failures and
-		// the recovery after them) go to stderr, where the rest of
-		// the daemon's lifecycle logging already goes. Without this
-		// a network outage is invisible in the log: the process
-		// looks alive while polling is down.
-		messaging.WithLogger(func(format string, args ...any) {
-			fmt.Fprintf(os.Stderr, "oriond: "+format+"\n", args...)
-		}),
+		// the recovery after them) go through the app logger:
+		// stderr/journald as before, plus the error-log tee
+		// (M-F8) — a polling outage is the canonical error storm
+		// errors.log exists for. Without a logger a network
+		// outage is invisible: the process looks alive while
+		// polling is down.
+		messaging.WithLogger(a.Logf),
+		// Decided-watermark persistence: a restart resumes past
+		// decided updates instead of replaying them (the
+		// /restart double-restart, live 2026-12-12).
+		messaging.WithOffsetPersistence(a.Config.DataDir),
 		// Media delivery: the agent's MEDIA: tags send files from
 		// anywhere on the machine (denylist-only by default, or
 		// media_allow_dirs when set) to the chat.
@@ -335,7 +375,7 @@ func run(args []string) int {
 		fmt.Fprintf(os.Stderr, "oriond: %v\n", err)
 		return 1
 	}
-	if err := messaging.CheckTelegramAllowlist(a.Config.TelegramAllowedChats, a.Config.AllowAllTelegramChats); err != nil {
+	if err := messaging.CheckTelegramAllowlist(a.Config.TelegramAllowedChats, messaging.ResolveOwnerID(a.Config.TelegramOwnerID, a.Config.TelegramAllowedChats), a.Config.AllowAllTelegramChats); err != nil {
 		fmt.Fprintf(os.Stderr, "oriond: %v\n", err)
 		return 1
 	}
@@ -435,17 +475,67 @@ func run(args []string) int {
 	}
 
 	// --- P1-O2 permission gate + P1-O4 owner tier -------------------
-	// The owner is the FIRST allowlisted chat (see
-	// messaging.OwnerIDFromAllowlist): the operator who installed
-	// the bot. Daemon-wide operations (/restart) are owner-only;
-	// per-chat operations are safe for any allowlisted chat once
-	// isolated (P1-O3). There is deliberately no config field for
-	// the owner — the allowlist already names them.
-	ownerID := messaging.OwnerIDFromAllowlist(a.Config.TelegramAllowedChats)
+	// The owner is ResolveOwnerID: explicit telegram_owner_id when
+	// set (P0 #9, so reordering the allowlist cannot silently
+	// transfer ownership), else the FIRST positive allowlisted
+	// chat (backward compatibility). Daemon-wide operations
+	// (/restart) are owner-only; per-chat operations are safe for
+	// any allowlisted chat once isolated (P1-O3).
+	ownerID := messaging.ResolveOwnerID(a.Config.TelegramOwnerID, a.Config.TelegramAllowedChats)
 	if ownerID != 0 {
-		fmt.Fprintf(os.Stderr, "oriond: owner chat %d (first telegram_allowed_chats entry); /restart is owner-only\n", ownerID)
+		if a.Config.TelegramOwnerID > 0 {
+			fmt.Fprintf(os.Stderr, "oriond: owner chat %d (telegram_owner_id); /restart is owner-only\n", ownerID)
+		} else {
+			fmt.Fprintf(os.Stderr, "oriond: owner chat %d (first telegram_allowed_chats entry); /restart is owner-only\n", ownerID)
+		}
 	} else {
 		fmt.Fprintln(os.Stderr, "oriond: no owner (empty allowlist with allow-all opt-in); /restart is refused for everyone")
+	}
+	// M-E6 (P2-18): minimal localhost control UI. Off by default
+	// (config control_ui.enabled); when enabled it binds
+	// 127.0.0.1 only, serves read-only redacted status + log tail,
+	// and its restart action requires the per-boot owner token
+	// printed below + CSRF, then takes the SAME exit-42 path as
+	// the owner's /restart. A bind failure is a loud warning, not
+	// a startup failure (observability must not kill the bot).
+	// The app logger is teed into a bounded ring ONLY when the UI
+	// is enabled, so nothing extra is retained otherwise. Only
+	// oriond serves it: the CLI loops have no exit-42 restart.
+	if a.Config.ControlUI.Enabled {
+		ring := controlui.NewLogRing(0)
+		// Compose, never replace: AttachLogWriter keeps stderr +
+		// the error-log tee alongside the ring (M-F8 review P2-1).
+		a.AttachLogWriter(ring)
+		ui, err := controlui.Start(controlui.Config{
+			Enabled: true,
+			Port:    a.Config.ControlUIPort(),
+			Status: func() controlui.Status {
+				provider, modelName, _ := a.ModelInfoForChat(ownerID)
+				limit, used := a.BudgetInfoForChat(ownerID)
+				budget := fmt.Sprintf("%d / unlimited (owner chat)", used)
+				if limit > 0 {
+					budget = fmt.Sprintf("%d / %d (owner chat)", used, limit)
+				}
+				skills := 0
+				if a.Skills != nil {
+					skills = len(a.Skills.List())
+				}
+				return controlui.Status{
+					Bot: "@" + username, Provider: provider, Model: modelName,
+					Version: version.String(), StartedAt: a.StartedAt,
+					PollHealth: gw.PollHealth().String(), BudgetToday: budget,
+					SkillsCount: skills, RecentUsage: ring.RecentUsage(20),
+				}
+			},
+			Logs:    ring.Lines,
+			Restart: restart,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "oriond: warning: control UI unavailable: %v (continuing without it)\n", err)
+		} else {
+			defer ui.Close()
+			fmt.Fprintf(os.Stderr, "oriond: control UI listening on http://%s/ (127.0.0.1 only); restart owner token (this boot only): %s\n", ui.Addr, ui.BootToken)
+		}
 	}
 	// Permission gate (P1-O2) + approval cards: built through the
 	// shared constructor (app.NewPermissionGate, F-A7-P2-2) with
@@ -484,6 +574,9 @@ func run(args []string) int {
 	// start a scheduler — oriond is the daemon; the CLI loops
 	// are turn-only entry points.
 	cronSched := tools.NewCronScheduler(a.PlanningStore())
+	// Scheduler diagnostics through the app logger so the
+	// error-log tee captures them (M-F8 review P2-2).
+	cronSched.SetLogger(a.Logger)
 	cronSched.SetRunner(func(ctx context.Context, job tools.CronJob) (string, error) {
 		return runScheduledTurn(a, store, gw, ctx, job)
 	})
@@ -501,7 +594,7 @@ func run(args []string) int {
 
 	// Daily budget threshold alert (F-A18-11, rc24): when a
 	// chat's usage today reaches the configured threshold, the
-	// owner (the first allowlisted chat) is notified once for
+	// owner (ResolveOwnerID) is notified once for
 	// the day. The App decides when an alert fires and formats
 	// it; this closure only delivers it through the gateway.
 	// With no owner configured there is nobody to notify, so
@@ -515,9 +608,14 @@ func run(args []string) int {
 		return gw.SendMessage(ctx, ownerID, text)
 	})
 
-	allowed := make(map[int64]bool, len(a.Config.TelegramAllowedChats))
+	allowed := make(map[int64]bool, len(a.Config.TelegramAllowedChats)+1)
 	for _, id := range a.Config.TelegramAllowedChats {
 		allowed[id] = true
+	}
+	if ownerID != 0 {
+		// Explicit owner may not be listed; Whoami must still
+		// report them allowlisted (the gateway lets them in).
+		allowed[ownerID] = true
 	}
 	retry := func(ctx context.Context, chatID int64) (string, *core.TurnStats, error) {
 		last := store.Get(chatID).LastUserInput
@@ -527,6 +625,10 @@ func run(args []string) int {
 		return runTurn(a, store, ctx, chatID, last, nil, nil)
 	}
 	env := buildCommandEnv(a, store, username, allowed, ownerID, restart, retry)
+	// /restart confirms its own update (decided + persisted)
+	// through the gateway before triggering the restart, so it
+	// cannot replay into a second restart.
+	env.ConfirmCurrentUpdate = gw.ConfirmCurrentUpdate
 	// Model picker (button switching): tap provider -> tap model
 	// -> cost-confirm. The picker is stateless (the route and the
 	// requester travel in callback_data), so a duplicate prefix
@@ -537,18 +639,15 @@ func run(args []string) int {
 	picker := messaging.NewModelPicker(messaging.ModelPickerDeps{
 		ModelInfo: a.ModelInfoForChat,
 		ModelsFor: func(provider string) []string { return costTable.Models(provider) },
+		// ConfiguredModel resolves the entry case-insensitively:
+		// the picker asks for the lowercase name
+		// ConfiguredProviderNames listed, but the config file may
+		// spell the key "Custom"/"OpenAI".
 		ConfiguredModel: func(provider string) (string, bool) {
 			if a.Config == nil {
 				return "", false
 			}
-			// Provider names here come from
-			// KnownProviderNames (lowercase), matching the
-			// config map keys.
-			entry, ok := a.Config.Providers[provider]
-			if !ok {
-				return "", false
-			}
-			return entry.Model, true
+			return a.Config.ConfiguredModel(provider)
 		},
 		Detail: a.ModelDetail,
 		CostWarning: func(chatID int64, route string) (string, error) {
@@ -589,6 +688,45 @@ func run(args []string) int {
 		return a.SteerTurn(chatID, text, updateID)
 	})
 	gw.SetSteerLeftoversFor(a.DrainSteeredLeftovers)
+
+	// Discord channel (M-E1, P2-13): opt-in, OFF unless
+	// discord.enabled. It serves the SAME turnFn as Telegram, so
+	// slash commands, per-session isolation, the daily budget
+	// and the approval gate are one path, not a parallel one.
+	// A Discord failure (bad token, disallowed intent) is logged
+	// loudly but never kills the daemon: Telegram is primary and
+	// must keep serving while the owner fixes Discord config.
+	// Config validation has already refused enabled-without-token
+	// and enabled-with-empty-allowlist at load.
+	if ds := a.Config.DiscordSettings(); ds.Enabled {
+		discordOpts := []messaging.DiscordOption{
+			// Through the app logger: stderr/journald plus the
+			// error-log tee (M-F8 review P2-2).
+			messaging.WithDiscordLogger(a.Logf),
+		}
+		if base := os.Getenv("ORION_DISCORD_API_BASE_URL"); base != "" {
+			discordOpts = append(discordOpts, messaging.WithDiscordRESTBaseURL(base))
+		}
+		if gwURL := os.Getenv("ORION_DISCORD_GATEWAY_URL"); gwURL != "" {
+			discordOpts = append(discordOpts, messaging.WithDiscordGatewayURL(gwURL))
+		}
+		discordGW, derr := messaging.NewDiscordGateway(messaging.DiscordConfig{
+			Token:             ds.Token,
+			AllowedUserIDs:    ds.AllowedUserIDs,
+			AllowedChannelIDs: ds.AllowedChannelIDs,
+		}, discordOpts...)
+		if derr != nil {
+			fmt.Fprintf(os.Stderr, "oriond: discord disabled by wiring error: %v\n", derr)
+		} else {
+			fmt.Fprintf(os.Stderr, "oriond: discord channel enabled (%d allowlisted user(s), %d allowlisted channel(s); guild messages need an @mention)\n",
+				len(ds.AllowedUserIDs), len(ds.AllowedChannelIDs))
+			go func() {
+				if err := discordGW.Run(ctx, turnFn); err != nil {
+					fmt.Fprintf(os.Stderr, "oriond: discord channel stopped: %v (Telegram polling continues)\n", err)
+				}
+			}()
+		}
+	}
 
 	pollErr := make(chan error, 1)
 	go func() { pollErr <- gw.PollStream(ctx, turnFn) }()
@@ -826,11 +964,14 @@ func neutralizeRestoredAllowAll(dataDir string) (bool, error) {
 // exactly the daemon's wiring, not a copy of it.
 func buildApprovalGate(a *app.App, gw *messaging.TelegramGateway, ownerID int64) (*permissions.Gate, *messaging.ApprovalCards, error) {
 	cards := messaging.NewApprovalCards()
-	gate, err := a.NewPermissionGate(messaging.ApprovalPrompter(gw, cards, "oriond"))
+	// Routed prompter/expiry (M-E1): Discord-origin approval
+	// cards go to the owner's Telegram chat; Telegram-origin
+	// cards are unchanged. See messaging.ApprovalPrompterRouted.
+	gate, err := a.NewPermissionGate(messaging.ApprovalPrompterRouted(gw, cards, ownerID, "oriond"))
 	if err != nil {
 		return nil, nil, err
 	}
-	messaging.InstallApprovalExpiry(gate, gw, cards, "oriond")
+	messaging.InstallApprovalExpiryRouted(gate, gw, cards, ownerID, "oriond")
 	return gate, cards, nil
 }
 
@@ -854,6 +995,15 @@ func buildApprovalGate(a *app.App, gw *messaging.TelegramGateway, ownerID int64)
 // each caller's treatment (runTurn drops the usage,
 // runScheduledTurn records it — see F-C7).
 func runAgentTurn(a *app.App, ctx context.Context, chatID, senderID int64, text string, images []model.ImageContent, emit func(core.ProgressEvent), unattended bool) (string, *core.TurnStats, error) {
+	return runAgentTurnPinned(a, ctx, chatID, senderID, text, images, emit, unattended, "", "")
+}
+
+// runAgentTurnPinned is runAgentTurn with an optional per-turn
+// provider/model pin (M-E5 cron override): a non-empty provider
+// runs the turn pinned to provider/model through
+// HandleStreamForChatWithProviderOverride (no fallback chain, chat
+// route restored after); empty is the chat's effective route.
+func runAgentTurnPinned(a *app.App, ctx context.Context, chatID, senderID int64, text string, images []model.ImageContent, emit func(core.ProgressEvent), unattended bool, provider, modelName string) (string, *core.TurnStats, error) {
 	if a == nil {
 		return "", nil, errors.New("oriond: app is nil")
 	}
@@ -867,6 +1017,9 @@ func runAgentTurn(a *app.App, ctx context.Context, chatID, senderID int64, text 
 		defer a.UnregisterRun(chatID, runCtx)
 	}
 	defer cancel()
+	if provider != "" {
+		return a.HandleStreamForChatWithProviderOverride(runCtx, chatID, text, emit, provider, modelName)
+	}
 	return a.HandleStreamForChatWithImages(runCtx, chatID, text, images, emit)
 }
 
@@ -967,7 +1120,11 @@ func runScheduledTurn(a *app.App, store *messaging.SessionStore, gw *messaging.T
 	// present to approve or to click a portal dialog, so
 	// computer-use stays off in unattended turns (plan §11.3).
 	// WithCancel inside runAgentTurn preserves the marker.
-	reply, stats, err := runAgentTurn(a, tools.WithUnattendedTurn(ctx), job.ChatID, job.Requester, job.Prompt, nil, nil, true)
+	// M-E5: a job with a provider/model override runs pinned to it
+	// (validated at schedule time; no fallback chain; the chat's
+	// interactive route is restored after the turn). A job without
+	// one runs on the chat's effective route, as before.
+	reply, stats, err := runAgentTurnPinned(a, tools.WithUnattendedTurn(ctx), job.ChatID, job.Requester, job.Prompt, nil, nil, true, job.Provider, job.Model)
 	if err != nil && errors.Is(err, budget.ErrBudgetExceeded) {
 		// F-C7: the chat is over its daily token budget. This
 		// is NOT an "ok" run: the usage is still recorded (a
@@ -1021,7 +1178,9 @@ func runScheduledTurn(a *app.App, store *messaging.SessionStore, gw *messaging.T
 			return "", tools.ErrCronTurnStopped
 		}
 		notice := fmt.Sprintf("⏰ Scheduled job %s failed: %v", job.ID, err)
-		_ = gw.SendMessage(ctx, job.ChatID, security.RedactSecrets(notice))
+		if sendErr := gw.SendMessage(ctx, job.ChatID, security.RedactSecrets(notice)); sendErr != nil {
+			fmt.Fprintf(os.Stderr, "oriond: cron: job %s failed and the failure notice could not be sent to chat %d: %v\n", job.ID, job.ChatID, sendErr)
+		}
 		return "", err
 	}
 	text := fmt.Sprintf("⏰ Scheduled job %s:\n\n%s", job.ID, reply)
@@ -1220,13 +1379,19 @@ func buildTurnHandler(a *app.App, store *messaging.SessionStore, registry *messa
 // default (pause is per chat since P1-O3), so their shared-env
 // fallback addresses chat 0 — no real chat — and exists only so
 // the field is never nil; buildTurnHandler always rebinds them.
-// ownerID is the first allowlisted chat; Whoami reports "owner"
+// ownerID is the resolved owner; Whoami reports "owner"
 // for it, "admin" for other allowlisted chats.
 func buildCommandEnv(a *app.App, store *messaging.SessionStore, botUsername string, allowed map[int64]bool, ownerID int64, restart func(), retry func(context.Context, int64) (string, *core.TurnStats, error)) *messaging.CommandEnv {
 	return &messaging.CommandEnv{
 		Status: a.StatusLine,
 		ModelInfo: func() (string, string, []string) {
-			return a.ProviderName(), a.ActiveModel(), config.KnownProviderNames()
+			// Configured providers only, like the per-chat
+			// ModelInfoForChat: keyless shipped-default
+			// spares are not switchable targets.
+			if a.Config == nil {
+				return a.ProviderName(), a.ActiveModel(), nil
+			}
+			return a.ProviderName(), a.ActiveModel(), a.Config.ConfiguredProviderNames()
 		},
 		Limits: func() (int, int) {
 			if a.Config == nil {

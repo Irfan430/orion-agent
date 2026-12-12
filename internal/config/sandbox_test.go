@@ -102,7 +102,7 @@ func TestSandboxEnvOff(t *testing.T) {
 }
 
 // TestSandboxDisabledWarning (F-A23W2-16): the warning is empty
-// when the sandbox is on and LOUD when it is off — naming all four
+// when the sandbox is on and LOUD when it is off — naming all three
 // documented denylist bypass classes that are uncontained without
 // the sandbox, the sensitive paths they expose, and the fix. The
 // warning is a warning, not a Validate error: the opt-out is a
@@ -118,7 +118,7 @@ func TestSandboxDisabledWarning(t *testing.T) {
 		"WARNING",
 		"sandbox.enabled=false",
 		"ORION_SANDBOX=off",
-		// The four bypass classes (security.go "Deliberate limits").
+		// The three bypass classes (security.go "Deliberate limits").
 		"variable cannot be resolved",
 		"symlink",
 		"string concatenation",

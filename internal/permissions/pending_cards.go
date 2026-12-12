@@ -1,0 +1,364 @@
+package permissions
+
+// Pending approval/question cards, persisted across restart (M-F9,
+// P3-10). Before this, pending approvals and questions lived only
+// in memory: a daemon restart voided every live card, and a tap on
+// one got "no longer pending". Now the card metadata is written to
+// an atomic 0600 store under the data dir when the card is sent,
+// removed when it is answered/expired/cancelled, and restored on
+// startup: a tap on the pre-restart card still resolves (exactly
+// once, requester-or-owner only, until the card's original
+// expiry).
+//
+// What a restored resolve can and cannot do, stated plainly: the
+// turn that was waiting died with the old process, so approving a
+// restored card does NOT run the tool — it records the decision
+// (and persists an Always/Never rule when tapped), and the card
+// edit says so. The user re-sends the request to run it. The same
+// holds for a restored question answer: recorded, not delivered
+// to a dead asker.
+//
+// No raw arguments are stored: approval cards keep only the
+// redacted RequestSummary (tool+class only when the tool has no
+// summary argument, so an unpatterned secret in the arguments
+// cannot persist), question cards keep the pattern-redacted
+// question/options (the same redactor the Telegram card itself
+// uses). Each record is
+// HMAC-SHA256 signed under a 0600 key file beside the store, so a
+// tampered record (e.g. a swapped sender_id) is dropped on load
+// instead of being restored as someone else's card. IDs are
+// 128-bit random (see newRequestID).
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// PendingCard is one persisted approval or question card.
+type PendingCard struct {
+	Kind      string    `json:"kind"` // "approval" or "question"
+	ID        string    `json:"id"`
+	ChatID    int64     `json:"chat_id"`
+	SenderID  int64     `json:"sender_id"`
+	Tool      string    `json:"tool,omitempty"`
+	Summary   string    `json:"summary,omitempty"` // redacted, never raw args
+	Question  string    `json:"question,omitempty"`
+	Options   []string  `json:"options,omitempty"`
+	MsgID     int64     `json:"msg_id,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+	ExpiresAt time.Time `json:"expires_at"`
+	MAC       string    `json:"mac,omitempty"`
+}
+
+type persistedPendingCards struct {
+	Version int           `json:"version"`
+	Cards   []PendingCard `json:"cards"`
+}
+
+// PendingCardStore is the atomic 0600 card store. An empty path is
+// in-memory only (tests, hand-built apps): cards still restore
+// within the process lifetime of the store object, nothing hits
+// disk. Safe for concurrent use.
+type PendingCardStore struct {
+	mu    sync.Mutex
+	path  string
+	key   []byte
+	cards map[string]PendingCard
+	audit func(action, detail string)
+	now   func() time.Time
+	// dirty is set when a save fails: the on-disk file no longer
+	// matches memory (an answered card could resurrect after
+	// restart), so the next Put/Remove rewrites the whole file
+	// and flushes the pending deletion.
+	dirty bool
+}
+
+// NewPendingCardStore opens the store at path, loading and
+// verifying any persisted cards: expired or MAC-invalid records
+// are dropped (and the cleaned set rewritten). A missing or
+// corrupt file means no cards — never a startup failure, never a
+// silently granted approval.
+func NewPendingCardStore(path string) *PendingCardStore {
+	s := &PendingCardStore{path: path, cards: map[string]PendingCard{}, now: time.Now}
+	s.key = s.loadOrCreateKey()
+	s.load()
+	return s
+}
+
+func (s *PendingCardStore) keyPath() string {
+	if s.path == "" {
+		return ""
+	}
+	return s.path + ".key"
+}
+
+// loadOrCreateKey loads the HMAC key, creating it 0600 when
+// absent. Review fix round 1 (M-F9 P3): the key path is never
+// followed through a symlink (O_NOFOLLOW; a planted symlink is
+// removed, not written through), a pre-existing regular file has
+// its mode enforced to 0600 on every load (a loose/corrupt key
+// file does not keep loose permissions), and creation is O_EXCL
+// so a concurrent creator's key is re-read, not overwritten. A
+// corrupt key is replaced in place through the same fd (cards
+// signed under it fail MAC and are dropped — the existing
+// semantics). On any I/O failure an ephemeral key is used and
+// the failure logged: cards then simply do not survive restart,
+// never a silently granted approval.
+func (s *PendingCardStore) loadOrCreateKey() []byte {
+	fresh := func() []byte {
+		key := make([]byte, 32)
+		if _, err := rand.Read(key); err != nil {
+			panic(fmt.Sprintf("permissions: pending-card key: crypto/rand failed: %v", err))
+		}
+		return key
+	}
+	kp := s.keyPath()
+	if kp == "" {
+		return fresh()
+	}
+	if fi, err := os.Lstat(kp); err == nil && !fi.Mode().IsRegular() {
+		// Symlink or special file: never follow it.
+		_ = os.Remove(kp)
+	}
+	if f, err := os.OpenFile(kp, os.O_RDWR|syscall.O_NOFOLLOW, 0); err == nil {
+		defer f.Close()
+		_ = f.Chmod(0o600)
+		data, rerr := io.ReadAll(f)
+		if rerr == nil {
+			if key, derr := hex.DecodeString(strings.TrimSpace(string(data))); derr == nil && len(key) >= 32 {
+				return key
+			}
+		}
+		// Corrupt key: replace it through the same fd.
+		key := fresh()
+		if _, err := f.Seek(0, io.SeekStart); err == nil {
+			_ = f.Truncate(0)
+			if _, err := f.WriteString(hex.EncodeToString(key) + "\n"); err == nil {
+				_ = f.Sync()
+				return key
+			}
+		}
+		return key
+	}
+	key := fresh()
+	if err := os.MkdirAll(filepath.Dir(kp), 0o700); err != nil {
+		fmt.Fprintf(os.Stderr, "orion/permissions: pending-card key dir: %v (cards will not survive restart)\n", err)
+		return key
+	}
+	f, err := os.OpenFile(kp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		if os.IsExist(err) {
+			return s.loadOrCreateKey() // lost the creation race: read the winner's key
+		}
+		fmt.Fprintf(os.Stderr, "orion/permissions: create pending-card key: %v (cards will not survive restart)\n", err)
+		return key
+	}
+	defer f.Close()
+	_ = f.Chmod(0o600)
+	if _, err := f.WriteString(hex.EncodeToString(key) + "\n"); err != nil {
+		fmt.Fprintf(os.Stderr, "orion/permissions: write pending-card key: %v (cards will not survive restart)\n", err)
+		return key
+	}
+	_ = f.Sync()
+	return key
+}
+
+func (s *PendingCardStore) sign(c PendingCard) string {
+	c.MAC = ""
+	data, _ := json.Marshal(c)
+	m := hmac.New(sha256.New, s.key)
+	m.Write(data)
+	return hex.EncodeToString(m.Sum(nil))
+}
+
+func (s *PendingCardStore) load() {
+	if s.path == "" {
+		return
+	}
+	data, err := os.ReadFile(s.path)
+	if err != nil || len(strings.TrimSpace(string(data))) == 0 {
+		return
+	}
+	var p persistedPendingCards
+	if err := json.Unmarshal(data, &p); err != nil {
+		return
+	}
+	now := s.now()
+	dropped := false
+	for _, c := range p.Cards {
+		if c.ID == "" || (c.Kind != "approval" && c.Kind != "question") ||
+			!hmac.Equal([]byte(c.MAC), []byte(s.sign(c))) || !c.ExpiresAt.After(now) {
+			dropped = true
+			continue
+		}
+		s.cards[c.ID] = c
+	}
+	if dropped {
+		s.mu.Lock()
+		_ = s.saveLockedRetry()
+		s.mu.Unlock()
+	}
+}
+
+// SetAudit installs the audit sink called on card restore/resolve
+// (the app wires it to the hash-chained audit log). Nil disables.
+func (s *PendingCardStore) SetAudit(fn func(action, detail string)) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.audit = fn
+}
+
+// Audit records one restore/resolve entry through the sink, if any.
+func (s *PendingCardStore) Audit(action, detail string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	fn := s.audit
+	s.mu.Unlock()
+	if fn != nil {
+		fn(action, detail)
+	}
+}
+
+// Put inserts or replaces a card and persists the store.
+func (s *PendingCardStore) Put(c PendingCard) error {
+	if s == nil || c.ID == "" {
+		return fmt.Errorf("permissions: pending card needs an ID")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c.MAC = s.sign(c)
+	s.cards[c.ID] = c
+	return s.saveLockedRetry()
+}
+
+// Remove deletes a card (answered/expired/cancelled) and
+// persists. Removing an unknown ID is a no-op success
+// (double-tap safe) unless a previous save failed, in which case
+// the save is retried to flush the pending deletion. A save
+// failure is returned to the caller (which logs it): the card
+// stays deleted in memory, and the next successful save rewrites
+// the file without it, so it cannot resurrect after restart once
+// any later save succeeds (review fix round 1, M-F9 P3).
+func (s *PendingCardStore) Remove(id string) error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.cards[id]; !ok && !s.dirty {
+		return nil
+	}
+	delete(s.cards, id)
+	return s.saveLockedRetry()
+}
+
+// saveLockedRetry saves, retrying once on failure (a transient
+// I/O error must not resurrect an answered card), and tracks the
+// dirty flag for the next save to flush.
+func (s *PendingCardStore) saveLockedRetry() error {
+	err := s.saveLocked()
+	if err != nil {
+		err = s.saveLocked()
+	}
+	s.dirty = err != nil
+	return err
+}
+
+// Get returns the card with id, if it is still live (unexpired).
+func (s *PendingCardStore) Get(id string) (PendingCard, bool) {
+	if s == nil {
+		return PendingCard{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.cards[id]
+	if !ok || !c.ExpiresAt.After(s.now()) {
+		return PendingCard{}, false
+	}
+	return c, true
+}
+
+// List returns live cards of one kind ("approval"/"question"),
+// oldest first. Used at startup to restore pending state.
+func (s *PendingCardStore) List(kind string) []PendingCard {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	var out []PendingCard
+	for _, c := range s.cards {
+		if c.Kind == kind && c.ExpiresAt.After(now) {
+			out = append(out, c)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	return out
+}
+
+func (s *PendingCardStore) saveLocked() error {
+	if s.path == "" {
+		return nil
+	}
+	dir := filepath.Dir(s.path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("permissions: create pending-card dir: %w", err)
+	}
+	cards := make([]PendingCard, 0, len(s.cards))
+	for _, c := range s.cards {
+		cards = append(cards, c)
+	}
+	sort.Slice(cards, func(i, j int) bool { return cards[i].CreatedAt.Before(cards[j].CreatedAt) })
+	data, err := json.MarshalIndent(persistedPendingCards{Version: 1, Cards: cards}, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	tmp, err := os.CreateTemp(dir, ".pending-cards-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, s.path); err != nil {
+		return err
+	}
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
+}

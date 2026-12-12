@@ -1,0 +1,396 @@
+// Package errlog is Orion's dedicated error log (M-F8, P3-9).
+//
+// Beyond journald/stderr-only: error and warning lines from the app
+// logger are tee'd into <dataDir>/errors.log as structured JSON lines
+// ({time, level, component, message}) so failures are findable without
+// grepping the main log (`orion errors`). The primary stderr/journald
+// stream keeps every line unchanged.
+//
+// Guarantees:
+//   - file 0600 in the (0700) data dir; secrets redacted on write via
+//     security.RedactSecrets; messages capped.
+//   - rotation bounded by size AND count (errors.log, .1, .2, ...).
+//   - identical repeats inside the dedupe window are suppressed and
+//     counted, so a polling storm cannot flood the file (the count is
+//     reported on the next emitted copy).
+//   - a write/rotation failure NEVER crashes or blocks the daemon:
+//     Write always reports success to the logger; the next line
+//     retries the open.
+package errlog
+
+import (
+	"bufio"
+	"encoding/json"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/irfan/orion/internal/security"
+)
+
+const (
+	DefaultMaxBytes     = 5 << 20 // 5 MiB per file
+	DefaultMaxFiles     = 4       // current + 3 rotated
+	DefaultDedupeWindow = time.Minute
+	maxMessageBytes     = 8 << 10
+	maxDedupeEntries    = 256
+	fileName            = "errors.log"
+)
+
+// Entry is one structured error-log line.
+type Entry struct {
+	Time       time.Time `json:"time"`
+	Level      string    `json:"level"` // "error" or "warn"
+	Component  string    `json:"component"`
+	Message    string    `json:"message"`
+	Suppressed int       `json:"suppressed,omitempty"`
+}
+
+// Options tunes Open. Zero values take defaults; a negative
+// DedupeWindow disables dedupe (tests).
+type Options struct {
+	MaxBytes     int64
+	MaxFiles     int
+	DedupeWindow time.Duration
+	Now          func() time.Time
+}
+
+// Path returns the error-log path inside a data dir.
+func Path(dataDir string) string { return filepath.Join(dataDir, fileName) }
+
+type dedupeState struct {
+	at         time.Time
+	suppressed int
+}
+
+// Log is a concurrency-safe rotating error-log writer.
+type Log struct {
+	mu     sync.Mutex
+	dir    string
+	opts   Options
+	f      *os.File
+	size   int64
+	seen   map[string]*dedupeState
+	closed bool
+}
+
+// Open creates/opens <dir>/errors.log (0600, dir tightened to 0700
+// when created). An error means the caller should run stderr-only;
+// it is never fatal to the daemon.
+func Open(dir string, opts Options) (*Log, error) {
+	if opts.MaxBytes <= 0 {
+		opts.MaxBytes = DefaultMaxBytes
+	}
+	if opts.MaxFiles <= 0 {
+		opts.MaxFiles = DefaultMaxFiles
+	}
+	if opts.DedupeWindow == 0 {
+		opts.DedupeWindow = DefaultDedupeWindow
+	}
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	l := &Log{dir: dir, opts: opts, seen: map[string]*dedupeState{}}
+	if err := l.openLocked(); err != nil {
+		return nil, err
+	}
+	return l, nil
+}
+
+func (l *Log) openLocked() error {
+	f, err := os.OpenFile(Path(l.dir), os.O_CREATE|os.O_APPEND|os.O_WRONLY|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return err
+	}
+	// Tighten a pre-existing loose file; failure is non-fatal (the
+	// data dir itself is 0700 in production).
+	_ = f.Chmod(0o600)
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		_ = f.Close()
+		if err != nil {
+			return err
+		}
+		return &os.PathError{Op: "open", Path: Path(l.dir), Err: syscall.EINVAL}
+	}
+	l.f, l.size = f, fi.Size()
+	return nil
+}
+
+// Close releases the file. Safe on nil / double close.
+func (l *Log) Close() error {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.closed = true
+	if l.f == nil {
+		return nil
+	}
+	err := l.f.Close()
+	l.f = nil
+	return err
+}
+
+// Log writes one structured entry directly. Level is "error"/"warn"
+// (anything else is stored as "error"). Never panics, never errors.
+func (l *Log) Log(level, component, message string) {
+	if l == nil {
+		return
+	}
+	if level != "warn" {
+		level = "error"
+	}
+	if component == "" {
+		component = "app"
+	}
+	l.emit(level, component, message)
+}
+
+var (
+	// "orion: 2026/12/12 03:00:00 msg" / "orion/core: 2026/.. msg"
+	lineRe      = regexp.MustCompile(`^orion(?:/([a-z0-9_-]+))?: (?:\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} )?(.*)$`)
+	componentRe = regexp.MustCompile(`^([a-z][a-z0-9_-]*)(?: [a-z]+)*: (.*)$`)
+)
+
+var errorWords = []string{
+	"fail", "error", "disabled", "unavailable", "corrupt", "died",
+	"cannot", "could not", "incomplete", "unreadable", "unsupported",
+	"panic", "fatal", "denied", "refused", "timed out", "timeout",
+	"not seeding", "without sandbox", "without syscall",
+}
+
+var warnWords = []string{
+	"warn", "skipped", "fallback", "capped", "evicted", "legacy",
+	"not configured", "in-memory only", "continues with",
+}
+
+// classify extracts (level, component, message) from one app-logger
+// line; ok=false for info lines, which stay stderr/journald-only.
+func classify(line string) (level, component, message string, ok bool) {
+	line = strings.TrimRight(line, "\n")
+	component, message = "app", line
+	if m := lineRe.FindStringSubmatch(line); m != nil {
+		if m[1] != "" {
+			component = m[1]
+		}
+		message = m[2]
+	}
+	if component == "app" {
+		// "mcp: ..." / "context window: ..." — component is the
+		// first word of a short colon-terminated prefix.
+		if i := strings.Index(message, ": "); i > 0 && i <= 24 {
+			if m := componentRe.FindStringSubmatch(message[:i] + ": x"); m != nil {
+				component, message = m[1], message[i+2:]
+			}
+		}
+	}
+	lower := strings.ToLower(message)
+	for _, w := range errorWords {
+		if strings.Contains(lower, w) {
+			return "error", component, message, true
+		}
+	}
+	for _, w := range warnWords {
+		if strings.Contains(lower, w) {
+			return "warn", component, message, true
+		}
+	}
+	return "", component, message, false
+}
+
+// Write implements io.Writer for log.Logger output: error/warn lines
+// are stored structured; info lines are dropped here (the Tee keeps
+// them on the primary stream). Always reports full success so a
+// broken error log can never break logging itself.
+func (l *Log) Write(p []byte) (int, error) {
+	if l != nil {
+		for _, line := range strings.Split(string(p), "\n") {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			if level, comp, msg, ok := classify(line); ok {
+				l.emit(level, comp, msg)
+			}
+		}
+	}
+	return len(p), nil
+}
+
+type teeWriter struct {
+	primary io.Writer
+	log     *Log
+}
+
+// Tee returns a writer that always writes to primary (stderr →
+// journald, unchanged) and additionally feeds error/warn lines to
+// the error log. Error-log failure never affects the primary write
+// or the returned error.
+func Tee(primary io.Writer, l *Log) io.Writer {
+	if l == nil {
+		return primary
+	}
+	return teeWriter{primary: primary, log: l}
+}
+
+func (t teeWriter) Write(p []byte) (int, error) {
+	n, err := t.primary.Write(p)
+	_, _ = t.log.Write(p)
+	return n, err
+}
+
+func (l *Log) emit(level, component, message string) {
+	message = security.RedactSecrets(message)
+	if len(message) > maxMessageBytes {
+		message = message[:maxMessageBytes] + "...(truncated)"
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return
+	}
+	now := l.opts.Now()
+	suppressed := 0
+	if l.opts.DedupeWindow > 0 {
+		key := level + "\x00" + component + "\x00" + message
+		if st, hit := l.seen[key]; hit && now.Sub(st.at) < l.opts.DedupeWindow {
+			st.suppressed++
+			return
+		} else if hit {
+			suppressed = st.suppressed
+		}
+		if len(l.seen) >= maxDedupeEntries {
+			l.seen = map[string]*dedupeState{} // bounded; storm keys re-register
+		}
+		l.seen[key] = &dedupeState{at: now}
+	}
+	raw, err := json.Marshal(Entry{Time: now.UTC(), Level: level, Component: component, Message: message, Suppressed: suppressed})
+	if err != nil {
+		return
+	}
+	raw = append(raw, '\n')
+	if l.f == nil {
+		if err := l.openLocked(); err != nil {
+			return // retry on the next line; never crash the daemon
+		}
+	}
+	if l.size > 0 && l.size+int64(len(raw)) > l.opts.MaxBytes {
+		l.rotateLocked()
+	}
+	if l.f == nil {
+		if err := l.openLocked(); err != nil {
+			return
+		}
+	}
+	n, err := l.f.Write(raw)
+	l.size += int64(n)
+	if err != nil {
+		_ = l.f.Close()
+		l.f = nil // next line reopens (e.g. disk freed, file restored)
+	}
+}
+
+// rotateLocked shifts errors.log -> .1 -> .2 ... dropping beyond
+// MaxFiles total. Any failure falls back to truncating the current
+// file so size stays bounded no matter what.
+func (l *Log) rotateLocked() {
+	if l.f != nil {
+		_ = l.f.Close()
+		l.f = nil
+	}
+	base := Path(l.dir)
+	if l.opts.MaxFiles <= 1 {
+		_ = os.Remove(base)
+	} else {
+		_ = os.Remove(base + "." + strconv.Itoa(l.opts.MaxFiles-1))
+		for i := l.opts.MaxFiles - 2; i >= 1; i-- {
+			_ = os.Rename(base+"."+strconv.Itoa(i), base+"."+strconv.Itoa(i+1))
+		}
+		if err := os.Rename(base, base+".1"); err != nil {
+			_ = os.Truncate(base, 0)
+		} else {
+			_ = os.Chmod(base+".1", 0o600)
+		}
+	}
+	l.size = 0
+	_ = l.openLocked() // failure: emit retries; bounded either way
+}
+
+// Filter selects entries in ReadTail; empty fields match everything.
+// Contains is a case-insensitive substring of the message.
+type Filter struct {
+	Level     string
+	Component string
+	Contains  string
+}
+
+// ReadTail returns the last n matching entries across the rotated
+// files (oldest first). A missing log is empty, not an error;
+// malformed lines are skipped.
+func ReadTail(dir string, n int, filter Filter) ([]Entry, error) {
+	if n <= 0 {
+		n = 50
+	}
+	// Discover rotated siblings without assuming the configured count.
+	var rotated []string
+	for i := 1; ; i++ {
+		p := Path(dir) + "." + strconv.Itoa(i)
+		if _, err := os.Stat(p); err != nil {
+			break
+		}
+		rotated = append(rotated, p)
+		if i > 64 {
+			break
+		}
+	}
+	files := make([]string, 0, len(rotated)+1)
+	for i := len(rotated) - 1; i >= 0; i-- {
+		files = append(files, rotated[i])
+	}
+	files = append(files, Path(dir))
+
+	var out []Entry
+	contains := strings.ToLower(filter.Contains)
+	for _, path := range files {
+		f, err := os.Open(path)
+		if err != nil {
+			continue // missing current file = no errors yet
+		}
+		sc := bufio.NewScanner(f)
+		sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
+		for sc.Scan() {
+			var e Entry
+			if json.Unmarshal(sc.Bytes(), &e) != nil {
+				continue
+			}
+			if filter.Level != "" && e.Level != filter.Level {
+				continue
+			}
+			if filter.Component != "" && e.Component != filter.Component {
+				continue
+			}
+			if contains != "" && !strings.Contains(strings.ToLower(e.Message), contains) {
+				continue
+			}
+			out = append(out, e)
+			if len(out) > 4*n { // keep memory bounded on huge logs
+				out = append([]Entry{}, out[len(out)-2*n:]...)
+			}
+		}
+		_ = f.Close()
+	}
+	if len(out) > n {
+		out = out[len(out)-n:]
+	}
+	return out, nil
+}

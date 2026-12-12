@@ -61,8 +61,9 @@ type CommandEnv struct {
 	// concurrent chats never share the value. Handlers read it; they
 	// never write it.
 	ChatID int64
-	// OwnerID is the owner chat/user id: the first
-	// telegram_allowed_chats entry (messaging.OwnerIDFromAllowlist).
+	// OwnerID is the owner chat/user id: explicit
+	// telegram_owner_id when set, else the first positive
+	// telegram_allowed_chats entry (messaging.ResolveOwnerID).
 	// 0 means "no owner" (empty allowlist with allow-all opt-in):
 	// owner-only commands are then refused for everyone. The
 	// daemon sets it in cmd/oriond/buildCommandEnv; handlers use
@@ -72,8 +73,8 @@ type CommandEnv struct {
 	// Status renders the /status body (provider, model, limits,
 	// memory counts, data dir, uptime).
 	Status func() string
-	// ModelInfo returns the current provider/model and the known
-	// provider names, for /model.
+	// ModelInfo returns the current provider/model and the
+	// configured provider names, for /model.
 	ModelInfo func() (provider, model string, providers []string)
 	// Limits returns the per-turn step budget and per-step timeout
 	// in seconds, for /usage.
@@ -183,6 +184,15 @@ type CommandEnv struct {
 	// Restart signals the daemon to drain active runs and exit 42
 	// (a supervisor restarts it).
 	Restart func()
+	// ConfirmCurrentUpdate decides+persists the Telegram update
+	// carried by ctx (the gateway's ConfirmCurrentUpdate). The
+	// /restart handler calls it BEFORE Restart so the restart
+	// update is durable-decided before the process exits and can
+	// never replay into a second restart (live 2026-12-12). Nil
+	// in hand-built envs and on non-Telegram paths, where there
+	// is no update to confirm; a non-nil error refuses the
+	// restart rather than risking the replay.
+	ConfirmCurrentUpdate func(ctx context.Context) error
 	// BudgetInfo returns the per-chat daily token budget for
 	// /budget: the configured limit (<= 0 means unlimited) and the
 	// tokens this chat has used today (UTC day). The daemon wires
@@ -286,7 +296,7 @@ type CommandEnv struct {
 	// then falls back to plain Compress.
 	CompressWithSessionMemory func(ctx context.Context, chatID int64, keepRecent int, sessionMemory string) (before, after, summaryLen int, err error)
 	// IsOwner reports whether chatID is the daemon owner (the
-	// first allowlisted chat). /rules consults it only as its
+	// resolved owner). /rules consults it only as its
 	// "wired" signal (nil means the rules wiring is absent and
 	// /rules reports unavailability); the ownership decision
 	// itself is CommandEnv.isOwner (OwnerID plus the sender
@@ -785,6 +795,36 @@ func busyHandler(ctx context.Context, env *CommandEnv, args string) (string, err
 	return fmt.Sprintf("✅ Busy input mode set to %s for this chat. New messages while a turn runs will %s.", newMode, what), nil
 }
 
+// availableProviders renders the configured-provider list for
+// /model replies: the names joined, or an honest "(none
+// configured)" — never a blank list that reads like a rendering
+// bug.
+func availableProviders(providers []string) string {
+	if len(providers) == 0 {
+		return "(none configured)"
+	}
+	return strings.Join(providers, ", ")
+}
+
+// autoRouteNote explains the `auto` route choice after a switch to
+// it (M-F1): selection happens server-side, and the footer names
+// the concrete model that served each turn. Empty for any other
+// route, so ordinary switch replies render exactly as before. The
+// resolved target itself is named by the switch reply (ModelInfo)
+// and by the /model detail block (App.ModelDetail).
+func autoRouteNote(route string) string {
+	// Only the real auto forms: an unrelated route that merely
+	// ends in "/auto" (a user alias target, another provider)
+	// does no server-side selection, and claiming it does would
+	// be false.
+	switch strings.ToLower(strings.TrimSpace(route)) {
+	case "auto", "openrouter/auto", "or-free/auto":
+	default:
+		return ""
+	}
+	return "\nAuto: the model is picked server-side per call (or-free aggregator cascade when or-free is the default/fallback, else openrouter/auto) — the reply footer names the model that actually served each turn."
+}
+
 // DefaultRegistry returns a registry with the 24 core commands. env
 // is captured by the handlers; /help closes over the registry itself
 // so its list can never go stale.
@@ -934,14 +974,15 @@ func DefaultRegistry(env *CommandEnv) *Registry {
 					return "", nil
 				}
 				var b strings.Builder
-				fmt.Fprintf(&b, "Current: %s / %s\nAvailable providers: %s", provider, modelName, strings.Join(providers, ", "))
+				fmt.Fprintf(&b, "Current: %s / %s\nAvailable providers: %s", provider, modelName, availableProviders(providers))
 				if env.ModelDetail != nil {
 					if detail := strings.TrimSpace(env.ModelDetail()); detail != "" {
 						b.WriteString("\n\n")
 						b.WriteString(detail)
 					}
 				}
-				b.WriteString("\n\n/model <name> switches this chat's provider (persisted for this chat, effective from the next turn). Other chats are unaffected.\n/model <name> --once switches for the next turn only.\n/model <name> --global switches the daemon default for chats without an override.\n/model reset clears this chat's override and returns to the daemon default.")
+				b.WriteString("\n\n/model auto switches to server-side model selection (the or-free aggregator cascade when or-free is the default/fallback, else openrouter/auto when openrouter has a key); the footer names the model that actually served each turn.")
+				b.WriteString("\n/model <name> switches this chat's provider (persisted for this chat, effective from the next turn). Other chats are unaffected.\n/model <name> --once switches for the next turn only.\n/model <name> --global switches the daemon default for chats without an override.\n/model reset clears this chat's override and returns to the daemon default.")
 				return b.String(), nil
 			}
 			// Flags and the route: exactly one route word, any
@@ -1006,7 +1047,7 @@ func DefaultRegistry(env *CommandEnv) *Registry {
 			if env.SwitchCostWarning != nil {
 				warning, err := env.SwitchCostWarning(route)
 				if err != nil {
-					return fmt.Sprintf("❌ %v\nAvailable providers: %s", err, strings.Join(providers, ", ")), nil
+					return fmt.Sprintf("❌ %v\nAvailable providers: %s", err, availableProviders(providers)), nil
 				}
 				if warning != "" && !confirm {
 					if !strings.Contains(warning, "--confirm") {
@@ -1021,31 +1062,31 @@ func DefaultRegistry(env *CommandEnv) *Registry {
 					return "❌ /model --once is not available in this environment.", nil
 				}
 				if err := env.SwitchProviderOnce(route); err != nil {
-					return fmt.Sprintf("❌ %v\nAvailable providers: %s", err, strings.Join(providers, ", ")), nil
+					return fmt.Sprintf("❌ %v\nAvailable providers: %s", err, availableProviders(providers)), nil
 				}
 				provider, modelName, _ = env.ModelInfo()
 				// ModelInfo still names the persistent route:
 				// the --once provider is reported from the
 				// switch itself, not from it.
-				return fmt.Sprintf("✅ Switched to %s for the next turn only (--once). The turn after returns to %s / %s.", route, provider, modelName), nil
+				return fmt.Sprintf("✅ Switched to %s for the next turn only (--once). The turn after returns to %s / %s.", route, provider, modelName) + autoRouteNote(route), nil
 			case global:
 				if env.SwitchProviderGlobal == nil {
 					return "❌ /model --global is not available in this environment.", nil
 				}
 				if err := env.SwitchProviderGlobal(route); err != nil {
-					return fmt.Sprintf("❌ %v\nAvailable providers: %s", err, strings.Join(providers, ", ")), nil
+					return fmt.Sprintf("❌ %v\nAvailable providers: %s", err, availableProviders(providers)), nil
 				}
 				provider, modelName, _ = env.ModelInfo()
-				return fmt.Sprintf("✅ Switched the daemon default (global) to %s / %s. Chats without an override follow it from the next turn; chats with an override are unaffected.", provider, modelName), nil
+				return fmt.Sprintf("✅ Switched the daemon default (global) to %s / %s. Chats without an override follow it from the next turn; chats with an override are unaffected.", provider, modelName) + autoRouteNote(route), nil
 			default:
 				if env.SwitchProvider == nil {
 					return "❌ /model switching is not available in this environment.", nil
 				}
 				if err := env.SwitchProvider(route); err != nil {
-					return fmt.Sprintf("❌ %v\nAvailable providers: %s", err, strings.Join(providers, ", ")), nil
+					return fmt.Sprintf("❌ %v\nAvailable providers: %s", err, availableProviders(providers)), nil
 				}
 				provider, modelName, _ = env.ModelInfo()
-				return fmt.Sprintf("✅ Switched to %s / %s. This switches the provider for this chat. Other chats are unaffected.", provider, modelName), nil
+				return fmt.Sprintf("✅ Switched to %s / %s. This switches the provider for this chat. Other chats are unaffected.", provider, modelName) + autoRouteNote(route), nil
 			}
 		},
 	})
@@ -1259,6 +1300,20 @@ func DefaultRegistry(env *CommandEnv) *Registry {
 		Name:        "restart",
 		Description: "Gracefully restart the gateway after draining active runs",
 		Handler: func(ctx context.Context, env *CommandEnv, args string) (string, error) {
+			if env.Restart == nil {
+				return "Restart is unavailable on this path (no daemon restart wired).", nil
+			}
+			// Confirm this update (decided + persisted) BEFORE
+			// triggering the restart: exit-42 otherwise races
+			// the confirmation, Telegram re-delivers /restart
+			// to the new process, and the daemon restarts twice
+			// (live 2026-12-12). A confirm failure refuses the
+			// restart — a replay loop is worse than staying up.
+			if env.ConfirmCurrentUpdate != nil {
+				if err := env.ConfirmCurrentUpdate(ctx); err != nil {
+					return fmt.Sprintf("⚠️ Could not confirm this /restart update durably (%v), so not restarting — it would replay after the restart and restart the daemon again. Fix the data dir and send /restart again.", err), nil
+				}
+			}
 			env.Restart()
 			return "🔄 Restarting… Active runs drain first (up to 30s); if no supervisor (systemd) is running the daemon, start oriond again manually.", nil
 		},

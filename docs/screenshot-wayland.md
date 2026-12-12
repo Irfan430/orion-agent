@@ -1,0 +1,114 @@
+# Screenshot on Wayland (and X11) — backends and the PipeWire limitation
+
+M-F6 (P3-7). The `screenshot` tool captures through the desktop's own
+non-interactive capture tool, detected per call. This page records what
+works where, what does not, and why the portal ScreenCast/PipeWire path
+is documented rather than vendored.
+
+## Backend chain
+
+Tried in desktop-preferred order (`XDG_CURRENT_DESKTOP` promotes its own
+tool), filtered by session kind, with fall-through on probe failure
+(not installed / does not run), capture failure (installed but cannot
+capture on this compositor — e.g. `grim` needs wlr-screencopy, which KDE
+and GNOME do not provide; `spectacle` is KDE's tool) and garbage output
+(exits 0 with a non-image file). Probing is lazy, in chain order, after
+the approval/budget/sensitive gates: a later backend is never probed
+when an earlier one captures, and every probe (5 s) and capture (15 s)
+exec runs under its own timeout with output capped at 1 MiB per stream,
+so a hanging or spewing binary times out / is truncated and falls
+through instead of blocking the tool:
+
+| Backend | Desktop | Session | Command |
+|---|---|---|---|
+| `spectacle` | KDE Plasma | Wayland, X11 | `spectacle -b -n -o <file>` |
+| `grim` | wlroots (sway, Hyprland, …) | Wayland only | `grim -t png <file>` |
+| `gnome-screenshot` | GNOME | Wayland, X11 | `gnome-screenshot -f <file>` |
+| `scrot` | any | X11 only | `scrot <file>` |
+
+Session kind: `wayland` when `WAYLAND_DISPLAY` is set — even if
+`DISPLAY` is also set, because that `DISPLAY` is XWayland and an X11-only
+tool would capture the XWayland root window, not the desktop — else
+`x11` when `DISPLAY` is set, else no graphical session (clean error).
+
+Every backend feeds the same pipeline behind the same gates; the chain
+changes how pixels are obtained, never what is allowed:
+
+- approval class Network (the image is sent to the model provider),
+  refused outright in unattended/cron turns;
+- sensitive-window check before any capture (password manager / bank /
+  payment / OTP window focused or visible ⇒ refusal naming only the
+  category), fail-closed when no window list can be read;
+- shared capture budget (min 1 s between captures, per-turn and
+  per-hour caps) — one charge covers the whole fall-through chain.
+  The charge happens at the budget gate, before probing: a call
+  where every installed backend then fails its probe still counts
+  against the budget/min-interval (it is not refunded). Only the
+  nothing-installed case errors before the gate and is uncharged;
+- raw PNG bounded before decode twice over: 64 MiB compressed size
+  (bounded read, so a file growing after the size check is still
+  refused) and a 64-megapixel cap checked at `DecodeConfig`, so a
+  small-compressed huge-dimension PNG cannot force a multi-GB decode
+  allocation; then crop/scale/format with the finished image capped
+  per image. The finished screenshot is written 0600 under the 0700
+  `~/.orion/screenshots/` dir; the raw file is backend-created, so its
+  mode is the process umask inside that 0700 dir (the dir is what
+  protects it), and it is removed after the call. Finished screenshots
+  auto-delete after 24 h;
+- the summary JSON names the backend that actually captured and the
+  session kind (`backend`, `session`).
+
+When no backend is usable the error is `invalid_args` naming the
+session, the desktop (truncated/sanitised), what was tried and why,
+and the capture packages installable for that session. Nothing is
+faked: no backend, no image.
+
+## The PipeWire / portal ScreenCast limitation (precise)
+
+Portal ScreenCast (`org.freedesktop.portal.ScreenCast` + a PipeWire
+stream) is the compositor-agnostic Wayland capture route, and it was
+proven end-to-end on the owner's laptop by the M1 probe (granted node
+92, BGRA 1920×1080 frames via a small C consumer,
+`~/orion-computer-use/m1/m1-pw-capture.c`). It is **not** vendored into
+Orion, for two concrete reasons:
+
+1. **No stock consumer.** There is no usable CLI/GStreamer/ffmpeg
+   shortcut on a stock install that turns a portal-granted PipeWire
+   node into a PNG. A ScreenCast backend therefore needs a native
+   PipeWire consumer — Go cgo against `libpipewire`, or a vendored C
+   helper with its own build/distribution story — in a repo that is
+   otherwise pure Go stdlib with zero external dependencies. That
+   build decision is still open; shipping an unproven consumer that
+   cannot be exercised headless would be worse than the documented
+   limitation.
+2. **A portal dialog click per session.** ScreenCast grants do not
+   persist (M1 W1 probe): every new session costs the user a portal
+   dialog approval. That makes ScreenCast the wrong routine path for
+   single screenshots even where it works — it belongs to
+   live-stream/continuous capture, where one dialog buys a stream.
+
+Fallback guidance: install your desktop's capture tool from the table
+above (`spectacle` on KDE, `grim` on sway/Hyprland,
+`gnome-screenshot` on GNOME, `scrot` on X11) and the tool works with no
+dialog. If a future milestone needs continuous capture, that is when
+the PipeWire consumer earns its build cost — behind these same
+sensitive-window and approval gates, with bounded frame size/format.
+
+## Known limits that remain
+
+- **Sensitive-window check on pure Wayland.** Window titles come from
+  `xdotool`, which sees XWayland windows only. On a session where no
+  title can be read at all, the tool fails closed and refuses to
+  capture blind — unless `ground` already verified the screen on
+  better sources (AT-SPI tree + KWin list) and marked the context, in
+  which case the verified capture proceeds. A native Wayland window
+  can therefore be invisible to the standalone check; the fail-closed
+  refusal is the safe side of that gap.
+- **Cursor not rendered.** Screenshots on the probed laptop do not
+  render the pointer (spectacle and PipeWire frames alike, M1 W3), so
+  the summary reports the cursor position numerically and marks
+  `cursor_visible_in_image: false`.
+- **Primary display only.** `display: "all"` and named displays are
+  still `invalid_args`; multi-monitor mapping is open.
+- **KWin ScreenShot2 D-Bus** was dead on the probed session
+  (`UnknownObject`) and is not attempted.

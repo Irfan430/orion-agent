@@ -125,7 +125,7 @@ func TestPollStreamLogsTransientFailuresAndRecovery(t *testing.T) {
 		lines = append(lines, fmt.Sprintf(format, args...))
 		mu.Unlock()
 	}
-	g, err := NewTelegramGateway(testToken, WithBaseURL(srv.URL), WithLogger(logf))
+	g, err := NewTelegramGateway(testToken, WithBaseURL(srv.URL), WithLogger(logf), WithAllowAll(time.Hour))
 	if err != nil {
 		t.Fatalf("NewTelegramGateway: %v", err)
 	}

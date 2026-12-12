@@ -225,7 +225,7 @@ func newChildRegistry(cfg *config.Config, captureBudget *tools.CaptureBudget, pa
 	// interpreter (always sandboxed, ClassDestructive, so
 	// the child gate would deny it). A subagent must never
 	// run code unseen.
-	for _, name := range []string{"enter_plan_mode", "exit_plan_mode", "cron_schedule", "cron_list", "cron_cancel", "cron_enable", "input", "ground", "screenshot", "image_generate", "text_to_speech", "browser", "code_exec"} {
+	for _, name := range []string{"enter_plan_mode", "exit_plan_mode", "cron_schedule", "cron_once", "cron_list", "cron_cancel", "cron_enable", "input", "ground", "screenshot", "image_generate", "text_to_speech", "browser", "code_exec"} {
 		if !reg.Remove(name) {
 			return nil, fmt.Errorf("app: newChildRegistry: default registry has no %q to exclude from the child registry", name)
 		}
