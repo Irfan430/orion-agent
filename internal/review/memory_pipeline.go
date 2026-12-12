@@ -323,7 +323,7 @@ func (e *Engine) ProposeForget(query string) (Proposal, error) {
 	default:
 		names := make([]string, len(targets))
 		for i, m := range targets {
-			names[i] = memory.Slugify(m.Name)
+			names[i] = memory.SafeSlugLabel(m.Name, memory.Slugify(m.Name))
 		}
 		res.Refused = append(res.Refused, Refusal{Category: "ambiguous"})
 		return finish(Proposal{}, fmt.Errorf("review: forget query is ambiguous (%s); name one by slug", strings.Join(names, ", ")))
@@ -344,7 +344,7 @@ func (e *Engine) ProposeForget(query string) (Proposal, error) {
 	}
 	if err := e.validateForStore(p); err != nil {
 		res.Refused = append(res.Refused, Refusal{Category: "invalid"})
-		return finish(Proposal{}, fmt.Errorf("review: forget proposal for %q is not applyable: %w", p.TargetSlug, err))
+		return finish(Proposal{}, fmt.Errorf("review: forget proposal for %q is not applyable: %w", memory.SafeSlugLabel(m.Name, p.TargetSlug), err))
 	}
 	stored, deduped, err := e.Store.Add(p)
 	if err != nil {
@@ -406,7 +406,7 @@ func (e *Engine) ProposeConsolidation(now time.Time, staleAfter time.Duration) (
 			keep := bySlug[f.KeepSlug]
 			p.KeepSlug = f.KeepSlug
 			p.KeepHash = TargetHash(keep)
-			body += "\nSurvivor kept: " + f.KeepSlug + "."
+			body += "\nSurvivor kept: " + memory.SafeSlugLabel(keep.Name, f.KeepSlug) + "."
 			preview += "\n\nSurvivor kept:\n" + memory.RedactedPreview(keep)
 		}
 		p.Body = body

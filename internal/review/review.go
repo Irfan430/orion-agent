@@ -261,10 +261,11 @@ func dedupHashFor(p Proposal) string {
 		norm(p.MemoryType), strings.Join(p.Tools, "\x01"),
 		// Op+target are substance (M-I1): an update and a delete
 		// of the same memory with the same wording are different
-		// proposals, never deduped into each other. TargetHash is
-		// substance too: the same update against a changed target
-		// is a new decision, not a duplicate of the stale one.
-		norm(op), norm(p.TargetSlug), norm(p.TargetHash), norm(p.KeepSlug),
+		// proposals, never deduped into each other. TargetHash and
+		// KeepHash are substance too: the same drop against a
+		// changed target or survivor is a new decision, not a
+		// duplicate of the stale/rejected one (fix round 2).
+		norm(op), norm(p.TargetSlug), norm(p.TargetHash), norm(p.KeepSlug), norm(p.KeepHash),
 	}, "\x00")))
 	return hex.EncodeToString(h[:])
 }
@@ -276,6 +277,9 @@ func TargetHash(m memory.TypedMemory) string {
 	h := sha256.Sum256([]byte(strings.Join([]string{
 		m.Name, m.Description, string(m.Type), m.Body,
 		string(m.Provenance), fmt.Sprintf("%v", m.Stale),
+		// Source/confidence are decision-relevant provenance: a
+		// change to either is a changed memory (fix round 2, P3).
+		m.Source, fmt.Sprintf("%.4f", m.Confidence), m.ContentHash,
 	}, "\x00")))
 	return hex.EncodeToString(h[:])
 }
@@ -329,30 +333,51 @@ func validateProposal(p Proposal, validRefs, userRefs map[int]bool, knownTools m
 	// Never-store (M-I1): secrets/credentials/IDs are refused
 	// before a proposal exists and again here, so a hand-edited
 	// stored proposal cannot smuggle one past apply. Only the
-	// category is reported, never the matched content. Fields are
-	// checked individually AND concatenated, so a secret split
-	// across title+body does not slip between them. A DELETE is
-	// exempt: it creates nothing and copies nothing, and
-	// never-store must never make a secret-bearing memory
-	// undeletable (our constructors redact its preview instead).
-	// An UPDATE checks only the new content (description+body);
-	// its title/preview describe the existing memory and are
-	// never applied.
-	if p.Op != ProposalOpDelete {
-		fields := []string{p.Title, p.Description, p.Body, p.Rule, p.Why, p.How}
-		if p.Op == ProposalOpUpdate {
-			fields = []string{p.Description, p.Body}
-		}
+	// category is reported, never the matched content. EVERY field
+	// is checked — title/description/body/rule/why/how, the
+	// display Preview, and the provenance identifiers — for every
+	// op including delete: our constructors redact secret-bearing
+	// titles/descriptions/previews, so a secret-shaped field here
+	// is hand-edited, and never-store must not make a secret-bearing
+	// memory undeletable (the redacted delete still validates).
+	// Fields are checked individually, concatenated, in every
+	// ordered pair, and provenance+statement-fragment joins, so a
+	// secret split across fields (title+body, source/session +
+	// statement ending) does not slip between them.
+	{
+		fields := []string{p.Title, p.Description, p.Body, p.Rule, p.Why, p.How,
+			p.Preview, p.SessionID, p.CandidateSource}
 		checks := append([]string{}, fields...)
-		checks = append(checks, strings.Join(fields, ""), strings.Join(fields, " "))
-		// Every ordered pair joined directly: a secret split
-		// across any two fields (title+body with a description
-		// between them) still concatenates to the whole.
+		// No join-everything check: concatenating all fields
+		// manufactures a long mixed-case token out of innocent
+		// title+description+body+session text. Ordered pairs (and
+		// the provenance triples below) cover split secrets.
+		lastToken := func(s string) string {
+			f := strings.Fields(s)
+			if len(f) == 0 {
+				return ""
+			}
+			return strings.Trim(f[len(f)-1], ".,;:!?\"'")
+		}
 		for i, a := range fields {
 			for j, b := range fields {
-				if i != j && a != "" && b != "" {
-					checks = append(checks, a+b)
+				if i == j || a == "" || b == "" {
+					continue
 				}
+				checks = append(checks, a+b)
+				if len([]rune(a)) <= 128 {
+					// Short field (provenance/title) + the other
+					// field's closing fragment: the split-secret
+					// shape via source/session + statement ending.
+					checks = append(checks, a+lastToken(b))
+				}
+			}
+		}
+		for _, frag := range []string{lastToken(p.Body), lastToken(p.Title), lastToken(p.Description)} {
+			if frag != "" {
+				checks = append(checks,
+					p.CandidateSource+p.SessionID+frag,
+					p.SessionID+p.CandidateSource+frag)
 			}
 		}
 		for _, field := range checks {
@@ -361,24 +386,32 @@ func validateProposal(p Proposal, validRefs, userRefs map[int]bool, knownTools m
 			}
 		}
 	}
-	// Provenance shapes: session id, proposal id and candidate
-	// source are embedded in applied memory text and audit logs,
-	// so they must be plain identifiers, never secret-shaped
-	// free text (fix round 1, P2-1). Delete exempt as above:
-	// nothing of it is copied anywhere at apply.
-	if p.Op != ProposalOpDelete {
-		if p.SessionID != "" && !safeIdentifierRe.MatchString(p.SessionID) {
-			return fmt.Errorf("session_id is not a plain identifier; refused")
+	// Provenance shapes: session id and candidate source are
+	// embedded in applied memory text and audit logs, so they must
+	// be plain identifiers, never secret-shaped free text — for
+	// deletes too, whose session id lands in the apply audit log.
+	if p.SessionID != "" && !safeIdentifierRe.MatchString(p.SessionID) {
+		return fmt.Errorf("session_id is not a plain identifier; refused")
+	}
+	if p.CandidateSource != "" && !safeCandidateSourceRe.MatchString(p.CandidateSource) {
+		return fmt.Errorf("candidate_source is not a plain identifier; refused")
+	}
+	// Pipeline update/delete proposals must carry the version hash
+	// and current-content preview the owner signed; a hand-edited
+	// proposal with either stripped is refused, not applied blind.
+	// Legacy proposals (no pipeline source) predate both and still
+	// validate — the CLI warns on them instead.
+	if p.Source == ProposalSourceMemoryPipeline &&
+		(p.Op == ProposalOpUpdate || p.Op == ProposalOpDelete) {
+		if p.TargetHash == "" {
+			return fmt.Errorf("memory-pipeline %s proposal carries no target_hash; refused", p.Op)
 		}
-		if _, refused := memory.NeverStoreCategory(p.SessionID); refused {
-			return fmt.Errorf("session_id matches the never-store list; refused")
+		if strings.TrimSpace(p.Preview) == "" {
+			return fmt.Errorf("memory-pipeline %s proposal carries no current-content preview; refused", p.Op)
 		}
-		if p.CandidateSource != "" && !safeCandidateSourceRe.MatchString(p.CandidateSource) {
-			return fmt.Errorf("candidate_source is not a plain identifier; refused")
-		}
-		if _, refused := memory.NeverStoreCategory(p.CandidateSource); refused {
-			return fmt.Errorf("candidate_source matches the never-store list; refused")
-		}
+	}
+	if (p.KeepSlug == "") != (p.KeepHash == "") {
+		return fmt.Errorf("keep_slug and keep_hash must be set together; refused")
 	}
 	if p.ID != "" && !proposalIDRe.MatchString(p.ID) {
 		return fmt.Errorf("proposal id %q is not a plain identifier; refused", p.ID)

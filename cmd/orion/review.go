@@ -313,16 +313,31 @@ func renderProposal(engine *review.Engine, p review.Proposal) string {
 		p.ID, p.Status, p.Kind, p.Title, p.Confidence, p.SessionID, strings.Join(refs, ","))
 	// Operation + target + source: the owner must know whether
 	// they are signing a creation, a rewrite, or a deletion.
+	targetLabel := memory.SafeSlugLabel(p.Title, p.TargetSlug)
 	switch {
 	case p.Kind == review.KindMemory && p.Op == review.ProposalOpUpdate:
-		fmt.Fprintf(&b, "  op: UPDATE memory %q — applying rewrites it (previous version kept as history)\n", p.TargetSlug)
+		fmt.Fprintf(&b, "  op: UPDATE memory %q — applying rewrites it (previous version kept as history)\n", targetLabel)
 	case p.Kind == review.KindMemory && p.Op == review.ProposalOpDelete:
-		fmt.Fprintf(&b, "  op: DELETE memory %q — applying removes it permanently\n", p.TargetSlug)
+		fmt.Fprintf(&b, "  op: DELETE memory %q — applying removes it permanently\n", targetLabel)
 	case p.Kind == review.KindMemory:
-		fmt.Fprintf(&b, "  op: ADD new memory %q\n", memory.Slugify(p.Title))
+		fmt.Fprintf(&b, "  op: ADD new memory %q\n", memory.SafeSlugLabel(p.Title, memory.Slugify(p.Title)))
+	}
+	if p.Kind == review.KindMemory && p.MemoryType != "" {
+		// The type that results (add/update) or goes away
+		// (delete, incl. a feedback drop) is part of the signature.
+		fmt.Fprintf(&b, "  type: %s\n", p.MemoryType)
 	}
 	if p.KeepSlug != "" {
-		fmt.Fprintf(&b, "  consolidation survivor kept: %q\n", p.KeepSlug)
+		fmt.Fprintf(&b, "  consolidation survivor kept: %q\n", memory.SafeSlugLabel("", p.KeepSlug))
+	}
+	if p.Kind == review.KindMemory &&
+		(p.Op == review.ProposalOpUpdate || p.Op == review.ProposalOpDelete) {
+		if strings.TrimSpace(p.Preview) == "" {
+			b.WriteString("  WARNING: no current-content preview stored (legacy or hand-edited proposal) — the current content being replaced/removed is not shown; reject and re-propose to sign with full information\n")
+		}
+		if p.TargetHash == "" {
+			b.WriteString("  WARNING: no target version hash stored (legacy or hand-edited proposal) — apply cannot check the memory is still the version proposed\n")
+		}
 	}
 	switch p.Source {
 	case review.ProposalSourceMemoryPipeline:
@@ -375,17 +390,24 @@ func renderProposal(engine *review.Engine, p review.Proposal) string {
 			existing, found, err := engine.Typed.Load(p.TargetSlug)
 			switch {
 			case err != nil:
-				fmt.Fprintf(&b, "  WARNING: target memory %q exists but cannot be read (%v) — apply will refuse\n", p.TargetSlug, err)
+				fmt.Fprintf(&b, "  WARNING: target memory %q exists but cannot be read (%v) — apply will refuse\n", targetLabel, err)
 			case !found:
-				fmt.Fprintf(&b, "  WARNING: target memory %q no longer exists — apply will refuse; reject this proposal\n", p.TargetSlug)
+				fmt.Fprintf(&b, "  WARNING: target memory %q no longer exists — apply will refuse; reject this proposal\n", targetLabel)
 			case memory.Slugify(existing.Name) != p.TargetSlug:
-				fmt.Fprintf(&b, "  WARNING: file %q names %q in its frontmatter (name/file mismatch) — apply will refuse\n", p.TargetSlug, existing.Name)
+				fmt.Fprintf(&b, "  WARNING: file %q has a name/file mismatch in its frontmatter — apply will refuse\n", targetLabel)
 			case p.TargetHash != "" && review.TargetHash(existing) != p.TargetHash:
-				fmt.Fprintf(&b, "  WARNING: memory %q changed since this proposal was stored — apply will refuse; reject and re-propose\n", p.TargetSlug)
+				fmt.Fprintf(&b, "  WARNING: memory %q changed since this proposal was stored — apply will refuse; reject and re-propose\n", targetLabel)
 			}
 			if p.KeepSlug != "" {
-				if _, found, err := engine.Typed.Load(p.KeepSlug); err != nil || !found {
-					fmt.Fprintf(&b, "  WARNING: consolidation survivor %q no longer exists — apply will refuse\n", p.KeepSlug)
+				keepLabel := memory.SafeSlugLabel("", p.KeepSlug)
+				keep, found, err := engine.Typed.Load(p.KeepSlug)
+				switch {
+				case err != nil || !found:
+					fmt.Fprintf(&b, "  WARNING: consolidation survivor %q no longer exists — apply will refuse\n", keepLabel)
+				case memory.Slugify(keep.Name) != p.KeepSlug:
+					fmt.Fprintf(&b, "  WARNING: consolidation survivor %q has a name/file mismatch — apply will refuse\n", keepLabel)
+				case p.KeepHash != "" && review.TargetHash(keep) != p.KeepHash:
+					fmt.Fprintf(&b, "  WARNING: consolidation survivor %q changed since this proposal was stored — apply will refuse; reject and re-propose\n", keepLabel)
 				}
 			}
 		case p.Kind == review.KindMemory || p.Kind == review.KindFeedback:

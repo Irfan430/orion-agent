@@ -89,10 +89,19 @@ type heuristicRule struct {
 	confidence float64
 }
 
+// keepForgetPattern is negated-forget intent, not an enumeration of
+// exact phrases: a negator, optional ever/really, optional
+// want/wish/intend/plan/hope/need-to, optional ever, then forget —
+// "never want to forget", "never ever forget", "do not ever forget",
+// "don't want to ever forget" all match (fix round 2, P1-2R). The
+// want-to-never-forget order matches too.
+const keepForgetPattern = `(?:never|must\s+never|should\s+never|will\s+never|can\s+never|don'?t|do\s+not|must\s+not|should\s+not|won'?t|will\s+not|can'?t|cannot|not)\s+(?:ever\s+|really\s+)?(?:(?:want|wish|intend|plan|hope|need)\s+to\s+)?(?:ever\s+)?(?:to\s+)?forget|(?:want|wish|hope)\s+(?:to\s+)?never\s+(?:ever\s+)?forget`
+
 var heuristicRules = []heuristicRule{
-	// Keep-this phrasing first: "never forget" / "don't want to
-	// forget" is a remember instruction, never a removal (P1-4).
-	{regexp.MustCompile(`(?i)\b(remember|don'?t forget|do not forget|never forget|don'?t want to forget|do not want to forget|must not forget|keep in mind)\b|মনে র(া|ে)খ`), TypeUser, 0.95},
+	// Keep-this phrasing first: negated-forget variants ("never
+	// want to forget", "never ever forget", "do not ever forget")
+	// are remember instructions, never removals (P1-4/P1-2R).
+	{keepRe, TypeUser, 0.95},
 	{regexp.MustCompile(`(?i)\b(no longer|not anymore)\b|(?:^|\s)আর না(?:\s|$|[।,.])|ভুলে যাও`), TypeUser, 0.9},
 	{regexp.MustCompile(`(?i)(?:^|\bplease\s+|\bto\s+)forget\b`), TypeUser, 0.9},
 	{regexp.MustCompile(`(?i)\b(my name is|i live in|i work as|i am from)\b|আমার নাম`), TypeUser, 0.9},
@@ -102,7 +111,11 @@ var heuristicRules = []heuristicRule{
 
 // rememberPrefixRe strips the "remember that ..." framing so the
 // statement is the fact, not the request to store it.
-var rememberPrefixRe = regexp.MustCompile(`(?i)^(please\s+)?(remember|don'?t forget|do not forget|never forget|don'?t want to forget|do not want to forget|must not forget|keep in mind)(\s+that)?\s*[:,-]?\s*`)
+var rememberPrefixRe = regexp.MustCompile(`(?i)^(please\s+)?(?:i\s+|we\s+)?(remember(?:ing)?|keep in mind|` + keepForgetPattern + `)(\s+that)?\s*[:,-]?\s*`)
+
+// rememberToForgetRe is removal intent wearing remember framing:
+// "remember to forget X" asks for deletion, not keeping (P3).
+var rememberToForgetRe = regexp.MustCompile(`(?i)\bremember\s+to\s+forget\b`)
 
 // quotedOrLogRe marks sentences that are quoted/pasted third-party
 // text or transcript log lines, not the owner's own statement: a
@@ -136,7 +149,7 @@ func (HeuristicExtractor) Extract(turns []SourceTurn) []Candidate {
 				if !rule.re.MatchString(stmt) {
 					continue
 				}
-				clean := strings.TrimSpace(rememberPrefixRe.ReplaceAllString(stmt, ""))
+				clean := stripKeepFraming(stmt)
 				if len(strings.Fields(clean)) < 3 {
 					clean = stmt
 				}
@@ -188,14 +201,14 @@ var (
 	pemHeaderRe = regexp.MustCompile(`(?i)-----BEGIN [A-Z ]*PRIVATE KEY-----|\bBEGIN (?:RSA |EC |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY\b`)
 	// Digit runs that could be a card number (space/dash/dot
 	// grouped); Luhn decides.
-	cardCandidateRe = regexp.MustCompile(`\b(?:\d[ .-]?){12,18}\d\b`)
+	cardCandidateRe = regexp.MustCompile(`\b(?:\d[ ./-]?){12,18}\d\b`)
 	// US SSN shape, dashed or spaced.
-	ssnRe = regexp.MustCompile(`\b\d{3}[ -]\d{2}[ -]\d{4}\b`)
+	ssnRe = regexp.MustCompile(`\b\d{3}[ .-]\d{2}[ .-]\d{4}\b`)
 	// Singapore NRIC/FIN shape: distinctive enough standalone.
 	nricRe = regexp.MustCompile(`\b[STFGM]\d{7}[A-Z]\b`)
 	// IBAN candidate; mod-97 decides, so ordinary words with a
 	// country-code prefix are not refused.
-	ibanRe = regexp.MustCompile(`\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]{4}){2,7}(?:[ ]?[A-Z0-9]{1,3})?\b`)
+	ibanRe = regexp.MustCompile(`(?i)\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]{4}){2,7}(?:[ ]?[A-Z0-9]{1,3})?\b`)
 	// A bare 64-char hex string is a private key (or a SHA-256,
 	// indistinguishable from one): refused either way.
 	hexKeyRe = regexp.MustCompile(`\b(?:0x)?[0-9a-fA-F]{64}\b|\b0x[0-9a-fA-F]{40,}\b`)
@@ -217,8 +230,8 @@ var (
 	// plausible passphrase; bare adjacency ("password hunter2…")
 	// must look secret-shaped, so "changed my password yesterday"
 	// stays innocent.
-	passwordValueRe = regexp.MustCompile(`(?i)\b(?:password|passwd|passphrase|পাসওয়ার্ড)\b\s*(?:is|:|=|—)\s*["']?([^\s"']{4,})`)
-	passwordBareRe  = regexp.MustCompile(`(?i)\b(?:password|passwd|passphrase|পাসওয়ার্ড)\b\s+["']?([^\s"']{4,})`)
+	passwordValueRe = regexp.MustCompile(`(?i)\b(?:password|passwd|passphrase|passcode|pwd|পাসওয়ার্ড|পাসকোড)\b\s*(?:is|:|=|—|-|হলো)\s*["']?([^\s"']{4,})`)
+	passwordBareRe  = regexp.MustCompile(`(?i)\b(?:password|passwd|passphrase|passcode|pwd|পাসওয়ার্ড|পাসকোড)\b\s+["']?([^\s"']{4,})`)
 	pinValueRe      = labelValueRe(`pin|পিন`, `\d{4,8}\b`)
 	otpValueRe      = labelValueRe(`otp|one[- ]time (?:code|password)|verification code|auth(?:entication)? code|2fa code`, `[A-Za-z0-9]{4,8}\b`)
 	cvvValueRe      = labelValueRe(`cvv|cvc`, `\d{3,4}\b`)
@@ -232,7 +245,7 @@ var (
 	nricLabelRe     = labelValueRe(`nric|fin`, `[A-Za-z0-9]{6,12}\b`)
 	bankValueRe     = labelValueRe(`bank account|account`, `\d[\d -]{6,}\d`)
 	ibanLabelRe     = labelValueRe(`iban`, `[A-Za-z0-9][A-Za-z0-9 ]{12,}[A-Za-z0-9]`)
-	cardLabelRe     = labelValueRe(`credit card|debit card|card`, `\d[\d .-]{10,}\d`)
+	cardLabelRe     = labelValueRe(`credit card|debit card|card`, `\d[\d ./-]{10,}\d`)
 	tinValueRe      = labelValueRe(`e-?tin|tax id(?:entification)?`, `\d[\d -]{5,}\d`)
 	licenceValueRe  = labelValueRe(`driving licen[cs]e|driver'?s licen[cs]e`, `[A-Za-z0-9-]{6,}\b`)
 	routingValueRe  = labelValueRe(`routing`, `\d{9}\b`)
@@ -251,6 +264,20 @@ var innocentValues = map[string]bool{
 	"on": true, "with": true, "for": true, "to": true, "of": true,
 	"expires": true, "expiring": true, "office": true,
 	"number": true, "code": true, "is": true, "was": true,
+	"missing": true, "unknown": true, "same": true, "different": true,
+	"new": true, "old": true, "valid": true, "accepted": true,
+	"rejected": true, "locked": true, "visible": true, "hidden": true,
+	"shown": true, "entered": true, "saved": true, "strict": true,
+	"safe": true, "out": true, "offline": true, "very": true,
+	"yesterday": true, "today": true, "tomorrow": true, "recently": true,
+	"now": true, "every": true, "month": true, "week": true,
+	"year": true, "day": true, "time": true, "regularly": true, "often": true,
+	"easy": true, "simple": true, "difficult": true, "memorable": true,
+	"unique": true, "reused": true, "shared": true, "personal": true,
+	"temporary": true, "permanent": true, "right": true, "set": true,
+	"unset": true, "configured": true, "enabled": true, "disabled": true,
+	"active": true, "inactive": true, "guess": true, "remember": true, "কঠিন": true, "ভুলে": true, "মনে": true,
+	"নেই": true, "নিরাপদ": true,
 }
 
 // plausibleSecretValue reports whether a captured label value looks
@@ -344,20 +371,29 @@ func ibanValid(s string) bool {
 // longer words; a bare list of 12+ short distinct nouns would be
 // refused too, which is the safe direction for seed material.
 func mnemonicLike(text string) bool {
-	run := map[string]bool{}
-	count := 0
+	// A run of eligible short lowercase words (no stopwords) whose
+	// last-12 window holds at least 11 distinct words is seed-shaped:
+	// one repeated word in a 12-word phrase does not evade it, while
+	// a genuinely repetitive list does. A bare list of 12+ short
+	// distinct nouns is refused too — the safe direction for seed
+	// material, documented here.
+	var run []string
 	for _, w := range strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
 		return !unicode.IsLetter(r)
 	}) {
-		if len(w) < 3 || len(w) > 8 || stopwords[w] || run[w] {
-			run = map[string]bool{}
-			count = 0
+		if len(w) < 3 || len(w) > 8 || stopwords[w] {
+			run = nil
 			continue
 		}
-		run[w] = true
-		count++
-		if count >= 12 {
-			return true
+		run = append(run, w)
+		if len(run) >= 12 {
+			distinct := map[string]bool{}
+			for _, x := range run[len(run)-12:] {
+				distinct[x] = true
+			}
+			if len(distinct) >= 11 {
+				return true
+			}
 		}
 	}
 	return false
@@ -373,6 +409,7 @@ func mnemonicLike(text string) bool {
 // detectors that redact tool output) plus card/SSN/IBAN/NRIC/
 // hex-key/mnemonic shapes.
 func NeverStoreCategory(text string) (category string, refused bool) {
+	text = normalizeBengaliDigits(text)
 	if pemHeaderRe.MatchString(text) || hexKeyRe.MatchString(text) {
 		return "credential", true
 	}
@@ -390,7 +427,12 @@ func NeverStoreCategory(text string) (category string, refused bool) {
 			return "financial-account", true
 		}
 	}
-	// Prose label+value detectors.
+	// Prose label scan: intervening words, multiword passphrases,
+	// passcode/pwd/secret-code, Bengali connectors (pipeline_neverstore.go).
+	if category, refused := neverStoreLabelScan(text); refused {
+		return category, true
+	}
+	// Prose label+value detectors (assignment-shaped backstops).
 	if m := passwordValueRe.FindStringSubmatch(text); m != nil && plausibleSecretValue(m[1]) {
 		return "credential", true
 	}
@@ -461,14 +503,33 @@ func NeverStoreCategory(text string) (category string, refused bool) {
 func RedactedPreview(m TypedMemory) string {
 	joined := m.Name + "\n" + m.Description + "\n" + m.Body
 	if category, refused := NeverStoreCategory(joined); refused {
-		return fmt.Sprintf("[redacted: current content matches the never-store list (%s) and is withheld from this proposal; applying acts on memory %q without copying it]",
-			category, Slugify(m.Name))
+		// No slug here: when the name itself is the secret, its slug
+		// is the secret with hyphens. Type and category are enough
+		// for the owner to know what applying acts on; the proposal
+		// id addresses the decision.
+		return fmt.Sprintf("[redacted: type %s; current content matches the never-store list (%s) and is withheld from this proposal; applying acts on this memory without copying it]",
+			m.Type, category)
 	}
-	preview := "description: " + m.Description + "\n" + strings.TrimSpace(m.Body)
+	preview := "type: " + string(m.Type) + "\ndescription: " + m.Description + "\n" + strings.TrimSpace(m.Body)
 	if r := []rune(preview); len(r) > 1500 {
 		preview = string(r[:1500]) + "\n[…truncated in preview; full current content is in the memory file]"
 	}
 	return preview
+}
+
+// SafeSlugLabel renders a memory slug for proposal text, audit logs
+// and CLI warnings without embedding a secret-shaped name or slug:
+// when either matches the never-store list the label is redacted.
+// Addressing still uses the real slug in structured fields; only
+// human/log rendering goes through here.
+func SafeSlugLabel(name, slug string) string {
+	if _, refused := NeverStoreCategory(name); refused {
+		return "[redacted slug]"
+	}
+	if _, refused := NeverStoreCategory(slug); refused {
+		return "[redacted slug]"
+	}
+	return slug
 }
 
 // luhnValid is the card-number checksum, so order numbers and
@@ -530,12 +591,18 @@ const (
 // Keep-this phrasing ("never forget", "don't want to forget") is
 // checked first and never resolves to deletion (fix round 1, P1-4).
 var removalRe = regexp.MustCompile(`(?i)\b(no longer|not anymore|remove|removed|stopped|quit|delete|deleted)\b|(?:^|\bplease\s+|\bto\s+)forget\b|(?:^|\s)আর না(?:\s|$|[।,.])|ভুলে যাও`)
-var keepRe = regexp.MustCompile(`(?i)\b(never forget|don'?t forget|do not forget|don'?t want to forget|do not want to forget|must not forget|remember|keep in mind)\b|মনে র(া|ে)খ`)
+var keepRe = regexp.MustCompile(`(?i)\b(remember(?:ing)?|keep in mind|` + keepForgetPattern + `)\b|মনে র(া|ে)খ`)
 var negationRe = regexp.MustCompile(`(?i)\b(not|no|never|don'?t|doesn'?t|didn'?t|isn'?t|aren'?t|won'?t|can'?t)\b|(?:^|\s)(?:না|নয়)(?:\s|$|[।,.])`)
 
 // stripKeepFraming removes remember/never-forget framing so the
 // fact itself is what resolution compares.
 func stripKeepFraming(stmt string) string {
+	if rememberToForgetRe.MatchString(stmt) {
+		// Removal intent: strip only the remember-to wrapper so
+		// the forget imperative is what resolution sees.
+		loc := rememberToForgetRe.FindStringIndex(stmt)
+		return strings.TrimSpace("forget " + stmt[loc[1]:])
+	}
 	clean := strings.TrimSpace(rememberPrefixRe.ReplaceAllString(stmt, ""))
 	// Mid-sentence framing: "I don't want to forget that I prefer…"
 	if loc := keepRe.FindStringIndex(clean); loc != nil && loc[0] > 0 {
@@ -633,7 +700,101 @@ func tokenSubset(sub, super map[string]bool) bool {
 }
 
 func tokenEqual(a, b map[string]bool) bool {
+	// Two empty sets are equal (near-duplicate numeric comparison:
+	// no numbers on either side is agreement, not difference).
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
 	return len(a) == len(b) && tokenSubset(a, b)
+}
+
+// contentTokenSeq is contentTokens as an ordered sequence (with
+// duplicates): word order carries relation meaning that a token set
+// loses — "Alice gave Bob" vs "Bob gave Alice" (fix round 2, P1-3R).
+func contentTokenSeq(text string) []string {
+	var out []string
+	for _, w := range strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	}) {
+		if w == "" || stopwords[w] {
+			continue
+		}
+		if len(w) > 3 && strings.HasSuffix(w, "s") && !strings.HasSuffix(w, "ss") {
+			w = w[:len(w)-1]
+		}
+		out = append(out, w)
+	}
+	return out
+}
+
+func seqEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func seqMultisetEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	counts := map[string]int{}
+	for _, x := range a {
+		counts[x]++
+	}
+	for _, x := range b {
+		counts[x]--
+		if counts[x] < 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// seqContiguous reports whether sub appears as a contiguous run in
+// super, in order.
+func seqContiguous(sub, super []string) bool {
+	if len(sub) == 0 || len(sub) > len(super) {
+		return false
+	}
+	for i := 0; i+len(sub) <= len(super); i++ {
+		if seqEqual(sub, super[i:i+len(sub)]) {
+			return true
+		}
+	}
+	return false
+}
+
+// relationMarkers are words whose presence makes order/subset
+// unsafe to call identity: comparatives and preference relations
+// ("green tea over black tea", "more than"), transfer verbs with
+// two roles ("gave", "sent", "paid"), and ordering words. A
+// relation-bearing statement NOOPs only on exact ordered equality
+// with the stored field; anything else proposes UPDATE for the
+// owner. When in doubt, UPDATE — never a silent NOOP.
+var relationMarkers = map[string]bool{
+	"than": true, "over": true, "more": true, "less": true,
+	"better": true, "worse": true, "rather": true, "instead": true,
+	"gave": true, "give": true, "given": true, "sent": true,
+	"send": true, "paid": true, "pay": true, "owe": true,
+	"owed": true, "borrowed": true, "lent": true, "taught": true,
+	"told": true, "asked": true, "before": true, "after": true,
+	"above": true, "below": true, "higher": true, "lower": true,
+	"older": true, "younger": true, "first": true, "last": true,
+}
+
+func hasRelationMarker(seq []string) bool {
+	for _, tok := range seq {
+		if relationMarkers[tok] {
+			return true
+		}
+	}
+	return false
 }
 
 // currentBody is the memory body without its ## History section:
@@ -677,37 +838,71 @@ func memorySimilarity(stmt string, m TypedMemory) float64 {
 }
 
 // isDuplicate reports whether the statement says exactly what the
-// memory already says — the only NOOP case. Strict by design
-// (fix round 1, P1-5): token-equal to the description, contained
-// in it, or contained in a single current-body line it mostly
-// covers; negation parity and numeric tokens must agree. Anything
-// else that is merely similar is a changed fact and proposes an
-// UPDATE for the owner, never a silent NOOP.
+// memory already says — the only NOOP case. Strict and
+// order-sensitive by design (fix rounds 1-2, P1-5/P1-3R): exact
+// ordered equality with the description or a current-body line;
+// relation-free reordering; or ordered contiguous containment
+// (a body line must be mostly covered). Relation-bearing
+// statements (comparative/preference/role) NOOP only on exact
+// ordered equality, negation parity is checked per matched
+// field/line, and numeric tokens must agree. Anything else that
+// is merely similar is a changed fact and proposes an UPDATE for
+// the owner, never a silent NOOP.
 func isDuplicate(stmt string, m TypedMemory) bool {
-	stmtTokens := contentTokens(stmt)
-	if len(stmtTokens) < 3 {
-		return false
-	}
-	if negationRe.MatchString(stmt) != negationRe.MatchString(m.Description) {
+	stmtSeq := contentTokenSeq(stmt)
+	if len(stmtSeq) < 3 {
 		return false
 	}
 	if nums := numericTokens(stmt); len(nums) > 0 &&
 		!tokenSubset(nums, numericTokens(m.Description+" "+currentBody(m.Body))) {
 		return false
 	}
-	descTokens := contentTokens(m.Description)
-	if tokenEqual(stmtTokens, descTokens) || tokenSubset(stmtTokens, descTokens) {
-		return true
+	// Fields a duplicate may match: the description, and each
+	// current-body line (never history, never provenance notes).
+	type field struct {
+		text string
+		seq  []string
+		line bool
 	}
+	fields := []field{{m.Description, contentTokenSeq(m.Description), false}}
 	for _, line := range strings.Split(currentBody(m.Body), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "(") {
 			continue
 		}
-		lineTokens := contentTokens(line)
-		if tokenSubset(stmtTokens, lineTokens) &&
-			float64(len(stmtTokens)) >= 0.6*float64(len(lineTokens)) {
+		fields = append(fields, field{line, contentTokenSeq(line), true})
+	}
+	for _, f := range fields {
+		if len(f.seq) == 0 {
+			continue
+		}
+		// Negation parity is per matched field/line, not
+		// description-only: a negated body line must not NOOP its
+		// positive restatement (P1-3R).
+		if negationRe.MatchString(stmt) != negationRe.MatchString(f.text) {
+			continue
+		}
+		if seqEqual(stmtSeq, f.seq) {
 			return true
+		}
+		if hasRelationMarker(stmtSeq) || hasRelationMarker(f.seq) {
+			// Comparative/preference/role statements: subset or
+			// reordered tokens can reverse the relation
+			// ("prefers black tea" inside "prefers green tea over
+			// black tea"; "Bob gave Alice" vs "Alice gave Bob").
+			// Only exact ordered equality (above) is identity.
+			continue
+		}
+		if seqMultisetEqual(stmtSeq, f.seq) {
+			return true // reordered, relation-free: same fact
+		}
+		if seqContiguous(stmtSeq, f.seq) {
+			// Ordered contiguous containment. A body line must
+			// also be mostly covered, so a short statement inside
+			// a long line is not identity.
+			if !f.line || float64(len(stmtSeq)) >= 0.6*float64(len(f.seq)) {
+				return true
+			}
 		}
 	}
 	return false
@@ -722,7 +917,7 @@ func ResolveCandidate(c Candidate, existing []TypedMemory) Resolution {
 		res.Op, res.Reason = OpNoop, "empty statement"
 		return res
 	}
-	keep := keepRe.MatchString(stmt)
+	keep := keepRe.MatchString(stmt) && !rememberToForgetRe.MatchString(stmt)
 	matchStmt := stmt
 	if keep {
 		matchStmt = stripKeepFraming(stmt)
@@ -985,18 +1180,11 @@ type ConsolidationFinding struct {
 const nearDuplicateSimilarity = 0.85
 
 // survivorRank orders duplicate copies by what must not be lost:
-// owner provenance first, then guidance/durable types, then the
-// copy carrying more body detail. Recency is only a tiebreak —
-// touching a file must not flip the survivor (fix round 1, P2-6).
-func survivorRank(m TypedMemory) (prov, typ, bodyLen int) {
-	switch m.Provenance {
-	case ProvenanceUser, "":
-		prov = 3
-	case ProvenanceMigrated:
-		prov = 2
-	default:
-		prov = 1
-	}
+// guidance/durable TYPE first (feedback guidance is never dropped
+// for a user note, whatever the provenance), then owner provenance,
+// then the copy carrying more body detail. Recency is only a
+// tiebreak — touching a file must not flip the survivor.
+func survivorRank(m TypedMemory) (typ, prov, bodyLen int) {
 	switch m.Type {
 	case TypeFeedback:
 		typ = 4
@@ -1007,17 +1195,25 @@ func survivorRank(m TypedMemory) (prov, typ, bodyLen int) {
 	default:
 		typ = 1
 	}
-	return prov, typ, len([]rune(currentBody(m.Body)))
+	switch m.Provenance {
+	case ProvenanceUser, "":
+		prov = 3
+	case ProvenanceMigrated:
+		prov = 2
+	default:
+		prov = 1
+	}
+	return typ, prov, len([]rune(m.Body))
 }
 
 func survivorIs(a, b TypedMemory) bool { // is a the better survivor than b?
-	ap, at, ab := survivorRank(a)
-	bp, bt, bb := survivorRank(b)
-	if ap != bp {
-		return ap > bp
-	}
+	at, ap, ab := survivorRank(a)
+	bt, bp, bb := survivorRank(b)
 	if at != bt {
 		return at > bt
+	}
+	if ap != bp {
+		return ap > bp
 	}
 	if ab != bb {
 		return ab > bb
@@ -1029,30 +1225,44 @@ func survivorIs(a, b TypedMemory) bool { // is a the better survivor than b?
 }
 
 // ConsolidationPlan finds exact/near duplicates and stale memories
-// deterministically. Exact means description AND body both equal;
-// near means both description and body similarity in the merge
-// band with identical numeric tokens and negation parity — same
-// description with different bodies, or a different date, is two
-// distinct facts and is never proposed for dropping. The survivor
-// is the copy that loses least (provenance, type, detail), not
-// merely the newest. Stale means drift-flagged project/reference,
-// or a project memory untouched for longer than staleAfter —
+// deterministically. Exact means description AND current body both
+// equal; near means both description and body similarity in the
+// merge band with identical numeric tokens (empty on both sides is
+// agreement) and negation parity. Either way a drop is proposed
+// only in a direction that loses nothing: the dropped copy's
+// description/body tokens must be a subset of the survivor's (a
+// one-token substitution — Monday vs Tuesday in a long body — is a
+// changed fact, not a duplicate, however high the similarity), its
+// ## History tokens must survive in the keeper, and the keeper's
+// type must rank at least the drop's. The survivor is the copy
+// that loses least (type, provenance, detail), not merely the
+// newest. Stale means drift-flagged project/reference, or a
+// project memory untouched for longer than staleAfter —
 // user/feedback memories are never dropped for staleness. Each
 // memory is dropped at most once, and a survivor is never also
 // dropped. Nothing is deleted here; the owner approves each drop.
 func ConsolidationPlan(existing []TypedMemory, now time.Time, staleAfter time.Duration) []ConsolidationFinding {
 	type prepared struct {
-		descTokens, bodyTokens, numeric map[string]bool
-		negated                         bool
+		descTokens, bodyTokens, historyTokens, allTokens, numeric map[string]bool
+		negated                                                   bool
 	}
 	prep := make([]prepared, len(existing))
 	for i, m := range existing {
-		prep[i] = prepared{
-			descTokens: contentTokens(m.Description),
-			bodyTokens: contentTokens(currentBody(m.Body)),
-			numeric:    numericTokens(m.Description + " " + currentBody(m.Body)),
-			negated:    negationRe.MatchString(m.Description),
+		history := ""
+		if idx := strings.Index(m.Body, "\n## History"); idx >= 0 {
+			history = m.Body[idx:]
 		}
+		prep[i] = prepared{
+			descTokens:    contentTokens(m.Description),
+			bodyTokens:    contentTokens(currentBody(m.Body)),
+			historyTokens: contentTokens(history),
+			allTokens:     contentTokens(m.Description + " " + m.Body),
+			numeric:       numericTokens(m.Description + " " + currentBody(m.Body)),
+			negated:       negationRe.MatchString(m.Description + " " + currentBody(m.Body)),
+		}
+	}
+	subsetOrEmpty := func(sub, super map[string]bool) bool {
+		return len(sub) == 0 || tokenSubset(sub, super)
 	}
 	type pair struct {
 		keep, drop int
@@ -1073,10 +1283,36 @@ func ConsolidationPlan(existing []TypedMemory, now time.Time, staleAfter time.Du
 			if !exact && !near {
 				continue
 			}
-			keep, drop := i, j
+			// Directions in survivor-preference order; the first
+			// direction that loses nothing wins. No such direction
+			// (substitution difference, distinct history on the
+			// would-be drop, guidance would be dropped) = no pair.
+			directions := [][2]int{{i, j}, {j, i}}
 			if survivorIs(b, a) {
-				keep, drop = j, i
+				directions = [][2]int{{j, i}, {i, j}}
 			}
+			chosen := -1
+			for di, d := range directions {
+				keep, drop := d[0], d[1]
+				keepType, _, _ := survivorRank(existing[keep])
+				dropType, _, _ := survivorRank(existing[drop])
+				if keepType < dropType {
+					continue
+				}
+				if !exact && !(subsetOrEmpty(prep[drop].descTokens, prep[keep].descTokens) &&
+					subsetOrEmpty(prep[drop].bodyTokens, prep[keep].bodyTokens)) {
+					continue
+				}
+				if !subsetOrEmpty(prep[drop].historyTokens, prep[keep].allTokens) {
+					continue
+				}
+				chosen = di
+				break
+			}
+			if chosen < 0 {
+				continue
+			}
+			keep, drop := directions[chosen][0], directions[chosen][1]
 			kind, sim := "near-duplicate", descSim
 			if bodySim < sim {
 				sim = bodySim
@@ -1104,10 +1340,16 @@ func ConsolidationPlan(existing []TypedMemory, now time.Time, staleAfter time.Du
 		}
 		dropped[dropSlug] = true
 		kept[keepSlug] = true
+		// Reason is embedded in the proposal body: a secret-shaped
+		// survivor name is redacted, never copied (fix round 2).
+		reason := fmt.Sprintf("%s of %q", p.kind, existing[p.keep].Name)
+		if _, refused := NeverStoreCategory(existing[p.keep].Name); refused {
+			reason = p.kind + " of [redacted memory name]"
+		}
 		findings = append(findings, ConsolidationFinding{
 			Kind: p.kind, KeepSlug: keepSlug, KeepName: existing[p.keep].Name,
 			DropSlug: dropSlug, DropName: existing[p.drop].Name, DropType: existing[p.drop].Type,
-			Reason:     fmt.Sprintf("%s of %q", p.kind, existing[p.keep].Name),
+			Reason:     reason,
 			Similarity: p.sim,
 		})
 	}

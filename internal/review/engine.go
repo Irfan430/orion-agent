@@ -564,6 +564,8 @@ func proposalDetail(p Proposal) string {
 	if slug == "" {
 		slug = memory.Slugify(p.Title)
 	}
+	// Audit rendering never embeds a secret-shaped name/slug.
+	slug = memory.SafeSlugLabel(p.Title, slug)
 	return fmt.Sprintf("%s-%s:%s", p.Kind, op, slug)
 }
 
@@ -615,33 +617,39 @@ func proposalProvenanceNote(p Proposal) (string, memory.MemoryProvenance) {
 func (e *Engine) applyMemoryOp(p Proposal) (string, error) {
 	existing, found, err := e.Typed.Load(p.TargetSlug)
 	if err != nil {
-		return "", fmt.Errorf("review: proposal %s targets memory %q, which exists but cannot be read; refusing to touch it: %w", p.ID, p.TargetSlug, err)
+		return "", fmt.Errorf("review: proposal %s targets memory %q, which exists but cannot be read; refusing to touch it: %w", p.ID, memory.SafeSlugLabel("", p.TargetSlug), err)
 	}
 	if !found {
-		return "", fmt.Errorf("review: proposal %s targets memory %q, which no longer exists; reject the proposal", p.ID, p.TargetSlug)
+		return "", fmt.Errorf("review: proposal %s targets memory %q, which no longer exists; reject the proposal", p.ID, memory.SafeSlugLabel("", p.TargetSlug))
 	}
 	if memory.Slugify(existing.Name) != p.TargetSlug {
-		return "", fmt.Errorf("review: proposal %s targets %q but that file's frontmatter names %q (slug %q); refusing to touch a mismatched memory file — fix the file or reject the proposal",
-			p.ID, p.TargetSlug, existing.Name, memory.Slugify(existing.Name))
+		return "", fmt.Errorf("review: proposal %s targets %q but that file's frontmatter names a memory with slug %q (name/file mismatch); refusing to touch a mismatched memory file — fix the file or reject the proposal",
+			p.ID, memory.SafeSlugLabel("", p.TargetSlug), memory.SafeSlugLabel(existing.Name, memory.Slugify(existing.Name)))
 	}
 	if p.TargetHash != "" && TargetHash(existing) != p.TargetHash {
-		return "", fmt.Errorf("review: memory %q changed since proposal %s was stored; refusing to apply against a version the owner was not shown — reject it and re-propose", p.TargetSlug, p.ID)
+		return "", fmt.Errorf("review: memory %q changed since proposal %s was stored; refusing to apply against a version the owner was not shown — reject it and re-propose", memory.SafeSlugLabel(existing.Name, p.TargetSlug), p.ID)
 	}
 	if p.KeepSlug != "" {
 		keep, found, err := e.Typed.Load(p.KeepSlug)
 		if err != nil || !found || memory.Slugify(keep.Name) != p.KeepSlug ||
 			(p.KeepHash != "" && TargetHash(keep) != p.KeepHash) {
-			return "", fmt.Errorf("review: consolidation survivor %q for proposal %s no longer exists unchanged; refusing to drop %q", p.KeepSlug, p.ID, p.TargetSlug)
+			return "", fmt.Errorf("review: consolidation survivor %q for proposal %s no longer exists unchanged; refusing to drop %q", memory.SafeSlugLabel("", p.KeepSlug), p.ID, memory.SafeSlugLabel(existing.Name, p.TargetSlug))
 		}
 	}
 	if p.Op == ProposalOpDelete {
 		if err := e.Typed.Delete(existing.Name); err != nil {
 			return "", fmt.Errorf("review: apply delete proposal: %w", err)
 		}
-		return "memory-deleted:" + p.TargetSlug, nil
+		return "memory-deleted:" + memory.SafeSlugLabel(existing.Name, p.TargetSlug), nil
+	}
+	if _, refused := memory.NeverStoreCategory(existing.Name); refused {
+		// The name itself is secret-shaped and an update preserves
+		// the name, so it cannot sanitise this memory. Clear path:
+		// forget it, then re-add the clean fact under a clean name.
+		return "", fmt.Errorf("review: memory name matches the never-store list; an update preserves the name and cannot sanitise it — forget this memory (delete proposal) and re-add the clean fact under a clean name")
 	}
 	if existing.Type == memory.TypeFeedback {
-		return "", fmt.Errorf("review: proposal %s would rewrite feedback memory %q; guidance changes go through a feedback proposal, not a memory update", p.ID, p.TargetSlug)
+		return "", fmt.Errorf("review: proposal %s would rewrite feedback memory %q; guidance changes go through a feedback proposal, not a memory update", p.ID, memory.SafeSlugLabel(existing.Name, p.TargetSlug))
 	}
 	desc := p.Description
 	if desc == "" {
@@ -652,11 +660,21 @@ func (e *Engine) applyMemoryOp(p Proposal) (string, error) {
 		(existing.Provenance == memory.ProvenanceUser || existing.Provenance == "") {
 		provenance = memory.ProvenanceUser
 	}
+	// History retention must not retain a secret: when the
+	// previous description/body matches the never-store list, the
+	// history section is a category-only redaction note, so
+	// updating a secret-bearing memory to clean content actually
+	// sanitises it (fix round 2). Clean history is kept in full.
+	history := existing.Body
+	if category, refused := memory.NeverStoreCategory(existing.Description + "\n" + existing.Body); refused {
+		history = "[redacted: previous version matched the never-store list (" + category +
+			") and was not retained in history]"
+	}
 	m := memory.TypedMemory{
 		Name:        existing.Name,
 		Description: desc,
 		Type:        existing.Type,
-		Body: p.Body + "\n\n## History\n\nPrevious version (replaced by owner-approved proposal " + p.ID + "):\n" + existing.Body +
+		Body: p.Body + "\n\n## History\n\nPrevious version (replaced by owner-approved proposal " + p.ID + "):\n" + history +
 			"\n\n(Proposed by the memory pipeline; approved by the owner.)\n",
 		Provenance: provenance,
 		Source:     "memory-pipeline:" + p.ID,
@@ -666,7 +684,7 @@ func (e *Engine) applyMemoryOp(p Proposal) (string, error) {
 	if err := e.Typed.Save(m); err != nil {
 		return "", fmt.Errorf("review: apply update proposal: %w", err)
 	}
-	return "memory-updated:" + p.TargetSlug, nil
+	return "memory-updated:" + memory.SafeSlugLabel(existing.Name, p.TargetSlug), nil
 }
 
 // applySkill writes the skill file without ever overwriting an
