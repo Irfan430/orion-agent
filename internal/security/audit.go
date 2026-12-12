@@ -26,15 +26,24 @@
 // sequence number and hash, authenticated with the same key. Verify
 // rejects a log whose last entry is behind the head (cleanly
 // truncated tail) or whose entry at the head's sequence no longer
-// matches the head. A log with no head file (a legacy log that has
-// never been opened by a v2 build, or a log with no entries yet)
-// verifies the chain only and cannot detect tail truncation —
-// opening such a log with NewAuditLog writes a head at the verified
-// tip, so the checkpoint is established from the first v2 open.
-// Deleting the head file together with truncating the log defeats
-// the checkpoint: the head is a checkpoint, not a separate trust
-// root, and it must be protected like the log itself (0600, in the
-// 0700 log directory).
+// matches the head.
+//
+// Downgrade defence (M-G5 fix round 1): legacy v0 entries are a
+// PREFIX only. The unkeyed hash is recomputable by anyone with
+// log-write access, so a v0 entry after the first v2 entry — or
+// past the signed head's seq, where a real append is always v2 —
+// is a forged append / tail downgrade and is rejected. And once a
+// key exists, a non-empty log with NO head file is tamper-shaped
+// (a keyed install always writes a head for a non-empty log; the
+// head was deleted, e.g. to hide a full downgrade to forged v0
+// entries): verification and daemon open fail rather than degrade
+// to chain-only. The only headless shapes that verify are an empty
+// log and a pure-legacy log with no key at all (never opened by a
+// v2 build — opening it creates the key and writes a head at the
+// verified tip). The head must still be protected like the log
+// itself (0600, in the 0700 log directory): an attacker who can
+// delete the head AND the key AND rewrite the log as pure legacy
+// is indistinguishable from a never-migrated legacy log.
 package security
 
 import (
@@ -227,6 +236,17 @@ func NewAuditLog(path string) (*AuditLog, error) {
 	if err := os.Chmod(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("security: chmod audit log dir %s: %w", dir, err)
 	}
+	// Whether a key already existed decides the head requirement
+	// below (M-G5 fix round 1): a pre-existing key means this log
+	// was already under v2 management, so a non-empty log with no
+	// head is tamper-shaped (head deleted — e.g. a full downgrade
+	// to forged legacy entries) and open must refuse rather than
+	// write a fresh head over the forged tip. A key created by
+	// THIS open is the legacy-migration path: no head can exist
+	// yet, and one is written at the verified tip below.
+	_, keyStatErr := os.Stat(auditKeyPath(dir))
+	_, legacyKeyStatErr := os.Stat(auditKeyLegacyPath(dir))
+	keyPreexisted := keyStatErr == nil || legacyKeyStatErr == nil
 	// Load (or generate) the HMAC key before touching the log: a v2
 	// chain cannot be verified without it, and a fresh key must never
 	// be generated after the log is read.
@@ -260,7 +280,7 @@ func NewAuditLog(path string) (*AuditLog, error) {
 	if err := recoverTornTail(path); err != nil {
 		return nil, err
 	}
-	entries, err := al.readAndVerify(false)
+	entries, err := al.readAndVerify(false, keyPreexisted)
 	if err != nil {
 		return nil, err
 	}
@@ -453,9 +473,21 @@ func (a *AuditLog) readLogEntries(tolerateTornTail bool) ([]Entry, error) {
 		return nil, fmt.Errorf("security: open audit log %s: %w", path, err)
 	}
 
+	// The signed head's seq bounds where legacy entries may sit
+	// (M-G5 fix round 1): past the head, a real append is always
+	// v2, so a v0 entry there is a forged append / tail downgrade
+	// behind a lagging checkpoint. A missing/corrupt head yields
+	// headSeq 0 here — readAndVerify owns reporting that; this
+	// reader only needs the bound when an authentic head exists.
+	headSeq := 0
+	if head, ok, herr := readHead(a.headPath, a.key); herr == nil && ok {
+		headSeq = head.Seq
+	}
+
 	var entries []Entry
 	prevHash := ""
 	expectedSeq := 1
+	seenHMAC := false
 	unterminated := len(data) > 0 && data[len(data)-1] != '\n'
 	lines := bytes.Split(data, []byte("\n"))
 	for i, raw := range lines {
@@ -484,11 +516,26 @@ func (a *AuditLog) readLogEntries(tolerateTornTail bool) ([]Entry, error) {
 			}
 			return nil, fmt.Errorf("security: audit log %s line %d: prev_hash mismatch (chain broken)", path, lineNo)
 		}
+		// Downgrade defence: legacy entries are a prefix only.
+		// The unkeyed v0 hash is recomputable by anyone with
+		// log-write access, so a v0 entry after the first v2
+		// entry, or past the signed head's seq, can only be a
+		// forged append / substituted tail — never a real
+		// append, which is always v2.
+		if e.Version == auditVersionLegacy && (seenHMAC || (headSeq > 0 && e.Seq > headSeq)) {
+			if tolerateTornTail && unterminated && isLast {
+				break
+			}
+			return nil, fmt.Errorf("security: audit log %s line %d: legacy (v0) entry at seq %d after HMAC entries/head checkpoint (downgrade or forged append)", path, lineNo, e.Seq)
+		}
 		if err := a.verifyEntry(e); err != nil {
 			if tolerateTornTail && unterminated && isLast {
 				break
 			}
 			return nil, fmt.Errorf("security: audit log %s line %d: %w", path, lineNo, err)
+		}
+		if e.Version == auditVersionHMAC {
+			seenHMAC = true
 		}
 		entries = append(entries, e)
 		prevHash = e.Hash
@@ -500,8 +547,14 @@ func (a *AuditLog) readLogEntries(tolerateTornTail bool) ([]Entry, error) {
 // readAndVerify re-reads the log file from disk and verifies the
 // whole chain, then checks the log against the signed head
 // checkpoint: a log truncated behind the head, or an entry
-// rewritten at the head's sequence, fails.
-func (a *AuditLog) readAndVerify(tolerateTornTail bool) ([]Entry, error) {
+// rewritten at the head's sequence, fails. When requireHead is set
+// (Verify/Entries always; NewAuditLog when the key pre-existed), a
+// non-empty log with no head file also fails (M-G5 fix round 1):
+// a keyed install always writes a head for a non-empty log, so a
+// missing head is tamper-shaped — deleted to hide truncation or a
+// full downgrade to forged legacy entries — and must not degrade
+// to chain-only verification.
+func (a *AuditLog) readAndVerify(tolerateTornTail, requireHead bool) ([]Entry, error) {
 	entries, err := a.readLogEntries(tolerateTornTail)
 	if err != nil {
 		return nil, err
@@ -512,6 +565,9 @@ func (a *AuditLog) readAndVerify(tolerateTornTail bool) ([]Entry, error) {
 	head, ok, err := readHead(a.headPath, a.key)
 	if err != nil {
 		return nil, fmt.Errorf("security: audit log %s: %w", a.path, err)
+	}
+	if !ok && requireHead && len(entries) > 0 {
+		return nil, fmt.Errorf("security: audit log %s: signed head checkpoint missing for a non-empty log under an existing audit key (head deleted or log replaced; refusing chain-only verification)", a.path)
 	}
 	if ok {
 		if head.Seq > len(entries) {
@@ -588,19 +644,75 @@ func (a *AuditLog) Append(actor, action, detail string) (Entry, error) {
 	// then re-read the true on-disk tip: another process may have
 	// appended since this handle last read, and the sequence
 	// number below must be tip+1, not this handle's stale tip+1.
-	// The re-read verifies the chain only (readLogEntries), not
-	// the head checkpoint: a broken head must not stop the entry
-	// itself from landing — the head failure is reported by the
-	// head update below, and Verify still catches a log truncated
-	// behind its head afterwards.
+	// The re-read verifies the chain (readLogEntries) and then
+	// the guards below consult the signed head: an AUTHENTIC head
+	// that contradicts the log refuses the append (fix round 2),
+	// while an absent or corrupt head does not stop the entry
+	// itself from landing — the head update below recreates /
+	// overwrites it, and Verify still catches a log truncated
+	// behind an authentic head afterwards.
 	if err := recoverTornTail(a.path); err != nil {
 		return Entry{}, err
 	}
 	if entries, err := a.readLogEntries(false); err != nil {
 		return Entry{}, err
-	} else if len(entries) > 0 {
-		a.lastSeq = entries[len(entries)-1].Seq
-		a.lastHash = entries[len(entries)-1].Hash
+	} else {
+		// Downgrade/truncation guard (M-G5 fix round 1): never
+		// append over — and thereby head-cover — a log that was
+		// truncated or rewritten under this running process.
+		// The on-disk chain must still contain the tip this
+		// handle last verified/wrote, byte-identical by hash.
+		// (Another process appending is fine: the disk tip is
+		// then ahead, with our tip as its prefix.) A handle
+		// opened on an empty log that now finds headless
+		// entries likewise refuses: real first appends write a
+		// head, so headless entries appeared out of band.
+		if a.lastSeq > 0 && (len(entries) < a.lastSeq || entries[a.lastSeq-1].Hash != a.lastHash) {
+			return Entry{}, fmt.Errorf("security: audit log %s: log truncated or rewritten under the running process (verified tip seq %d no longer present); refusing to append", a.path, a.lastSeq)
+		}
+		if a.lastSeq == 0 && len(entries) > 0 {
+			if _, statErr := os.Stat(a.headPath); os.IsNotExist(statErr) {
+				return Entry{}, fmt.Errorf("security: audit log %s: entries appeared without a signed head checkpoint (head deleted or log replaced); refusing to append", a.path)
+			}
+		}
+		// Signed-head guard (M-G5 fix round 2): the tip guard
+		// above only proves THIS handle's tip survives. If a
+		// second writer appended past it (head ahead of our tip)
+		// and the log was then truncated back to our tip — or
+		// replaced by a divergent chain — our tip is still
+		// present, and appending would regress the head to the
+		// new tip and launder the truncation/divergence into a
+		// log that verifies OK. An authentic head that
+		// contradicts the on-disk log (ahead of it, or recording
+		// a different hash at its seq) is proof entries are
+		// missing or rewritten: refuse, leaving the head and
+		// the evidence untouched.
+		//
+		// Residuals, accepted: an ABSENT head does not refuse —
+		// head-deleted + truncate-to-our-tip is indistinguishable
+		// from the head-write-failure self-heal (entry durable,
+		// head update failed, next append recreates the head;
+		// pinned by TestAuditAppendHeadFailureResyncsTip), and
+		// refusing would brick that recovery. A CORRUPT head
+		// (unparseable / failed authentication) likewise does
+		// not refuse: it cannot be trusted as evidence, a broken
+		// head must not stop entries landing, and the head
+		// update below overwrites it — so corrupting the head
+		// plus truncating still launders. Both need write access
+		// to the head file itself, which must be protected like
+		// the log (0600 in the 0700 log directory).
+		if head, ok, herr := readHead(a.headPath, a.key); herr == nil && ok {
+			if head.Seq > len(entries) {
+				return Entry{}, fmt.Errorf("security: audit log %s: truncated: signed head records seq %d but the log ends at seq %d; refusing to append over the missing entries", a.path, head.Seq, len(entries))
+			}
+			if entries[head.Seq-1].Hash != head.Hash {
+				return Entry{}, fmt.Errorf("security: audit log %s: head checkpoint mismatch at seq %d (entry rewritten or log replaced); refusing to append", a.path, head.Seq)
+			}
+		}
+		if len(entries) > 0 {
+			a.lastSeq = entries[len(entries)-1].Seq
+			a.lastHash = entries[len(entries)-1].Hash
+		}
 	}
 
 	e := Entry{
@@ -670,7 +782,7 @@ func (a *AuditLog) Verify() error {
 		return err
 	}
 	defer unlock()
-	_, err = a.readAndVerify(true)
+	_, err = a.readAndVerify(true, true)
 	return err
 }
 
@@ -688,7 +800,7 @@ func (a *AuditLog) Entries() ([]Entry, error) {
 		return nil, err
 	}
 	defer unlock()
-	entries, err := a.readAndVerify(true)
+	entries, err := a.readAndVerify(true, true)
 	if err != nil {
 		return nil, err
 	}

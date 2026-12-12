@@ -307,6 +307,13 @@ type Config struct {
 	// over this default.
 	TelegramFooter *bool `json:"telegram_footer,omitempty"`
 
+	// FooterTrustState, when set false, hides the sandbox/redaction
+	// trust segment ("· sandbox on · redaction on", M-G5) from the
+	// runtime footer. Nil means ON, mirroring TelegramFooter: the
+	// safety state is visible unless the operator opts out. It has
+	// no effect when the footer itself is off.
+	FooterTrustState *bool `json:"footer_trust_state,omitempty"`
+
 	// PriceRefresh, when set false, opts out of the daemon-startup
 	// live price refresh (M-F2): no request is made to
 	// openrouter.ai and /usage prices from the dated built-in

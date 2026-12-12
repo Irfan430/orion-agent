@@ -309,14 +309,16 @@ func TestAuditTruncationDetected(t *testing.T) {
 	}
 }
 
-// TestAuditTruncationUndetectableWithoutHead documents the boundary
-// of the checkpoint: if the head file is deleted together with the
-// truncated tail, there is no checkpoint left to contradict the
-// shorter log, and the remaining chain verifies as a shorter valid
-// log. The head must therefore be protected like the log itself
-// (0600 in the 0700 log directory); this test pins the limitation
-// so a future change cannot silently assume otherwise.
-func TestAuditTruncationUndetectableWithoutHead(t *testing.T) {
+// TestAuditTruncationWithHeadDeletedFails (M-G5 fix round 1, P1;
+// formerly pinned the opposite as a documented limitation):
+// deleting the head together with the truncated tail no longer
+// degrades to chain-only verification. A keyed install always
+// writes a head for a non-empty log, so key + entries + no head is
+// tamper-shaped and Verify/Entries/open all fail. The head must
+// still be protected like the log itself (0600 in the 0700 log
+// directory): deleting head AND key AND rewriting the log as pure
+// legacy remains indistinguishable from a never-migrated log.
+func TestAuditTruncationWithHeadDeletedFails(t *testing.T) {
 	log, path, dir := hmacLog(t, 3)
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -330,36 +332,36 @@ func TestAuditTruncationUndetectableWithoutHead(t *testing.T) {
 	if err := os.Remove(filepath.Join(dir, "audit.jsonl.head")); err != nil {
 		t.Fatalf("Remove head: %v", err)
 	}
-	// No head, no contradiction: the 2-entry prefix is a valid chain.
-	if err := log.Verify(); err != nil {
-		t.Fatalf("Verify() with head deleted = %v, want nil (documented limitation)", err)
+	if err := log.Verify(); err == nil {
+		t.Fatal("Verify() with head deleted + tail truncated = nil, want failure")
 	}
-	entries, err := log.Entries()
-	if err != nil {
-		t.Fatalf("Entries: %v", err)
+	if _, err := log.Entries(); err == nil {
+		t.Fatal("Entries() with head deleted + tail truncated = nil, want failure")
 	}
-	if len(entries) != 2 {
-		t.Fatalf("entries = %d, want the 2 remaining", len(entries))
+	if _, err := NewAuditLog(path); err == nil {
+		t.Fatal("NewAuditLog with head deleted + tail truncated = nil, want refusal (no head laundering)")
 	}
 }
 
-// TestAuditHeadAbsentDegradesToChainOnly: deleting just the head file
-// (log intact) still verifies — the chain check alone is the
-// fallback, and a missing head is not an error.
-func TestAuditHeadAbsentDegradesToChainOnly(t *testing.T) {
+// TestAuditHeadAbsentFailsClosed (M-G5 fix round 1, P1): deleting
+// just the head file (log intact) fails verification and open —
+// chain-only is no longer a fallback once a key exists, because
+// head deletion is exactly how truncation / full downgrade would
+// hide. Recovery is restoring the head file, not silent re-creation
+// over an unverifiable tip.
+func TestAuditHeadAbsentFailsClosed(t *testing.T) {
 	log, path, dir := hmacLog(t, 2)
 	if err := os.Remove(filepath.Join(dir, "audit.jsonl.head")); err != nil {
 		t.Fatalf("Remove head: %v", err)
 	}
-	if err := log.Verify(); err != nil {
-		t.Fatalf("Verify() with head deleted and log intact = %v, want nil", err)
+	if err := log.Verify(); err == nil {
+		t.Fatal("Verify() with head deleted and log intact = nil, want failure")
 	}
-	// Reopening re-creates the head at the verified tip.
-	if _, err := NewAuditLog(path); err != nil {
-		t.Fatalf("NewAuditLog after head deletion: %v", err)
+	if _, err := NewAuditLog(path); err == nil {
+		t.Fatal("NewAuditLog after head deletion = nil, want refusal")
 	}
-	if _, err := os.Stat(path + ".head"); err != nil {
-		t.Fatalf("head not re-created on open: %v", err)
+	if _, err := os.Stat(path + ".head"); !os.IsNotExist(err) {
+		t.Fatal("refused open must not re-create the head")
 	}
 }
 

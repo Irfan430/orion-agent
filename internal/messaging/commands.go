@@ -1443,7 +1443,7 @@ func DefaultRegistry(env *CommandEnv) *Registry {
 			switch strings.ToLower(strings.TrimSpace(args)) {
 			case "":
 				state := onOff(env.Session(chatID).FooterEnabled)
-				return fmt.Sprintf("Footer: %s.\nThe footer is the line appended to final replies: “— <model> · <tokens> · <steps> · <duration>”, plus “· <N> memories” when typed memories were used in that turn (e.g. “· 3 memories”; omitted when none were used).\nUse /footer on or /footer off to change it.", state), nil
+				return fmt.Sprintf("Footer: %s.\nThe footer is the line appended to final replies: “— <model> · <tokens> · <steps> · <duration>”, plus “· sandbox on · redaction on” showing the safety state (sandbox off is shown as “sandbox off”; hide the segment with footer_trust_state=false in config), plus “· <N> memories” when typed memories were used in that turn (e.g. “· 3 memories”; omitted when none were used).\nUse /footer on or /footer off to change it.", state), nil
 			case "on", "off":
 				on := args == "on"
 				if err := env.SetFooter(chatID, on); err != nil {

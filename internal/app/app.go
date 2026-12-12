@@ -25,6 +25,7 @@ import (
 	"github.com/irfan/orion/internal/memory"
 	"github.com/irfan/orion/internal/model"
 	"github.com/irfan/orion/internal/permissions"
+	"github.com/irfan/orion/internal/sandbox"
 	"github.com/irfan/orion/internal/security"
 	"github.com/irfan/orion/internal/session"
 	"github.com/irfan/orion/internal/skills"
@@ -378,7 +379,12 @@ func Build(path string) (built *App, buildErr error) {
 	// at spawn time (not build time): app.fallbackChain is only
 	// set after the App is assembled below, so the executor must
 	// read it through the closure, never capture a nil chain.
-	mgr := subagent.NewManagerWithExecutorAndStore(4, newSubagentExecutor(provider, cfg, typedAdapter, logger, hookBus, planningStore, captureBudget, func() *model.FailoverChain { return app.fallbackChain }), cfg.DataDir)
+	mgr := subagent.NewManagerWithExecutorAndStore(4, newSubagentExecutor(provider, cfg, typedAdapter, logger, hookBus, planningStore, captureBudget, func() *model.FailoverChain { return app.fallbackChain }, func() *security.AuditLog {
+		if app == nil {
+			return nil
+		}
+		return app.Audit
+	}), cfg.DataDir)
 
 	// Model-visible subagent tools, registered on the PARENT
 	// registry only (children get a registry without them, so no
@@ -899,11 +905,51 @@ func (a *App) Handle(ctx context.Context, input string) (string, error) {
 	})
 	// Chat 0 is the global (non-chat) turn path: `orion run` and
 	// `orion chat` have no chat ID.
+	a.stampTrustState(stats)
 	a.logTurnUsage(0, stats, err)
 	if a.Audit != nil {
 		_, _ = a.Audit.Append("user", "agent_run", truncateRunes(security.RedactSecrets(input), 200))
 	}
 	return reply, err
+}
+
+// stampTrustState fills the footer trust segment fields (M-G5)
+// from the effective config: sandbox state as loaded (config file
+// + ORION_SANDBOX env already applied by config.Load), redaction
+// always on (security.RedactSecrets has no off switch), segment
+// shown unless footer_trust_state=false. Nil stats/config is a
+// no-op, so hand-built apps render the pre-M-G5 footer.
+func (a *App) stampTrustState(stats *core.TurnStats) {
+	if stats == nil || a == nil || a.Config == nil {
+		return
+	}
+	stats.TrustState = a.Config.FooterTrustState == nil || *a.Config.FooterTrustState
+	stats.SandboxOn = a.Config.Sandbox.Enabled
+	// Enabled-but-unavailable must not render as "on" (M-G5 fix
+	// round 1, P3): sandbox.Available probes once and caches for
+	// the process lifetime, so this is cheap after first use.
+	stats.SandboxUnavailable = stats.TrustState && stats.SandboxOn && !sandbox.Available()
+	stats.RedactionOn = true
+}
+
+// auditDecisionRecorder builds the M-G5 approval-decision recorder
+// shared by the parent gate and subagent child gates: one
+// approval_decision audit append per decision (tool, decision,
+// source, chat — never arguments). Recording is fail-open by
+// design: a failed append is logged, never silent, and never
+// changes the decision itself — a broken audit log must not wedge
+// approvals, and the gap stays visible in the daemon log.
+func auditDecisionRecorder(audit *security.AuditLog, logger *log.Logger) func(permissions.DecisionRecord) {
+	return func(rec permissions.DecisionRecord) {
+		decision := "denied"
+		if rec.Approved {
+			decision = "approved"
+		}
+		detail := security.FormatApprovalDecisionDetail(rec.Tool, decision, rec.Source, rec.ChatID)
+		if _, err := audit.Append("system", security.ApprovalDecisionAction, detail); err != nil && logger != nil {
+			logger.Printf("audit: record approval decision for tool %q failed: %v", rec.Tool, err)
+		}
+	}
 }
 
 // NewPermissionGate builds the permission/confirmation gate
@@ -933,6 +979,13 @@ func (a *App) NewPermissionGate(prompter permissions.Prompter) (*permissions.Gat
 		a.Logger.Printf("permissions: file unusable, starting with no rules: %v", err)
 	}
 	gate := permissions.NewGate(ruleStore, prompter)
+	// M-G5: every approval decision lands in the hash-chained
+	// audit log (tool, decision, source, chat — never arguments),
+	// so `orion audit approvals` can list recent decisions and
+	// `orion audit verify` covers them.
+	if a.Audit != nil {
+		gate.SetDecisionRecorder(auditDecisionRecorder(a.Audit, a.Logger))
+	}
 	// Gate diagnostics (e.g. a failed approval-card send) go
 	// through the app logger so the error-log tee captures them
 	// (M-F8 review P2-2). Nil Logger is ignored by the setter.

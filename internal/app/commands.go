@@ -138,6 +138,7 @@ func (a *App) HandleStream(ctx context.Context, input string, emit func(core.Pro
 	reply, err := agent.RunWithEventHandler(ctx, input, wrapped)
 	// M-A1 (P1-4, P2-20): the streaming global path logs its
 	// turn usage like every other finished turn (chat 0: no chat).
+	a.stampTrustState(stats)
 	a.logTurnUsage(0, stats, err)
 	if stats != nil && err == nil && len(stats.FallbackHops) > 0 {
 		reply = appendFallbackNotice(reply, stats.FallbackHops)
@@ -443,7 +444,7 @@ func (a *App) SwitchProvider(name string) error {
 		// agent on every call (see Build), so no re-pointing is
 		// needed here: tokens from consumed results accrue to
 		// this new agent automatically.
-		a.Subagents.SetExecutor(newSubagentExecutor(provider, a.Config, a.typedAdapter, a.Logger, a.Hooks, a.planningStore, a.captureBudget, func() *model.FailoverChain { return a.fallbackChain }))
+		a.Subagents.SetExecutor(newSubagentExecutor(provider, a.Config, a.typedAdapter, a.Logger, a.Hooks, a.planningStore, a.captureBudget, func() *model.FailoverChain { return a.fallbackChain }, func() *security.AuditLog { return a.Audit }))
 	}
 	a.mu.Unlock()
 	// Chats without an override follow the new default; chats with

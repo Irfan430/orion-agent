@@ -95,6 +95,8 @@ func main() {
 		err = cmdErrors(os.Args[2:])
 	case "stats":
 		err = cmdStats(os.Args[2:])
+	case "audit":
+		err = cmdAudit(os.Args[2:])
 	case "version", "--version", "-v":
 		if len(os.Args) > 2 {
 			fmt.Fprintf(os.Stderr, "version: takes no arguments\n")
@@ -247,6 +249,10 @@ Usage:
                               tail the dedicated error log (~/.orion/errors.log)
   orion stats failures [--log PATH]
                               failure baseline: per-turn pass/fail + first-error rates
+  orion audit verify [--log PATH]
+                              verify the hash-chained audit log (read-only)
+  orion audit approvals [--log PATH] [--limit N]
+                              recent approval decisions from the verified log
   orion version               print version
 `, version.Version)
 }

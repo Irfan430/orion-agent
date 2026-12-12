@@ -585,6 +585,75 @@ type Gate struct {
 	// cardStore, when set via SetPendingCardStore, persists
 	// pending approval cards across restart (M-F9).
 	cardStore *PendingCardStore
+	// decisionRecorder, when set via SetDecisionRecorder, receives
+	// every approval decision (M-G5 trust receipts) so the app can
+	// append it to the hash-chained audit log. Guarded by
+	// recorderMu, not mu: recording happens after Check/Resolve
+	// release the gate mutex.
+	decisionRecorder func(DecisionRecord)
+	recorderMu       sync.RWMutex
+	// sourcePrefix, when set (NewChildGate: "child-"), is prepended
+	// to every recorded decision's Source so subagent child-gate
+	// decisions are distinguishable in the audit log from the
+	// parent gate's (M-G5 fix round 1, P2-2). Fixed at
+	// construction; read without a lock like rules/prompter.
+	sourcePrefix string
+}
+
+// DecisionRecord is one permission-gate decision (M-G5): the tool,
+// the chat, whether it was approved, and how the decision was
+// reached. It deliberately carries no arguments — the audit record
+// built from it must never contain argument contents.
+type DecisionRecord struct {
+	Tool     string
+	ChatID   int64
+	Approved bool
+	// Source: prompt, prompt-always, prompt-never, restored,
+	// restored-always, restored-never, restored-expired, rule,
+	// denylist, unclassified, unattended, no-approver,
+	// prompt-failed, timeout, cancelled. Child-gate decisions
+	// carry the same sources with a "child-" prefix.
+	Source string
+}
+
+// SetDecisionRecorder installs the approval-decision recorder
+// (M-G5). Nil clears it. The recorder is called synchronously
+// before Check/Resolve return, outside the gate mutex; it must be
+// prompt (the app's recorder is one audit-log append). Recording
+// is fail-open by design: a panicking recorder is recovered and
+// logged, and the app's recorder logs a failed audit append
+// without changing the decision — a broken audit log must not
+// wedge approvals, and the gap stays visible in the daemon log
+// rather than silent.
+func (g *Gate) SetDecisionRecorder(fn func(DecisionRecord)) {
+	if g == nil {
+		return
+	}
+	g.recorderMu.Lock()
+	g.decisionRecorder = fn
+	g.recorderMu.Unlock()
+}
+
+// recordDecision delivers one decision to the recorder, if any.
+func (g *Gate) recordDecision(rec DecisionRecord) {
+	if g == nil {
+		return
+	}
+	g.recorderMu.RLock()
+	fn := g.decisionRecorder
+	g.recorderMu.RUnlock()
+	if fn == nil {
+		return
+	}
+	if g.sourcePrefix != "" && !strings.HasPrefix(rec.Source, g.sourcePrefix) {
+		rec.Source = g.sourcePrefix + rec.Source
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			g.logf("approval decision recorder panicked for tool %q: %v", rec.Tool, r)
+		}
+	}()
+	fn(rec)
 }
 
 // SetPendingCardStore installs the pending-card store and restores
@@ -618,6 +687,15 @@ func (g *Gate) SetPendingCardStore(store *PendingCardStore) {
 			if g.settle(pr, nil) {
 				g.forgetCard(c.ID)
 				store.Audit("pending_card_expire", "approval "+c.ID+" tool "+c.Tool)
+				// M-G5 fix round 1 (P2-2): an unanswered
+				// restored card is a denied decision and is
+				// recorded like any other; the settle win
+				// guarantees exactly once vs an expired
+				// Resolve racing this timer.
+				g.recordDecision(DecisionRecord{
+					Tool: NormalizeToolName(req.Tool), ChatID: req.ChatID,
+					Approved: false, Source: "restored-expired",
+				})
 				if hook := g.onExpireHook(); hook != nil {
 					hook(req)
 				}
@@ -700,7 +778,13 @@ func NewGate(rules *RuleStore, prompter Prompter) *Gate {
 // alone closes the hole, and both together survive a future
 // registry or classification change to one of them.
 func NewChildGate() *Gate {
-	return NewGate(nil, nil)
+	g := NewGate(nil, nil)
+	// M-G5 fix round 1 (P2-2): child decisions are recorded with
+	// a "child-" source prefix (e.g. child-no-approver) once the
+	// app wires a recorder, so approval history distinguishes a
+	// subagent's denied gated call from the parent gate's.
+	g.sourcePrefix = "child-"
+	return g
 }
 
 // Rules returns the gate's standing-rule store, or nil when the
@@ -885,10 +969,29 @@ func (g *Gate) Timeout() time.Duration {
 //
 // A nil gate allows everything: "no gate installed" is the CLI
 // configuration, not a denial.
+//
+// Check also records the outcome with the decision recorder
+// (M-G5), except a plain safe-tool pass, which is not an approval
+// decision; a nil gate records nothing.
 func (g *Gate) Check(ctx context.Context, tool, args string) (bool, string) {
 	if g == nil {
 		return true, ""
 	}
+	approved, reason, source := g.check(ctx, tool, args)
+	if source != "" {
+		chatID, _, _ := ApprovalContextFrom(ctx)
+		g.recordDecision(DecisionRecord{
+			Tool: NormalizeToolName(tool), ChatID: chatID,
+			Approved: approved, Source: source,
+		})
+	}
+	return approved, reason
+}
+
+// check is Check's decision body. The third result names how the
+// decision was reached (DecisionRecord.Source); "" means no
+// approval decision happened (safe tool).
+func (g *Gate) check(ctx context.Context, tool, args string) (bool, string, string) {
 	tool = NormalizeToolName(tool)
 	// The denylist is absolute and is checked FIRST — before any
 	// persisted rule, so an "always allow" rule for shell_exec can
@@ -899,7 +1002,7 @@ func (g *Gate) Check(ctx context.Context, tool, args string) (bool, string) {
 	// SHELL_EXEC is denylisted exactly like shell_exec and can
 	// never reach the user as an approval question.
 	if tool == "shell_exec" && isDenylistedCommand(args) {
-		return false, "denied: command is blocked by the shell denylist and cannot be approved"
+		return false, "denied: command is blocked by the shell denylist and cannot be approved", "denylist"
 	}
 	// code_exec (P2-8d) gets the same absolute treatment: a
 	// snippet the denylist blocks is refused here, never
@@ -907,7 +1010,7 @@ func (g *Gate) Check(ctx context.Context, tool, args string) (bool, string) {
 	// rule for code_exec can never rescue it. The tool layer
 	// re-checks underneath.
 	if tool == "code_exec" && isDenylistedCode(args) {
-		return false, "denied: code is blocked by the shell denylist and cannot be approved"
+		return false, "denied: code is blocked by the shell denylist and cannot be approved", "denylist"
 	}
 	// Fail-closed for unclassified names (F-A21-1): a tool the
 	// gate cannot classify — in none of the maps and not an MCP
@@ -920,7 +1023,7 @@ func (g *Gate) Check(ctx context.Context, tool, args string) (bool, string) {
 	// hallucinated the name; the denial tells the model the tool
 	// does not exist in a classified form.
 	if _, ok := ClassifyKnown(tool); !ok {
-		return false, fmt.Sprintf("denied: tool %q is not in the permission-gate classification; add it to the classification maps in internal/permissions/gate.go before it can run", tool)
+		return false, fmt.Sprintf("denied: tool %q is not in the permission-gate classification; add it to the classification maps in internal/permissions/gate.go before it can run", tool), "unclassified"
 	}
 	// The chat comes from the turn's context (set by the daemon's
 	// turn handler from the Telegram update). The rule lookup is
@@ -942,18 +1045,18 @@ func (g *Gate) Check(ctx context.Context, tool, args string) (bool, string) {
 		if action, ok := g.rules.LookupForChat(chatID, tool); ok {
 			if action == ActionAllow {
 				if !unattended {
-					return true, ""
+					return true, "", "rule"
 				}
 				// Unattended: fall through — the
 				// allow rule is ignored and the
 				// call is denied promptly below.
 			} else {
-				return false, fmt.Sprintf("denied by permission rule for tool %q", tool)
+				return false, fmt.Sprintf("denied by permission rule for tool %q", tool), "rule"
 			}
 		}
 	}
 	if g.classify(tool) == ClassSafe {
-		return true, ""
+		return true, "", ""
 	}
 	if unattended {
 		// Prompt-or-deny only, never auto-allow, never wait:
@@ -964,10 +1067,10 @@ func (g *Gate) Check(ctx context.Context, tool, args string) (bool, string) {
 		// caller, and a scheduled turn whose every tool call
 		// is denied this way counts toward the job's
 		// failure/backoff accounting (F-C8).
-		return false, fmt.Sprintf("denied: unattended scheduled turn — tool %q needs approval, but no one is present to approve it and persisted \"always allow\" rules never apply to scheduled turns", tool)
+		return false, fmt.Sprintf("denied: unattended scheduled turn — tool %q needs approval, but no one is present to approve it and persisted \"always allow\" rules never apply to scheduled turns", tool), "unattended"
 	}
 	if g.prompter == nil {
-		return false, fmt.Sprintf("denied: tool %q needs approval but no approver is configured", tool)
+		return false, fmt.Sprintf("denied: tool %q needs approval but no approver is configured", tool), "no-approver"
 	}
 	req := ApprovalRequest{
 		ID:        newRequestID(),
@@ -1007,7 +1110,7 @@ func (g *Gate) Check(ctx context.Context, tool, args string) (bool, string) {
 		// never answered". The request ID names the prompt that
 		// never reached the user.
 		g.logf("approval request %s: prompter failed for tool %q (chat %d): %v", req.ID, tool, req.ChatID, err)
-		return false, fmt.Sprintf("denied: could not ask for approval: %v", err)
+		return false, fmt.Sprintf("denied: could not ask for approval: %v", err), "prompt-failed"
 	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
@@ -1033,12 +1136,12 @@ func (g *Gate) Check(ctx context.Context, tool, args string) (bool, string) {
 			if hook := g.onExpireHook(); hook != nil {
 				hook(req)
 			}
-			return false, "denied: approval timed out (no answer within the approval window)"
+			return false, "denied: approval timed out (no answer within the approval window)", "timeout"
 		}
 		if res, ok := g.resolvedOutcome(pr); ok {
 			return g.applyResult(tool, args, req.ChatID, res)
 		}
-		return false, "denied: approval timed out (no answer within the approval window)"
+		return false, "denied: approval timed out (no answer within the approval window)", "timeout"
 	case <-ctx.Done():
 		// Same single-winner settlement as the timer branch:
 		// a tap landing as the turn is cancelled wins over
@@ -1048,12 +1151,12 @@ func (g *Gate) Check(ctx context.Context, tool, args string) (bool, string) {
 			if hook := g.onExpireHook(); hook != nil {
 				hook(req)
 			}
-			return false, "denied: approval cancelled (the turn ended before an answer arrived)"
+			return false, "denied: approval cancelled (the turn ended before an answer arrived)", "cancelled"
 		}
 		if res, ok := g.resolvedOutcome(pr); ok {
 			return g.applyResult(tool, args, req.ChatID, res)
 		}
-		return false, "denied: approval cancelled (the turn ended before an answer arrived)"
+		return false, "denied: approval cancelled (the turn ended before an answer arrived)", "cancelled"
 	}
 }
 
@@ -1082,7 +1185,7 @@ func (g *Gate) resolvedOutcome(pr *pendingRequest) (pendingResult, bool) {
 // in one chat must never approve the tool in another chat. A
 // chatID of 0 (no chat in the turn's context) falls back to a
 // global rule, the pre-rc22 behaviour.
-func (g *Gate) applyResult(tool, args string, chatID int64, res pendingResult) (bool, string) {
+func (g *Gate) applyResult(tool, args string, chatID int64, res pendingResult) (bool, string, string) {
 	// Fold first (F-A22-6): applyResult is also reached with the
 	// tool name as Check received it, so the denylist re-check
 	// below must compare on the normalised name — a SHELL_EXEC
@@ -1098,7 +1201,7 @@ func (g *Gate) applyResult(tool, args string, chatID int64, res pendingResult) (
 		// that reorders Check cannot create an approval
 		// bypass through a persisted rule.
 		if *res.persist == ActionAllow && ((tool == "shell_exec" && isDenylistedCommand(args)) || (tool == "code_exec" && isDenylistedCode(args))) {
-			return false, "denied: command is blocked by the shell denylist and cannot be approved"
+			return false, "denied: command is blocked by the shell denylist and cannot be approved", "denylist"
 		}
 		if chatID != 0 {
 			_ = g.rules.SetForChat(chatID, tool, *res.persist)
@@ -1106,10 +1209,18 @@ func (g *Gate) applyResult(tool, args string, chatID int64, res pendingResult) (
 			_ = g.rules.Set(tool, *res.persist)
 		}
 	}
-	if res.approved {
-		return true, ""
+	source := "prompt"
+	if res.persist != nil {
+		if *res.persist == ActionAllow {
+			source = "prompt-always"
+		} else {
+			source = "prompt-never"
+		}
 	}
-	return false, fmt.Sprintf("denied: the user declined the %s tool call %q", g.classify(tool), tool)
+	if res.approved {
+		return true, "", source
+	}
+	return false, fmt.Sprintf("denied: the user declined the %s tool call %q", g.classify(tool), tool), source
 }
 
 // Pending returns the pending request with id, for the callback
@@ -1206,9 +1317,18 @@ func (g *Gate) Resolve(id string, approved bool, persist *Action) bool {
 		// Expired card (M-F9): refuse the tap, settle so the
 		// waiting Check (if any) denies, and drop the record.
 		won := g.settleLocked(pr, nil)
+		req := pr.req
 		g.mu.Unlock()
 		if won {
 			g.forgetCard(id)
+			// M-G5 fix round 1 (P2-2): a tap arriving after
+			// the restored card expired is a denied
+			// decision; record it (the settle win keeps it
+			// exactly-once vs the expiry timer).
+			g.recordDecision(DecisionRecord{
+				Tool: NormalizeToolName(req.Tool), ChatID: req.ChatID,
+				Approved: false, Source: "restored-expired",
+			})
 		}
 		return false
 	}
@@ -1231,6 +1351,24 @@ func (g *Gate) Resolve(id string, approved bool, persist *Action) bool {
 	g.forgetCard(id)
 	if store := g.PendingCardStore(); store != nil {
 		store.Audit("pending_card_resolve", "approval "+id+" tool "+req.Tool)
+	}
+	if restored {
+		// M-G5: a restored card's decision bypasses Check (the
+		// waiting turn died with the old process), so record it
+		// here — live cards are recorded by the Check wrapper
+		// and must not be recorded twice.
+		source := "restored"
+		if persist != nil {
+			if *persist == ActionAllow {
+				source = "restored-always"
+			} else {
+				source = "restored-never"
+			}
+		}
+		g.recordDecision(DecisionRecord{
+			Tool: NormalizeToolName(req.Tool), ChatID: req.ChatID,
+			Approved: approved, Source: source,
+		})
 	}
 	if restored && persist != nil && g.rules != nil {
 		// No Check is waiting to applyResult a restored card, so

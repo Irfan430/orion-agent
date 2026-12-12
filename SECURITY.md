@@ -610,11 +610,55 @@ successful append the log also advances a signed head checkpoint
 authenticated with the same key; `Verify()` rejects a log whose
 last entry is behind the head or whose entry at the head's
 sequence no longer matches it, so clean truncation of the tail is
-detected. A log with no head file (legacy, or no entries yet)
-verifies the chain only. The head is a checkpoint, not a separate
-trust root: deleting it together with truncating the log defeats
-it, and losing the key orphans the whole v2 chain (a wrong-length
-key file is an error, never silently replaced).
+detected. Legacy v0 entries are a prefix only: a v0 entry after
+the first v2 entry or past the head's sequence is rejected as a
+forged append / downgrade (the unkeyed hash is recomputable by
+anyone with log-write access), and a non-empty log under an
+existing key with no head file fails verification rather than
+degrading to chain-only — head deletion is how truncation or a
+full downgrade would hide. Only an empty log, or a pure-legacy
+log with no key at all (never opened by a v2 build), verifies
+headless. The head is a checkpoint, not a separate trust root:
+deleting it together with the key and rewriting the log as pure
+legacy is indistinguishable from a never-migrated log, and losing
+the key orphans the whole v2 chain (a wrong-length key file is an
+error, never silently replaced). Append applies the same rule
+under the cross-process lock: if an authentic head contradicts the
+on-disk log — ahead of it (entries truncated away, even if this
+process's own tip survives because another writer appended past
+it) or recording a different hash at its sequence — the append is
+refused rather than regressing the head and laundering the
+truncation into a log that verifies. An absent head still
+self-heals (a failed head update after a durable entry is
+recreated by the next append), so head-deleted plus
+truncate-to-the-running-tip, and a corrupt head (overwritten by
+the next append), remain residuals: protect the head file like
+the log itself.
+
+**Operator recovery — bricked audit log.** Two crash windows leave
+a shape that is indistinguishable from tampering and therefore
+fails closed on the next open: a crash after the first-ever entry
+is fsynced but before its head checkpoint is written, and a crash
+during legacy migration after the key is created but before the
+head is written over the legacy tip. Both leave key + non-empty
+log + no head — exactly the head-deletion shape above — so the
+daemon refuses to open the log rather than write a fresh head over
+an unverified tip. This does not stop the bot: startup logs
+`audit: disabled (<error>)` and it continues unaudited until the
+log is recovered and the bot restarted, so treat that log line as
+an operator action item, not background noise. Recovery is
+archive-and-start-fresh: stop the bot, move the log
+(`~/.orion/audit.jsonl`), its head (`~/.orion/audit.jsonl.head`,
+if present) and the key (`~/.orion-keys/audit.key`) aside together
+— archive, never delete, and keep the key with the log or the
+archived chain can never be verified — then restart; a fresh key,
+log and head are created, and `orion audit verify` should report
+OK on the new log. Do not "fix" it by deleting only the head or
+only the key to force the old log open: that destroys the
+checkpoint/key the chain's evidence depends on. If tampering
+rather than a crash is suspected, the archived files are the
+evidence — preserve them untouched for investigation before
+starting fresh.
 
 ## Telegram authorisation
 

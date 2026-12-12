@@ -62,6 +62,7 @@ import (
 	"github.com/irfan/orion/internal/memory"
 	"github.com/irfan/orion/internal/model"
 	"github.com/irfan/orion/internal/permissions"
+	"github.com/irfan/orion/internal/security"
 	"github.com/irfan/orion/internal/subagent"
 	"github.com/irfan/orion/internal/tools"
 )
@@ -262,7 +263,7 @@ func newChildRegistry(cfg *config.Config, captureBudget *tools.CaptureBudget, pa
 // registry (F-A23-2), so nothing in a child can charge it. Nil
 // means DefaultRegistryWithDeps mints a fresh private budget
 // for the child registry — inert either way, for the same reason.
-func newSubagentExecutor(provider model.Provider, cfg *config.Config, typedSrc *typedStoreAdapter, logger *log.Logger, hooksBus *hooks.Bus, parentPlanning *tools.PlanningStore, captureBudget *tools.CaptureBudget, chain func() *model.FailoverChain) subagent.Executor {
+func newSubagentExecutor(provider model.Provider, cfg *config.Config, typedSrc *typedStoreAdapter, logger *log.Logger, hooksBus *hooks.Bus, parentPlanning *tools.PlanningStore, captureBudget *tools.CaptureBudget, chain func() *model.FailoverChain, audit func() *security.AuditLog) subagent.Executor {
 	return func(ctx context.Context, brief string) (string, subagent.Usage, error) {
 		childReg, err := newChildRegistry(cfg, captureBudget, parentPlanning)
 		if err != nil {
@@ -292,7 +293,18 @@ func newSubagentExecutor(provider model.Provider, cfg *config.Config, typedSrc *
 		// gate has no prompter by construction. Safe tools
 		// (file_read, grep, calculator, task_create) still
 		// run, so a child can do read/compute work.
-		child.SetPermissionGate(permissions.NewChildGate())
+		childGate := permissions.NewChildGate()
+		// M-G5 fix round 1 (P2-2): child-gate decisions are
+		// audit-recorded like the parent gate's (source prefixed
+		// "child-" by the gate), resolved through the accessor at
+		// spawn time because the audit log opens after the
+		// executor is built. Nil audit = no recorder.
+		if audit != nil {
+			if al := audit(); al != nil {
+				childGate.SetDecisionRecorder(auditDecisionRecorder(al, logger))
+			}
+		}
+		child.SetPermissionGate(childGate)
 		if logger != nil {
 			child.SetLogger(logger)
 		}

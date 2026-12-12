@@ -103,7 +103,7 @@ func TestGateApplyResultDenylistCaseVariant(t *testing.T) {
 	rules := NewRuleStore("")
 	g := NewGate(rules, nil)
 	allow := ActionAllow
-	ok, reason := g.applyResult("SHELL_EXEC", `{"command":"rm -rf /"}`, 42, pendingResult{approved: true, persist: &allow})
+	ok, reason, _ := g.applyResult("SHELL_EXEC", `{"command":"rm -rf /"}`, 42, pendingResult{approved: true, persist: &allow})
 	if ok {
 		t.Error("applyResult(SHELL_EXEC, denylisted, approved+always-allow): allowed, want denied")
 	}

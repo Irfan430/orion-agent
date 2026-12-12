@@ -6,6 +6,44 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### M-G5 trust receipts: audit verify, approval history, footer trust state (2026-12-12)
+
+- **`orion audit verify [--log PATH]`**: read-only recomputation of
+  the HMAC hash chain plus the signed head checkpoint — no key
+  creation, head advance, torn-tail truncation or lock file, so it
+  is safe against the live log while the daemon runs. Reports
+  entries checked and the first bad line/seq on tamper, deletion,
+  reordering or truncation (including a partial last line);
+  non-zero exit on failure; aggregate output only.
+- **Approval history**: every permission-gate decision (prompt,
+  rule, denylist, timeout, unattended, restored-card expiry, and
+  subagent child-gate denials — source prefixed `child-`) is now
+  appended to the audit log as `approval_decision` (tool,
+  decision, source, chat — never arguments; safe-tool passes are
+  not recorded), and `orion audit approvals [--limit N]` lists
+  recent decisions from the verified log. Older logs have no
+  recorded decisions. Recording is fail-open by design: a failed
+  audit append is logged in the daemon log and never changes the
+  decision.
+- **Downgrade defence**: legacy (v0, unkeyed) audit entries are a
+  prefix only — a v0 entry after the first HMAC entry or past the
+  signed head's seq is rejected as a forged append / tail
+  downgrade, and a non-empty log under an existing key with its
+  head checkpoint deleted fails verification (and daemon open)
+  instead of degrading to chain-only. A pure-legacy log with no
+  key still verifies with the truncation caveat. Append likewise
+  refuses when an authentic head contradicts the on-disk log
+  (truncated ahead of this process's tip by another writer's
+  entries, or a divergent chain), instead of regressing the head
+  and laundering the truncation; SECURITY.md documents the
+  archive-and-start-fresh recovery for the crash windows that
+  fail closed the same way (the bot meanwhile runs unaudited with
+  an `audit: disabled` startup log).
+- **Footer trust segment**: the runtime footer gains
+  `· sandbox on/off/unavailable · redaction on` on the same line
+  (post-turn text, no provider tokens), shown by default and
+  hidden with `"footer_trust_state": false`.
+
 ### P0 #3 calculator unary-minus/power precedence (2026-12-12)
 
 - **`-2^2` is now `-4`, not `4`**: the calculator grammar put the

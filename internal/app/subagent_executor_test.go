@@ -17,6 +17,7 @@ import (
 	"github.com/irfan/orion/internal/hooks"
 	"github.com/irfan/orion/internal/memory"
 	"github.com/irfan/orion/internal/model"
+	"github.com/irfan/orion/internal/security"
 	"github.com/irfan/orion/internal/subagent"
 	"github.com/irfan/orion/internal/tools"
 )
@@ -87,7 +88,7 @@ func TestSubagentExecutorRealChildLoop(t *testing.T) {
 			}, nil
 		},
 	}
-	exec := newSubagentExecutor(childProv, testSubagentConfig(5), nil, nil, nil, nil, nil, nil)
+	exec := newSubagentExecutor(childProv, testSubagentConfig(5), nil, nil, nil, nil, nil, nil, nil)
 	out, usage, err := exec(context.Background(), "do the thing")
 	if err != nil {
 		t.Fatalf("executor: %v", err)
@@ -121,7 +122,7 @@ func TestSubagentExecutorPropagatesMaxStepsError(t *testing.T) {
 			}, nil
 		},
 	}
-	exec := newSubagentExecutor(childProv, testSubagentConfig(2), nil, nil, nil, nil, nil, nil)
+	exec := newSubagentExecutor(childProv, testSubagentConfig(2), nil, nil, nil, nil, nil, nil, nil)
 	out, _, err := exec(context.Background(), "loop forever")
 	if out != "" {
 		t.Fatalf("output = %q, want empty when the child errors", out)
@@ -227,7 +228,14 @@ func TestSubagentExecutorChildDestructiveToolsDenied(t *testing.T) {
 			}, nil
 		},
 	}
-	exec := newSubagentExecutor(childProv, testSubagentConfig(10), nil, nil, nil, nil, nil, nil)
+	// M-G5 fix round 1 (P2-2): child-gate decisions are
+	// audit-recorded with child- sources.
+	auditLog, err := security.NewAuditLog(filepath.Join(dir, "audit.jsonl"))
+	if err != nil {
+		t.Fatalf("NewAuditLog: %v", err)
+	}
+	exec := newSubagentExecutor(childProv, testSubagentConfig(10), nil, nil, nil, nil, nil, nil,
+		func() *security.AuditLog { return auditLog })
 	out, _, err := exec(context.Background(), "do destructive things")
 	if err != nil {
 		t.Fatalf("executor: %v", err)
@@ -262,6 +270,24 @@ func TestSubagentExecutorChildDestructiveToolsDenied(t *testing.T) {
 	}
 	if b, err := os.ReadFile(victim); err != nil || string(b) != "do not delete" {
 		t.Errorf("victim file = %q, %v: the child's file_delete RAN despite the gate", b, err)
+	}
+	entries, err := auditLog.Entries()
+	if err != nil {
+		t.Fatalf("audit Entries: %v", err)
+	}
+	var decisions []string
+	for _, e := range entries {
+		if e.Action == security.ApprovalDecisionAction {
+			decisions = append(decisions, e.Detail)
+		}
+	}
+	if len(decisions) != len(calls) {
+		t.Fatalf("child approval_decision entries = %v, want %d (one per denied call)", decisions, len(calls))
+	}
+	for _, d := range decisions {
+		if !strings.Contains(d, "decision=denied") || !strings.Contains(d, "source=child-") {
+			t.Errorf("child decision detail = %q, want denied with child- source", d)
+		}
 	}
 }
 
@@ -401,7 +427,7 @@ func runSubagentManagerEndToEnd(t *testing.T, maxSteps, minChildPolls int) int {
 			}, nil
 		},
 	}
-	mgr := subagent.NewManagerWithExecutor(4, newSubagentExecutor(childProv, cfg, nil, nil, nil, nil, nil, nil))
+	mgr := subagent.NewManagerWithExecutor(4, newSubagentExecutor(childProv, cfg, nil, nil, nil, nil, nil, nil, nil))
 	defer mgr.Shutdown()
 
 	parentProv := &scriptedProvider{
@@ -589,7 +615,7 @@ func TestRC9ChildAgentGetsHooks(t *testing.T) {
 			}, nil
 		},
 	}
-	exec := newSubagentExecutor(childProv, testSubagentConfig(5), nil, nil, bus, nil, nil, nil)
+	exec := newSubagentExecutor(childProv, testSubagentConfig(5), nil, nil, bus, nil, nil, nil, nil)
 	out, _, err := exec(context.Background(), "compute 1+1")
 	if err != nil {
 		t.Fatalf("executor: %v", err)
@@ -646,7 +672,7 @@ func TestSubagentExecutorChildSharesParentPlanningStore(t *testing.T) {
 			}, nil
 		},
 	}
-	exec := newSubagentExecutor(childProv, testSubagentConfig(5), nil, nil, nil, parentStore, nil, nil)
+	exec := newSubagentExecutor(childProv, testSubagentConfig(5), nil, nil, nil, parentStore, nil, nil, nil)
 	if _, _, err := exec(context.Background(), "plan this"); err != nil {
 		t.Fatalf("executor: %v", err)
 	}
@@ -686,7 +712,7 @@ func TestSubagentExecutorWithoutParentPlanningStoreIsIsolated(t *testing.T) {
 			}, nil
 		},
 	}
-	exec := newSubagentExecutor(childProv, testSubagentConfig(5), nil, nil, nil, nil, nil, nil)
+	exec := newSubagentExecutor(childProv, testSubagentConfig(5), nil, nil, nil, nil, nil, nil, nil)
 	if _, _, err := exec(context.Background(), "plan this"); err != nil {
 		t.Fatalf("executor: %v", err)
 	}

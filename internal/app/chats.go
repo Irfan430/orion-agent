@@ -843,6 +843,7 @@ func (a *App) runChatTurnWithImages(ctx context.Context, chatID int64, input str
 	// and the budget record so the numbers match the footer
 	// and the recorded spend. The over-budget warning above
 	// stays a separate line when recording fails.
+	a.stampTrustState(stats)
 	a.logTurnUsage(chatID, stats, err)
 	// A turn that succeeded after a provider switch says so: the
 	// user sees which provider took over and why, instead of a

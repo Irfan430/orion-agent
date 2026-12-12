@@ -85,6 +85,19 @@ func FormatFooter(stats *core.TurnStats) string {
 	}
 	footer := fmt.Sprintf("— %s · %s · %d steps · %s",
 		name, tokens, stats.Steps, formatFooterDuration(stats.Duration))
+	// M-G5 trust segment: sandbox + redaction state on the same
+	// one line, post-turn text only (no provider tokens). Shown
+	// only when the app stamped TrustState (config
+	// footer_trust_state, nil = on); unstamped stats render
+	// exactly as before.
+	if stats.TrustState {
+		sandboxWord := onOffWord(stats.SandboxOn)
+		if stats.SandboxOn && stats.SandboxUnavailable {
+			sandboxWord = "unavailable"
+		}
+		footer += fmt.Sprintf(" · sandbox %s · redaction %s",
+			sandboxWord, onOffWord(stats.RedactionOn))
+	}
 	switch {
 	case stats.MemoriesUsed <= 0:
 		return footer
@@ -93,6 +106,14 @@ func FormatFooter(stats *core.TurnStats) string {
 	default:
 		return fmt.Sprintf("%s · %d memories", footer, stats.MemoriesUsed)
 	}
+}
+
+// onOffWord renders a footer trust-state boolean.
+func onOffWord(on bool) string {
+	if on {
+		return "on"
+	}
+	return "off"
 }
 
 // formatThousands renders n with "," thousands separators ("1240" ->
