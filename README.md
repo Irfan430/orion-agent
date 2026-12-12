@@ -5,8 +5,8 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Go-1.27%2B-00ADD8?style=for-the-badge&logo=go&logoColor=white" alt="Go 1.27+">
   <img src="https://img.shields.io/badge/version-v0.2.0--rc25-8B5CF6?style=for-the-badge" alt="v0.2.0-rc25">
-  <img src="https://img.shields.io/badge/tests-2%2C729-22D3EE?style=for-the-badge" alt="2,729 tests">
-  <img src="https://img.shields.io/badge/packages-30%2F30-3B82F6?style=for-the-badge" alt="30/30 packages">
+  <img src="https://img.shields.io/badge/tests-2%2C749-22D3EE?style=for-the-badge" alt="2,749 tests">
+  <img src="https://img.shields.io/badge/packages-31%2F31-3B82F6?style=for-the-badge" alt="31/31 packages">
   <img src="https://img.shields.io/badge/license-MIT-EC4899?style=for-the-badge" alt="MIT">
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-14172B?style=for-the-badge" alt="Linux | macOS">
 </p>
@@ -82,7 +82,7 @@ Per-turn usage logging, per-chat budgets, live price refresh, prompt-cache-aware
 | | |
 |---|---|
 | **Language** | Go (single static binaries: `orion` + `oriond`) |
-| **Tests** | 2,729 total · 30/30 packages green |
+| **Tests** | 2,749 total · 31/31 packages green |
 | **Providers** | DeepSeek · OpenRouter · Anthropic · OpenAI · Ollama · any OpenAI-compatible |
 | **Channels** | Telegram · Discord · CLI · localhost control UI |
 | **Memory** | Typed, provenance-tracked, per-chat isolated (JSONL sessions) |
@@ -90,7 +90,7 @@ Per-turn usage logging, per-chat budgets, live price refresh, prompt-cache-aware
 
 > **Status: v0.2.0-rc25.** The Go core, agent loop, tools, memory, security,
 > Telegram gateway, CLI channel, subagents, skills, and CLI are fully built
-> and tested (2,729 tests total — 2,725 pass, 0 fail, 4 skip; 30/30 packages). The TypeScript desktop/web UI is v0.2 only
+> and tested (2,749 tests total — 2,745 pass, 0 fail, 4 skip; 31/31 packages). The TypeScript desktop/web UI is v0.2 only
 > (see [LANGUAGE_DECISION.md](LANGUAGE_DECISION.md)).
 
 ---
@@ -110,7 +110,7 @@ Per-turn usage logging, per-chat budgets, live price refresh, prompt-cache-aware
 
 ## Tests
 
-30/30 packages, 2,729 tests total (2,725 passing, 0 failing, 4 skipped).
+31/31 packages, 2,749 tests total (2,745 passing, 0 failing, 4 skipped).
 Run the suite with `go test ./...` or `make test` — details in
 [Quick start](docs/quick-start.md#tests).
 

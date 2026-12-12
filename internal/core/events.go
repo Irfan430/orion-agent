@@ -146,6 +146,15 @@ type ProgressEvent struct {
 	UsageSource     string
 	EstimatedTokens int
 	UsageDelta      int
+	// SideTokens is the side-channel part of Usage (set on
+	// TurnFinished only; already included in Usage, never
+	// additional): provider calls outside the main loop — the
+	// memory selector, auto-compaction, background extraction,
+	// /compress. M-H1: without this breakout the side-call share
+	// is indistinguishable in the turn log, so cost intelligence
+	// would have to guess it. Callers copy it into TurnStats for
+	// the log's side= tag.
+	SideTokens int
 }
 
 // EventHandler receives ProgressEvents from an Agent run.
@@ -167,6 +176,12 @@ type TurnStats struct {
 	// Tokens, never additional). The footer breaks it out so the
 	// number honestly shows delegated work.
 	SubagentTokens int
+	// SideTokens is the side-channel part of Tokens (memory
+	// selector, extraction, compaction; already included in
+	// Tokens, never additional), copied from the TurnFinished
+	// event. The turn log tags it side= (M-H1) so
+	// `orion stats cost` can measure the side-call share.
+	SideTokens int
 	// CacheHitTokens is the part of PromptTokens the provider
 	// reported serving from its prompt cache this turn (inside
 	// PromptTokens, never additional). CacheReported says the

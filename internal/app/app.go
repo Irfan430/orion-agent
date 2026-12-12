@@ -885,6 +885,7 @@ func (a *App) Handle(ctx context.Context, input string) (string, error) {
 				PromptTokens:     ev.Usage.PromptTokens,
 				CompletionTokens: ev.Usage.CompletionTokens,
 				SubagentTokens:   ev.SubagentTokens,
+				SideTokens:       ev.SideTokens,
 				CacheHitTokens:   ev.Usage.CacheHit(),
 				CacheReported:    ev.Usage.CacheReported,
 				Steps:            ev.Step,

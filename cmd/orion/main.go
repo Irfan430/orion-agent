@@ -249,6 +249,8 @@ Usage:
                               tail the dedicated error log (~/.orion/errors.log)
   orion stats failures [--log PATH]
                               failure baseline: per-turn pass/fail + first-error rates
+  orion stats cost [--log PATH] [--json]
+                              cost baseline: tokens/steps distribution, cache-hit, side-call share
   orion audit verify [--log PATH]
                               verify the hash-chained audit log (read-only)
   orion audit approvals [--log PATH] [--limit N]

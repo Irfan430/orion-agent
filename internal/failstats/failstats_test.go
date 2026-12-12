@@ -326,3 +326,47 @@ func TestParseLogSkipsOversizedLineAndContinues(t *testing.T) {
 		t.Errorf("skipped = %d, want 1 oversized line counted", skipped)
 	}
 }
+
+// TestParseTurnLineOverflowFieldCorrupt (M-H1 fix round 1, P2-3):
+// a numeric field above the sanity cap is corrupt input, not a
+// value that wraps downstream accumulators. The cap itself parses.
+func TestParseTurnLineOverflowFieldCorrupt(t *testing.T) {
+	huge := "orion: 2026/12/12 10:00:00 app: chat 1: turn usage tokens=9223372036854775800 prompt=90 completion=10 cached=0 steps=1 latency=1s model=m provider=p source=provider"
+	rec, ok := ParseTurnLine(huge)
+	if !ok || !rec.Corrupt {
+		t.Errorf("huge tokens: ok=%v corrupt=%v, want parsed+corrupt", ok, rec.Corrupt)
+	}
+	atCap := "orion: 2026/12/12 10:00:00 app: chat 1: turn usage tokens=1000000000 prompt=999999990 completion=10 cached=0 steps=1 latency=1s model=m provider=p source=provider"
+	rec, ok = ParseTurnLine(atCap)
+	if !ok || rec.Corrupt || rec.Tokens != 1000000000 {
+		t.Errorf("at-cap tokens: ok=%v corrupt=%v tokens=%d, want clean 1e9", ok, rec.Corrupt, rec.Tokens)
+	}
+}
+
+// TestParseTurnLineLatencyAndDateGuards (M-H1 fix round 1, P3-4):
+// garbage latency is corrupt (not a silent 0); absent latency is
+// unknown, not corrupt; an invalid calendar date is corrupt and
+// never yields a year-0001 range in the report.
+func TestParseTurnLineLatencyAndDateGuards(t *testing.T) {
+	garbage := "orion: 2026/12/12 10:00:00 app: chat 1: turn usage tokens=100 prompt=90 completion=10 cached=0 steps=1 latency=banana model=m provider=p source=provider"
+	rec, ok := ParseTurnLine(garbage)
+	if !ok || !rec.Corrupt {
+		t.Errorf("garbage latency: ok=%v corrupt=%v, want parsed+corrupt", ok, rec.Corrupt)
+	}
+	absent := "orion: 2026/12/12 10:00:00 app: chat 1: turn usage tokens=100 prompt=90 completion=10 cached=0 steps=1 model=m provider=p source=provider"
+	rec, ok = ParseTurnLine(absent)
+	if !ok || rec.Corrupt {
+		t.Errorf("absent latency: ok=%v corrupt=%v, want clean (unknown, not corrupt)", ok, rec.Corrupt)
+	}
+	badDate := "orion: 2026/13/40 99:99:99 app: chat 1: turn usage tokens=100 prompt=90 completion=10 cached=0 steps=1 latency=1s model=m provider=p source=provider outcome=ok first_error=none"
+	rec, ok = ParseTurnLine(badDate)
+	if !ok || !rec.Corrupt || !rec.Time.IsZero() {
+		t.Errorf("invalid date: ok=%v corrupt=%v time=%v, want parsed+corrupt+zero time", ok, rec.Corrupt, rec.Time)
+	}
+	rep := Aggregate([]TurnRecord{rec}, nil)
+	var b strings.Builder
+	Format(&b, rep)
+	if strings.Contains(b.String(), "0001") {
+		t.Errorf("format leaks year-0001 range:\n%s", b.String())
+	}
+}

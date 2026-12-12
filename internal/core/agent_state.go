@@ -2,6 +2,7 @@ package core
 
 import (
 	"log"
+	"math"
 	"time"
 
 	"github.com/irfan/orion/internal/config"
@@ -25,7 +26,65 @@ func (a *Agent) AddSubagentUsage(tokens int) {
 	}
 	a.subagentMu.Lock()
 	defer a.subagentMu.Unlock()
-	a.subagentTokens += tokens
+	a.subagentTokens = saturatingAdd(a.subagentTokens, tokens)
+}
+
+// saturatingAdd adds two non-negative token counts, saturating at
+// MaxInt instead of wrapping negative (M-H1 fix round 1, P3-6).
+func saturatingAdd(a, b int) int {
+	if a > math.MaxInt-b {
+		return math.MaxInt
+	}
+	return a + b
+}
+
+// addUsageSaturating folds o into u field by field with
+// saturating addition — the Usage.Add field list (counts, cache
+// split, estimated total, source) without the wrap: a saturated
+// side total folded into any main-loop usage must stay MaxInt,
+// never wrap negative (M-H1 fix round 2, P3-6 residual, the same
+// rule the subagent fold in finishTurn already followed). o must
+// be sanitised non-negative (sanitiseSideUsage / the side
+// accumulator guarantee it); u may hold anything a provider
+// reported.
+func addUsageSaturating(u *model.Usage, o model.Usage) {
+	u.PromptTokens = saturatingAdd(u.PromptTokens, o.PromptTokens)
+	u.CompletionTokens = saturatingAdd(u.CompletionTokens, o.CompletionTokens)
+	u.TotalTokens = saturatingAdd(u.TotalTokens, o.TotalTokens)
+	u.PromptCacheHitTokens = saturatingAdd(u.PromptCacheHitTokens, o.PromptCacheHitTokens)
+	u.PromptCacheMissTokens = saturatingAdd(u.PromptCacheMissTokens, o.PromptCacheMissTokens)
+	if o.CacheReported {
+		u.CacheReported = true
+	}
+	u.EstimatedTokens = saturatingAdd(u.EstimatedTokens, o.EstimatedTokens)
+	u.Source = model.CombineUsageSource(u.Source, o.Source)
+}
+
+// sanitiseSideUsage makes a side-channel usage report safe to
+// accumulate (P3-6): negative components are clamped to zero (a
+// prompt=-50/completion=100 report is not a 50-token call, and a
+// negative cache hit must never enter the turn), and a split-only
+// report's total is prompt+completion with saturating addition.
+func sanitiseSideUsage(u model.Usage) model.Usage {
+	clamp := func(n int) int {
+		if n < 0 {
+			return 0
+		}
+		return n
+	}
+	u.PromptTokens = clamp(u.PromptTokens)
+	u.CompletionTokens = clamp(u.CompletionTokens)
+	u.PromptCacheHitTokens = clamp(u.PromptCacheHitTokens)
+	u.PromptCacheMissTokens = clamp(u.PromptCacheMissTokens)
+	u.EstimatedTokens = clamp(u.EstimatedTokens)
+	if u.TotalTokens <= 0 {
+		// Split-only report: the call still spent
+		// prompt+completion. Normalise per call so the
+		// accumulator total (turn fold, budget check, M-H1
+		// SideTokens breakout) never undercounts it.
+		u.TotalTokens = saturatingAdd(u.PromptTokens, u.CompletionTokens)
+	}
+	return u
 }
 
 // takeSubagentUsage returns the accumulated subagent tokens for the
@@ -58,17 +117,20 @@ func (a *Agent) resetSubagentUsage() {
 // turn finished (extraction) are folded into the NEXT turn instead
 // of being dropped, so side-channel spend is never silently lost.
 func (a *Agent) AddSideChannelUsage(u model.Usage) {
-	if u.TotalTokens <= 0 && u.PromptTokens <= 0 && u.CompletionTokens <= 0 {
+	u = sanitiseSideUsage(u)
+	if u.TotalTokens <= 0 {
 		return
 	}
 	a.sideMu.Lock()
 	defer a.sideMu.Unlock()
 	// Counts, cache split, source and estimated total accumulate
-	// together (Usage.Add), so a side query that hit the cache
-	// still reports its cached tokens when the turn folds the
-	// side usage in — never dropped, and never double-counted
-	// (takeSideChannelUsage resets the accumulator after one fold).
-	a.sideUsage.Add(u)
+	// together, so a side query that hit the cache still reports
+	// its cached tokens when the turn folds the side usage in —
+	// never dropped, and never double-counted
+	// (takeSideChannelUsage resets the accumulator after one
+	// fold). Saturating adds: repeated huge reports saturate
+	// instead of wrapping the accumulator negative (P3-6).
+	addUsageSaturating(&a.sideUsage, u)
 }
 
 // takeSideChannelUsage returns the accumulated side-channel usage
@@ -116,12 +178,13 @@ func (a *Agent) checkTurnUsageLimit(usage model.Usage) error {
 	if fn == nil {
 		return nil
 	}
-	// Cache fields ride along (Usage.Add) so the check sees the
-	// same split the turn will record; a side query that
-	// reported no cache data contributes no hit, so its tokens
-	// stay priced at the miss rate (conservative, never a
-	// discount without a report).
-	usage.Add(a.sideChannelUsageSoFar())
+	// Cache fields ride along so the check sees the same split
+	// the turn will record; a side query that reported no cache
+	// data contributes no hit, so its tokens stay priced at the
+	// miss rate (conservative, never a discount without a
+	// report). Saturating fold, same as finishTurn: a wrapped
+	// negative total would slip under any budget (P3-6).
+	addUsageSaturating(&usage, a.sideChannelUsageSoFar())
 	return fn(usage)
 }
 

@@ -82,6 +82,7 @@ type TurnRecord struct {
 	Tokens     int
 	Steps      int
 	Latency    time.Duration
+	HasLatency bool // false: no latency= tag — unknown, never a 0ms turn
 	Model      string
 	Provider   string
 	HasOutcome bool // false for pre-M-G1 lines (unjudgeable)
@@ -90,7 +91,40 @@ type TurnRecord struct {
 	ToolCalls  int
 	ToolErrors int
 	GateDenied int
+	// M-H1 cost fields, parsed from the same line for
+	// `orion stats cost` (internal/coststats). Prompt/Completion/
+	// Cached/Source ride every M-A1+ line; SideTokens/
+	// SubagentTokens/CacheReported are tagged only from M-H1 on,
+	// so each carries a Has* presence flag — a historical line
+	// without the tag is "unknown", never assumed zero (a
+	// cached=0 with no cache_reported tag may mean the provider
+	// never reported a split, not a 0% hit).
+	Prompt           int
+	Completion       int
+	Cached           int
+	Source           string // provider | estimated | mixed | unknown
+	SideTokens       int
+	HasSide          bool
+	SubagentTokens   int
+	HasSubagent      bool
+	CacheReported    bool
+	HasCacheReported bool
+	// Corrupt marks a usage line whose numeric fields were
+	// present but unparsable or negative — not the writer's
+	// shape. The record still counts for failure judging (its
+	// outcome may be readable); cost aggregation excludes and
+	// counts it instead of averaging in a fabricated zero.
+	Corrupt bool
 }
+
+// MaxTurnFieldValue is the per-field sanity cap for numeric turn
+// fields (M-H1 fix round 1, P2-3): 1e9 tokens in one turn is
+// ~1000x the largest context window, so anything above it is
+// corrupt input, not spend. Capping at parse keeps every
+// downstream accumulator (totals, provider/shape sums) far from
+// int64 wrap for any plausible log size — near-MaxInt64 values
+// previously parsed and wrapped totals negative.
+const MaxTurnFieldValue = 1_000_000_000
 
 var (
 	// turnLineRe is anchored to the real writer shape (logTurnUsage
@@ -140,20 +174,73 @@ func ParseTurnLine(line string) (TurnRecord, bool) {
 	rec := TurnRecord{Category: CategoryUnknown}
 	if t, err := time.ParseInLocation("2006/01/02 15:04:05", m[1], time.Local); err == nil {
 		rec.Time = t
+	} else {
+		// Regex-shaped but not a real calendar date
+		// (2026/13/40 99:99:99): corrupt, and Time stays zero
+		// so no year-0001 range reaches a report (P3-4).
+		rec.Corrupt = true
 	}
 	rec.ChatID, _ = strconv.ParseInt(m[2], 10, 64)
 	kv := map[string]string{}
 	for _, pair := range kvRe.FindAllStringSubmatch(m[4], -1) {
 		kv[pair[1]] = pair[2]
 	}
-	rec.Tokens, _ = strconv.Atoi(kv["tokens"])
-	rec.Steps, _ = strconv.Atoi(kv["steps"])
-	rec.Latency, _ = time.ParseDuration(kv["latency"])
+	// Numeric fields: absent reads as zero (legacy lines), but a
+	// present-yet-unparsable, negative, or above-cap value is
+	// corrupt input, flagged for cost aggregation rather than
+	// silently zeroed or wrapped (P2-3).
+	num := func(key string) int {
+		raw, ok := kv[key]
+		if !ok {
+			return 0
+		}
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 || n > MaxTurnFieldValue {
+			rec.Corrupt = true
+			return 0
+		}
+		return n
+	}
+	rec.Tokens = num("tokens")
+	rec.Steps = num("steps")
+	if raw, ok := kv["latency"]; ok {
+		// Present but unparsable/negative is corrupt, not a
+		// silent 0ms turn; absent stays unknown (HasLatency
+		// false) and is excluded from latency stats (P3-4).
+		d, err := time.ParseDuration(raw)
+		if err != nil || d < 0 {
+			rec.Corrupt = true
+		} else {
+			rec.Latency, rec.HasLatency = d, true
+		}
+	}
 	rec.Model = kv["model"]
 	rec.Provider = kv["provider"]
-	rec.ToolCalls, _ = strconv.Atoi(kv["tools"])
-	rec.ToolErrors, _ = strconv.Atoi(kv["tool_errors"])
-	rec.GateDenied, _ = strconv.Atoi(kv["gate_denied"])
+	rec.ToolCalls = num("tools")
+	rec.ToolErrors = num("tool_errors")
+	rec.GateDenied = num("gate_denied")
+	rec.Prompt = num("prompt")
+	rec.Completion = num("completion")
+	rec.Cached = num("cached")
+	rec.Source = kv["source"]
+	if _, ok := kv["side"]; ok {
+		rec.HasSide = true
+		rec.SideTokens = num("side")
+	}
+	if _, ok := kv["subagent"]; ok {
+		rec.HasSubagent = true
+		rec.SubagentTokens = num("subagent")
+	}
+	if raw, ok := kv["cache_reported"]; ok {
+		rec.HasCacheReported = true
+		switch raw {
+		case "1":
+			rec.CacheReported = true
+		case "0":
+		default:
+			rec.Corrupt = true
+		}
+	}
 	switch m[3] {
 	case "refused":
 		if _, ok := kv["category"]; !ok {
@@ -374,11 +461,13 @@ func Aggregate(turns []TurnRecord, errs []errlog.Entry) Report {
 	rep := Report{Turns: len(turns)}
 	counts := map[Category]int{}
 	for _, t := range turns {
-		if rep.From.IsZero() || t.Time.Before(rep.From) {
-			rep.From = t.Time
-		}
-		if t.Time.After(rep.To) {
-			rep.To = t.Time
+		if !t.Time.IsZero() {
+			if rep.From.IsZero() || t.Time.Before(rep.From) {
+				rep.From = t.Time
+			}
+			if t.Time.After(rep.To) {
+				rep.To = t.Time
+			}
 		}
 		if !t.HasOutcome {
 			rep.Legacy++
@@ -406,11 +495,13 @@ func Aggregate(turns []TurnRecord, errs []errlog.Entry) Report {
 	rep.ErrorEntries = len(errs)
 	ecounts := map[Category]int{}
 	for _, e := range errs {
-		if rep.ErrorFrom.IsZero() || e.Time.Before(rep.ErrorFrom) {
-			rep.ErrorFrom = e.Time
-		}
-		if e.Time.After(rep.ErrorTo) {
-			rep.ErrorTo = e.Time
+		if !e.Time.IsZero() {
+			if rep.ErrorFrom.IsZero() || e.Time.Before(rep.ErrorFrom) {
+				rep.ErrorFrom = e.Time
+			}
+			if e.Time.After(rep.ErrorTo) {
+				rep.ErrorTo = e.Time
+			}
 		}
 		switch e.Level {
 		case "error":
@@ -453,6 +544,8 @@ func Format(w io.Writer, rep Report) {
 	fmt.Fprintf(w, "Orion failure baseline (M-G1)\n")
 	if rep.Turns == 0 {
 		fmt.Fprintf(w, "turns: 0 turn records found — no per-turn log lines to judge yet\n")
+	} else if rep.From.IsZero() {
+		fmt.Fprintf(w, "turns: %d turn records (no valid timestamps)\n", rep.Turns)
 	} else {
 		fmt.Fprintf(w, "turns: %d turn records, %s .. %s\n",
 			rep.Turns, rep.From.Format("2006-01-02 15:04"), rep.To.Format("2006-01-02 15:04"))
@@ -473,7 +566,7 @@ func Format(w io.Writer, rep Report) {
 	writeTable(w, rep.Categories, rep.Judged)
 	fmt.Fprintf(w, "\nerror log: %d entries (%d error, %d warn, %d suppressed repeats)",
 		rep.ErrorEntries, rep.ErrorLevel, rep.WarnLevel, rep.Suppressed)
-	if rep.ErrorEntries > 0 {
+	if rep.ErrorEntries > 0 && !rep.ErrorFrom.IsZero() {
 		fmt.Fprintf(w, ", %s .. %s", rep.ErrorFrom.Format("2006-01-02 15:04"), rep.ErrorTo.Format("2006-01-02 15:04"))
 	}
 	fmt.Fprintf(w, "\nerror-log categories (rate = share of entries; not per-turn):\n")

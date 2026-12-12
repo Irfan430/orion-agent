@@ -111,6 +111,7 @@ func (a *App) HandleStream(ctx context.Context, input string, emit func(core.Pro
 				PromptTokens:     ev.Usage.PromptTokens,
 				CompletionTokens: ev.Usage.CompletionTokens,
 				SubagentTokens:   ev.SubagentTokens,
+				SideTokens:       ev.SideTokens,
 				CacheHitTokens:   ev.Usage.CacheHit(),
 				CacheReported:    ev.Usage.CacheReported,
 				Steps:            ev.Step,

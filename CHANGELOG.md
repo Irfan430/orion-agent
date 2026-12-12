@@ -6,6 +6,34 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### M-H1 aggregate cost baseline: `orion stats cost` (2026-12-12)
+
+- **`orion stats cost [--log PATH] [--json]`**: aggregates the
+  daemon log's per-turn usage lines into the Phase H measurement
+  baseline — tokens/turn median + p90, steps/turn, latency,
+  cache-hit rate per provider (same-provider only, denominator =
+  turns where the provider reported a cache split; unreported is
+  unknown, never 0%), side-call and subagent spend share,
+  provider-reported vs estimated count split, and the top-10
+  expensive turn shapes (provider/model/steps/tools). Refused
+  turns counted separately, corrupt lines excluded and counted,
+  thin-data warning under 100 turns, aggregate only. `--json`
+  prints the same report machine-readably.
+- **Turn-log cost tags**: the `turn usage` line appends
+  `side=` (memory selector / extraction / compaction spend,
+  previously folded into the total indistinguishably),
+  `subagent=` and `cache_reported=` — without them side-call
+  share and an honest cache-hit denominator cannot be measured
+  from the log. Historical lines without the tags report as
+  unknown, never assumed zero. Side calls reporting only the
+  prompt/completion split are normalised to prompt+completion
+  so the breakout, turn total and budget agree.
+- **Live baseline (this VM, 2026-12-12)**: 2 turns, both
+  openrouter free model, both estimated counts — median 2,355
+  tokens/turn, p90 2,582, steps median 1, cache-hit unknown
+  (no reported split), side-call share unknown (pre-tag). Thin
+  data: indicative only until ~100 tagged turns accumulate.
+
 ### M-G5 trust receipts: audit verify, approval history, footer trust state (2026-12-12)
 
 - **`orion audit verify [--log PATH]`**: read-only recomputation of

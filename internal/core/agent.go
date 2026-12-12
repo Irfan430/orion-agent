@@ -556,7 +556,7 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 		// honestly includes delegated work, and the reader can
 		// see how much of it was delegated.
 		subagentTokens := a.takeSubagentUsage()
-		usage.TotalTokens += subagentTokens
+		usage.TotalTokens = saturatingAdd(usage.TotalTokens, subagentTokens)
 		// Side-channel usage (F-A5-5): provider calls outside
 		// the main loop — the memory selector, auto-compaction,
 		// and any background extraction that already reported —
@@ -565,7 +565,16 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 		// therefore the footer and the budget) sees the turn's
 		// real spend. Extraction that reports after this turn
 		// finished stays in the accumulator for the next turn.
-		usage.Add(a.takeSideChannelUsage())
+		// Sanitise before folding (split-only total =
+		// prompt+completion, negatives clamped, saturating —
+		// P3-6) so the turn total, the budget and the M-H1
+		// SideTokens breakout all see the same number.
+		sideUsage := sanitiseSideUsage(a.takeSideChannelUsage())
+		// Saturating fold (fix round 2): the accumulator can
+		// legitimately sit at MaxInt, and plain Usage.Add then
+		// wrapped every field negative once the main usage was
+		// added — same rule as the subagent fold above.
+		addUsageSaturating(&usage, sideUsage)
 		// The per-provider split is copied defensively: the
 		// event escapes to handlers, and the map must not be
 		// mutated under them.
@@ -613,6 +622,7 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 			UsageSource:     usageSource,
 			EstimatedTokens: usage.EstimatedTokens,
 			UsageDelta:      usageDelta,
+			SideTokens:      sideUsage.TotalTokens,
 		})
 		// Stop hooks (rc9, audit P0 #6): fire once per turn, after
 		// the outcome is known. They observe only — a Stop hook

@@ -720,6 +720,7 @@ func (a *App) runChatTurnWithImages(ctx context.Context, chatID int64, input str
 				PromptTokens:     ev.Usage.PromptTokens,
 				CompletionTokens: ev.Usage.CompletionTokens,
 				SubagentTokens:   ev.SubagentTokens,
+				SideTokens:       ev.SideTokens,
 				CacheHitTokens:   ev.Usage.CacheHit(),
 				CacheReported:    ev.Usage.CacheReported,
 				Steps:            ev.Step,
@@ -897,8 +898,18 @@ func (a *App) logTurnUsage(chatID int64, stats *core.TurnStats, turnErr error) {
 		outcome = failstats.OutcomeError
 	}
 	firstError := failstats.FirstErrorCategory(turnErr, stats.ToolErrors, stats.GateDeniedCalls)
-	a.Logger.Printf("app: chat %d: turn usage tokens=%d prompt=%d completion=%d cached=%d steps=%d latency=%s model=%s provider=%s source=%s estimated=%d delta=%+d%s outcome=%s first_error=%s tools=%d tool_errors=%d gate_denied=%d",
-		chatID, stats.Tokens, stats.PromptTokens, stats.CompletionTokens, stats.CacheHitTokens, stats.Steps, stats.Duration, stats.Model, stats.Provider, source, stats.EstimatedTokens, stats.UsageDelta, models, outcome, firstError, stats.ToolCalls, stats.ToolErrors, stats.GateDeniedCalls)
+	// M-H1 cost tags, appended after every pre-existing field:
+	// side-call and subagent spend were folded into tokens=
+	// indistinguishably, and cached=0 could not tell a reported
+	// zero hit from a provider that never reported a split.
+	// `orion stats cost` aggregates exactly these; lines without
+	// them stay "unknown", never assumed zero.
+	cacheReported := 0
+	if stats.CacheReported {
+		cacheReported = 1
+	}
+	a.Logger.Printf("app: chat %d: turn usage tokens=%d prompt=%d completion=%d cached=%d steps=%d latency=%s model=%s provider=%s source=%s estimated=%d delta=%+d%s outcome=%s first_error=%s tools=%d tool_errors=%d gate_denied=%d side=%d subagent=%d cache_reported=%d",
+		chatID, stats.Tokens, stats.PromptTokens, stats.CompletionTokens, stats.CacheHitTokens, stats.Steps, stats.Duration, stats.Model, stats.Provider, source, stats.EstimatedTokens, stats.UsageDelta, models, outcome, firstError, stats.ToolCalls, stats.ToolErrors, stats.GateDeniedCalls, stats.SideTokens, stats.SubagentTokens, cacheReported)
 }
 
 // logTurnRefused writes the M-G1 record for a turn that never ran
