@@ -105,10 +105,12 @@ var heuristicRules = []heuristicRule{
 // modal wrappers ("I want/must/need/should remember that…", fix
 // round 4 P2), "keep in mind", "remind me that…", the fix
 // round 5 P2 variants "help me remember that…" and
-// "note that…/note: …", and the fix round 6 P2 variants
+// "note that…/note: …", the fix round 6 P2 variants
 // "just so you know, …", "for the record, …", "by the way, …"
-// and "please note I …" (note + fact subject, no "that").
-var rememberPrefixRe = regexp.MustCompile(`(?i)^(please\s+)?(?:just so you know|for the record|by the way|help\s+me\s+(?:to\s+)?remember(?:ing)?|note(?:\s+that|\s*:)|(?:(?:i|we)\s+)?(?:(?:want|need|must|should|will|would\s+like|have|ought|try|hope|wish)\s+(?:to\s+)?)?(?:remember(?:ing)?|keep in mind|remind me))(\s+that)?\s*[:,-]?\s*`)
+// and "please note I …" (note + fact subject, no "that"), and
+// the fix round 7 P2 variants "quick note: …", "FYI …",
+// "heads up, …" and "keep this/that/it in mind: …".
+var rememberPrefixRe = regexp.MustCompile(`(?i)^(please\s+)?(?:just so you know|for the record|by the way|(?:a\s+)?quick[ -]note|fyi|(?:just\s+)?(?:a\s+)?heads[ -]up|keep\s+(?:this|that|it)\s+in mind|help\s+me\s+(?:to\s+)?remember(?:ing)?|note(?:\s+that|\s*:)|(?:(?:i|we)\s+)?(?:(?:want|need|must|should|will|would\s+like|have|ought|try|hope|wish)\s+(?:to\s+)?)?(?:remember(?:ing)?|keep in mind|remind me))(\s+that)?\s*[:,—–-]?\s*`)
 
 // forgettingBadRe / terribleForgetRe: "Forgetting that <fact>
 // would be terrible" and "It would be terrible to forget that
@@ -784,6 +786,8 @@ func bengaliFact(stmt string) string {
 		"ভুলতে চাই না", "আমি মনে রাখতে চাই", "মনে রাখতে চাই",
 		"মনে রাখবেন", "মনে রাখবে", "মনে রাখিস", "মনে রাখো", "মনে রেখো",
 		"খেয়াল রাখবেন", "খেয়াল রাখবে", "খেয়াল রেখো", "খেয়াল রাখো",
+		"জেনে রাখবেন", "জেনে রাখবে", "জেনে রাখিস", "জেনে রাখো", "জেনে রেখো",
+		"মাথায় রাখবেন", "মাথায় রাখবে", "মাথায় রাখিস", "মাথায় রাখো", "মাথায় রেখো",
 		"ভুলে যাও", "ভুলে যান", "ভুলে যা",
 		"আমি ভুলতে চাই", "ভুলতে চাই", "মুছে ফেলো", "মুছে দাও",
 		"সরিয়ে ফেলো", "বাদ দাও",
@@ -840,7 +844,9 @@ func analyzeFraming(stmt string) framing {
 	// ভুলতে চাই না is keep, ভুলে যাও / ভুলতে চাই / মুছে ফেলো is
 	// removal, with the fact extracted either way.
 	if strings.Contains(stmt, "মনে রা") || strings.Contains(stmt, "মনে রে") ||
-		strings.Contains(stmt, "খেয়াল রে") || strings.Contains(stmt, "খেয়াল রা") {
+		strings.Contains(stmt, "খেয়াল রে") || strings.Contains(stmt, "খেয়াল রা") ||
+		strings.Contains(stmt, "জেনে রা") || strings.Contains(stmt, "জেনে রে") ||
+		strings.Contains(stmt, "মাথায় রা") || strings.Contains(stmt, "মাথায় রে") {
 		return framing{keep: true, fact: bengaliFact(stmt)}
 	}
 	if strings.Contains(stmt, "ভুল") {

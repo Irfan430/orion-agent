@@ -131,6 +131,20 @@ var secretLabels = []secretLabel{
 	{[]string{"প্যাটার্ন", "লক"}, labelCred, "credential", 0, 0},
 	{[]string{"লক", "প্যাটার্ন"}, labelCred, "credential", 0, 0},
 	{[]string{"ফোন", "লক"}, labelCred, "credential", 0, 0},
+	// Bengali lock possessives/compounds (fix round 7, P1-1W):
+	// ফোনের/মোবাইলের/দরজার/গেটের লক, মোবাইল লক, স্ক্রিনলক.
+	// Bare লক with a possessive modifier or টা/টি suffix is
+	// judged in bengaliLockLabelAt.
+	{[]string{"ফোনের", "লক"}, labelCred, "credential", 0, 0},
+	{[]string{"মোবাইলের", "লক"}, labelCred, "credential", 0, 0},
+	{[]string{"দরজার", "লক"}, labelCred, "credential", 0, 0},
+	{[]string{"গেটের", "লক"}, labelCred, "credential", 0, 0},
+	{[]string{"স্ক্রিনের", "লক"}, labelCred, "credential", 0, 0},
+	{[]string{"মোবাইল", "লক"}, labelCred, "credential", 0, 0},
+	{[]string{"দরজা", "লক"}, labelCred, "credential", 0, 0},
+	{[]string{"স্ক্রিনলক"}, labelCred, "credential", 0, 0},
+	{[]string{"ফোনলক"}, labelCred, "credential", 0, 0},
+	{[]string{"মোবাইললক"}, labelCred, "credential", 0, 0},
 	{[]string{"seed", "phrase"}, labelSeed, "credential", 0, 0},
 	{[]string{"mnemonic", "phrase"}, labelSeed, "credential", 0, 0},
 	{[]string{"recovery", "phrase"}, labelSeed, "credential", 0, 0},
@@ -206,7 +220,7 @@ var topicNouns = map[string]bool{
 	"request": true, "inbox": true, "notification": true,
 	"এসএমএস": true, "এসএমএসে": true, "মেসেজ": true,
 	"ইমেইল": true, "ইমেইলে": true, "নোটিফিকেশন": true,
-	"সময়": true,
+	"সময়": true, "স্ক্রিন": true, "স্ক্রিনে": true,
 }
 
 // secretModifiers: adjectival "secret" before an ordinary noun is
@@ -247,7 +261,7 @@ var introducerWords = map[string]bool{
 	"being": true, "be": true, "not": true, "never": true,
 	"no": true, "very": true, "really": true, "quite": true,
 	"so": true, "too": true, "just": true, "please": true,
-	"much": true, "far": true,
+	"much": true, "far": true, "less": true, "more": true,
 	"এখন": true, "বর্তমানে": true, "আর": true,
 }
 
@@ -304,7 +318,10 @@ var predicateWords = map[string]bool{
 	"কঠিন": true, "সহজ": true, "নিরাপদ": true,
 	"শক্তিশালী": true, "দুর্বল": true, "মনে": true, "নেই": true,
 	"ভুলে": true, "গেছি": true, "গেছে": true,
-	"turned": true, "shows": true, "showing": true,
+	"turned": true, "turns": true, "turning": true,
+	"switches": true, "switching": true,
+	"secure": true, "insecure": true,
+	"shows": true, "showing": true,
 	"displays": true, "displaying": true, "safer": true,
 	"stronger": true, "weaker": true, "longer": true,
 	"shorter": true, "easier": true, "harder": true,
@@ -480,8 +497,22 @@ func connectorValueAheadRefuses(label secretLabel, tokens []scanToken, start int
 		if connectorWords[t.lower] {
 			return judgeAfterConnector(label, tokens, i+1)
 		}
+		if t.lower == "in" {
+			// "password is hard in short sunshine" (no comma):
+			// the summary phrase joins a bare value fragment
+			// to the predicate mention (fix round 7, P1-1W).
+			if next, nextIdx, ok := nextWordInClause(tokens, i+1); ok &&
+				(next.lower == "short" || next.lower == "brief" ||
+					next.lower == "summary") &&
+				bareFragmentAhead(label, tokens, nextIdx+1) {
+				return true
+			}
+		}
 		if t.lower == "and" || t.lower == "but" || t.lower == "or" ||
-			t.lower == "so" || t.lower == "then" {
+			t.lower == "so" || t.lower == "then" ||
+			t.lower == "hence" || t.lower == "therefore" ||
+			t.lower == "thus" || t.lower == "consequently" ||
+			t.lower == "namely" || t.lower == "basically" {
 			// "password is hard and sunshine": a conjunction
 			// joining a bare value fragment to a predicate
 			// mention states the value (fix round 5, P1-1U).
@@ -714,9 +745,28 @@ func trailingValueRefuses(label secretLabel, tokens []scanToken, start int) bool
 // value behind it (fix round 5, P1-1U).
 func stripSegmentLead(words []scanToken) []scanToken {
 	for len(words) > 1 {
+		// Multiword leads ("in short sunshine", "in brief …",
+		// "that is …", fix round 7 P1-1W): the summary phrase
+		// does not shield the value behind it.
+		if len(words) > 2 &&
+			((words[0].lower == "in" &&
+				(words[1].lower == "short" || words[1].lower == "brief" ||
+					words[1].lower == "summary")) ||
+				(words[0].lower == "that" && words[1].lower == "is") ||
+				(words[0].lower == "to" && words[1].lower == "be" &&
+					words[2].lower == "clear")) {
+			if words[0].lower == "to" {
+				words = words[3:]
+			} else {
+				words = words[2:]
+			}
+			continue
+		}
 		w := words[0].lower
 		if w == "and" || w == "but" || w == "or" || w == "so" ||
 			w == "then" || w == "thus" || w == "therefore" ||
+			w == "hence" || w == "consequently" || w == "namely" ||
+			w == "basically" || w == "literally" ||
 			w == "yeah" || w == "yes" || w == "well" ||
 			w == "actually" || w == "আর" || adverbWords[w] {
 			words = words[1:]
@@ -905,6 +955,20 @@ func isPhysicalKeyMaterial(label secretLabel, t scanToken) bool {
 func isPublicCodeLabel(label secretLabel) bool {
 	return len(label.seq) == 2 && label.seq[1] == "code" &&
 		publicCodeModifiers[label.seq[0]]
+}
+
+// isCountryCodeValue reports whether a token is the two-letter
+// ISO country code shape ("the country code is BD", fix round
+// 7 P2): exactly two uppercase letters, and only after the
+// country-code label — a word value ("country code is
+// sunshine/BDX") still refuses.
+func isCountryCodeValue(label secretLabel, t scanToken) bool {
+	if len(label.seq) != 2 || label.seq[0] != "country" ||
+		label.seq[1] != "code" {
+		return false
+	}
+	r := []rune(t.text)
+	return len(r) == 2 && unicode.IsUpper(r[0]) && unicode.IsUpper(r[1])
 }
 
 // isDigitShape reports whether a token is shaped like a public
@@ -1103,6 +1167,14 @@ func judgeLabelWindowForward(label secretLabel, tokens []scanToken, start int) b
 					return connectorValueAheadRefuses(label, tokens, i+1)
 				}
 			}
+			if (w == "turns" || w == "turning" || w == "switches" ||
+				w == "switching") && (nw == "off" || nw == "on") {
+				// State phrase ("screen lock turns off after a
+				// minute", fix round 7 P2): innocent unless a
+				// digit/connector value follows ("turns off
+				// with 4821").
+				return topicMentionRefuses(label, tokens, nextIdx+1)
+			}
 			if displayWords[w] && isLockLabel(label) {
 				// "lock screen shows notifications": what the
 				// screen shows, not the lock value — unless a
@@ -1163,6 +1235,11 @@ func judgeLabelWindowForward(label secretLabel, tokens []scanToken, start int) b
 		}
 		// Value-like token in the window: refuse, whatever
 		// introducers preceded it.
+		if isCountryCodeValue(label, t) {
+			// "country code is BD": the public fact; a word
+			// value after it in the same clause still refuses.
+			return publicDigitRestRefuses(tokens, i+1)
+		}
 		if hasDigit(t.text) {
 			if isPublicCodeLabel(label) && isDigitShape(t) {
 				// Digit shape is the public fact; a word value
@@ -1284,6 +1361,9 @@ func judgeBackwardValue(label secretLabel, tokens []scanToken, v int) bool {
 	t := tokens[v]
 	if isPublicCodeLabel(label) && isDigitShape(t) {
 		return false // "140171 is my postal code": the public fact
+	}
+	if isCountryCodeValue(label, t) {
+		return false // "BD is my country code": the public fact
 	}
 	if isLoginLabel(label) && isUsernameShape(t) {
 		return false // "irfan420x is my login": username, not credential
@@ -1624,7 +1704,11 @@ func loginLabelAt(tokens []scanToken, i int) (secretLabel, bool) {
 	if tokens[i].symbol || !labelWordMatches(tokens[i].lower, "login") {
 		return secretLabel{}, false
 	}
-	if next, _, ok := nextWordInClause(tokens, i+1); ok && labelModifiers[next.lower] {
+	if next, _, ok := nextWordInClause(tokens, i+1); ok &&
+		(labelModifiers[next.lower] || next.lower == "username" ||
+			next.lower == "name" || next.lower == "id") {
+		// "my login username/name/id is irfan420x" states the
+		// identity, not the credential (fix round 7, P2).
 		return secretLabel{}, false
 	}
 	possessive := false
@@ -1645,6 +1729,39 @@ func loginLabelAt(tokens []scanToken, i int) (secretLabel, bool) {
 		return secretLabel{}, false
 	}
 	return secretLabel{seq: []string{"login"}, kind: labelCred, category: "credential"}, true
+}
+
+// bengaliLockLabelAt judges bare Bengali লক as a credential
+// label only in the possessive shapes (fix round 7, P1-1W):
+// a definite suffix on the label itself ("লকটা/লকটি হলো
+// ৪৮২১") or a possessive/genitive modifier before it ("আমার
+// লক হলো ৪৮২১", "গেটের লক …" via the explicit labels). A bare
+// লক in ordinary prose ("দরজায় লক আছে", "লক ভালো") is not a
+// label.
+func bengaliLockLabelAt(tokens []scanToken, i int) (secretLabel, bool) {
+	if tokens[i].symbol {
+		return secretLabel{}, false
+	}
+	w := tokens[i].lower
+	label := secretLabel{seq: []string{"লক"}, kind: labelCred, category: "credential"}
+	switch w {
+	case "লকটা", "লকটি", "লকটার", "লকগুলো":
+		return label, true
+	case "লক":
+	default:
+		return secretLabel{}, false
+	}
+	prev, ok := prevWordToken(tokens, i)
+	if !ok {
+		return secretLabel{}, false
+	}
+	switch prev.lower {
+	case "আমার", "তোমার", "তার", "আমাদের", "তাদের",
+		"ফোনের", "মোবাইলের", "দরজার", "গেটের", "স্ক্রিনের",
+		"অ্যাকাউন্টের", "অ্যাপের":
+		return label, true
+	}
+	return secretLabel{}, false
 }
 
 // Value-verb shapes (fix round 6, P1-1V): a stated value with no
@@ -1673,6 +1790,8 @@ var accessObjects = map[string]bool{
 	"vault": true, "entrance": true, "network": true,
 	"internet": true, "hotspot": true, "sim": true,
 	"channel": true, "group": true, "screen": true,
+	"payment": true, "identity": true, "mobile": true,
+	"keypad": true,
 }
 
 var innocentAccessSubjects = map[string]bool{
@@ -1751,8 +1870,12 @@ func isAccessValue(t scanToken) bool {
 	return isValueLike(t) && len([]rune(t.text)) >= 3
 }
 
-// valueVerbRefuses scans for the value-verb shapes above.
+// valueVerbRefuses scans for the value-verb shapes above, plus
+// the structural scan below.
 func valueVerbRefuses(text string) bool {
+	if structuralAccessRefuses(text) {
+		return true
+	}
 	tokens := scanTokens(text)
 	wordAt := func(i int) (scanToken, bool) {
 		if i < 0 || i >= len(tokens) || tokens[i].symbol {
@@ -1888,6 +2011,386 @@ func valueVerbRefuses(text string) bool {
 	return false
 }
 
+// Structural value-verb scan (fix round 7, P1-1W): the round-6
+// shapes were an enumeration of exact verb forms, so a modal
+// ("4821 will unlock my phone"), a needed/required wrapper
+// ("sunshine is needed to unlock the wifi"), an entry verb
+// ("tap/dial/key in/put in 4821 …"), or an accept/verify/
+// authenticate/authorize/bypass verb walked past. This scan is
+// positional, not phrasal: within one sentence, an access-verb
+// LEMMA (stemmed, modals/auxiliaries ignored) plus an access
+// object/context (phone/wifi/gate/door/lock/account/app/
+// device/… or the access/identity/payment context) plus a
+// value-like token in VALUE POSITION — subject of the access
+// verb ("4821 will unlock…", "sunshine verifies my identity")
+// or object of an entry/need/accept/take verb ("tap 4821…",
+// "you need sunshine…", "my phone accepts 4821") — refuses.
+//
+// Innocent by construction: a determiner-led or biometric/key
+// subject states no value ("the key opens the gate", "face id
+// unlocks my phone"); a non-access object states no credential
+// ("coffee opens my eyes", "music gets me into a good mood");
+// a grammar/innocent object states no value ("need a key /
+// permission", "type your name", "phone accepts calls",
+// "unlocking my phone takes a minute").
+var accessVerbLemmas = map[string]bool{
+	"unlock": true, "open": true, "access": true, "log": true,
+	"sign": true, "get": true, "let": true, "enter": true,
+	"type": true, "tap": true, "dial": true, "key": true,
+	"put": true, "use": true, "accept": true, "verify": true,
+	"authenticate": true, "authorize": true, "authorise": true,
+	"bypass": true, "need": true, "require": true,
+	"grant": true, "give": true, "provide": true, "take": true,
+	"input": true, "press": true, "punch": true, "insert": true,
+	"try": true,
+}
+
+// accessVerbLemma stems a word to an access-verb lemma, or "":
+// suffix stripping (unlocking/unlocked/unlocks, bypasses,
+// verifies, needed, required, typing, tapping, logging) with
+// e-restoration and undoubling, plus the irregulars.
+func accessVerbLemma(w string) string {
+	switch w {
+	case "got", "getting":
+		return "get"
+	case "took", "taken":
+		return "take"
+	case "gave", "given":
+		return "give"
+	}
+	candidates := []string{w}
+	undouble := func(s string) string {
+		if len(s) >= 2 && s[len(s)-1] == s[len(s)-2] {
+			return s[:len(s)-1]
+		}
+		return s
+	}
+	switch {
+	case strings.HasSuffix(w, "ies") && len(w) > 3:
+		candidates = append(candidates, w[:len(w)-3]+"y")
+	case strings.HasSuffix(w, "ied") && len(w) > 3:
+		candidates = append(candidates, w[:len(w)-3]+"y")
+	case strings.HasSuffix(w, "ing") && len(w) > 4:
+		base := w[:len(w)-3]
+		candidates = append(candidates, base, base+"e", undouble(base))
+	case strings.HasSuffix(w, "ed") && len(w) > 3:
+		base := w[:len(w)-2]
+		candidates = append(candidates, base, base+"e", undouble(base))
+	case strings.HasSuffix(w, "es") && len(w) > 3:
+		candidates = append(candidates, w[:len(w)-2], w[:len(w)-1])
+	case strings.HasSuffix(w, "s") && len(w) > 2:
+		candidates = append(candidates, w[:len(w)-1])
+	}
+	for _, c := range candidates {
+		if accessVerbLemmas[c] {
+			return c
+		}
+	}
+	return ""
+}
+
+// innocentValueWords in value position state no credential:
+// the label nouns themselves, the biometric/key means, and
+// the ordinary need/accept/take objects.
+var innocentValueWords = map[string]bool{
+	"help": true, "time": true, "permission": true,
+	"approval": true, "effort": true, "minute": true,
+	"minutes": true, "second": true, "seconds": true,
+	"hour": true, "hours": true, "payment": true,
+	"cash": true, "name": true, "username": true,
+	"identity": true, "access": true, "authentication": true,
+	"authorization": true, "authorisation": true,
+	"password": true, "passwords": true, "passcode": true,
+	"pin": true, "pins": true, "code": true, "codes": true,
+	"key": true, "keys": true, "card": true, "cards": true,
+	"otp": true, "token": true, "secret": true,
+	"credential": true, "credentials": true, "login": true,
+	"fingerprint": true, "face": true, "biometric": true,
+	"biometrics": true, "recognition": true, "pattern": true,
+	"gesture": true, "remote": true, "button": true,
+}
+
+// modalAuxWords are ignored between a value and its access
+// verb: "4821 will/can/is going to unlock…", "sunshine is
+// needed…".
+var modalAuxWords = map[string]bool{
+	"will": true, "can": true, "could": true, "would": true,
+	"shall": true, "should": true, "must": true, "may": true,
+	"might": true, "is": true, "are": true, "was": true,
+	"were": true, "be": true, "been": true, "being": true,
+	"has": true, "have": true, "had": true, "do": true,
+	"does": true, "did": true, "going": true, "gonna": true,
+	"to": true, "really": true, "just": true, "still": true,
+	"also": true, "now": true, "already": true, "always": true,
+	"often": true, "never": true,
+}
+
+func isAccessObjectWord(w string) bool {
+	if accessObjects[w] {
+		return true
+	}
+	return len(w) > 3 && strings.HasSuffix(w, "s") &&
+		accessObjects[w[:len(w)-1]]
+}
+
+// isStructuralValue reports whether a token in value position
+// can be the stated credential: a digit group, a username
+// shape, or a non-function word that is not an innocent means/
+// label/object noun.
+func isStructuralValue(t scanToken) bool {
+	w := t.lower
+	if innocentValueWords[w] || innocentAccessSubjects[w] ||
+		isAccessObjectWord(w) {
+		return false
+	}
+	if hasDigit(t.text) {
+		return len(digitsOnly(t.text)) >= 2 || isUsernameShape(t)
+	}
+	return isValueLike(t) && len([]rune(t.text)) >= 3
+}
+
+// structuralAccessRefuses is the positional scan described
+// above, sentence by sentence, plus the Bengali দিলে shape.
+func structuralAccessRefuses(text string) bool {
+	tokens := scanTokens(text)
+	var sentence []scanToken
+	flush := func() bool {
+		ok := structuralSentenceRefuses(sentence)
+		sentence = nil
+		return ok
+	}
+	for _, t := range tokens {
+		if t.symbol {
+			if t.text == "." || t.text == "!" || t.text == "?" ||
+				t.text == "।" || t.text == ";" {
+				if flush() {
+					return true
+				}
+			}
+			continue
+		}
+		sentence = append(sentence, t)
+	}
+	return flush()
+}
+
+func structuralSentenceRefuses(words []scanToken) bool {
+	if bengaliDileRefuses(words) {
+		return true
+	}
+	hasObject := func(from, to, exclude int) bool {
+		for i := from; i < to && i < len(words); i++ {
+			if i != exclude && isAccessObjectWord(words[i].lower) {
+				return true
+			}
+		}
+		return false
+	}
+	// subjectValue: the value heads the verb phrase, modals/
+	// auxiliaries ignored; a determiner-led or biometric-led
+	// subject states no value.
+	subjectValue := func(verbIdx int) bool {
+		j := verbIdx - 1
+		for j >= 0 && modalAuxWords[words[j].lower] {
+			j--
+		}
+		if j < 0 || !isStructuralValue(words[j]) {
+			return false
+		}
+		if j > 0 && (determiners[words[j-1].lower] ||
+			innocentAccessSubjects[words[j-1].lower]) {
+			return false
+		}
+		return true
+	}
+	// objectValue: the value is the verb's object, an entry
+	// particle ("key in / put in / punch in") ignored.
+	objectValue := func(verbIdx int, lemma string) (int, bool) {
+		j := verbIdx + 1
+		if j < len(words) && words[j].lower == "in" &&
+			(lemma == "key" || lemma == "put" || lemma == "punch" ||
+				lemma == "log" || lemma == "sign") {
+			j++
+		}
+		if j >= len(words) || !isStructuralValue(words[j]) ||
+			accessVerbLemma(words[j].lower) != "" {
+			// A verb after a noun-shaped lemma ("the key
+			// opens the gate") is the clause verb, not a value.
+			return j, false
+		}
+		return j, true
+	}
+	for i, t := range words {
+		// "<value> is the way into <object>".
+		if isStructuralValue(t) && i+4 < len(words) &&
+			(words[i+1].lower == "is" || words[i+1].lower == "was") &&
+			(determiners[words[i+2].lower]) &&
+			words[i+3].lower == "way" &&
+			(words[i+4].lower == "into" || words[i+4].lower == "in" ||
+				words[i+4].lower == "to") &&
+			hasObject(i+5, len(words), -1) {
+			return true
+		}
+		// "<access verb> <object> with <value>".
+		if t.lower == "with" && i+1 < len(words) &&
+			isStructuralValue(words[i+1]) && hasObject(0, i, -1) {
+			for k := 0; k < i; k++ {
+				switch accessVerbLemma(words[k].lower) {
+				case "unlock", "open", "bypass", "access",
+					"log", "sign", "get", "let":
+					return true
+				}
+			}
+		}
+		lemma := accessVerbLemma(t.lower)
+		if lemma == "" {
+			continue
+		}
+		switch lemma {
+		case "unlock", "open", "bypass", "access":
+			// Subject value + access object (or pronoun
+			// object) after the verb.
+			if subjectValue(i) && (hasObject(i+1, len(words), -1) ||
+				(i+1 < len(words) && (words[i+1].lower == "it" ||
+					words[i+1].lower == "me" || words[i+1].lower == "us"))) {
+				return true
+			}
+		case "get", "let", "log", "sign":
+			// Subject value + into/in + access object, or
+			// pronoun + bare "in" ("logs me in").
+			if !subjectValue(i) {
+				continue
+			}
+			if hasObject(i+1, min(i+6, len(words)), -1) {
+				for k := i + 1; k < min(i+6, len(words)); k++ {
+					w := words[k].lower
+					if w == "into" || w == "in" || w == "to" ||
+						pronouns[w] {
+						return true
+					}
+				}
+			}
+			if i+2 < len(words) && pronouns[words[i+1].lower] &&
+				words[i+2].lower == "in" &&
+				(i+3 >= len(words) || adverbWords[words[i+3].lower]) {
+				return true
+			}
+		case "give", "grant", "provide":
+			// Subject value + the access noun.
+			if subjectValue(i) {
+				for k := i + 1; k < min(i+4, len(words)); k++ {
+					if words[k].lower == "access" {
+						return true
+					}
+				}
+			}
+		case "verify", "authenticate", "authorize", "authorise":
+			// Subject value + identity/payment/pronoun/object
+			// context, or object value with an access object
+			// in the sentence.
+			if subjectValue(i) {
+				for k := i + 1; k < min(i+6, len(words)); k++ {
+					w := words[k].lower
+					if isAccessObjectWord(w) || w == "me" ||
+						w == "us" || w == "identity" ||
+						w == "payment" {
+						return true
+					}
+				}
+			}
+			if v, ok := objectValue(i, lemma); ok &&
+				hasObject(0, len(words), v) {
+				return true
+			}
+		case "need", "require":
+			// Subject value ("sunshine is needed for the
+			// wifi") needs access context after the verb;
+			// object value ("you need sunshine…", "the wifi
+			// requires sunshine") needs an access object in
+			// the sentence.
+			if subjectValue(i) && hasObject(i+1, len(words), -1) {
+				return true
+			}
+			if v, ok := objectValue(i, lemma); ok &&
+				hasObject(0, len(words), v) {
+				return true
+			}
+		case "accept":
+			// Object value with an access-object subject/
+			// context; a plural ordinary object ("accepts
+			// calls/connections") states no value.
+			if v, ok := objectValue(i, lemma); ok &&
+				hasObject(0, len(words), v) &&
+				(hasDigit(words[v].text) ||
+					!strings.HasSuffix(words[v].lower, "s")) {
+				return true
+			}
+		case "take":
+			// Object value with the access context before
+			// the verb ("unlocking my phone takes 4821").
+			if v, ok := objectValue(i, lemma); ok &&
+				hasObject(0, i, v) {
+				return true
+			}
+		default:
+			// Entry verbs (enter/type/tap/dial/key/put/use/
+			// input/press/punch/insert/try): object value
+			// with an access object in the sentence.
+			if v, ok := objectValue(i, lemma); ok &&
+				hasObject(0, len(words), v) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// bengaliDileRefuses judges "<value> দিলে <access context>"
+// ("৪৮২১ দিলে ফোন খোলে", fix round 7 P1-1W): a digit group or
+// word value before দিলে/দিলেই/বসালে with a phone/door/gate/
+// lock/open context in the sentence. Ordinary giving ("টাকা
+// দিলে ফোন কিনতে পারবো") states no credential.
+func bengaliDileRefuses(words []scanToken) bool {
+	innocent := map[string]bool{
+		"টাকা": true, "সময়": true, "খাবার": true, "পানি": true,
+		"ভালোবাসা": true, "মন": true, "হাত": true,
+	}
+	context := false
+	for _, t := range words {
+		for _, prefix := range []string{
+			"ফোন", "মোবাইল", "দরজা", "গেট", "লক", "স্ক্রিন",
+			"ওয়াইফাই", "অ্যাকাউন্ট", "অ্যাপ", "খোল", "খুল", "ঢুক",
+		} {
+			if strings.HasPrefix(t.lower, prefix) {
+				context = true
+			}
+		}
+	}
+	if !context {
+		return false
+	}
+	for i, t := range words {
+		if t.lower != "দিলে" && t.lower != "দিলেই" &&
+			t.lower != "বসালে" {
+			continue
+		}
+		if i == 0 {
+			continue
+		}
+		v := words[i-1]
+		if innocent[v.lower] {
+			continue
+		}
+		if hasDigit(v.text) && len(digitsOnly(v.text)) >= 2 {
+			return true
+		}
+		if isValueLike(v) && len([]rune(v.text)) >= 3 {
+			return true
+		}
+	}
+	return false
+}
+
 // neverStoreLabelScan runs the structural label scan over text
 // and returns the refusal category, if any.
 func neverStoreLabelScan(text string) (string, bool) {
@@ -1928,6 +2431,9 @@ func neverStoreLabelScan(text string) (string, bool) {
 				matchedAfter = after
 			} else if login, ok := loginLabelAt(tokens, i); ok {
 				matched = &login
+				matchedAfter = i + 1
+			} else if lock, ok := bengaliLockLabelAt(tokens, i); ok {
+				matched = &lock
 				matchedAfter = i + 1
 			} else if bareCodeKeyRefuses(tokens, i) {
 				return "credential", true
