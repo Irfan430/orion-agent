@@ -1,0 +1,359 @@
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+
+	"github.com/irfan/orion/internal/model"
+	"github.com/irfan/orion/internal/permissions"
+	"github.com/irfan/orion/internal/security"
+	"github.com/irfan/orion/internal/tools"
+)
+
+// executeTool runs one tool call and reports whether the
+// permission gate denied it. Arguments must be a JSON object string;
+// invalid JSON and tool failures are returned as error text so the caller
+// can feed them back to the model instead of aborting the loop.
+//
+// The second return value is the TYPED gate-denial signal: it is true
+// only when the gate branch below actually denied the call, and false
+// for every other outcome — including a tool that RAN and returned
+// content that happens to start with the denial text. The run loop
+// counts these per turn for TurnStats (F-C8); it must never sniff the
+// result string for a denial, because file_read and web_fetch return
+// file/page content verbatim, so a genuine success whose content
+// starts with "Error: permission denied for tool ..." would be
+// miscounted as a denial and could disable a scheduled job. The
+// result string itself is unchanged: the model still sees the exact
+// denial text (and the exact tool content) as before.
+//
+// Re-delivery dedup (F-A9-1): when the turn carries a Telegram update
+// id (see WithUpdateID) and a journal is installed, a call the killed
+// run already executed is replayed from the journal instead of
+// re-executed — the lookup sits after the gate and the PreToolUse
+// hooks (a denied or blocked call never ran, so it is re-decided on
+// every delivery, never replayed) and before anything executes. A
+// call that executes is recorded durably before its result is
+// returned. Subagent lifecycle tools and the "skill" tool are
+// excluded (see journalExcludedTools): subagent results reference
+// in-process Manager state that does not survive a restart, and a
+// skill invoke's effect is agent-loop activation state — replaying
+// it would never fire setActiveSkill, so the skill restriction
+// would drop on a re-delivered turn (F-A10-1).
+// executeTool is the text-only view of executeToolResult, for
+// callers (and tests) that only need the result text. The second
+// return value is the gate-denial signal (see executeToolResult):
+// it is true only when the permission gate denied the call.
+func (a *Agent) executeTool(ctx context.Context, tc model.ToolCall) (string, bool) {
+	res, denied := a.executeToolResult(ctx, tc)
+	return res.Text, denied
+}
+
+// executeToolResult runs one tool call and returns its full result,
+// text plus images, and whether the permission gate denied the
+// call. The journal stores and replays text only (a
+// replayed screenshot returns its JSON summary without the image —
+// the file it names still exists on disk); a re-delivered
+// screenshot is re-captured instead, because a stale image is worse
+// than a fresh one (see journalExcludedTools).
+func (a *Agent) executeToolResult(ctx context.Context, tc model.ToolCall) (tools.ToolResult, bool) {
+	// Fold the model-supplied name ONCE, at entry (fix round 1,
+	// P1): the registry folds via permissions.NormalizeToolName,
+	// so "SKILL" executes the real skill tool — but the exact-name
+	// dispatch below (skill activation, tool_search reveal,
+	// journal exclusion, skill restriction) keyed on the raw name,
+	// so a folded spelling invoked a skill without activating its
+	// restriction, searched without revealing, and journalled
+	// "INPUT" for replay. The folded name is the identity for the
+	// gate, hooks, journal, dispatch, and every echo from here.
+	tc.Name = permissions.NormalizeToolName(tc.Name)
+	// sanitiseReason routes a registry-bypassing error exit's
+	// untrusted text (hook output, gate denial reason, skill/plan
+	// stored-state text, the argument echo) through the same
+	// shared sanitise path as a tool error (M-G2): redacted,
+	// marker-neutralised, capped, delimited. The framework prefix
+	// stays outside the delimiters; only the untrusted part is
+	// bracketed. Logs keep the plain reason. overhead is the byte
+	// cost of that prefix/suffix: it is reserved against the cap
+	// so the TOTAL model-visible text fits MaxResultBytes, not
+	// just the delimited body (fix round 1, P2-1).
+	sanitiseReason := func(source, text string, overhead int) string {
+		capBytes := tools.DefaultMaxToolResultBytes
+		if a.tools != nil {
+			capBytes = a.tools.MaxResultBytes()
+		}
+		budget := capBytes - overhead
+		if budget < 1 {
+			budget = 1
+		}
+		return tools.SanitiseExternalText(source, text, budget)
+	}
+	// boundedName is the name as echoed in framework prefixes:
+	// folded above, but still arbitrary-length model text on an
+	// unknown-tool exit, so bounded/redacted/neutralised.
+	boundedName := tools.BoundEchoedName(tc.Name)
+	args, ok := parseToolArguments(tc)
+	if !ok {
+		a.logf("tool %q: invalid JSON arguments, feeding error back to model", boundedName)
+		prefix := fmt.Sprintf("Error: invalid arguments for tool %q: ", boundedName)
+		suffix := " is not a JSON object"
+		return tools.ToolResult{Text: prefix + sanitiseReason(tc.Name, tc.Arguments, len(prefix)+len(suffix)) + suffix}, false
+	}
+	// Permission/confirmation gate (P1-O2): consulted before the
+	// registry runs anything. A denial is returned as error text
+	// for the model — the loop continues, the model is told not to
+	// retry the same call (system prompt), and nothing crashes.
+	// The gate never runs for ungated agents (nil gate: CLI), and
+	// it can never approve a denylisted command (the gate checks
+	// the denylist itself, and the registry enforces it again
+	// underneath).
+	if g := a.permissionGate(); g != nil {
+		if allowed, reason := g.Check(ctx, tc.Name, tc.Arguments); !allowed {
+			a.logf("tool %q denied by permission gate: %s", tc.Name, reason)
+			// The typed denial signal (second return value):
+			// this single return is the ONLY place a gate
+			// denial is produced — the denylist, unclassified,
+			// deny-rule, unattended prompt-denial, no-approver,
+			// prompter-error, timeout, cancel and user-decline
+			// paths all funnel through Gate.Check above — so
+			// counting it here counts every real denial and
+			// nothing else.
+			prefix := fmt.Sprintf("Error: permission denied for tool %q: ", boundedName)
+			return tools.ToolResult{Text: prefix + sanitiseReason("permission gate", reason, len(prefix))}, true
+		}
+	}
+	// Hook bus, PreToolUse (rc9, audit P0 #6): consulted after the
+	// gate has allowed the call and before anything executes. A
+	// block is returned as error text for the model — exactly as a
+	// gate denial — and the tool NEVER runs: the call's side
+	// effects do not happen. A hook failure fails closed inside
+	// PreToolUse (the bus blocks), so a hook that could not speak
+	// never lets a call through unseen. A non-blocking warning is
+	// logged, never fed to the model. The bus is nil-safe, so
+	// agents without hooks pay nothing here.
+	if bus := a.hooks(); bus != nil {
+		if out := bus.PreToolUse(ctx, tc.Name, args); out.Blocked {
+			a.logf("tool %q blocked by hook: %s", tc.Name, out.Reason)
+			prefix := fmt.Sprintf("Error: tool %q blocked by hook: ", boundedName)
+			return tools.ToolResult{Text: prefix + sanitiseReason("hook", out.Reason, len(prefix))}, false
+		} else if out.Warning != "" {
+			a.logf("tool %q pre-tool hooks: %s", tc.Name, out.Warning)
+		}
+	}
+	// Re-delivery replay (F-A9-1): the gate and the hooks have
+	// allowed the call and nothing has executed yet, so this is
+	// the point to check the journal. A hit returns the recorded
+	// result without executing — no gate re-decision is needed,
+	// the call already passed it once, and replay executes
+	// nothing. The occurrence index is consumed here, so a call
+	// refused below by the skill restriction (which never
+	// executes) still advances the count identically in both
+	// runs of the same call sequence (see ToolJournal).
+	var journal *ToolJournal
+	var journalUpdateID int64
+	var journalCanon string
+	var journalOcc int
+	if !journalExcludedTool(tc.Name) {
+		if j := a.toolJournal(); j != nil {
+			if uid := UpdateIDFromContext(ctx); uid != 0 {
+				journalCanon = CanonicalToolArguments(string(args))
+				journalOcc = a.nextJournalOccurrence(tc.Name, journalCanon)
+				if result, ok := j.Lookup(uid, tc.Name, journalCanon, journalOcc); ok {
+					a.logf("tool %q: replaying recorded result for update %d (occurrence %d); not re-executed", tc.Name, uid, journalOcc)
+					return tools.ToolResult{Text: result}, false
+				}
+				journal = j
+				journalUpdateID = uid
+			}
+		}
+	}
+	// Skill invocation is handled here, not in the registry: the
+	// registry's skill tool is stateless (it just loads the body),
+	// while activation — which skill is active, which tools it
+	// allows — is agent-loop state (see executeSkillTool).
+	//
+	// Tool_search is handled here for the same structural reason:
+	// the registry's tool_search tool is stateless (it just
+	// searches), while the reveal — which deferred tools are
+	// offered for the rest of the turn — is agent-loop state
+	// (see executeToolSearchTool in deferral.go).
+	var result string
+	var images []model.ImageContent
+	var executed bool
+	if tc.Name == "skill" {
+		result = a.executeSkillTool(ctx, tc, args)
+		executed = true
+	} else if tc.Name == "tool_search" {
+		result = a.executeToolSearchTool(ctx, tc, args)
+		executed = true
+	} else if allowed, reason := a.skillAllows(tc.Name); !allowed {
+		// Skill allowed-tool enforcement: while a skill with a tool
+		// restriction is active, any other tool is refused here — after
+		// the gate has decided, before the registry (and its schema
+		// validation) is reached — so a call planned before the skill
+		// was invoked cannot slip through, and a refused call never
+		// reaches tool code or the denylist. A refused call never
+		// executed, so it is not journalled: a re-delivered turn
+		// re-decides it (and its occurrence was already consumed
+		// above, so the sequence still agrees).
+		a.logf("tool %q blocked by active skill: %s", tc.Name, reason)
+		prefix := fmt.Sprintf("Error: tool %q is not allowed while a skill is active: ", boundedName)
+		suffix := ". End the skill with the skill tool (action \"end\") or use an allowed tool."
+		return tools.ToolResult{Text: prefix + sanitiseReason("skill", reason, len(prefix)+len(suffix)) + suffix}, false
+	} else if blocked, reason := a.tools.PlanModeBlocks(ctx, tc.Name); blocked {
+		// Plan-mode enforcement: while a plan is pending approval
+		// for this chat, no mutating tool runs — the agent
+		// presents the plan and waits for the user's decision
+		// first (see internal/tools plan_mode.go). A refused call
+		// never executed, so it is not journalled: a re-delivered
+		// turn re-decides it (like the skill restriction above).
+		a.logf("tool %q blocked by plan mode: %s", tc.Name, reason)
+		prefix := fmt.Sprintf("Error: tool %q is blocked while a plan is pending approval: ", boundedName)
+		suffix := ". Wait for the plan decision, or call exit_plan_mode to abandon the plan."
+		return tools.ToolResult{Text: prefix + sanitiseReason("plan mode", reason, len(prefix)+len(suffix)) + suffix}, false
+	} else if res, err := a.tools.ExecuteResult(ctx, tc.Name, args); err != nil {
+		// The registry enforces the security denylist for shell tools; log
+		// denials here so they are visible in the agent log.
+		var toolErr *tools.ToolError
+		if errors.As(err, &toolErr) && toolErr.Kind == "denied" {
+			a.logf("tool %q denied: %v", tc.Name, err)
+		} else {
+			a.logf("tool %q failed: %v", tc.Name, err)
+		}
+		result = fmt.Sprintf("Error executing tool %q: %v", boundedName, err)
+		// The tool RAN (and failed): its error result is recorded
+		// like any other, so a re-delivered turn does not re-run
+		// a call whose side effects may already have happened.
+		executed = true
+	} else {
+		result = res.Text
+		images = res.Images
+		executed = true
+	}
+	// Record the executed call durably (F-A9-1) before the result
+	// is returned to the loop: the record is on disk before the
+	// model sees the result, so a kill after this point replays
+	// instead of re-executing. A record failure is fail-open and
+	// loud: the turn proceeds, and a re-delivered turn may re-run
+	// this one call (the pre-journal behaviour).
+	if executed && journal != nil {
+		if err := journal.Record(journalUpdateID, tc.Name, journalCanon, result, journalOcc); err != nil {
+			a.logf("tool %q: journal record failed for update %d: %v (a re-delivered turn may re-run this call)", tc.Name, journalUpdateID, err)
+		}
+	}
+	a.postToolHooks(ctx, tc.Name, args, result)
+	return tools.ToolResult{Text: result, Images: images}, false
+}
+
+// journalExcludedTools are the tools the journal never records
+// or replays (F-A9-1): the subagent lifecycle tools return
+// references to in-process Manager state (task ids, live task
+// status) that does not survive a daemon restart, so a replayed
+// result would point the model at a dead task — or replay a
+// stale "still running" on every fetch, forever. Re-executing
+// them against the live Manager is always honest state, and the
+// run-1 child is dead with the old process, so re-running a
+// spawn cannot duplicate work.
+//
+// The "skill" tool is excluded for the same structural reason
+// (F-A10-1), but about activation state, not a return value:
+// invoking a skill is agent-loop state (setActiveSkill), not a
+// tool result. A replayed skill invoke returns its recorded
+// body before the skill branch runs, so setActiveSkill never
+// fires on the re-delivered turn — and a tool call the
+// restriction refused in run 1 is then re-decided with no skill
+// active, executes, and gets journalled as if it had been
+// allowed. Excluding the skill tool makes every delivery
+// re-execute the invoke (a cheap, idempotent registry read) and
+// re-activate the skill, so the restriction holds on every
+// delivery. The recorded result of a skill invoke is just the
+// skill body text, so nothing is lost by re-reading it.
+var journalExcludedTools = map[string]bool{
+	"subagent_spawn": true, "subagent_list": true,
+	"subagent_result": true, "subagent_stop": true,
+	"skill": true,
+	// tool_search: same structural reason as skill — invoking it
+	// is agent-loop state (the reveal set), not a return value.
+	// A replayed search returns its recorded matches before the
+	// tool_search branch runs, so the reveal never fires on the
+	// re-delivered turn and the model is offered no deferred
+	// tool. Excluding it makes every delivery re-execute the
+	// search (a cheap, idempotent registry lookup) and re-reveal.
+	"tool_search": true,
+	// screenshot: a replayed image is stale by definition — the
+	// screen has moved on — so a re-delivered turn re-captures
+	// instead of replaying yesterday's pixels. The capture is
+	// cheap and idempotent (a fresh file each time), and the
+	// journal never has to store image bytes.
+	"screenshot": true,
+	// ground: same as screenshot, plus its snapshot_id would be
+	// refused by stale-refusal anyway (ValidateGroundSnapshot
+	// rejects anything but the newest <60s snapshot), so a
+	// replayed grounding could only hand the model unclickable
+	// element numbers. Re-ground instead.
+	"ground": true,
+	// input: replaying a turn would re-execute the clicks and
+	// keystrokes — a click is not idempotent (it can activate,
+	// close or submit something twice) and typed text would be
+	// entered twice. A re-delivered turn re-runs the input call
+	// against the live desktop instead.
+	"input": true,
+}
+
+// journalExcludedTool reports whether name is excluded from the
+// tool journal. The name is folded first: the registry folds, so
+// "INPUT" executes the input tool and must be excluded exactly
+// like "input" — replaying it would re-execute clicks (fix round
+// 1, P1).
+func journalExcludedTool(name string) bool {
+	return journalExcludedTools[permissions.NormalizeToolName(name)]
+}
+
+// postToolHooks runs the PostToolUse hooks for a completed tool call
+// (result is the text the model will see, error text included).
+// PostToolUse hooks observe only: they can never block or change the
+// result, and their warnings are logged, never fed to the model.
+// A nil bus (or a bus with no PostToolUse hooks) is a no-op.
+func (a *Agent) postToolHooks(ctx context.Context, name string, args json.RawMessage, result string) {
+	if bus := a.hooks(); bus != nil {
+		if w := bus.PostToolUse(ctx, name, args, result); w != "" {
+			a.logf("tool %q post-tool hooks: %s", name, w)
+		}
+	}
+}
+
+// parseToolArguments validates a tool call's argument string and returns
+// it as JSON. An empty argument string (or a JSON null) means "no
+// arguments" ({}). The top level must be a JSON object: arrays, numbers,
+// strings and other scalars are rejected, because tools decode the
+// arguments into a struct/map and a non-object fails confusingly
+// inside the tool instead of here.
+func parseToolArguments(tc model.ToolCall) (json.RawMessage, bool) {
+	trimmed := strings.TrimSpace(tc.Arguments)
+	if trimmed == "" || trimmed == "null" {
+		return json.RawMessage("{}"), true
+	}
+	var v any
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	if err := dec.Decode(&v); err != nil {
+		return nil, false
+	}
+	// Reject trailing data after the first JSON value.
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return nil, false
+	}
+	if _, ok := v.(map[string]any); !ok {
+		return nil, false
+	}
+	return json.RawMessage(trimmed), true
+}
+
+// IsBlockedCommand reports whether a shell command string must be refused.
+// It delegates to the canonical security check; tools enforce it, this is
+// for logging/inspection at the agent layer.
+func IsBlockedCommand(cmd string) bool { return security.IsBlockedCommand(cmd) }

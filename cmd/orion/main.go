@@ -1576,9 +1576,10 @@ func wireGate(a *app.App, gw *messaging.TelegramGateway) (*permissions.Gate, *me
 	if err := messaging.WireTelegram(a.Tools, gw, gate, cards, ownerID, "orion"); err != nil {
 		return nil, nil, err
 	}
-	// F-A20-9: as in oriond — pending approvals/questions live
-	// only in memory, so a restart voids every card sent before it.
-	fmt.Fprintf(os.Stderr, "orion: note: approval/question cards from before this restart are void (pending approvals and questions do not survive a restart); tapping one answers that the request is no longer pending\n")
+	// M-F9: as in oriond — pending approval/question cards
+	// persist across a restart and are restored until expiry;
+	// a tap records the decision but does not run the tool.
+	fmt.Fprintf(os.Stderr, "orion: note: pending approval/question cards from before this restart are restored until they expire; tapping one records the decision but does not run the tool or deliver the answer — re-send the request to run it\n")
 	if ownerID != 0 {
 		if a.Config.TelegramOwnerID > 0 {
 			fmt.Fprintf(os.Stderr, "orion: owner chat %d (telegram_owner_id)\n", ownerID)

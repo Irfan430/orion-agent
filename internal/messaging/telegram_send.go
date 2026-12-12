@@ -1,0 +1,151 @@
+package messaging
+
+import (
+	"context"
+	"fmt"
+	"strings"
+)
+
+// SendChatAction sends a chat action (e.g. "typing") to chatID, so the
+// user sees the bot working while a turn runs.
+func (g *TelegramGateway) SendChatAction(ctx context.Context, chatID int64, action string) error {
+	_, err := g.call(ctx, "sendChatAction", nil, struct {
+		ChatID int64  `json:"chat_id"`
+		Action string `json:"action"`
+	}{ChatID: chatID, Action: action})
+	return err
+}
+
+// EditMessageText edits messageID in chatID in place with new HTML
+// text. Telegram's "message is not modified" error (the new text is
+// identical to the current text) is treated as success: it must not
+// fail the turn. A 400 "can't parse entities" rejection is retried
+// exactly once as plain text (see SendMessageHTML); no other error
+// is retried.
+func (g *TelegramGateway) EditMessageText(ctx context.Context, chatID, messageID int64, htmlText string) error {
+	_, err := g.call(ctx, "editMessageText", nil, struct {
+		ChatID    int64  `json:"chat_id"`
+		MessageID int64  `json:"message_id"`
+		Text      string `json:"text"`
+		ParseMode string `json:"parse_mode"`
+	}{ChatID: chatID, MessageID: messageID, Text: htmlText, ParseMode: "HTML"})
+	if err != nil && strings.Contains(err.Error(), "message is not modified") {
+		return nil
+	}
+	if err != nil && isParseEntitiesError(err) {
+		logParseFallback("editMessageText", err)
+		return g.EditMessageTextPlain(ctx, chatID, messageID, htmlText)
+	}
+	return err
+}
+
+// EditMessageTextMarkup edits messageID in chatID in place with new
+// HTML text AND a replacement inline keyboard. It is EditMessageText
+// with a reply_markup: pass an empty InlineKeyboardMarkup to REMOVE
+// the keyboard. That is what an expired approval card needs —
+// without it the dead card keeps live-looking Approve/Deny buttons,
+// and a tap on them (answered only with a transient "expired"
+// toast) looks exactly like a broken button (the rc8 incident:
+// the user tapped Approve on a card whose request had already
+// timed out). The "message is not modified" tolerance and the
+// one-shot plain-text parse fallback apply exactly as in
+// EditMessageText.
+func (g *TelegramGateway) EditMessageTextMarkup(ctx context.Context, chatID, messageID int64, htmlText string, markup InlineKeyboardMarkup) error {
+	_, err := g.call(ctx, "editMessageText", nil, struct {
+		ChatID      int64                `json:"chat_id"`
+		MessageID   int64                `json:"message_id"`
+		Text        string               `json:"text"`
+		ParseMode   string               `json:"parse_mode"`
+		ReplyMarkup InlineKeyboardMarkup `json:"reply_markup"`
+	}{ChatID: chatID, MessageID: messageID, Text: htmlText, ParseMode: "HTML", ReplyMarkup: markup})
+	if err != nil && strings.Contains(err.Error(), "message is not modified") {
+		return nil
+	}
+	if err != nil && isParseEntitiesError(err) {
+		// Plain-text retry, exactly once, markup preserved: dropping
+		// the reply_markup would leave the old keyboard in place.
+		logParseFallback("editMessageText", err)
+		_, err = g.call(ctx, "editMessageText", nil, struct {
+			ChatID      int64                `json:"chat_id"`
+			MessageID   int64                `json:"message_id"`
+			Text        string               `json:"text"`
+			ReplyMarkup InlineKeyboardMarkup `json:"reply_markup"`
+		}{ChatID: chatID, MessageID: messageID, Text: htmlText, ReplyMarkup: markup})
+		if err != nil && strings.Contains(err.Error(), "message is not modified") {
+			return nil
+		}
+	}
+	return err
+}
+
+// EditMessageTextPlain edits messageID in chatID in place with new
+// PLAIN text (no parse_mode): the streamed-reply counterpart of
+// EditMessageText. Model reply text is plain on the whole-message
+// path (SendMessage sends no parse_mode), so its progressive edits
+// are plain too — partial markup in an intermediate edit can never
+// fail with a parse error, and the final edit is byte-identical to
+// what SendMessage would have sent. The "message is not modified"
+// tolerance matches EditMessageText.
+func (g *TelegramGateway) EditMessageTextPlain(ctx context.Context, chatID, messageID int64, text string) error {
+	_, err := g.call(ctx, "editMessageText", nil, struct {
+		ChatID    int64  `json:"chat_id"`
+		MessageID int64  `json:"message_id"`
+		Text      string `json:"text"`
+	}{ChatID: chatID, MessageID: messageID, Text: text})
+	if err != nil && strings.Contains(err.Error(), "message is not modified") {
+		return nil
+	}
+	return err
+}
+
+// BotCommand is one entry of the bot's /commands menu.
+type BotCommand struct {
+	Name        string `json:"command"`
+	Description string `json:"description"`
+}
+
+// SetMyCommands replaces the bot's command menu (the list shown when
+// the user types "/" in Telegram).
+func (g *TelegramGateway) SetMyCommands(ctx context.Context, cmds []BotCommand) error {
+	if cmds == nil {
+		cmds = []BotCommand{}
+	}
+	_, err := g.call(ctx, "setMyCommands", nil, struct {
+		Commands []BotCommand `json:"commands"`
+	}{Commands: cmds})
+	return err
+}
+
+// splitMessage splits text into chunks of at most MaxMessageLength runes,
+// so multi-byte characters are never split mid-rune.
+func splitMessage(text string) []string {
+	runes := []rune(text)
+	if len(runes) <= MaxMessageLength {
+		return []string{text}
+	}
+	chunks := make([]string, 0, len(runes)/MaxMessageLength+1)
+	for len(runes) > MaxMessageLength {
+		chunks = append(chunks, string(runes[:MaxMessageLength]))
+		runes = runes[MaxMessageLength:]
+	}
+	if len(runes) > 0 {
+		chunks = append(chunks, string(runes))
+	}
+	return chunks
+}
+
+// SendMessage sends text to chatID. Text longer than 4096 characters is
+// split into multiple messages, in order. An empty text is a no-op
+// returning nil. The first failing chunk aborts the send and its error
+// is returned wrapped with the chunk index.
+func (g *TelegramGateway) SendMessage(ctx context.Context, chatID int64, text string) error {
+	if text == "" {
+		return nil
+	}
+	for i, chunk := range splitMessage(text) {
+		if err := g.sendMessageOnce(ctx, chatID, chunk); err != nil {
+			return fmt.Errorf("messaging: telegram sendMessage chunk %d: %w", i, err)
+		}
+	}
+	return nil
+}

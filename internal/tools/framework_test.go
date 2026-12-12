@@ -290,8 +290,9 @@ func TestToolClasses(t *testing.T) {
 	}
 }
 
-// TestReadmeToolsListEqualsFactorySet (F-A21-5) pins the README
-// Tools section to the factory set exactly. The list is manual,
+// TestReadmeToolsListEqualsFactorySet (F-A21-5) pins the
+// docs/reference.md Tools section (moved out of the README in
+// the 2026-12-12 README slimming) to the factory set exactly. The list is manual,
 // and it went stale silently: ask_user_question shipped without
 // ever being added, and plan_mode's two tools were missing too,
 // while `make check-readme-counts` only ever parsed the test-count
@@ -301,24 +302,24 @@ func TestToolClasses(t *testing.T) {
 // sentence are not a tool list, so the section is cut at "MCP
 // servers configured" before the names are extracted.)
 func TestReadmeToolsListEqualsFactorySet(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "..", "README.md"))
+	raw, err := os.ReadFile(filepath.Join("..", "..", "docs", "reference.md"))
 	if err != nil {
-		t.Fatalf("read README.md: %v", err)
+		t.Fatalf("read docs/reference.md: %v", err)
 	}
 	text := string(raw)
 	start := strings.Index(text, "## Tools (all wired into the agent)")
 	if start < 0 {
-		t.Fatal("README.md has no '## Tools (all wired into the agent)' section (heading changed?)")
+		t.Fatal("docs/reference.md has no '## Tools (all wired into the agent)' section (heading changed?)")
 	}
 	rest := text[start:]
 	end := strings.Index(rest, "\n## ")
 	if end < 0 {
-		t.Fatal("README.md Tools section has no following '## ' heading (section is last?)")
+		t.Fatal("docs/reference.md Tools section has no following '## ' heading (section is last?)")
 	}
 	section := rest[:end]
 	cut := strings.Index(section, "MCP servers configured")
 	if cut < 0 {
-		t.Fatal("README.md Tools section no longer has the 'MCP servers configured' sentence this test cuts the list at; update the test's cut point")
+		t.Fatal("docs/reference.md Tools section no longer has the 'MCP servers configured' sentence this test cuts the list at; update the test's cut point")
 	}
 	listPart := section[:cut]
 	nameRe := regexp.MustCompile("`([a-z][a-z0-9_]*)`")

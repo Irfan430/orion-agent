@@ -720,9 +720,9 @@ func (g *recordingCallbackGateway) AnswerCallback(ctx context.Context, callbackI
 
 func TestHandleQuestionCallbackUnknownIDGetsRestartNotice(t *testing.T) {
 	// F-A20-9: a tap on a question card whose question is no
-	// longer pending (the restart orphan — pending questions
-	// live only in memory, so a daemon restart voids every
-	// live card) is answered with the honest notice — it may
+	// longer pending (answered, expired — including while the
+	// daemon was down; unexpired cards now survive a restart,
+	// M-F9) is answered with the honest notice — it may
 	// have been answered, expired, or lost when the bot
 	// restarted — not a bare "expired".
 	gw := &recordingCallbackGateway{}

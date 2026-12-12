@@ -1048,8 +1048,18 @@ func (q cronQuarantinedJob) id() string {
 // zero, negative, and non-user values never reach a turn — but
 // a well-formed forgery (a real user id, e.g. the owner's) is
 // indistinguishable from the truth in the file alone. That
-// residual needs a fire-time check against the live allowlist
-// in the runner, not the loader: the gate itself does not let a
+// residual is narrowed at fire time (M-G6): the scheduler
+// re-checks the live allowlist for the chat and the stored
+// Requester before a due job runs (SetAllowlistCheck, wired in
+// oriond), so a requester forged to a non-allowlisted id, or
+// de-allowlisted after scheduling, is skipped and logged, never
+// run. What remains: a file-write attacker who forges the
+// Requester to the owner's id (or any currently-allowlisted user)
+// passes both checks and the job fires with that identity — an
+// allowlist check cannot distinguish a forged allowlisted id from
+// the truth, so cron.json write access remains owner-equivalent
+// for scheduled turns.
+// The gate itself does not let a
 // forged Requester auto-allow anything (unattended turns ignore
 // persisted allow rules), so the remaining surface is the
 // owner-only cron checks and the question/plan routing inside
@@ -2533,9 +2543,12 @@ type CronRunner func(ctx context.Context, job CronJob) (string, error)
 type CronScheduler struct {
 	store *PlanningStore
 
-	mu     sync.Mutex // guards runner, tick, log, turnTimeout, maxWorkers, sem
+	mu     sync.Mutex // guards runner, allowlistCheck, tick, log, turnTimeout, maxWorkers, sem
 	runner CronRunner
-	tick   time.Duration
+	// allowlistCheck is the fire-time allowlist re-check (M-G6):
+	// see SetAllowlistCheck. Nil means no re-check.
+	allowlistCheck CronAllowlistCheck
+	tick           time.Duration
 	// tickNotify wakes a running Run when SetTickInterval
 	// changes the interval, so the pending tick is rescheduled
 	// at the new interval at once (F-C21). Buffered (1) and
@@ -2614,6 +2627,38 @@ func (s *CronScheduler) SetRunner(r CronRunner) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.runner = r
+}
+
+// CronAllowlistCheck reports whether chatID and the job's stored
+// requester are still on the live Telegram allowlist at fire time.
+type CronAllowlistCheck func(chatID, requesterID int64) bool
+
+// SetAllowlistCheck installs the fire-time allowlist re-check
+// (M-G6). Scheduling authorises a job once, but the chat or the
+// requester may be removed from the allowlist afterwards — and a
+// hand-edited cron.json can carry a well-formed forged Requester
+// (the F-C14 residual — narrowed, not closed: a forgery naming a
+// currently-allowlisted user still passes; see validateCronJobs).
+// Before a due job fires, the scheduler asks
+// this check; a false answer skips the run, logs it, and records
+// the skip like a missed run (recurring jobs advance to their next
+// slot and resume if re-allowlisted; a one-shot is disabled and
+// stays listed). It never counts as a failure. The check is
+// injected because this package cannot import the messaging
+// gateway (messaging imports tools); oriond wires it to the
+// gateway's IsChatAllowed + IsSenderAllowed. A nil check disables
+// the re-check — only for schedulers built without a gateway
+// (tests); the daemon always installs one.
+func (s *CronScheduler) SetAllowlistCheck(fn CronAllowlistCheck) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.allowlistCheck = fn
+}
+
+func (s *CronScheduler) currentAllowlistCheck() CronAllowlistCheck {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.allowlistCheck
 }
 
 // SetTickInterval overrides the scan interval. A non-positive
@@ -3195,6 +3240,15 @@ func (s *CronScheduler) classifyCronJob(j *CronJob, at time.Time, chatID int64) 
 				disabled: true,
 			}
 		}
+		if oc := s.allowlistSkip(j, chatID); oc != nil {
+			// A skipped one-shot is disabled and stays listed,
+			// like an expired one: the slot is consumed, never
+			// re-fired if the chat is re-allowlisted later.
+			oc.nextRun = next
+			oc.disabled = true
+			oc.lastRes += "; disabled without running — schedule a new cron_once if it is still needed"
+			return cronJobMissed, next, oc
+		}
 		return cronJobDue, next, nil
 	}
 	sched, err := parseCronExpression(j.Expression)
@@ -3226,7 +3280,33 @@ func (s *CronScheduler) classifyCronJob(j *CronJob, at time.Time, chatID int64) 
 			disabled: false,
 		}
 	}
+	if oc := s.allowlistSkip(j, chatID); oc != nil {
+		// The slot is consumed and the job advances, like a
+		// missed run: re-allowlisting resumes future slots, it
+		// never replays this one late.
+		oc.nextRun = nextAfter
+		oc.lastRes += fmt.Sprintf("; next run %s (UTC)", nextAfter.Format(time.RFC3339))
+		return cronJobMissed, nextAfter, oc
+	}
 	return cronJobDue, nextAfter, nil
+}
+
+// allowlistSkip is the fire-time allowlist re-check (M-G6): when a
+// check is installed and the job's chat or stored requester is no
+// longer allowlisted, it logs the skip and returns the skip outcome
+// (the caller fills nextRun/disabled for the job kind). Nil means
+// the job may fire — including when no check is installed.
+func (s *CronScheduler) allowlistSkip(j *CronJob, chatID int64) *cronOutcome {
+	check := s.currentAllowlistCheck()
+	if check == nil || check(chatID, j.Requester) {
+		return nil
+	}
+	s.logf("chat %d: skipping job %q: chat/requester %d is no longer allowlisted (fire-time allowlist re-check)", chatID, j.ID, j.Requester)
+	return &cronOutcome{
+		jobID:    j.ID,
+		lastRes:  fmt.Sprintf("skipped: chat %d / requester %d is no longer allowlisted, so the scheduled turn did not run", chatID, j.Requester),
+		failures: j.ConsecutiveFailures,
+	}
 }
 
 // errCronJobGone marks a claim for a job that is absent from a

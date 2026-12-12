@@ -707,6 +707,14 @@ func run(args []string) int {
 	// Scheduler diagnostics through the app logger so the
 	// error-log tee captures them (M-F8 review P2-2).
 	cronSched.SetLogger(a.Logger)
+	// M-G6 fire-time allowlist re-check: a job authorised at
+	// schedule time must not fire after its chat/requester is
+	// removed from the allowlist (or its stored requester was
+	// hand-edited). Both halves of the gateway decision are
+	// re-checked, exactly as for an incoming message.
+	cronSched.SetAllowlistCheck(func(chatID, requesterID int64) bool {
+		return gw.IsChatAllowed(chatID) && gw.IsSenderAllowed(&messaging.TGUser{ID: requesterID})
+	})
 	cronSched.SetRunner(func(ctx context.Context, job tools.CronJob) (string, error) {
 		return runScheduledTurn(a, store, gw, ctx, job)
 	})
@@ -716,11 +724,14 @@ func run(args []string) int {
 	tools.SetCronCancelStopJob(a.Tools, cronSched.StopJob)
 	go cronSched.Run(ctx)
 	fmt.Fprintln(os.Stderr, "oriond: cron scheduler started (jobs in <dataDir>/chats/<id>/cron.json, times UTC)")
-	// F-A20-9: pending approvals/questions live only in memory,
-	// so a restart voids every card sent before it — note it at
-	// startup, so a later "no longer pending" toast on a dead
-	// card is diagnosable instead of mysterious.
-	fmt.Fprintf(os.Stderr, "oriond: note: approval/question cards from before this restart are void (pending approvals and questions do not survive a restart); tapping one answers that the request is no longer pending\n")
+	// M-F9: pending approval/question cards persist across a
+	// restart (pending-cards.json) and are restored until their
+	// original expiry — note it at startup, so a tap on a
+	// pre-restart card resolving as recorded-not-delivered (the
+	// waiting turn died with the old process; approving does not
+	// run the tool) is expected, not mysterious. (The F-A20-9
+	// line this replaces claimed cards were void on restart.)
+	fmt.Fprintf(os.Stderr, "oriond: note: pending approval/question cards from before this restart are restored until they expire; tapping one records the decision but does not run the tool or deliver the answer — re-send the request to run it\n")
 
 	// Daily budget threshold alert (F-A18-11, rc24): when a
 	// chat's usage today reaches the configured threshold, the

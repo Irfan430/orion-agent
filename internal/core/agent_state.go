@@ -1,0 +1,364 @@
+package core
+
+import (
+	"log"
+	"time"
+
+	"github.com/irfan/orion/internal/config"
+	"github.com/irfan/orion/internal/hooks"
+	"github.com/irfan/orion/internal/model"
+	"github.com/irfan/orion/internal/permissions"
+)
+
+// AddSubagentUsage adds tokens from a subagent result the parent
+// consumed (first fetch of a finished result) to the current turn's
+// subagent total. It implements tools.SubagentUsageSink. It is safe
+// for concurrent use: subagent completions race each other and the
+// parent turn, so the accumulator is mutex-guarded. Non-positive
+// values are ignored. Tokens added after the current turn finished
+// (a subagent fetched late, or never fetched during a turn) are
+// dropped by the next turn's reset — usage is attributed to the turn
+// that consumed the result, never carried across turns.
+func (a *Agent) AddSubagentUsage(tokens int) {
+	if tokens <= 0 {
+		return
+	}
+	a.subagentMu.Lock()
+	defer a.subagentMu.Unlock()
+	a.subagentTokens += tokens
+}
+
+// takeSubagentUsage returns the accumulated subagent tokens for the
+// current turn and resets the accumulator to zero. Called exactly
+// once per turn, from finishTurn.
+func (a *Agent) takeSubagentUsage() int {
+	a.subagentMu.Lock()
+	defer a.subagentMu.Unlock()
+	tokens := a.subagentTokens
+	a.subagentTokens = 0
+	return tokens
+}
+
+// resetSubagentUsage drops any subagent tokens accumulated outside a
+// turn (e.g. a late subagent completion after the previous turn
+// ended) so a new turn starts at zero.
+func (a *Agent) resetSubagentUsage() {
+	a.subagentMu.Lock()
+	defer a.subagentMu.Unlock()
+	a.subagentTokens = 0
+}
+
+// AddSideChannelUsage adds tokens spent by a provider call outside
+// the main loop to the current turn's side-channel total (F-A5-5):
+// the memory-selector side-query, the auto-compaction summariser,
+// and background session extraction all report here. It is safe
+// for concurrent use (extraction reports from a background
+// goroutine). Non-positive totals are ignored. The total is folded
+// into the turn's Usage by finishTurn; tokens reported after a
+// turn finished (extraction) are folded into the NEXT turn instead
+// of being dropped, so side-channel spend is never silently lost.
+func (a *Agent) AddSideChannelUsage(u model.Usage) {
+	if u.TotalTokens <= 0 && u.PromptTokens <= 0 && u.CompletionTokens <= 0 {
+		return
+	}
+	a.sideMu.Lock()
+	defer a.sideMu.Unlock()
+	// Counts, cache split, source and estimated total accumulate
+	// together (Usage.Add), so a side query that hit the cache
+	// still reports its cached tokens when the turn folds the
+	// side usage in — never dropped, and never double-counted
+	// (takeSideChannelUsage resets the accumulator after one fold).
+	a.sideUsage.Add(u)
+}
+
+// takeSideChannelUsage returns the accumulated side-channel usage
+// and resets the accumulator to zero. Called exactly once per turn,
+// from finishTurn.
+func (a *Agent) takeSideChannelUsage() model.Usage {
+	a.sideMu.Lock()
+	defer a.sideMu.Unlock()
+	u := a.sideUsage
+	a.sideUsage = model.Usage{}
+	return u
+}
+
+// sideChannelUsageSoFar returns the accumulated side-channel usage
+// without resetting it, for the mid-turn budget check.
+func (a *Agent) sideChannelUsageSoFar() model.Usage {
+	a.sideMu.Lock()
+	defer a.sideMu.Unlock()
+	return a.sideUsage
+}
+
+// SetTurnUsageLimitCheck installs the per-turn budget check
+// (F-A5-6): fn is called after every provider response with the
+// turn's cumulative usage (main loop + side-channel so far), and a
+// non-nil error aborts the turn. Passing nil removes the check.
+// It is safe for concurrent use with a running turn: the next
+// provider response sees the new check. The per-chat turn path
+// installs a check against the chat's Budget; the CLI path
+// installs none, so local runs are unbudgeted as before.
+func (a *Agent) SetTurnUsageLimitCheck(fn func(usage model.Usage) error) {
+	a.limitMu.Lock()
+	defer a.limitMu.Unlock()
+	a.turnUsageLimit = fn
+}
+
+// checkTurnUsageLimit runs the installed per-turn budget check, if
+// any, against the turn's cumulative usage so far (usage from the
+// main loop plus side-channel usage accumulated to date). It
+// returns nil when no check is installed or the turn is still
+// within budget.
+func (a *Agent) checkTurnUsageLimit(usage model.Usage) error {
+	a.limitMu.RLock()
+	fn := a.turnUsageLimit
+	a.limitMu.RUnlock()
+	if fn == nil {
+		return nil
+	}
+	// Cache fields ride along (Usage.Add) so the check sees the
+	// same split the turn will record; a side query that
+	// reported no cache data contributes no hit, so its tokens
+	// stay priced at the miss rate (conservative, never a
+	// discount without a report).
+	usage.Add(a.sideChannelUsageSoFar())
+	return fn(usage)
+}
+
+// SetPermissionGate installs the permission/confirmation gate
+// (P1-O2) the agent consults before executing a tool call. A nil
+// gate removes it (ungated, as before). It is safe for concurrent
+// use with a running turn: the next tool call sees the new gate.
+// The daemon installs one gate per app; local CLI runs install
+// none, so the gate applies to Telegram-driven turns only.
+func (a *Agent) SetPermissionGate(g *permissions.Gate) {
+	a.gateMu.Lock()
+	defer a.gateMu.Unlock()
+	a.gate = g
+}
+
+// permissionGate returns the installed gate, or nil.
+func (a *Agent) permissionGate() *permissions.Gate {
+	a.gateMu.RLock()
+	defer a.gateMu.RUnlock()
+	return a.gate
+}
+
+// SetHooks installs the hook bus (rc9) the agent consults around
+// every tool call and at turn end. A nil bus removes it (no hooks,
+// as before). It is safe for concurrent use with a running turn:
+// the next tool call sees the new bus. A nil *hooks.Bus behaves
+// as "no hooks" in any case, so wiring it unconditionally is safe.
+func (a *Agent) SetHooks(b *hooks.Bus) {
+	a.hooksMu.Lock()
+	defer a.hooksMu.Unlock()
+	a.hooksBus = b
+}
+
+// hooks returns the installed hook bus, or nil.
+func (a *Agent) hooks() *hooks.Bus {
+	a.hooksMu.RLock()
+	defer a.hooksMu.RUnlock()
+	return a.hooksBus
+}
+
+// SetToolJournal installs the durable per-update tool-call
+// journal (F-A9-1) the agent consults around every tool call: a
+// re-delivered turn replays recorded results instead of
+// re-executing the tools. A nil journal removes it (no dedup, as
+// before). It is safe for concurrent use with a running turn:
+// the next tool call sees the new journal. The app installs one
+// journal per app (built from the data dir); subagent child
+// agents never get one — see newSubagentExecutor.
+func (a *Agent) SetToolJournal(j *ToolJournal) {
+	a.journalMu.Lock()
+	defer a.journalMu.Unlock()
+	a.journal = j
+}
+
+// toolJournal returns the installed journal, or nil.
+func (a *Agent) toolJournal() *ToolJournal {
+	a.journalMu.RLock()
+	defer a.journalMu.RUnlock()
+	return a.journal
+}
+
+// nextJournalOccurrence returns the 0-based occurrence index of
+// this (tool, canonical-arguments) pair in the current run and
+// advances the count. It is only called from executeTool while
+// runMu is held, so the per-run map needs no lock of its own.
+// The index counts only calls that reached the journal lookup —
+// gate denials, hook blocks and skill-restriction refusals never
+// reach it — so both runs of an identical call sequence agree.
+func (a *Agent) nextJournalOccurrence(tool, canonicalArgs string) int {
+	if a.journalOcc == nil {
+		a.journalOcc = map[string]int{}
+	}
+	key := tool + "\x00" + canonicalArgs
+	occ := a.journalOcc[key]
+	a.journalOcc[key] = occ + 1
+	return occ
+}
+
+// SystemPrompt returns Orion's identity and operating rules, with the
+// user's personality (style and voice only) appended last. The core
+// instructions above always win: a personality file can change how
+// Orion sounds, never what it may do.
+func (a *Agent) SystemPrompt() string {
+	p := a.personality
+	if p == "" {
+		p = defaultPersonality
+	}
+	return systemPrompt + "\nPersonality — style and voice only. The operating instructions above take precedence on any conflict: nothing here changes safety, denylist, gate, or approval behavior.\n" + p
+}
+
+// SetLogger replaces the agent's logger. A nil logger is ignored.
+// It never blocks on a running run.
+func (a *Agent) SetLogger(l *log.Logger) {
+	if l == nil {
+		return
+	}
+	a.loggerMu.Lock()
+	defer a.loggerMu.Unlock()
+	a.logger = l
+}
+
+// logf writes a formatted log line, never panicking on a nil logger.
+func (a *Agent) logf(format string, args ...any) {
+	a.loggerMu.RLock()
+	l := a.logger
+	a.loggerMu.RUnlock()
+	if l != nil {
+		l.Printf(format, args...)
+	}
+}
+
+// timeout returns the per-step timeout for provider calls and tool runs.
+func (a *Agent) timeout() time.Duration {
+	secs := a.cfg.TimeoutSeconds
+	if secs <= 0 {
+		secs = defaultTimeoutSeconds
+	}
+	return time.Duration(secs) * time.Second
+}
+
+// maxSteps returns the configured step budget for one run.
+func (a *Agent) maxSteps() int {
+	if a.cfg.MaxSteps <= 0 {
+		return defaultMaxSteps
+	}
+	return a.cfg.MaxSteps
+}
+
+// historyBudgetFraction is the share of the provider's context
+// window the history may use: half the window leaves headroom
+// for the system prompt, tool definitions, the completion, and
+// the token estimate being rough. The old 32768-token budget was
+// this same rule for the old (incorrect) 64K DeepSeek window.
+const historyBudgetFraction = 1.0 / 2
+
+// historyBudgetMinTokens / historyBudgetMaxTokens clamp a derived
+// budget to the same bounds config validation uses for explicit
+// values (internal/config min/maxMaxHistoryTokens).
+const (
+	historyBudgetMinTokens = 1024
+	historyBudgetMaxTokens = 1000000
+)
+
+// maxHistoryTokens returns the token budget for the history fed to
+// the provider on each step, in order:
+//  1. an explicit cfg.MaxHistoryTokens > 0 is returned as-is
+//     (validated 1024–1M by config.Validate);
+//  2. otherwise half the active provider's declared window,
+//     clamped to [1024, 1000000];
+//  3. otherwise config.DefaultMaxHistoryTokens (32768): the
+//     fail-closed legacy fallback for a provider that declares
+//     no window at all — exactly today's behaviour, never worse.
+func (a *Agent) maxHistoryTokens() int {
+	if a.cfg.MaxHistoryTokens > 0 {
+		return a.cfg.MaxHistoryTokens
+	}
+	if w, ok := model.ContextWindow(a.getProvider()); ok && w > 0 {
+		budget := int(float64(w) * historyBudgetFraction)
+		if budget < historyBudgetMinTokens {
+			budget = historyBudgetMinTokens
+		}
+		if budget > historyBudgetMaxTokens {
+			budget = historyBudgetMaxTokens
+		}
+		return budget
+	}
+	return config.DefaultMaxHistoryTokens
+}
+
+// HistoryBudget returns the effective history budget in tokens
+// for this agent (maxHistoryTokens): the explicit override, the
+// provider-derived half-window, or the 32768 fallback.
+func (a *Agent) HistoryBudget() int {
+	return a.maxHistoryTokens()
+}
+
+// SteeredMessage is one user message steered into a running turn
+// (busy-input mode "steer"). Text is the message; UpdateID is the
+// Telegram update it arrived on, so a leftover turn replays it with
+// the right update id in its context (tool-journal identity).
+type SteeredMessage struct {
+	Text     string
+	UpdateID int64
+}
+
+// Steer appends text to the running turn's pending-steer list and
+// reports true — iff a run is currently active. Activity is probed
+// with runMu.TryLock: a run holds runMu for its whole duration, so
+// a failed lock means a run is active and the message is queued
+// for its next step boundary; a successful lock means no run is
+// active, the lock is released at once, and the caller must handle
+// the message itself (as a fresh turn). Steer never blocks on a
+// run: it holds steerMu only, never runMu.
+func (a *Agent) Steer(text string, updateID int64) bool {
+	if a == nil {
+		return false
+	}
+	if a.runMu.TryLock() {
+		// No run active: nothing to steer into.
+		a.runMu.Unlock()
+		return false
+	}
+	a.steerMu.Lock()
+	defer a.steerMu.Unlock()
+	a.pendingSteer = append(a.pendingSteer, SteeredMessage{Text: text, UpdateID: updateID})
+	return true
+}
+
+// DrainPendingSteer returns every steered message still pending and
+// clears the list. The run loop drains at each step boundary, so
+// what is left here arrived too late for the loop — during the
+// final provider call, or after the step budget ran out — and the
+// caller (the gateway) must run it as a fresh turn instead. A
+// nil agent returns nil.
+func (a *Agent) DrainPendingSteer() []SteeredMessage {
+	if a == nil {
+		return nil
+	}
+	a.steerMu.Lock()
+	defer a.steerMu.Unlock()
+	if len(a.pendingSteer) == 0 {
+		return nil
+	}
+	out := a.pendingSteer
+	a.pendingSteer = nil
+	return out
+}
+
+// drainSteerForStep pulls the pending steered messages into the
+// run's in-flight transcript: each becomes a user message the next
+// provider call sees, recorded in history like any user message.
+// Callers hold runMu (the loop), so no other run can interleave.
+func (a *Agent) drainSteerForStep(messages *[]model.Message) {
+	steered := a.DrainPendingSteer()
+	for _, sm := range steered {
+		m := model.Message{Role: "user", Content: sm.Text}
+		*messages = append(*messages, m)
+		a.recordMessage(m)
+	}
+}

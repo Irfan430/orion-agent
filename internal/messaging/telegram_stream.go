@@ -1,0 +1,1687 @@
+package messaging
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/irfan/orion/internal/core"
+	"github.com/irfan/orion/internal/model"
+	"github.com/irfan/orion/internal/security"
+)
+
+// PollStream loops on GetUpdates until ctx is cancelled, delivering
+// each incoming message with non-empty text to handler and sending the
+// handler's reply back to the same chat, with a live Hermes-style
+// terminal card rendered from the handler's progress events.
+//
+//   - Before the handler runs, a "typing" chat action is sent and
+//     re-sent every 4s until the handler returns.
+//   - The terminal card is created lazily on the first ToolCallStarted
+//     event and edited in place on later events, throttled to at most
+//     one edit per second (bursts coalesce; a final edit is always
+//     done when the handler returns, if the render changed since the
+//     last successful edit). A failed edit falls back to sending a
+//     fresh card message and editing that one instead. A turn with no
+//     tool calls sends no card at all.
+//   - Reply text streams (P2-3): EventTextDelta events feed a
+//     plain-text message edited in place as text arrives
+//     (throttled, short replies stay whole — see stream_reply.go).
+//     The final edit is the complete reply exactly as the
+//     whole-message path sends it; any streaming failure degrades
+//     to that whole-message send.
+//   - A handler error is reported to the user as
+//     "Sorry, I hit an error: <err>" (redacted, split/capped by
+//     SendMessage); polling continues. If a card exists, it gets a
+//     final edit first so the card shows the failed state. If reply
+//     text already streamed, the streamed message's final state is
+//     the partial text plus the error note instead.
+//   - When the handler returns stats != nil, the footer from
+//     FormatFooter(stats) is appended to the reply; nil stats means
+//     no footer. An empty reply sends nothing (unless partial text
+//     already streamed, which is then marked stopped).
+//   - A transient GetUpdates error backs off (1s, doubling to a 5s max)
+//     and polling continues. A fatal one (401/403/409: revoked token,
+//     blocked bot, another poller) returns an error instead.
+//   - ctx cancellation returns nil cleanly.
+//   - A handler panic is reported to the chat like a handler error
+//     and polling continues; it never kills the daemon.
+//
+// Updates are handled concurrently, bounded by maxPollHandlers, with
+// best-effort per-chat ordering (striped locks). When ctx is cancelled
+// PollStream returns nil promptly; handlers already running are left
+// to finish (their reply sends use the cancelled ctx and fail
+// best-effort, as before).
+//
+// Each batch is dispatched in two passes (F-A7-P2-3): all callback
+// queries first, then messages. A message earlier in a batch must
+// never delay a tap later in that batch behind a turn slot.
+// The getUpdates offset advances only as updates complete,
+// are dropped, or are skipped — and only past the longest
+// contiguous run of decided updates — so a crash mid-turn
+// re-delivers the in-flight update instead of confirming and
+// losing it (F-A8-2: confirmation happens on handler
+// completion, never at spawn).
+// isVisionError reports whether err looks like a provider
+// rejecting image input (F-A17-10): the model/provider cannot
+// take images, and the provider says so with a 400/bad-request
+// that mentions images, vision, or multimodal input. Both halves
+// must match — a bare 400 (malformed request, over-long context)
+// is a different failure and must keep its own error text, and
+// an "image" mention without a rejection is not an error at all.
+func isVisionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	mentionsImage := strings.Contains(s, "image") ||
+		strings.Contains(s, "vision") ||
+		strings.Contains(s, "multimodal") ||
+		strings.Contains(s, "picture") ||
+		strings.Contains(s, "photo")
+	if !mentionsImage {
+		return false
+	}
+	return strings.Contains(s, "400") ||
+		strings.Contains(s, "bad request") ||
+		strings.Contains(s, "not support") ||
+		strings.Contains(s, "unsupported") ||
+		strings.Contains(s, "invalid")
+}
+
+// userErrorMessage renders a handler error for the chat: a vision
+// rejection becomes the honest cannot-see message instead of the
+// raw provider "status 400" text (F-A17-10); anything else keeps
+// the redacted "Sorry, I hit an error" form.
+func userErrorMessage(err error) string {
+	if isVisionError(err) {
+		return CannotSeeImagesMessage
+	}
+	return security.RedactSecrets(fmt.Sprintf("Sorry, I hit an error: %v", err))
+}
+
+// visionSupported reports whether the chat's current provider/model
+// can see images (model.SupportsVision). No modelInfo installed, or
+// an unknown pair, means unsupported — fail closed, never pretend.
+func (g *TelegramGateway) visionSupported(chatID int64) bool {
+	if g == nil || g.modelInfo == nil {
+		return false
+	}
+	provider, modelName := g.modelInfo(chatID)
+	return model.SupportsVision(provider, modelName)
+}
+
+// errPhotoTooLarge marks a download refused for exceeding
+// MaxPhotoBytes, so handlePhoto can answer with the too-large
+// message instead of the generic download-failed one.
+var errPhotoTooLarge = errors.New("messaging: telegram photo exceeds MaxPhotoBytes")
+
+// downloadPhoto fetches one Telegram photo by file_id: getFile
+// resolves the file path, then the bytes are downloaded from the
+// file host ({baseURL}/file/bot<token>/<path>) — the same base URL
+// the gateway already uses, so tests can point it at a fake server
+// with WithBaseURL. Only the bytes are returned; the MIME type is
+// sniffed from them by the caller (never trusted from Telegram).
+// The download is capped at MaxPhotoBytes: a larger photo is
+// refused with errPhotoTooLarge before its bytes are held in
+// memory. The token never appears in a returned error or log line:
+// the URL is built with PathEscape like call() does, and errors
+// name only the method.
+func (g *TelegramGateway) downloadPhoto(ctx context.Context, fileID string) ([]byte, error) {
+	data, _, err := g.downloadFile(ctx, fileID, MaxPhotoBytes, errPhotoTooLarge, "photo")
+	return data, err
+}
+
+// downloadVoice fetches one voice note / audio file by file_id,
+// capped at MaxVoiceBytes (errVoiceTooLarge past it). The
+// Telegram file_path rides along so the transcription upload
+// can carry the real audio extension.
+func (g *TelegramGateway) downloadVoice(ctx context.Context, fileID string) ([]byte, string, error) {
+	return g.downloadFile(ctx, fileID, MaxVoiceBytes, errVoiceTooLarge, "voice")
+}
+
+// downloadFile is the shared getFile + capped download behind
+// downloadPhoto and downloadVoice. kind names the attachment in
+// errors ("photo"/"voice"); tooLarge is the sentinel returned
+// past maxBytes, refused before the bytes are held in memory
+// beyond the cap. The token never appears in a returned error:
+// the URL is built with PathEscape like call() does, and errors
+// name only the method/kind.
+func (g *TelegramGateway) downloadFile(ctx context.Context, fileID string, maxBytes int64, tooLarge error, kind string) ([]byte, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	result, err := g.call(ctx, "getFile", url.Values{"file_id": {fileID}}, nil)
+	if err != nil {
+		return nil, "", fmt.Errorf("messaging: telegram getFile: %w", err)
+	}
+	var file struct {
+		FilePath string `json:"file_path"`
+	}
+	if err := json.Unmarshal(result, &file); err != nil {
+		return nil, "", fmt.Errorf("messaging: telegram getFile: decode response: %w", err)
+	}
+	if strings.TrimSpace(file.FilePath) == "" {
+		return nil, "", errors.New("messaging: telegram getFile: empty file_path")
+	}
+	endpoint := fmt.Sprintf("%s/file/bot%s/%s", g.baseURL, url.PathEscape(g.token), strings.TrimPrefix(file.FilePath, "/"))
+	client := g.client
+	if client == nil {
+		client = http.DefaultClient
+	}
+	// The file GET is not a Bot API envelope call, but it can still
+	// be flood-controlled: retry a 429 after its Retry-After header
+	// (P0 #4) instead of failing the photo/voice download outright.
+	for attempt := 0; ; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			// Safe to log: g.redact returns the token-free wrapper; the
+			// raw err embeds the endpoint (and the token) and must never
+			// be logged (STT review minor 1 — PollStream logs download
+			// errors verbatim).
+			return nil, "", g.redact(fmt.Errorf("messaging: telegram download %s: %w", kind, err))
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			// Safe to log: g.redact returns the token-free wrapper. The
+			// raw *url.Error embeds the request URL — /file/bot<token>/…
+			// — and must never be logged or unwrapped for logging.
+			return nil, "", g.redact(fmt.Errorf("messaging: telegram download %s: %w", kind, err))
+		}
+		if resp.StatusCode == http.StatusTooManyRequests && attempt < telegramMaxRateLimitAttempts-1 {
+			apiErr := &apiError{Method: "download", StatusCode: resp.StatusCode}
+			apiErr.RetryAfter = retryAfterFromHeader(resp.Header.Get("Retry-After"))
+			resp.Body.Close()
+			wait := apiErr.rateLimitWait(telegramRateLimitMaxWait)
+			g.logf("telegram download %s: rate limited (429), retrying in %s (attempt %d/%d)", kind, wait, attempt+2, telegramMaxRateLimitAttempts)
+			if err := g.sleepRateLimit(ctx, wait); err != nil {
+				return nil, "", fmt.Errorf("messaging: telegram download %s: waiting out rate limit: %w", kind, err)
+			}
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			status := resp.StatusCode
+			resp.Body.Close()
+			return nil, "", fmt.Errorf("messaging: telegram download %s: HTTP %d", kind, status)
+		}
+		data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+		resp.Body.Close()
+		if err != nil {
+			return nil, "", fmt.Errorf("messaging: telegram download %s: read response: %w", kind, err)
+		}
+		if int64(len(data)) > maxBytes {
+			return nil, "", tooLarge
+		}
+		return data, file.FilePath, nil
+	}
+}
+
+func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) error {
+	if handler == nil {
+		return errors.New("messaging: telegram PollStream: handler must not be nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	backoff := time.Second
+	const maxBackoff = 5 * time.Second
+
+	// Poll-recovery baseline: the watchdog counts from loop start until
+	// the first completed poll (see notePollLoopStarted).
+	g.notePollLoopStarted()
+
+	// Semaphore bounding concurrent handlers; striped locks serialise
+	// handlers for the same chat (best-effort per-chat ordering).
+	sem := make(chan struct{}, maxPollHandlers)
+	// cbSem bounds concurrent callback handlers SEPARATELY from
+	// turns (rc11 W7): a callback query (an inline-keyboard tap) is
+	// a millisecond Resolve, but a turn handler holds its sem slot
+	// for the whole turn — including a 90s approval wait and
+	// multi-minute model runs. When callbacks shared the turn
+	// semaphore, all 8 slots held meant the poll loop blocked
+	// acquiring a slot for a tap and the callback was never
+	// dispatched: zero tap lines, gate timed out, polling stalled
+	// for every chat (the live rc10 incident, cards 245 and 253).
+	// Callbacks must never wait behind turns.
+	cbSem := make(chan struct{}, maxPollHandlers)
+	// handlers tracks the spawned reply handlers (callback, photo,
+	// media) that log via g.logf (rc25, found by the -race run:
+	// TestW4's callback handler logged "context canceled" AFTER
+	// PollStream returned, racing TestDaemonDebugEndpointEnabled's
+	// capture() swap of the global os.Stderr — g.logf reads that
+	// global at call time). PollStream waits for these handlers
+	// before returning (defer handlers.Wait()), so no handler logs
+	// after return. The turn handler (handle) is NOT tracked: it
+	// runs the full turn and never calls g.logf, so it cannot race
+	// on os.Stderr, and waiting for it would delay shutdown for
+	// the whole turn.
+	var handlers sync.WaitGroup
+	defer handlers.Wait()
+	var chatLocks [64]sync.Mutex
+	chatLock := func(chatID int64) *sync.Mutex {
+		return &chatLocks[uint64(chatID)%uint64(len(chatLocks))]
+	}
+
+	// Offset confirmation tracker (F-A8-2). The offset is a single
+	// watermark and advances ONLY when a handler COMPLETES — never
+	// at spawn. rc12 confirmed an update the moment its handler
+	// goroutine was spawned, so the next getUpdates re-issued with
+	// the advanced offset confirmed the in-flight turn
+	// server-side; a crash/restart any time during a minutes-long
+	// turn then lost the update permanently (never re-delivered,
+	// no reply). Four silent VM reboots happened on 2026-11-13,
+	// so this was live risk, not theory.
+	//
+	// Semantics (at-least-once):
+	//   - "Decided" means the handler finished (reply sent, or
+	//     callback answered, or panic recovered and apology
+	//     sent, or photo answered with the cannot-see reply) or
+	//     the update was deliberately dropped/skipped
+	//     (non-allowlisted sender/chat, empty text with no
+	//     photo). An update
+	//     whose handler is still running is NOT decided, and the
+	//     watermark stays behind it — and behind every later
+	//     update too, because the watermark only advances past
+	//     the longest contiguous run of decided updates.
+	//   - A re-delivered update (after a crash mid-turn Telegram
+	//     re-delivers every unconfirmed update for 24h) is
+	//     re-dispatched and the turn runs again — but its tools
+	//     do NOT re-run blindly (F-A9-1): the handler carries
+	//     the update id in its context (see WithUpdateID below)
+	//     and the agent loop replays recorded tool results from
+	//     the durable tool journal instead of re-executing them
+	//     (see core.ToolJournal). Subagent lifecycle tools are
+	//     excluded from the journal — their results reference
+	//     in-process state that does not survive a restart — so
+	//     they re-execute against the live Manager, and the
+	//     run-1 child is dead with the old process, so no work
+	//     is duplicated. A re-delivered turn may still send a
+	//     second reply when the killed run had already replied
+	//     but was not yet confirmed (the confirmation window
+	//     is microseconds, so this is rare) — the journal
+	//     dedups tool execution, not replies. What IS
+	//     guaranteed: a turn is never dispatched twice
+	//     CONCURRENTLY — inFlight dedupes re-fetched updates
+	//     while their handler is still running, and the
+	//     per-chat lock serialises a re-run against any turn
+	//     for the same chat.
+	//   - If a handler blocks forever, the watermark stays
+	//     behind it forever: later updates are still fetched
+	//     and dispatched (the poll loop does not stall behind
+	//     one turn), but they are never confirmed past it. The
+	//     loop re-fetches the in-flight update on every poll;
+	//     when a fetch makes no progress at all (every update
+	//     in it was already in-flight) the loop waits for a
+	//     completion signal (up to 1s) instead of spinning a
+	//     tight re-fetch loop. This is the at-least-once price,
+	//     and it is bounded: at most one extra getUpdates per
+	//     second per stuck turn.
+	//   - The watermark is persisted on every advance when
+	//     WithOffsetPersistence is set (the daemon always sets
+	//     it) and reloaded at construction, so on daemon restart
+	//     polling resumes past every decided update: completed
+	//     turns and commands do not replay, and a /restart update
+	//     — confirmed before the restart is triggered, see
+	//     ConfirmCurrentUpdate — cannot restart the daemon a
+	//     second time (live 2026-12-12, when the offset was
+	//     in-memory only and exit-42 raced the confirming poll).
+	//     Only undecided (in-flight at exit) updates re-deliver,
+	//     per the at-least-once semantics above. Without
+	//     persistence (hand-built gateways) the offset starts at
+	//     0 and Telegram re-delivers everything unconfirmed
+	//     within its 24h window, as before.
+	var confirmMu sync.Mutex
+	nextConfirm := g.Offset()
+	decided := make(map[int64]bool)
+	// Seed with the persisted decided-ahead set: updates decided
+	// before the last exit but stuck behind an in-flight earlier
+	// update (a /restart behind a slow turn) must be recognised
+	// as decided when Telegram re-delivers them, never
+	// re-dispatched. The watermark passes them once the earlier
+	// update decides.
+	g.offsetPersistMu.Lock()
+	for id := range g.offsetAhead {
+		if id >= nextConfirm {
+			decided[id] = true
+		}
+	}
+	g.offsetPersistMu.Unlock()
+	// The loader accepts a decided-ahead id equal to the watermark,
+	// so seeding can leave nextConfirm sitting ON a decided id.
+	// Consume the contiguous decided run now: the dispatch skip
+	// for a decided update makes no progress and never calls
+	// markDecided, so without this a batch containing only those
+	// decided updates would re-fetch every second forever.
+	if decided[nextConfirm] {
+		for decided[nextConfirm] {
+			nextConfirm++
+		}
+		_ = g.advanceOffsetTo(nextConfirm) // persist failure already logged
+	}
+	inFlight := make(map[int64]bool)
+	// logged tracks update ids whose "received update" line was
+	// already emitted (F-A23-POLL). The watermark only advances
+	// when a handler completes, so while a turn runs every poll
+	// re-fetches the in-flight batch — and the old code logged
+	// every re-fetch, so one 5-minute turn produced 639 lines
+	// for 8 distinct updates (update 181487784 alone 243x).
+	// The diagnostic value ("did getUpdates return this
+	// update?") is fully carried by the first line; re-logging
+	// it adds only noise that buries real signal. Pruned with
+	// decided, against the same fetch offset, so it stays
+	// bounded. Only the poll loop touches it (see logOnce).
+	logged := make(map[int64]bool)
+	// completed is signalled (non-blocking, depth 1) on every
+	// markDecided, so the poll loop can wake promptly from its
+	// no-progress wait when a handler finishes.
+	completed := make(chan struct{}, 1)
+	notifyCompleted := func() {
+		select {
+		case completed <- struct{}{}:
+		default:
+		}
+	}
+	// markDecided records update id as finished and advances the
+	// watermark past the longest contiguous run of decided
+	// updates starting at nextConfirm. It is called only from a
+	// handler's defer (on completion) or synchronously for a
+	// deliberately dropped/skipped update — never at spawn.
+	//
+	// NOTE: markDecided deliberately does NOT delete decided
+	// entries as the watermark passes them. A getUpdates call
+	// issued with an older offset can still be in flight (a
+	// long poll lasts up to 30s) while handlers complete and
+	// the watermark advances; when that stale batch returns,
+	// it still contains the already-decided updates, and the
+	// dispatch loop must recognise them as decided to skip
+	// them instead of running those turns a second time. The
+	// entries are pruned only in the poll loop, against the
+	// offset the batch being processed was fetched with (see
+	// below): an id below that offset can never be returned
+	// again, by this batch or any later one.
+	markDecided := func(id int64) error {
+		confirmMu.Lock()
+		decided[id] = true
+		delete(inFlight, id)
+		for decided[nextConfirm] {
+			nextConfirm++
+		}
+		next := nextConfirm
+		// Decided ids the watermark cannot pass yet persist as
+		// decided-ahead, so a /restart confirmed behind a slow
+		// turn cannot replay after the restart either.
+		var ahead []int64
+		for d := range decided {
+			if d >= next {
+				ahead = append(ahead, d)
+			}
+		}
+		confirmMu.Unlock()
+		err := g.advanceOffsetToAhead(next, ahead)
+		notifyCompleted()
+		return err
+	}
+	// Install markDecided as the gateway's confirm hook for this
+	// loop's lifetime, so ConfirmCurrentUpdate (the /restart path)
+	// can decide+persist its update before triggering the restart.
+	// Cleared on return: a confirm after the loop stops must fail
+	// loudly rather than skip undecided earlier updates.
+	g.mu.Lock()
+	g.pollConfirm = markDecided
+	g.mu.Unlock()
+	defer func() {
+		g.mu.Lock()
+		g.pollConfirm = nil
+		g.mu.Unlock()
+	}()
+	if g.offsetLoadErr != nil {
+		g.logf("%v", g.offsetLoadErr)
+	}
+	// isDecided reports whether update id already finished (or
+	// was deliberately dropped/skipped) but is still waiting
+	// behind the watermark for an earlier in-flight update.
+	// Such an update is re-fetched on every poll until the
+	// watermark passes it — it must be skipped, not dispatched
+	// again, or a fast turn behind a slow one would re-run on
+	// every poll cycle.
+	isDecided := func(id int64) bool {
+		confirmMu.Lock()
+		defer confirmMu.Unlock()
+		return decided[id]
+	}
+	// markInFlight claims update id for a handler that is about
+	// to be spawned; it returns false when a handler for id is
+	// already running (a re-fetch of an in-flight update), in
+	// which case the caller must NOT dispatch it again.
+	markInFlight := func(id int64) bool {
+		confirmMu.Lock()
+		defer confirmMu.Unlock()
+		if inFlight[id] {
+			return false
+		}
+		inFlight[id] = true
+		return true
+	}
+	// unmarkInFlight releases a claim made by markInFlight when
+	// the handler was never spawned (semaphore acquisition lost
+	// to ctx cancellation), so the update can be dispatched on
+	// the next poll instead of staying claimed forever.
+	unmarkInFlight := func(id int64) {
+		confirmMu.Lock()
+		defer confirmMu.Unlock()
+		delete(inFlight, id)
+	}
+	// logOnce reports whether update id's receipt line still
+	// needs emitting, claiming it when it does: the first receipt
+	// of an id logs, every re-fetch of the same id (in-flight or
+	// decided-but-behind-the-watermark) is silent (F-A23-POLL).
+	// Delivery semantics are untouched — this only gates the log
+	// line; dispatch, isDecided/markInFlight and the watermark
+	// are unchanged.
+	logOnce := func(id int64) bool {
+		confirmMu.Lock()
+		defer confirmMu.Unlock()
+		if logged[id] {
+			return false
+		}
+		logged[id] = true
+		return true
+	}
+	// noteBatchStart handles the first update of a fetched batch
+	// starting above the watermark (a gap that cannot occur on
+	// the real API, where update_ids are contiguous): the run
+	// starts at that update instead of stalling forever below
+	// it — unless an in-flight update sits below it, in which
+	// case the watermark must stay behind that update.
+	noteBatchStart := func(firstID int64) {
+		confirmMu.Lock()
+		jumped := false
+		if firstID > nextConfirm {
+			jumped = true
+			for id := range inFlight {
+				if id < firstID {
+					jumped = false
+					break
+				}
+			}
+			if jumped {
+				nextConfirm = firstID
+				// The jump can land nextConfirm on a seeded
+				// decided id; consume the contiguous decided
+				// run for the same liveness reason as at
+				// seeding (the dispatch skip makes no
+				// progress on its own).
+				for decided[nextConfirm] {
+					nextConfirm++
+				}
+			}
+		}
+		next := nextConfirm
+		confirmMu.Unlock()
+		// Advancing the offset to nextConfirm is safe: the
+		// offset is inclusive (getUpdates returns updates with
+		// id >= offset), so pointing it at the lowest undecided
+		// update still re-delivers that update — it confirms
+		// nothing. It keeps Offset() meaningful (the next
+		// unconfirmed update id) while a turn is in-flight,
+		// instead of leaving it at its pre-batch value.
+		if jumped {
+			_ = g.advanceOffsetTo(next) // persist failure already logged
+		}
+	}
+
+	// handleMedia answers a non-photo media message (F-A18-9):
+	// the honest cannot-process reply for its kind, never a turn
+	// (the model never received the attachment) and never
+	// silence. It mirrors handlePhoto's confirmation discipline
+	// (markDecided on completion, never at spawn) and takes the
+	// per-chat lock, so a media reply cannot overtake a turn for
+	// the same chat. The send is best-effort, like every other
+	// reply: a failed send must not kill polling.
+	handleMedia := func(upd Update, kind string) {
+		// Registered first, so it runs LAST (rc25; see
+		// handlePhoto).
+		defer handlers.Done()
+		defer markDecided(upd.UpdateID)
+		defer func() { <-sem }()
+		lock := chatLock(upd.Message.Chat.ID)
+		lock.Lock()
+		defer lock.Unlock()
+		g.logf("telegram poll: %s from chat %d answered with cannot-process reply (no %s support)", kind, upd.Message.Chat.ID, kind)
+		g.sendFinalReply(ctx, upd.Message.Chat.ID, "cannot-process reply", cannotProcessMediaMessage(kind))
+	}
+
+	// handleTurn runs one turn for an update: the body shared by the
+	// text path (handle) and the photo path (handlePhoto, when the
+	// chat's model supports vision). text is the user text — the
+	// message text, or a photo's caption (or the default prompt
+	// when the photo has no caption) — and images is nil for a
+	// text-only turn. It owns the per-chat lock and the panic
+	// recovery; the caller owns markDecided and the semaphore slot
+	// (see handle / handlePhoto). A photo turn never answers a
+	// pending ask_user_question: replyChainTryAnswer reads the
+	// message text, which is empty for a photo, so it returns
+	// false and the photo runs as a normal turn.
+	handleTurn := func(upd Update, text string, images []model.ImageContent) {
+		// panicStream is the running turn's reply streamer, set
+		// once the turn starts (below): a handler panic after text
+		// already streamed must finalise that message with the
+		// apology instead of leaving a dangling half reply above
+		// a separate apology message (P2-3).
+		var panicStream *replyStreamer
+		// A panic in the handler (the agent loop) must not kill the
+		// daemon: report it to the chat like any other handler error
+		// and keep polling.
+		defer func() {
+			if r := recover(); r != nil {
+				var msg string
+				if rerr, ok := r.(error); ok && isVisionError(rerr) {
+					msg = CannotSeeImagesMessage
+				} else {
+					msg = fmt.Sprintf("Sorry, I hit an error: %v", r)
+					// Redact before sending: a handler panic value
+					// could carry a provider/config error with a key.
+					msg = security.RedactSecrets(msg)
+				}
+				// Best effort: a failed apology must not kill polling.
+				if panicStream == nil || !panicStream.finishError(msg) {
+					g.sendFinalReply(ctx, upd.Message.Chat.ID, "panic apology", msg)
+				}
+			}
+		}()
+		// Dispatch-time stamp (busy state + FIFO ticket), read
+		// once and deleted here: the handler reads the stamp
+		// instead of looking the state up live (see
+		// stampDispatch). Every return path below — a consumed
+		// reply-chain answer, a steered message, a normal turn,
+		// a panic — releases the ticket, so the queue can never
+		// stall behind a handle that left without running a
+		// turn. The release runs in its own goroutine: it waits
+		// for this ticket's turn in the queue (an early return
+		// behind a still-running turn still releases in order),
+		// and the handle itself must not block on it — its
+		// semaphore slot and its offset confirmation (the defers
+		// above) are due at once, not after earlier queued turns
+		// finish.
+		stamp, stamped := g.dispatchStampFor(upd.UpdateID)
+		if stamped {
+			defer func() {
+				go g.ticketQueueFor(upd.Message.Chat.ID).release(stamp.ticket)
+			}()
+		}
+		// A text message that answers a pending ask_user_question
+		// in this chat is consumed as the answer (no turn, no
+		// lock): the turn that asked is blocked waiting for it and
+		// holds the chat's lock, so routing the reply through a
+		// turn would deadlock until the question timed out. The
+		// defers above (markDecided, semaphore release) still run
+		// on this early return, so the update is confirmed.
+		if g.replyChainTryAnswer(upd) {
+			return
+		}
+		chatID := upd.Message.Chat.ID
+
+		// Busy-input handling (before the per-chat lock): a new
+		// message arriving while this chat's turn runs gets an
+		// immediate ack and its mode's action (see busy.go).
+		// Commands never trigger it — they flow to the lock wait
+		// as before, so /stop and /busy sent mid-turn are not
+		// mistaken for new input.
+		//
+		// The check reads the spawn-time stamp, not a live
+		// lookup: the poll loop dispatches in batch order, but
+		// this handler goroutine can start late — after the run
+		// it arrived during ended and the next turn registered
+		// — and a live lookup would then ack against the fresh
+		// state. The stamp pins the arrival-time run; the ack is
+		// still coalesced per state (see sendBusyAck).
+		if !isBusyExemptCommand(upd.Message.Text) {
+			if st := stamp.busy; st != nil {
+				mode := g.busyModeFor(chatID)
+				switch mode {
+				case BusyModeQueue:
+					g.sendBusyAck(ctx, chatID, st, mode, false)
+				case BusyModeSteer:
+					if g.steerFor(chatID, upd.Message.Text, upd.UpdateID) {
+						// Accepted into the running turn: no
+						// turn of its own. The defers above
+						// (markDecided, semaphore release) still
+						// run, so the update is confirmed
+						// exactly once.
+						g.sendBusyAck(ctx, chatID, st, mode, false)
+						return
+					}
+					// Not accepted: the message queues behind
+					// the lock like any other turn, so the ack
+					// it gets is the queue ack — never the
+					// steer ack, which would claim it joined
+					// the run when it did not.
+					g.sendBusyAck(ctx, chatID, st, BusyModeQueue, false)
+				default: // interrupt
+					if g.planPendingFor(chatID) {
+						// Degraded to queue: cancelling a turn
+						// that is waiting on a plan decision
+						// would orphan the plan card, so the
+						// message waits behind it instead.
+						g.sendBusyAck(ctx, chatID, st, mode, true)
+					} else {
+						// Cancel any pending question FIRST, with
+						// a visible card edit: the run is about
+						// to be cancelled, and the wait must be
+						// resolved by the card edit — not by the
+						// run's own ctx-cancellation cleanup,
+						// which would leave no edit behind.
+						g.cancelQuestionForChat(chatID)
+						// Cancel the run, then ack (F-A23W3-12):
+						// the ack must only claim a redirect
+						// when the actual running turn was
+						// cancelled. A stamped state can
+						// outlive its run (this handler started
+						// late, after the turn finished): the
+						// dead ctx cancels nothing, and the
+						// message simply runs as its own turn
+						// — no ack, never the redirect claim.
+						if st.cancelRun() {
+							g.sendBusyAck(ctx, chatID, st, mode, false)
+						}
+					}
+				}
+			}
+		}
+		// FIFO ticket (see ticketQueue): wait for this update's
+		// turn in the queue before taking the per-chat lock, so
+		// queued messages run in dispatch (arrival) order. The
+		// lock alone cannot guarantee that — two handles spawned
+		// in the same batch race to it in goroutine-scheduling
+		// order. The wait sits after the busy check on purpose:
+		// a reply-chain answer and a steered message never wait
+		// (they return above), and an interrupt cancels the
+		// running turn first, so the chain unblocks.
+		if stamped {
+			g.ticketQueueFor(chatID).wait(stamp.ticket)
+		}
+		lock := chatLock(chatID)
+		lock.Lock()
+		defer lock.Unlock()
+
+		// --- terminal card state (this turn only) ---
+		// Reply streaming state (P2-3): mainStream carries the
+		// main turn's progressive reply edits; curStream is the
+		// streamer emit currently feeds — a steered leftover turn
+		// swaps in its own streamer for its handler call so its
+		// deltas never mix into the main turn's message, then
+		// restores mainStream for the main reply's finalisation.
+		mainStream := newReplyStreamer(g, ctx, chatID)
+		curStream := mainStream
+		panicStream = mainStream
+		var cardMu sync.Mutex
+		// busySt is this turn's busy-input state, registered
+		// just before the handler runs (below). emit reads it
+		// for the ack detail; it is nil until registration.
+		var busySt *busyState
+		card := &TerminalCard{}
+		var cardMsgID int64 // 0 until the card is created
+		var lastSent string // last rendered text successfully shown
+		var lastEdit time.Time
+		// syncCard renders the card and, when it changed since the
+		// last successful show, pushes it to Telegram: creating the
+		// card on first use, editing it in place otherwise, and
+		// sending a fresh card when an edit fails. force ignores the
+		// throttle (used for the final edit when the handler
+		// returns). It is best-effort: every failure is swallowed
+		// so a card problem never fails the turn.
+		syncCard := func(force bool) {
+			cardMu.Lock()
+			defer cardMu.Unlock()
+			rendered := card.Render()
+			if rendered == lastSent {
+				return
+			}
+			// Never create a card for a turn with no tool calls:
+			// the final sync after the handler returns would
+			// otherwise send a bare header (lastSent starts as ""
+			// and differs from the header).
+			if cardMsgID == 0 && card.IsEmpty() {
+				return
+			}
+			if !force && !lastEdit.IsZero() && time.Since(lastEdit) < cardEditThrottle {
+				return // coalesce bursts; the final edit catches up
+			}
+			if cardMsgID == 0 {
+				id, err := g.SendMessageHTML(ctx, chatID, rendered)
+				if err != nil {
+					return
+				}
+				cardMsgID = id
+			} else if err := g.EditMessageText(ctx, chatID, cardMsgID, rendered); err != nil {
+				// The message may have been deleted: send a fresh
+				// card and keep editing that one instead.
+				id, err2 := g.SendMessageHTML(ctx, chatID, rendered)
+				if err2 != nil {
+					return
+				}
+				cardMsgID = id
+			}
+			lastSent = rendered
+			lastEdit = time.Now()
+		}
+		emit := func(ev core.ProgressEvent) {
+			// Streamed reply text (P2-3) goes to the current
+			// turn's reply streamer; step boundaries reset its
+			// per-step buffer. Neither touches the card.
+			if ev.Kind == core.EventTextDelta || ev.Kind == core.EventStepStarted {
+				curStream.onEvent(ev)
+			}
+			// The Add is wrapped so a panic inside it still
+			// releases cardMu (F-A9-P2-7): the deferred final
+			// card edit must be able to take the lock on the
+			// panic path. The unlock stays before syncCard —
+			// syncCard takes cardMu itself.
+			func() {
+				cardMu.Lock()
+				defer cardMu.Unlock()
+				card.Add(ev)
+			}()
+			// The busy ack's live detail (current tool, step)
+			// comes from the same events: a later arrival's ack
+			// names what the run is doing right now.
+			if busySt != nil {
+				busySt.noteEvent(ev)
+			}
+			// Tool-call and compaction events can change the card;
+			// other kinds (step/turn) are ignored by
+			// TerminalCard.Add anyway. A compaction event alone
+			// creates the card: a turn that auto-compacts (or
+			// warns) with no tool calls still shows the user what
+			// happened, via the final syncCard(true) below at the
+			// latest.
+			if ev.Kind == core.EventToolCallStarted || ev.Kind == core.EventToolCallFinished ||
+				ev.Kind == core.EventCompactionWarning || ev.Kind == core.EventAutoCompacted {
+				syncCard(false)
+			}
+		}
+
+		// "typing" while the turn runs, re-sent every 4s: Telegram
+		// shows a chat action for only a few seconds.
+		//
+		// stopTyping closes typingDone and does the final card
+		// edit. It is a sync.OnceFunc registered as a defer
+		// (F-A9-P2-7): the old code closed typingDone on the
+		// normal return path only, so a handler panic unwound
+		// past it to the recover defer and the typing goroutine
+		// leaked — one goroutine plus one Telegram POST every
+		// 4s per panicked turn, until daemon restart. The
+		// explicit stopTyping() call after the handler returns
+		// runs it on the normal path (before the reply, as
+		// before); the defer runs it on the panic path, and
+		// the Once makes the second call a no-op.
+		typingDone := make(chan struct{})
+		stopTyping := sync.OnceFunc(func() {
+			close(typingDone)
+			// Final card edit: show the finished state
+			// (including any failed tool call) even if the
+			// last event was inside the throttle window.
+			// syncCard is a no-op when the card was never
+			// created or nothing changed.
+			syncCard(true)
+		})
+		defer stopTyping()
+		go func() {
+			ticker := time.NewTicker(typingResendInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-typingDone:
+					return
+				case <-ticker.C:
+					_ = g.SendChatAction(ctx, chatID, "typing") // best-effort indicator; a failure is cosmetic and the next tick retries
+				}
+			}
+		}()
+		_ = g.SendChatAction(ctx, chatID, "typing") // best-effort indicator; a failure is cosmetic and the next tick retries
+
+		// The handler runs with the sender in its context (P1-O4):
+		// the turn handler reads it for the owner tier and the
+		// permission gate's approval context. A nil From cannot
+		// reach here — the sender check above drops it.
+		senderID := int64(0)
+		if upd.Message.From != nil {
+			senderID = upd.Message.From.ID
+		}
+		handlerCtx := WithSenderID(ctx, senderID)
+		// The update id travels with the turn (F-A9-1): the
+		// agent loop reads it from the context and replays
+		// recorded tool results from the durable tool journal
+		// instead of re-executing them, so a turn killed
+		// mid-execution and re-delivered after a restart runs
+		// each tool exactly once. Callbacks carry no turn and
+		// get no update id.
+		handlerCtx = core.WithUpdateID(handlerCtx, upd.UpdateID)
+		// The turn runs on its own cancellable context: a later
+		// arrival in interrupt mode cancels exactly this turn
+		// (the provider call aborts via the step ctx), and the
+		// daemon's turn handler suppresses the cancelled turn's
+		// reply, so the old turn sends nothing. The busy state
+		// is registered here — after the lock, just before the
+		// handler runs — and unregistered by defer when the
+		// handler finishes (LIFO: unregister runs before the
+		// lock is released, so the next turn never sees a stale
+		// state, and a new arrival in the microsecond teardown
+		// window sees no busy run and simply waits on the lock).
+		turnCtx, turnCancel := context.WithCancel(handlerCtx)
+		defer turnCancel()
+		busySt = g.registerBusy(chatID, turnCtx, turnCancel)
+		defer g.unregisterBusy(chatID, busySt)
+		reply, stats, herr := handler(turnCtx, chatID, text, images, emit)
+		stopTyping()
+
+		// sendTurnResult is the reply tail shared by the main
+		// turn and every leftover turn below: an error becomes
+		// the apology (a vision rejection renders as the honest
+		// cannot-see message, not the raw provider 400 —
+		// F-A17-10), an empty reply sends nothing, otherwise
+		// media delivery runs on the model reply BEFORE the
+		// footer is appended, so the footer can never contain a
+		// MEDIA tag and the tag strip can never eat footer text.
+		// The delivery report is appended AFTER the footer, so
+		// it is the last thing the user reads. The error path
+		// never gets media treatment: an apology must not
+		// trigger a file send. Best effort throughout: a failed
+		// send never fails the turn or polling.
+		sendTurnResult := func(reply string, stats *core.TurnStats, herr error, stream *replyStreamer) {
+			if herr != nil {
+				msg := userErrorMessage(herr)
+				// Mid-stream failure: the streamed message's
+				// final state is partial text + this note
+				// (finishError); with no partial it declines
+				// and the plain apology goes out whole, as
+				// before streaming (P2-3).
+				if !stream.finishError(msg) {
+					g.sendFinalReply(ctx, chatID, "error reply", msg)
+				}
+				return
+			}
+			if reply == "" {
+				// Suppressed reply (owner cancel): mark any
+				// already-visible partial stopped; nothing
+				// shown means nothing sent, as before.
+				stream.finishStopped()
+				return
+			}
+			reply, report := g.deliverMedia(ctx, chatID, reply)
+			if stats != nil {
+				reply += "\n\n" + FormatFooter(stats)
+			}
+			if report != "" {
+				reply += "\n\n" + report
+			}
+			// Final edit of the streamed message when one
+			// exists (chunk 1; later chunks as new messages —
+			// the whole-path split); otherwise, or when the
+			// final edit failed, the whole reply as a new
+			// message, exactly as before streaming (P2-3).
+			if !stream.finish(reply) {
+				g.sendFinalReply(ctx, chatID, "final reply", reply)
+			}
+		}
+
+		// Steered leftovers: messages the run did not consume
+		// (they arrived during the final provider call, or after
+		// the step budget ran out) run here as fresh turns
+		// through the same handler, card and emit — before the
+		// main reply is sent and before stopTyping, so the
+		// typing indicator and card stay live for them.
+		// Re-drain after each leftover turn: steers can land
+		// during one. Each leftover carries its own update id
+		// in ctx (tool-journal identity) and runs on the
+		// PollStream ctx, not the turn ctx: an interrupt has
+		// already cancelled the turn ctx by the time leftovers
+		// run, and a leftover must not die with the run it
+		// outlived. Each leftover runs on its own cancellable
+		// ctx, whose cancel is registered in the busy state
+		// (F-A23W3-12): an interrupt arriving during a leftover
+		// must cancel the leftover that is actually running,
+		// not the finished main turn's dead ctx — and the
+		// redirect ack is only honest when that cancel lands.
+		// The hook drains (returns and clears), so a
+		// well-behaved hook can never make this loop spin.
+		for {
+			leftovers := g.steerLeftoversFor(chatID)
+			if len(leftovers) == 0 {
+				break
+			}
+			for _, lf := range leftovers {
+				lfCtx, lfCancel := context.WithCancel(core.WithUpdateID(handlerCtx, lf.UpdateID))
+				// Leftover steers are text-only by construction
+				// (core.SteeredMessage carries Text + UpdateID,
+				// no images — photos never enter the steer path),
+				// so the images argument is nil.
+				busySt.setCancel(lfCtx, lfCancel)
+				// The leftover streams into its own message
+				// (P2-3): swap the emit target for its handler
+				// call, finalise it, then restore the main
+				// turn's streamer.
+				lfStream := newReplyStreamer(g, ctx, chatID)
+				curStream = lfStream
+				panicStream = lfStream
+				lreply, lstats, lerr := handler(lfCtx, chatID, lf.Text, nil, emit)
+				lfCancel()
+				curStream = mainStream
+				panicStream = mainStream
+				sendTurnResult(lreply, lstats, lerr, lfStream)
+			}
+		}
+		stopTyping()
+		sendTurnResult(reply, stats, herr, mainStream)
+	}
+
+	// handle runs one plain-text turn: the text path into
+	// handleTurn. It owns the confirmation discipline (markDecided
+	// on completion, never at spawn — F-A8-2) and the semaphore
+	// slot; handleTurn owns the lock, the card and the recovery.
+	handle := func(upd Update) {
+		// Registered first, so it runs LAST (LIFO): after the
+		// reply/apology is sent, after the panic recovery, and
+		// after the semaphore slot is released. The update is
+		// confirmed only once this handler has fully completed
+		// (F-A8-2) — never at spawn.
+		defer markDecided(upd.UpdateID)
+		defer func() { <-sem }()
+		handleTurn(upd, upd.Message.Text, nil)
+	}
+
+	// handlePhoto answers a photo message (F-A17-9). Two paths:
+	//   - The chat's provider/model supports vision: the largest
+	//     size is downloaded and the photo runs as a real turn
+	//     (handleTurn) with the caption as the text — or the
+	//     default Bengali "describe this photo" prompt when there
+	//     is no caption — and the image bytes attached. Never a
+	//     turn on the caption alone (the model would answer about
+	//     an image it never saw: confabulation).
+	//   - Anything else (non-vision model, or no modelInfo
+	//     installed): the honest Bengali cannot-see reply, which
+	//     names the fix (DeepSeek deepseek-flash). Never silence.
+	// A download that fails, or a photo over MaxPhotoBytes, gets
+	// its own honest Bengali reply instead of a turn. It mirrors
+	// handle's confirmation discipline (markDecided on completion,
+	// never at spawn). The download runs outside the per-chat lock
+	// (it can take seconds); handleTurn takes the lock for the
+	// turn, and the fallback sends take it for the reply, so a
+	// photo reply still cannot overtake a turn for the same chat.
+	// Every send is best-effort, like every other reply: a failed
+	// send must not kill polling.
+	handlePhoto := func(upd Update) {
+		// Registered first, so it runs LAST: the handler is
+		// fully done (reply sent, update confirmed, slot
+		// released) before PollStream's wait returns (rc25).
+		defer handlers.Done()
+		defer markDecided(upd.UpdateID)
+		defer func() { <-sem }()
+		chatID := upd.Message.Chat.ID
+		if !g.visionSupported(chatID) {
+			lock := chatLock(chatID)
+			lock.Lock()
+			defer lock.Unlock()
+			g.logf("telegram poll: photo from chat %d answered with cannot-see reply (model has no vision support)", chatID)
+			g.sendFinalReply(ctx, chatID, "cannot-see reply", CannotSeeImagesMessage)
+			return
+		}
+		// Telegram sends the largest size last.
+		sizes := upd.Message.Photo
+		largest := sizes[len(sizes)-1]
+		data, err := g.downloadPhoto(ctx, largest.FileID)
+		if err != nil {
+			msg := PhotoDownloadFailedMessage
+			if errors.Is(err, errPhotoTooLarge) {
+				msg = PhotoTooLargeMessage
+			}
+			g.logf("telegram poll: photo from chat %d could not be downloaded: %v", chatID, err)
+			lock := chatLock(chatID)
+			lock.Lock()
+			defer lock.Unlock()
+			g.sendFinalReply(ctx, chatID, "photo reply", msg)
+			return
+		}
+		mime := model.SniffImageMIME(data)
+		if mime == "" {
+			// Telegram said "photo" but the bytes are none of
+			// the formats a vision model accepts: say so
+			// honestly instead of sending unusable bytes.
+			g.logf("telegram poll: photo from chat %d has an unrecognised image format, not sent to the model", chatID)
+			lock := chatLock(chatID)
+			lock.Lock()
+			defer lock.Unlock()
+			g.sendFinalReply(ctx, chatID, "photo reply", PhotoDownloadFailedMessage)
+			return
+		}
+		text := strings.TrimSpace(upd.Message.Caption)
+		if text == "" {
+			text = PhotoDefaultPrompt
+		}
+		g.logf("telegram poll: photo from chat %d (%d bytes, %s) running as a vision turn", chatID, len(data), mime)
+		handleTurn(upd, text, []model.ImageContent{{Data: data, MIMEType: mime}})
+	}
+
+	// handleVoice answers a voice note / audio file when
+	// speech_to_text is enabled (owner order 2026-12-11): the
+	// audio is downloaded (capped), transcribed by Groq Whisper,
+	// and the transcript runs as a real turn (handleTurn) marked
+	// as a voice transcript. Every failure — oversized,
+	// download, auth/endpoint, empty transcript — gets its own
+	// honest Bengali reply, never silence and never a turn on
+	// guessed words. It mirrors handlePhoto's confirmation
+	// discipline (markDecided on completion, never at spawn);
+	// the download + transcription run outside the per-chat lock
+	// (seconds), handleTurn takes it for the turn, and the
+	// fallback sends take it for the reply. The transcript text
+	// is never logged — length and language only.
+	handleVoice := func(upd Update, kind string) {
+		defer handlers.Done()
+		defer markDecided(upd.UpdateID)
+		defer func() { <-sem }()
+		chatID := upd.Message.Chat.ID
+		var fileID, mimeType string
+		var duration int
+		var fileSize int64
+		if kind == "voice" && upd.Message.Voice != nil {
+			fileID, mimeType = upd.Message.Voice.FileID, upd.Message.Voice.MimeType
+			duration, fileSize = upd.Message.Voice.Duration, upd.Message.Voice.FileSize
+		} else if upd.Message.Audio != nil {
+			fileID, mimeType = upd.Message.Audio.FileID, upd.Message.Audio.MimeType
+			duration, fileSize = upd.Message.Audio.Duration, upd.Message.Audio.FileSize
+		}
+		replyHonest := func(msg string) {
+			lock := chatLock(chatID)
+			lock.Lock()
+			defer lock.Unlock()
+			g.sendFinalReply(ctx, chatID, "voice reply", msg)
+		}
+		// Refuse oversized audio on Telegram's own metadata,
+		// before any download or paid upload.
+		if duration > MaxVoiceDurationSeconds || fileSize > MaxVoiceBytes {
+			g.logf("telegram poll: %s from chat %d refused as too large (duration %ds, size %d bytes)", kind, chatID, duration, fileSize)
+			replyHonest(VoiceTooLargeMessage)
+			return
+		}
+		data, filePath, err := g.downloadVoice(ctx, fileID)
+		if err != nil {
+			if errors.Is(err, errVoiceTooLarge) {
+				g.logf("telegram poll: %s from chat %d exceeds MaxVoiceBytes, refused", kind, chatID)
+				replyHonest(VoiceTooLargeMessage)
+				return
+			}
+			g.logf("telegram poll: %s from chat %d could not be downloaded: %v", kind, chatID, err)
+			replyHonest(VoiceTranscriptionFailedMessage)
+			return
+		}
+		transcript, err := g.transcribe(ctx, data, voiceFilename(filePath, kind, mimeType))
+		if err != nil {
+			if errors.Is(err, errEmptyTranscript) {
+				g.logf("telegram poll: %s from chat %d transcribed empty (%d bytes, %ds)", kind, chatID, len(data), duration)
+				replyHonest(VoiceEmptyTranscriptMessage)
+				return
+			}
+			g.logf("telegram poll: %s from chat %d transcription failed: %v", kind, chatID, err)
+			replyHonest(VoiceTranscriptionFailedMessage)
+			return
+		}
+		g.logf("telegram poll: %s from chat %d (%d bytes, %ds) transcribed to %d chars (language %s), running as a turn",
+			kind, chatID, len(data), duration, len([]rune(transcript)), g.sttCfg.Language)
+		handleTurn(upd, voiceTurnText(transcript, upd.Message.Caption), nil)
+	}
+
+	// handleCallback answers one callback query (an inline-keyboard
+	// tap). It runs OUTSIDE the per-chat lock on purpose: a tap
+	// resolves a pending approval while the turn that requested it
+	// is still blocked waiting for the answer, and that turn holds
+	// the chat's lock — handling the tap under the same lock would
+	// deadlock the approval round-trip. A handler panic or error is
+	// logged and polling continues; the query is always answered
+	// (even when no handler is installed) so the button's spinner
+	// clears instead of hanging.
+	handleCallback := func(q TGCallbackQuery, updateID int64) {
+		// handlers.Done is registered first, so it runs LAST:
+		// the handler is fully done (query answered, update
+		// confirmed, slot released) before PollStream's wait
+		// returns (rc25).
+		defer handlers.Done()
+		// markDecided runs second-to-last (LIFO): after the
+		// query is answered (or the tap failed and was logged),
+		// after the panic recovery, and after the cbSem slot is
+		// released. The update is confirmed only once this
+		// handler has fully completed (F-A8-2) — never at spawn.
+		defer markDecided(updateID)
+		defer func() { <-cbSem }()
+		defer func() {
+			if r := recover(); r != nil {
+				g.logf("telegram poll: callback handler panicked: %v", r)
+				_ = g.AnswerCallbackQuery(ctx, q.ID, "Sorry, that tap failed.") // best-effort toast; the failure itself is logged above
+			}
+		}()
+		senderID := int64(0)
+		if q.From != nil {
+			senderID = q.From.ID
+		}
+		cbCtx := WithSenderID(ctx, senderID)
+		h := g.callbackHandlerFor()
+		if h == nil {
+			_ = g.AnswerCallbackQuery(ctx, q.ID, "This button is not handled right now.") // best-effort toast/spinner-clear
+			return
+		}
+		if err := h(cbCtx, q); err != nil {
+			g.logf("telegram poll: callback handler error: %v", err)
+			_ = g.AnswerCallbackQuery(ctx, q.ID, "Sorry, that tap failed.") // best-effort toast; the failure itself is logged above
+		}
+	}
+
+	// consecutiveFailures counts back-to-back transient getUpdates
+	// failures, so the recovery log can say how long polling was
+	// down. It is only ever read by this loop.
+	consecutiveFailures := 0
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		default:
+		}
+
+		// Outer watchdog (backstop for the N=3 trigger below): if a
+		// full watchdog interval has passed with no completed poll,
+		// force the same transport rebuild even if the
+		// consecutive-timeout count did not trip — e.g. attempts
+		// failing fast. The rebuild resets the watchdog baseline,
+		// so it cannot fire again until another full interval
+		// passes without a completed poll.
+		if g.pollWatchdogDue(time.Now()) {
+			g.rebuildPollTransport("watchdog: no completed poll")
+		}
+
+		// Fetch WITHOUT advancing the offset (F-A7-P2-3, F-A8-2):
+		// the offset advances only as updates complete below
+		// (see markDecided), so a crash mid-batch or mid-turn
+		// cannot confirm updates this loop never finished.
+		// fetchMu is held only
+		// for the fetch itself: the dispatch loop below can block
+		// on the turn semaphore, and holding the fetch lock across
+		// it would stall any concurrent GetUpdates caller for the
+		// same time. Production has a single poller, so no second
+		// fetcher can observe the un-advanced offset mid-batch;
+		// GetUpdates callers keep their own atomic
+		// fetch-and-advance (see GetUpdates).
+		// fetchOffset is the offset this batch was requested
+		// with (fetchUpdatesLocked reads the same offset
+		// immediately after, so the request's offset is >=
+		// this value). It bounds the decided-set pruning
+		// below: any decided id below it can never be
+		// returned again, by this batch or any later one,
+		// because the offset only ever moves forward.
+		fetchOffset := g.Offset()
+		g.fetchMu.Lock()
+		updates, err := g.fetchUpdatesLocked(ctx)
+		g.fetchMu.Unlock()
+		// Prune decided entries that can never be re-fetched
+		// (F-A8-2 stale-batch hole): a getUpdates issued with
+		// an older offset can return after the watermark has
+		// already advanced past some of its updates, so those
+		// updates must stay recognisable as decided until a
+		// batch fetched with a newer offset is processed —
+		// pruning against this batch's own fetch offset is
+		// exactly that point. Pruning earlier (e.g. in
+		// markDecided as the watermark passed them) let a
+		// stale batch re-dispatch already-finished turns.
+		confirmMu.Lock()
+		for id := range decided {
+			if id < fetchOffset {
+				delete(decided, id)
+			}
+		}
+		for id := range logged {
+			if id < fetchOffset {
+				delete(logged, id)
+			}
+		}
+		confirmMu.Unlock()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			// A revoked token, a blocked bot, or a second poller
+			// holding the connection (401/403/409) can never heal
+			// by retrying: fail loudly so the daemon exits (and
+			// systemd / the operator notices) instead of looking
+			// alive while polling a dead token every few seconds.
+			var apiErr *apiError
+			if errors.As(err, &apiErr) && apiErr.isFatalForPoll() {
+				return fmt.Errorf("messaging: telegram poll: unrecoverable Bot API error: %w", apiErr)
+			}
+			// Transient failure: log it (when a logger is set) and
+			// back off. Without this line a network outage is
+			// completely silent in the daemon log — the process
+			// looks alive while polling is down. The error is
+			// safe to log: call() redacts the token.
+			//
+			// Flood control (429, P0 #4) waits Telegram's
+			// retry_after instead of the generic backoff: retrying
+			// inside the flood wait only earns another 429. The
+			// single wait is capped (telegramPollRateLimitMaxWait);
+			// a longer flood wait is honoured across loop
+			// iterations, each re-waiting the capped chunk, so
+			// PollHealth keeps reporting InBackoff and shutdown
+			// stays prompt. The offset never moved, so no update
+			// is lost across the wait.
+			wait := backoff
+			if errors.As(err, &apiErr) && apiErr.isRateLimited() {
+				if rlWait := apiErr.rateLimitWait(telegramPollRateLimitMaxWait); rlWait > wait {
+					wait = rlWait
+				}
+			}
+			consecutiveFailures++
+			g.logf("telegram poll: transient getUpdates error (attempt %d, retry in %s): %v", consecutiveFailures, wait, err)
+			// Deterministic recovery from a black-holed pooled
+			// connection (live incident 2026-11-15): on the 3rd
+			// CONSECUTIVE getUpdates TIMEOUT — timeout-class error
+			// only (see isTimeoutError), never 429/5xx — rebuild
+			// the poll transport with a fresh dialer between
+			// attempts (under fetchMu) and reset the streak. A
+			// non-timeout transient error proves the connection
+			// answered, so it breaks the streak instead.
+			if isTimeoutError(err) {
+				if timeouts := g.notePollTimeout(); timeouts >= pollRebuildAfterTimeouts {
+					g.rebuildPollTransport(fmt.Sprintf("%d consecutive getUpdates timeouts", timeouts))
+				}
+			} else {
+				g.resetPollTimeouts()
+			}
+			g.setPollBackoff(true)
+			sleepErr := g.sleepRateLimit(ctx, wait)
+			g.setPollBackoff(false)
+			if sleepErr != nil {
+				return nil
+			}
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+			continue
+		}
+		if consecutiveFailures > 0 {
+			g.logf("telegram poll: recovered after %d failed getUpdates attempt(s)", consecutiveFailures)
+			consecutiveFailures = 0
+		}
+		backoff = time.Second
+
+		// Every received update is logged first, in arrival order
+		// (id + kind + sender / chat ids only — never message text
+		// or callback data): the rc10 incident was undiagnosable
+		// precisely because nothing recorded whether getUpdates
+		// ever RETURNED the tap. With this line the next incident
+		// reads either "received update N callback_query" (the
+		// loss is downstream of the poll) or nothing at all (the
+		// loss is upstream: another poller confirmed it, or
+		// Telegram never delivered it). Each id logs ONCE, at
+		// first receipt (F-A23-POLL, see logOnce): while a turn
+		// runs, every poll re-fetches the in-flight batch, and
+		// logging each re-fetch buried real signal under
+		// hundreds of duplicate lines.
+		for _, upd := range updates {
+			if logOnce(upd.UpdateID) {
+				g.logReceivedUpdate(upd)
+			}
+		}
+
+		// Confirmation state (F-A8-2, see the tracker above
+		// handle): markDecided runs only when a handler
+		// COMPLETES, never at spawn. The old comment here
+		// claimed the safe direction held generally — "a turn
+		// killed mid-flight by the crash runs again" — but the
+		// probe in Audit 8 falsified that: the offset was
+		// confirmed at dispatch, so a turn killed mid-flight
+		// was NEVER re-delivered. What is true now: a decided
+		// update is one whose handler finished, or one this
+		// loop dropped or skipped on purpose; an in-flight
+		// update is undecided and is re-fetched on the next
+		// poll (deduped, not re-dispatched — see
+		// markInFlight). A DECIDED update behind the watermark
+		// is re-fetched too, and is likewise skipped, not
+		// re-dispatched (see isDecided): without that, a fast
+		// turn behind a slow one would re-run on every poll.
+		// The offset is a single watermark, so
+		// it may only pass an update once every earlier update
+		// is decided too: a callback later in the batch may
+		// complete while an earlier message's turn is still
+		// running, but the watermark stays behind that message
+		// — a crash now re-delivers the suffix instead of
+		// losing it. Telegram delivers update_ids
+		// contiguously, so the run always reaches the batch
+		// end once every update is decided.
+		if len(updates) > 0 {
+			noteBatchStart(updates[0].UpdateID)
+		}
+		// progress counts updates this batch newly decided or
+		// newly dispatched. Zero progress with a non-empty batch
+		// means every update in it was already in-flight: the
+		// loop waits for a completion (below) instead of
+		// re-fetching the same in-flight updates in a tight
+		// loop.
+		progress := 0
+
+		// Pass 1 — callbacks first (F-A7-P2-3, in-batch ordering).
+		// Callback queries (inline-keyboard taps) are handled on
+		// their own path, outside the per-chat lock (see
+		// handleCallback): a tap must be able to resolve a pending
+		// approval while the turn that requested it holds the
+		// chat's lock. The sender is checked the same way as for
+		// messages — a tap from a non-allowlisted user can never
+		// approve anything. The callback slot comes from cbSem,
+		// NOT the turn semaphore (see above): a tap is dispatched
+		// even when every turn slot is held.
+		//
+		// The passes exist because the loop used to iterate a
+		// batch sequentially: a message earlier in the same batch
+		// blocked the loop on sem before a callback later in that
+		// batch was reached, so a tap could still wait behind a
+		// message dispatch while all turn slots were held (up to
+		// the 90s approval window — a same-batch tap could still
+		// expire). Dispatching every callback before any message
+		// closes that ordering hole; the message pass below can
+		// block on sem without delaying a tap.
+		dispatchCallback := func(upd Update) bool {
+			q := upd.CallbackQuery
+			// Already finished but still behind the watermark:
+			// re-fetched, not new — skip without re-answering.
+			if isDecided(upd.UpdateID) {
+				return true
+			}
+			if !g.IsSenderAllowed(q.From) {
+				if q.From != nil {
+					g.logf("telegram poll: dropped callback query from non-allowlisted user %d", q.From.ID)
+				} else {
+					g.logf("telegram poll: dropped callback query with no sender")
+				}
+				markDecided(upd.UpdateID)
+				progress++
+				return true
+			}
+			if ctx.Err() != nil {
+				return false
+			}
+			// In-flight dedup (F-A8-2): the offset stays behind
+			// a running callback handler, so the next fetch
+			// re-delivers it — skip it instead of answering
+			// the same tap twice. Not progress: the loop must
+			// still wait for this handler to finish.
+			if !markInFlight(upd.UpdateID) {
+				return true
+			}
+			select {
+			case cbSem <- struct{}{}:
+			case <-ctx.Done():
+				unmarkInFlight(upd.UpdateID)
+				return false
+			}
+			handlers.Add(1)
+			go handleCallback(*q, upd.UpdateID)
+			// No markDecided here: the update is confirmed
+			// only when handleCallback completes (its defer).
+			progress++
+			return true
+		}
+
+		// Pass 2 — messages, in batch order. A message with no
+		// text and no photo is skipped (decided: there is nothing
+		// to deliver — a sticker, voice note or location, none of
+		// which Orion handles); a message WITH a photo is answered
+		// with the honest cannot-see reply (F-A17-9, see
+		// handlePhoto), never silently dropped and never run as a
+		// turn on its caption. Anything else needs a turn slot,
+		// so this pass is the one that blocks when all slots are
+		// held. Blocking here is safe now: every callback in the
+		// batch is already dispatched, and the offset still sits
+		// behind any undispatched or in-flight message (see
+		// markDecided), so a crash or a shutdown mid-pass
+		// re-delivers the rest.
+		dispatchMessage := func(upd Update) bool {
+			// Already finished but still behind the watermark:
+			// re-fetched, not new — skip without re-running the
+			// turn (a fast turn behind a slow one would
+			// otherwise re-run on every poll cycle).
+			if isDecided(upd.UpdateID) {
+				return true
+			}
+			if upd.Message == nil {
+				markDecided(upd.UpdateID)
+				progress++
+				return true
+			}
+			// A photo takes precedence over the text turn: a
+			// photo message's caption lives in "caption", not
+			// "text", so Text is empty for a captioned photo —
+			// and a photo WITH text still shows an image the
+			// model may not see, so answering the text while
+			// ignoring the photo would mislead. handlePhoto
+			// decides: a vision-capable model gets the photo
+			// (caption as the text), anything else gets the
+			// honest Bengali cannot-see reply. Non-photo media
+			// (F-A18-9) is the same: a voice note, video,
+			// document, sticker or location the model never
+			// received must be answered honestly, never run as
+			// a turn on its (empty) text and never dropped
+			// silently. Both branches below run after the
+			// allowlist/sender checks, so a stranger's media
+			// gets no reply.
+			hasPhoto := upd.Message.HasPhoto()
+			mediaKind := upd.Message.MediaKind()
+			if strings.TrimSpace(upd.Message.Text) == "" && !hasPhoto && mediaKind == "" {
+				markDecided(upd.UpdateID)
+				progress++
+				return true
+			}
+			// Sender authorisation: drop messages from chats outside
+			// the allowlist before the handler (and the agent, and
+			// its tools) ever sees them. The drop is logged (when a
+			// logger is set) with the chat ID, so an operator who
+			// has not allowlisted themselves yet can find their
+			// chat ID in the daemon log and add it to
+			// telegram_allowed_chats. The text is never logged.
+			if !g.IsChatAllowed(upd.Message.Chat.ID) {
+				g.logf("telegram poll: dropped message from non-allowlisted chat %d (add it to telegram_allowed_chats to allow it)", upd.Message.Chat.ID)
+				markDecided(upd.UpdateID)
+				progress++
+				return true
+			}
+			// Sender check (P1-O4): the chat being allowlisted is
+			// not enough — the SENDER must be allowlisted too. In
+			// a group chat this stops non-allowlisted members
+			// driving the bot through the group's allowlisting;
+			// a message with no sender is dropped outright.
+			if !g.IsSenderAllowed(upd.Message.From) {
+				if upd.Message.From != nil {
+					g.logf("telegram poll: dropped message from non-allowlisted user %d in chat %d", upd.Message.From.ID, upd.Message.Chat.ID)
+				} else {
+					g.logf("telegram poll: dropped message with no sender in chat %d", upd.Message.Chat.ID)
+				}
+				markDecided(upd.UpdateID)
+				progress++
+				return true
+			}
+			// Photo (F-A17-9): handlePhoto decides — a vision
+			// turn when the chat's model can see images, the
+			// honest Bengali cannot-see reply otherwise. The
+			// sender is already authorised (above); the reply
+			// goes through the same in-flight/sem discipline as
+			// a turn, so a crash mid-reply re-delivers the photo
+			// instead of confirming and losing it.
+			if hasPhoto {
+				if !markInFlight(upd.UpdateID) {
+					return true
+				}
+				select {
+				case sem <- struct{}{}:
+				case <-ctx.Done():
+					unmarkInFlight(upd.UpdateID)
+					return false
+				}
+				handlers.Add(1)
+				go handlePhoto(upd)
+				progress++
+				return true
+			}
+			// Non-photo media (F-A18-9): answer honestly instead
+			// of running a turn. The sender is already
+			// authorised (above); the reply goes through the same
+			// in-flight/sem discipline as a turn, so a crash
+			// mid-reply re-delivers the media instead of
+			// confirming and losing it. A media message WITH
+			// text still takes this branch — answering the text
+			// while ignoring the attachment would mislead, as
+			// with a photo.
+			if mediaKind != "" {
+				if !markInFlight(upd.UpdateID) {
+					return true
+				}
+				select {
+				case sem <- struct{}{}:
+				case <-ctx.Done():
+					unmarkInFlight(upd.UpdateID)
+					return false
+				}
+				handlers.Add(1)
+				// Voice/audio with speech_to_text enabled
+				// (owner order 2026-12-11) transcribes into a
+				// turn; every other kind — and voice/audio
+				// while the toggle is off — keeps the honest
+				// cannot-process reply with zero requests.
+				if (mediaKind == "voice" || mediaKind == "audio") && g.speechToTextEnabled() {
+					go handleVoice(upd, mediaKind)
+				} else {
+					go handleMedia(upd, mediaKind)
+				}
+				progress++
+				return true
+			}
+			if ctx.Err() != nil {
+				return false
+			}
+			// In-flight dedup (F-A8-2): the offset stays behind
+			// a running turn, so the next fetch re-delivers it
+			// — skip it instead of running the same turn twice
+			// concurrently. Not progress: the loop must still
+			// wait for this handler to finish.
+			if !markInFlight(upd.UpdateID) {
+				return true
+			}
+			// Acquire a handler slot (or stop if cancelled) before
+			// dispatching, so the number of in-flight handlers is
+			// bounded even under an update flood.
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				unmarkInFlight(upd.UpdateID)
+				return false
+			}
+			// Busy-input snapshot + FIFO ticket (see
+			// stampDispatch): record which run, if any, this
+			// update arrived during, and the ticket that orders
+			// its turn behind earlier updates from this chat.
+			// The handler reads the stamp instead of looking
+			// the state up live, so a late-starting handler
+			// cannot ack against a newer turn's fresh state or
+			// take the lock ahead of an earlier update. Taken
+			// HERE, after the in-flight claim and the semaphore
+			// acquisition — a re-fetched in-flight update (or a
+			// dispatch aborted at the semaphore by ctx
+			// cancellation) never spawns a handle, and a ticket
+			// taken for it would never be released, stalling
+			// the queue behind a handle that does not exist.
+			g.stampDispatch(upd.UpdateID, upd.Message.Chat.ID)
+			go handle(upd)
+			// No markDecided here: the update is confirmed only
+			// when handle completes (its defer, F-A8-2).
+			progress++
+			return true
+		}
+
+		for _, upd := range updates {
+			if upd.CallbackQuery == nil {
+				continue
+			}
+			if !dispatchCallback(upd) {
+				return nil
+			}
+		}
+		for _, upd := range updates {
+			if upd.CallbackQuery != nil {
+				continue
+			}
+			if !dispatchMessage(upd) {
+				return nil
+			}
+		}
+
+		// No-progress wait (F-A8-2): every update in this batch
+		// was already in-flight, so the next fetch would return
+		// the same updates immediately and the loop would spin.
+		// Wait for a handler to complete (waking promptly on
+		// the completion signal) or up to 1s, whichever comes
+		// first, before polling again. A handler that blocks
+		// forever holds the watermark behind it — that is the
+		// at-least-once semantics — but it costs at most one
+		// extra getUpdates per second, and later updates are
+		// still fetched and dispatched on each cycle.
+		if len(updates) > 0 && progress == 0 {
+			select {
+			case <-completed:
+			case <-time.After(time.Second):
+			case <-ctx.Done():
+				return nil
+			}
+		}
+	}
+}
+
+// Poll loops on GetUpdates until ctx is cancelled, delivering each
+// incoming message with non-empty text to handler and sending the
+// handler's reply back to the same chat. A photo message from a
+// chat whose model has no vision support is answered with the
+// cannot-see reply, and a non-photo media message (sticker, voice,
+// video, document, location) with its cannot-process reply, inside
+// PollStream; neither reaches the handler. But a photo from a
+// vision-capable chat DOES reach PollStream's handler with its
+// image — and Poll's handler is text-only, so Poll FAILS CLOSED on
+// it: the turn is rejected with CannotSeeImagesMessage and the
+// handler is never called, rather than running a caption-only turn
+// (F-V1: the model would answer about an image it never saw).
+// Poll is therefore a text-only API — use PollStream + TurnFunc
+// for image turns. It is a thin wrapper over PollStream: the
+// handler receives no progress events and no footer is appended
+// (stats nil). All PollStream semantics apply — backoff on
+// transient GetUpdates errors, fatal 401/403/409, allowlist,
+// per-chat ordering, panic recovery, and nil on ctx cancellation.
+func (g *TelegramGateway) Poll(ctx context.Context, handler func(ctx context.Context, chatID int64, text string) (string, error)) error {
+	if handler == nil {
+		return errors.New("messaging: telegram Poll: handler must not be nil")
+	}
+	return g.PollStream(ctx, func(ctx context.Context, chatID int64, text string, images []model.ImageContent, emit func(core.ProgressEvent)) (string, *core.TurnStats, error) {
+		if len(images) > 0 {
+			// F-V1: Poll's handler cannot receive images, so
+			// never run a caption-only turn. Reaching here
+			// with images means vision IS supported (a
+			// non-vision photo is answered inside
+			// PollStream before the handler is reached), so
+			// this reply is about Poll's limitation, not the
+			// model's — but it is the one honest reply for a
+			// photo the caller cannot see, and the guard is
+			// unreachable for callers that use PollStream.
+			return CannotSeeImagesMessage, nil, nil
+		}
+		reply, err := handler(ctx, chatID, text)
+		return reply, nil, err
+	})
+}
