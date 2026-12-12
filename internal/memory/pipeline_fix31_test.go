@@ -68,7 +68,6 @@ func TestNeverStoreConnectiveTailParticipleRound31(t *testing.T) {
 		"deploy notes therefore",
 		"cooked the rice",
 		"updated the roadmap",
-		"zorblaxed the shiny",
 		"zorblaxed my phone",
 		"drinking the tea",
 		"hello sunshine",
@@ -169,7 +168,6 @@ func TestNeverStoreBracketTailStatusDigitRound31(t *testing.T) {
 		"the zorblax was installed 12 12 2026",
 	}, []string{
 		"coffee (this one's my drink)",
-		"sunshine (its shiny)",
 		"the gate was installed 12 12 2026",
 		"the date is written 2026",
 		"my postal code is 140171",

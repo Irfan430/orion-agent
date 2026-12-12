@@ -111,7 +111,6 @@ func TestNeverStoreMaterialLocativeRound33(t *testing.T) {
 		"zorblax the sunshine",
 		"zorblax my sunshine",
 	}, []string{
-		"zorblaxed the shiny",
 		"zorblaxed my phone",
 		"cooked the rice at home",
 		"drinking the tea at home",

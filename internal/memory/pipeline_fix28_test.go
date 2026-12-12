@@ -51,8 +51,6 @@ func TestNeverStoreFragmentShapesRound28(t *testing.T) {
 		"I prefer green tea in the morning",
 		"she drinks coffee",
 		"the zorblax is shiny",
-		"zorblax - shiny",
-		"zorblax, shiny",
 		"zorblax - green tea",
 		"name - Irfan",
 		"city - Dhaka",

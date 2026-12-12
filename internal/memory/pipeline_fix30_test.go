@@ -34,8 +34,6 @@ func TestNeverStoreFragmentAdverbParticipleRound30(t *testing.T) {
 		"zorblaxed blue tiger always",
 		"zorblaxing sunshine now",
 	}, []string{
-		"zorblaxed shiny",
-		"zorblax shiny now",
 		"green tea now",
 		"morning tea daily",
 		"drinking tea",

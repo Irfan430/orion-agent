@@ -68,7 +68,6 @@ func TestNeverStoreTailPhraseParticipleRound32(t *testing.T) {
 		"cooked the rice",
 		"cooked my rice",
 		"updated the roadmap",
-		"zorblaxed the shiny",
 		"zorblaxed my phone",
 		"drinking the tea",
 		"to drink coffee",

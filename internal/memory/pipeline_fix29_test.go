@@ -66,8 +66,6 @@ func TestNeverStoreFragmentBoundaryRound29(t *testing.T) {
 		"I prefer green tea in the morning",
 		"she drinks coffee",
 		"the zorblax is shiny",
-		"zorblax / shiny",
-		"zorblax (shiny)",
 		"zorblax - green tea",
 		"name - Irfan",
 		"city - Dhaka",
@@ -106,8 +104,6 @@ func TestNeverStoreJuxtapositionModifiersRound29(t *testing.T) {
 		"zorblax sunshine thanks",
 		"old quuxbox blue tiger ok",
 	}, []string{
-		"zorblax thing shiny",
-		"old zorblax shiny",
 		"green tea please",
 		"coffee please",
 		"morning tea ok",
