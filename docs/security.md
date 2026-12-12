@@ -1,0 +1,219 @@
+# 🛡️ Security
+
+> Sandbox, MCP confinement, and the safety model.
+> Back to [README](../README.md).
+
+## Sandbox (shell_exec)
+
+`shell_exec` runs confined by default: Linux namespaces + chroot
+(see [SECURITY.md](../SECURITY.md)), with a seccomp filter when the
+`orion-seccomp` launcher is installed. The sandbox is **on by
+default** — a fresh install confines `shell_exec`, and a config
+file that omits the `sandbox` section still confines it. Turning
+it off is an explicit operator opt-out: set
+`sandbox.enabled=false` in `~/.orion/config.json`, or export
+`ORION_SANDBOX=off`. An opted-out run is logged every time
+(`shell_exec: sandbox disabled; running command without sandbox
+isolation`), so the loss of confinement is visible per command,
+not once per process. When the sandbox is on but cannot be
+established on the host, `shell_exec` refuses the command
+(fail-closed) instead of running it unsandboxed, unless
+`sandbox.allow_unsandboxed_fallback=true` is set explicitly; a
+missing seccomp filter is likewise refused unless
+`sandbox.allow_without_seccomp=true` is set.
+
+With the sandbox **off**, the shell denylist's documented bypass
+classes are open (F-A23W2-16): the denylist is a static, string-level
+check — it cannot see a path that reaches a sensitive file through
+(1) an operand whose variable cannot be resolved statically
+(`cat $X/.orion/config.json` with `$X` unassigned, including a
+relative operand after `cd $X`/`popd`), (2) a path built by
+string concatenation inside an interpreter, or (3) a file read
+through an already-open file descriptor (`cat <&3`). Symlink
+aliases ARE resolved before the check (M-F3, including glued
+input redirection `cat <~/.orion/...`, glob/brace components
+(`[!...]` negation and `[[:alpha:]]` POSIX classes included),
+`cd`-relative, bare relative and `$PWD`/`$OLDPWD` targets
+(including parameter-expansion operator forms such as
+`${PWD:-/tmp}/...`, `${HOME:-/tmp}/...` and `${x%/*}/...`,
+checked on both branches, and `~+`/`~-`),
+statically-known assignment capture (for-loop list values,
+`set --`/`shift`/function-call positional parameters,
+conditional/subshell reassignment and if/else/case branch
+alternatives unioned, `getopts` OPTARG, assignment prefixes
+on function calls and before POSIX special builtins (they
+persist), word-splitting at the use site and into positional
+parameters (one positional per split field, empty fields
+from non-whitespace IFS delimiters included; an explicit
+tab/newline IFS, including `IFS=$'\t'` and an eval-assigned
+one, splits the same way; several possible IFS values split
+per alternative), `"$*"`/`"$@"` join capture (IFS-first-character
+separator, empty fields preserved),
+statically-known `eval` assignments (including eval code
+held in a variable, positional parameter or array element,
+quoted whitespace in the code preserved through every capture
+channel — plain/append assignment, `printf -v`, `read`,
+`set --`, function arguments, backtick/`$(...)` producer —
+and `eval --`),
+function bodies
+(normally or eval-defined, including definitions inside
+if/elif/for/while/until bodies and bash `time f()`
+definitions unioned with any prior definition, a
+conditional `unset -f`, and `unset` carrying both -f and
+-v keeping the function) re-checked at call
+time, trap actions, background compounds and coproc
+commands checked with the final state (a non-EXIT trap's
+assignments/eval effects also propagate into subsequent
+segments — `trap 'x=$HOME' DEBUG; cat $x/...`,
+`trap 'eval "$c"' ERR` — while an EXIT trap fires after
+them and does not propagate), bash nameref
+(`declare -n`) aliasing including deep chains, heredoc
+`read` capture,
+`printf -v` format suffixes, array assignment including
+explicit indices, command substitution with a static
+echo/printf/`pwd`/`eval` producer (producer whitespace,
+leading space included, preserved in plain, append and
+concatenated assignments and in backtick form; trailing
+newlines stripped as the shell strips them, glued
+backtick/quoted/literal producer concatenation,
+multi-argument `printf -v` (including its `--` flag
+terminator, as in `getopts --`, the glued `printf -vx` and
+array-element `printf -v x[1]` targets, and multi-argument
+eval-code building) and other arguments after a
+producer, a single unquoted backtick producer element
+splitting into successive array elements, whole-array copy
+(`b=("${a[@]}")`) preserving elements and indices,
+whole-array slice/substitution (`${a[@]:1}`,
+`${a[@]/tmp/etc}`) preserving the element sequence, scalar
+whole-array join (`b="${a[*]}"`) captured at assignment
+time, eval code copied through another variable, array
+element, positional parameter or for-loop variable,
+whole-array join through `read`/`mapfile`/a producer
+(`read b <<< "${a[*]}"`, `b=$(echo "${a[*]}")`), an
+`IFS=/` join separator preserved through trim/substring
+and `##*` trim uses, eval code through an operator-word/
+indirect/substring-length copy (`e="${u:-$c}"`,
+`n=c; e="${!n}"`, positional/special left-hand side,
+indirect-through-element/positional, subscript-expression
+element and indirect-assign forms included:
+`e="${1:-$c}"`, `e="${@:-$c}"`, `d=(c); e="${!d[0]}"`,
+`f(){ echo "${!1}"; }; e=$(f c)`, `d=(x c); i=1;
+e="${!d[i]}"`, `n=u; e="${!n:=$c}"` assigns through the
+indirect name, substring-length tail `${!d[0]:0:${#c}}`,
+empty-array keys default `d=(); e="${!d[@]:-$c}"`,
+nameref-to-array/element `declare -n r=d; e="${r[0]}"`,
+prefix/postfix subscript inc/dec and compound-assign
+(`+=`, `&=`, `|=`, …) side effects recorded for later
+uses in a subscript, slice, `$((...))`, `((...))` or
+`let` (`d=(x c); i=0; e="${!d[++i]}"`,
+`e="${d[i++]}"; f="${!d[i]}"`, `((i+=1)); f="${!d[i]}"`,
+including a trap-action copy `trap 'f="${!d[++i]}"'
+DEBUG; eval "$f"`, a parenthesized compound assign
+`if (( (i-=1)<9 ))`, a plain-element copy with a
+side-effect subscript `e="${d[++i]}"; eval "${!e}"`, a
+slice side effect in an array element `a=("${v:i++:1}")`,
+a trap action held in a variable, array element,
+`printf -v`/`read`/`mapfile` value or positional, or
+copying in two steps, old-style `$[i&=1]`, and a newline
+(or CRLF/line continuation) inside `((...))`/`$((...))`/
+`$[...]` treated as whitespace, `if (( (i-=1)` split
+across lines included, an empty-init for-header
+`for ((; i<2; i+=1))` with empty clauses in any position,
+space/tab before `]` in old-style `$[i+=1 ]`, and trap
+code-string shapes beyond the quoted assignment — unquoted
+`f=${!d[++i]}`, leading-space, `:; f=...`,
+`declare`/`export f=...`, `eval "${!d[++i]}"`, printf
+format-built `printf -v t 'f="%s"' '${!d[++i]}'` and
+explicit-index element `a=([0]='f=...')` — through those
+channels) and the nameref assign-operator side
+effect, through a subscript too (`declare -n r=u;
+e="${r:=$c}"; eval "$u"`, `e="${r[0]:=$c}"`) included), an `IFS=`-prefixed
+read and a function producer (`f(){ echo "$c"; }; e=$(f)`), leading-whitespace
+glued code, direct-`eval` quoted-first glued code and
+backtick-append eval-code building with the quote split
+across appends, herestring
+`read` and array-append split
+included), `$(pwd)`; a
+command past 64 KiB, or with command/process substitution
+nested past 16 levels, is
+refused fail-closed, bounding checker cost; likewise a
+command whose producer-continuation readings pass the
+64-reading bound (more than six producer-continuation
+boundaries in one command) is refused fail-closed), and statically-known in-command `ln -s`:
+`ln -s ~/.orion /tmp/l; cat
+/tmp/l/config.json` is refused), except a symlink swapped
+between check and exec (TOCTOU). The
+sandbox was the only layer containing those three classes; with it
+off, nothing else stops a shell command from reading
+`~/.orion/config.json` (Telegram token, API keys), `~/.ssh`, or
+`~/.gnupg`. An opted-out daemon therefore prints a LOUD startup
+warning naming all three classes, and every unsandboxed `shell_exec`
+is still logged per command. The limits are deliberate and
+documented in `internal/security/security.go` — the fix is the
+warning, not a wider denylist: re-enable the sandbox
+(`sandbox.enabled=true`, remove `ORION_SANDBOX=off`) to close them.
+
+The sandbox needs a host that lets it create Linux user namespaces:
+it works when the agent runs as root, or on a host that allows
+unprivileged user namespaces. A plain unprivileged user on a host
+without that capability cannot run the sandbox at all — `shell_exec`
+then refuses every command (fail-closed), and `orion config show`
+reports `sandbox_probe: unavailable` with the reason. Orion probes
+both namespace orderings at startup (user namespace created after
+the `/proc` mount first, then at clone time) and uses whichever
+works; if neither works the sandbox stays unavailable until the
+host allows user namespaces (or the agent runs as root), and the
+probe result is cached for the process lifetime, so a daemon restart
+is needed to re-probe after fixing the host. See [SECURITY.md](../SECURITY.md)
+for the full reasoning and the fail-closed rules.
+
+## MCP servers (confinement)
+
+MCP servers configured in `<data_dir>/mcp.json` (e.g. `~/.orion/mcp.json`,
+never read from the repo) run **confined by default**, under the same
+sandbox `shell_exec` uses: new mount/PID/IPC/UTS namespaces, a
+pivot_root into a chroot holding only `/usr` (read-only) and the
+sandbox work dir, and the `orion-seccomp` filter. A sandboxed server
+cannot read `~/.orion/config.json` (the provider keys, the Telegram
+token), `~/.ssh`, or the home directory — `HOME` is `/work` and
+`TMPDIR` is `/tmp` inside the sandbox, and its environment is
+scrubbed like `shell_exec`'s. Confinement is fail-closed: when the
+sandbox is unavailable, the server binary is not visible inside the
+chroot, or the seccomp launcher is missing, the server is refused at
+start — it never silently runs unsandboxed.
+
+Consequences the operator must know:
+
+- The server binary must live under `/usr` (or a path that resolves
+  there, e.g. `/bin`, `/sbin` — the merged-`/usr` symlinks). A binary
+  in `~/.local/bin`, `/opt`, or anywhere else is refused at start.
+- MCP servers keep the host network namespace: they are network-class
+  by design (the permission gate treats every `mcp__<server>__<tool>`
+  as network, so it needs approval on Telegram), and API-backed
+  servers cannot function without egress. The network does not help
+  exfiltrate what the server cannot read — the config, keys, and home
+  directory are outside the chroot.
+- Opt-out is per server and explicit: `"sandbox": false` in `mcp.json`
+  runs that server fully trusted, like a hook — it can read the
+  agent's config and home directory. The daemon logs the opt-out on
+  start.
+- Per-server work dirs (Audit 6, F-A6-P2-14, fixed in rc11): each
+  sandboxed MCP server gets its own work dir
+  (`<data_dir>/sandbox-mcp-<name>/work`, i.e. its own `/work`) instead
+  of sharing `shell_exec`'s `<data_dir>/sandbox/work`, so a server can
+  no longer read files a shell turn left in `/work` or plant files a
+  later shell turn might run. Do not leave secrets in a server's
+  `/work`; see [SECURITY.md](../SECURITY.md).
+
+
+## Safety
+
+See [SECURITY.md](../SECURITY.md). The short version: one canonical
+token-based denylist (`internal/security.IsBlockedCommand`), secret
+scanning/redaction, a SHA-256 hash-chained audit log, and a sandbox
+for `shell_exec`, on by default (Linux namespaces + chroot), that confines
+commands to a sandbox root even when the denylist cannot see what
+interpreter code or a script file will do. Tests never execute
+destructive commands — denylist tests call
+`IsBlockedCommand` with strings only; sandbox escape tests target
+files inside `t.TempDir()` only.
