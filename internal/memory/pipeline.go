@@ -100,9 +100,19 @@ var heuristicRules = []heuristicRule{
 	{regexp.MustCompile(`(?i)\b(i prefer|my preference|i like|i don'?t like|i hate|always|never|from now on)\b|পছন্দ|সবসময়`), TypeUser, 0.8},
 }
 
-// rememberPrefixRe strips the "remember that ..." framing so the
-// statement is the fact, not the request to store it.
-var rememberPrefixRe = regexp.MustCompile(`(?i)^(please\s+)?(?:i\s+|we\s+)?(remember(?:ing)?|keep in mind)(\s+that)?\s*[:,-]?\s*`)
+// rememberPrefixRe strips remember-framing so the statement is
+// the fact, not the request to store it: bare "remember that…",
+// modal wrappers ("I want/must/need/should remember that…", fix
+// round 4 P2), "keep in mind", and "remind me that…".
+var rememberPrefixRe = regexp.MustCompile(`(?i)^(please\s+)?(?:(?:i|we)\s+)?(?:(?:want|need|must|should|will|would\s+like|have|ought|try|hope|wish)\s+(?:to\s+)?)?(?:remember(?:ing)?|keep in mind|remind me)(\s+that)?\s*[:,-]?\s*`)
+
+// forgettingBadRe / terribleForgetRe: "Forgetting that <fact>
+// would be terrible" and "It would be terrible to forget that
+// <fact>" are keep-framing; the fact is captured without the
+// aversion tail, so an unchanged fact NOOPs instead of updating
+// the memory into the framed sentence (fix round 4, P2).
+var forgettingBadRe = regexp.MustCompile(`(?i)^forgetting\s+(?:that\s+)?(.+?)\s+(?:would be|is|was)\s+(?:terrible|awful|bad|sad|a shame|a pity|unfortunate|horrible|dreadful)\b.*$`)
+var terribleForgetRe = regexp.MustCompile(`(?i)^it would be\s+(?:terrible|awful|bad|sad|a shame|a pity|unfortunate|horrible|dreadful)(?:\s+for me)?\s+to forget\s+(?:that\s+)?(.+)$`)
 
 // quotedOrLogRe marks sentences that are quoted/pasted third-party
 // text or transcript log lines, not the owner's own statement: a
@@ -742,28 +752,65 @@ func factAfterWord(stmt string, re *regexp.Regexp, occurrence int) string {
 	return strings.TrimSpace(rest)
 }
 
+// bengaliFact extracts the fact from a Bengali keep/removal
+// statement: after যে when present, else after the first comma
+// ("আমি ভুলে যেতে চাই না, <fact>"), else the statement with a
+// known framing prefix stripped.
+func bengaliFact(stmt string) string {
+	if idx := strings.Index(stmt, "যে "); idx >= 0 {
+		return strings.TrimSpace(stmt[idx+len("যে "):])
+	}
+	if idx := strings.Index(stmt, ","); idx >= 0 {
+		if fact := strings.TrimSpace(stmt[idx+1:]); fact != "" {
+			return fact
+		}
+	}
+	fact := stmt
+	for _, prefix := range []string{
+		"আমি ভুলে যেতে চাই না", "আমি ভুলতে চাই না", "ভুলে যেতে চাই না",
+		"ভুলতে চাই না", "আমি মনে রাখতে চাই", "মনে রাখতে চাই",
+		"মনে রাখো", "মনে রেখো", "ভুলে যাও", "ভুলে যান", "ভুলে যা",
+		"আমি ভুলতে চাই", "ভুলতে চাই", "মুছে ফেলো", "মুছে দাও",
+		"সরিয়ে ফেলো", "বাদ দাও",
+	} {
+		if strings.HasPrefix(fact, prefix) {
+			fact = strings.TrimSpace(strings.TrimPrefix(fact, prefix))
+			break
+		}
+	}
+	return strings.TrimLeft(fact, " :,-")
+}
+
 // analyzeFraming decides keep vs removal vs neither for one
 // statement, structurally (see the section comment).
 func analyzeFraming(stmt string) framing {
 	tokens := clauseWords(stmt)
-	// Bengali keep/removal shapes.
+	// Forgetting-would-be-terrible keep framing.
+	if m := forgettingBadRe.FindStringSubmatch(stmt); m != nil {
+		return framing{keep: true, fact: strings.TrimSpace(m[1])}
+	}
+	if m := terribleForgetRe.FindStringSubmatch(stmt); m != nil {
+		return framing{keep: true, fact: strings.TrimSpace(m[1])}
+	}
+	// Bengali keep/removal shapes (fix round 4, P2): মনে রাখা /
+	// ভুলতে চাই না is keep, ভুলে যাও / ভুলতে চাই / মুছে ফেলো is
+	// removal, with the fact extracted either way.
 	if strings.Contains(stmt, "মনে রা") || strings.Contains(stmt, "মনে রে") {
-		fact := stmt
-		if idx := strings.Index(stmt, "যে "); idx >= 0 {
-			fact = strings.TrimSpace(stmt[idx+len("যে "):])
-		}
-		return framing{keep: true, fact: fact}
+		return framing{keep: true, fact: bengaliFact(stmt)}
 	}
 	if strings.Contains(stmt, "ভুল") {
-		if strings.Contains(stmt, " না") || strings.Contains(stmt, "না।") {
-			fact := stmt
-			if idx := strings.Index(stmt, "যে "); idx >= 0 {
-				fact = strings.TrimSpace(stmt[idx+len("যে "):])
-			}
-			return framing{keep: true, fact: fact}
+		if strings.Contains(stmt, " না") || strings.Contains(stmt, "না।") ||
+			strings.Contains(stmt, "না,") {
+			return framing{keep: true, fact: bengaliFact(stmt)}
 		}
-		if strings.Contains(stmt, "ভুলে যাও") || strings.Contains(stmt, "ভুলতে চাই") {
-			return framing{removal: true, fact: stmt}
+		if strings.Contains(stmt, "ভুলে যাও") || strings.Contains(stmt, "ভুলে যান") ||
+			strings.Contains(stmt, "ভুলতে চাই") {
+			return framing{removal: true, fact: bengaliFact(stmt)}
+		}
+	}
+	for _, phrase := range []string{"মুছে ফেলো", "মুছে দাও", "সরিয়ে ফেলো", "বাদ দাও"} {
+		if strings.Contains(stmt, phrase) {
+			return framing{removal: true, fact: bengaliFact(stmt)}
 		}
 	}
 	// Forget: first occurrence decides.
@@ -964,11 +1011,89 @@ func seqEqual(a, b []string) bool {
 // seqContiguous reports whether sub appears as a contiguous run in
 // super, in order.
 func seqContiguous(sub, super []string) bool {
+	return len(seqContiguousStarts(sub, super)) > 0
+}
+
+// seqContiguousStarts returns every start index where sub appears
+// as a contiguous ordered run in super.
+func seqContiguousStarts(sub, super []string) []int {
 	if len(sub) == 0 || len(sub) > len(super) {
-		return false
+		return nil
 	}
+	var starts []int
 	for i := 0; i+len(sub) <= len(super); i++ {
 		if seqEqual(sub, super[i:i+len(sub)]) {
+			starts = append(starts, i)
+		}
+	}
+	return starts
+}
+
+// qualifierTokens change what a fact asserts when they sit outside
+// a contained span: past/cessation (used to, formerly, stopped,
+// quit, no longer), uncertainty (might, maybe, perhaps),
+// frequency weakening (sometimes, rarely, usually), and
+// future/intent (plan to, wants, hoping). A memory line carrying
+// one of these around the contained statement does NOT already
+// say what the candidate re-asserts — containment must not NOOP
+// past it (fix round 4, P1-3T). Forms are content-token stemmed
+// (plans→plan, wants→want, hopes→hope).
+var qualifierTokens = map[string]bool{
+	"used": true, "formerly": true, "previously": true,
+	"stopped": true, "quit": true, "ceased": true, "ended": true,
+	"once": true, "ago": true, "longer": true, "anymore": true,
+	"might": true, "maybe": true, "perhaps": true,
+	"possibly": true, "probably": true, "may": true,
+	"unsure": true, "uncertain": true, "seems": true, "seem": true,
+	"apparently": true, "reportedly": true,
+	"sometimes": true, "sometime": true, "rarely": true, "occasionally": true,
+	"usually": true, "often": true, "frequently": true,
+	"seldom": true, "hardly": true,
+	"plan": true, "planned": true, "planning": true,
+	"intend": true, "intended": true, "want": true,
+	"hoping": true, "hope": true, "going": true,
+	"tomorrow": true, "will": true, "would": true,
+	"shall": true, "could": true, "can": true,
+}
+
+// rawModalTokens are qualifiers contentTokenSeq drops as
+// stopwords (will/would/can/could/shall): their presence is
+// compared on the raw statement/field text, so a future/modal
+// memory line never NOOPs a plain re-assertion, or vice versa.
+var rawModalTokens = map[string]bool{
+	"will": true, "would": true, "shall": true,
+	"can": true, "could": true,
+}
+
+func hasRawModal(text string) bool {
+	for _, w := range clauseWords(text) {
+		if rawModalTokens[w] {
+			return true
+		}
+	}
+	return false
+}
+
+// containmentClean reports whether sub is contained in super at
+// some position with no qualifier token outside the span.
+func containmentClean(sub, super []string) bool {
+	for _, start := range seqContiguousStarts(sub, super) {
+		clean := true
+		for _, tok := range super[:start] {
+			if qualifierTokens[tok] {
+				clean = false
+				break
+			}
+		}
+		if clean {
+			for _, tok := range super[start+len(sub):] {
+				if qualifierTokens[tok] {
+					clean = false
+					break
+				}
+			}
+		}
+		if clean {
 			return true
 		}
 	}
@@ -1023,7 +1148,10 @@ func memorySimilarity(stmt string, m TypedMemory) float64 {
 // containment — the statement's token sequence appears as a
 // contiguous ordered run inside the field (a body line must also
 // be mostly covered, so a short statement inside a long line is
-// not identity) — with negation parity per matched field/line
+// not identity), with NO qualifier token outside the contained
+// span (used to/might/stopped/quit/sometimes/will…: a qualified
+// memory line does not already say the re-asserted fact, fix
+// round 4 P1-3T) — with negation parity per matched field/line
 // and numeric agreement. There is no similarity-based NOOP and
 // no relation-marker list: reordered, role-reversed, or merely
 // similar statements are changed facts and propose UPDATE for
@@ -1061,10 +1189,18 @@ func isDuplicate(stmt string, m TypedMemory) bool {
 		if negationRe.MatchString(stmt) != negationRe.MatchString(f.text) {
 			continue
 		}
+		// Raw modal qualifiers (will/would/can/could) are
+		// stopword-dropped from the token sequences: a modal
+		// difference is a changed fact even when the sequences
+		// match. Identical statements carry the same modals
+		// and still NOOP.
+		if hasRawModal(stmt) != hasRawModal(f.text) {
+			continue
+		}
 		if seqEqual(stmtSeq, f.seq) {
 			return true
 		}
-		if seqContiguous(stmtSeq, f.seq) {
+		if containmentClean(stmtSeq, f.seq) {
 			if !f.line || float64(len(stmtSeq)) >= 0.6*float64(len(f.seq)) {
 				return true
 			}
