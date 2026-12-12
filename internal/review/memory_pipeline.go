@@ -48,6 +48,28 @@ type PipelineResult struct {
 	Deduped     int // proposals already stored (same substance, any status)
 }
 
+// derivedRepetition reports whether one field repeats the
+// other — equal, or one containing the other — as pipeline
+// derivation produces (title = first words of the statement,
+// description = body = statement, delete description/body
+// embedding the statement). Splicing such a pair together
+// manufactures adjacency that was never authored, so join
+// checks treat it clause-separated; individual-field checks
+// are unaffected (fix round 24, P2).
+func derivedRepetition(a, b string) bool {
+	norm := func(s string) string {
+		return strings.ToLower(strings.Join(strings.Fields(s), " "))
+	}
+	na, nb := norm(a), norm(b)
+	if na == "" || nb == "" {
+		return false
+	}
+	if len(na) > len(nb) {
+		na, nb = nb, na
+	}
+	return len(na) >= 4 && strings.Contains(nb, na)
+}
+
 // sanitizeSessionID keeps a plain identifier session id and drops
 // anything else (secret-shaped, padded, over-long) to "": dropped
 // provenance is honest, a retained secret is not.
@@ -152,14 +174,35 @@ func (e *Engine) ProposeCandidates(cands []memory.Candidate, sessionID string) (
 		}
 		// Never-store first, over statement and title alike (and
 		// concatenated, against split secrets): a secret in either
-		// is refused before any proposal exists.
-		if category, refused := memory.NeverStoreCategory(stmt + "\n" + c.Title); refused {
-			res.Refused = append(res.Refused, Refusal{Index: i, Category: category})
-			continue
-		}
-		if category, refused := memory.NeverStoreCategory(c.Title + stmt); refused {
-			res.Refused = append(res.Refused, Refusal{Index: i, Category: category})
-			continue
+		// is refused before any proposal exists. A title derived
+		// from the statement (its first words, or the statement
+		// repeated) is checked clause-separated only — splicing
+		// the derivation back onto its source manufactures a
+		// value never authored ("my badge is shiny" title +
+		// statement -> badge value "shinymy", fix round 24 P2);
+		// the statement and title are still each checked
+		// individually, and an authored (non-derived)
+		// title keeps the splice check.
+		if derivedRepetition(c.Title, stmt) {
+			// Derived title: validate as authored —
+			// statement and title individually.
+			if category, refused := memory.NeverStoreCategory(stmt); refused {
+				res.Refused = append(res.Refused, Refusal{Index: i, Category: category})
+				continue
+			}
+			if category, refused := memory.NeverStoreCategory(c.Title); refused {
+				res.Refused = append(res.Refused, Refusal{Index: i, Category: category})
+				continue
+			}
+		} else {
+			if category, refused := memory.NeverStoreCategory(stmt + "\n" + c.Title); refused {
+				res.Refused = append(res.Refused, Refusal{Index: i, Category: category})
+				continue
+			}
+			if category, refused := memory.NeverStoreCategory(c.Title + stmt); refused {
+				res.Refused = append(res.Refused, Refusal{Index: i, Category: category})
+				continue
+			}
 		}
 		// Derivable-content gate (memory.Gate): repo-derivable
 		// notes are not memories, whoever proposed them.

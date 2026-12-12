@@ -328,6 +328,37 @@ var (
 // and refused here.
 const maxTurnRef = 1000000
 
+// endsValueFragment reports whether a content field ends
+// in a value fragment awaiting a continuation in the next
+// field: a connector before the last token ("my password
+// is sun" + provenance "shine"), a trailing connector, or
+// a trailing secret-label word whose value could sit in
+// provenance. Complete statements/titles do not.
+func endsValueFragment(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if strings.HasSuffix(trimmed, ":") ||
+		strings.HasSuffix(trimmed, "=") {
+		return true
+	}
+	f := strings.Fields(trimmed)
+	if len(f) == 0 {
+		return false
+	}
+	last := strings.ToLower(strings.Trim(f[len(f)-1], ".,;:!?\"'"))
+	switch last {
+	case "password", "passcode", "pin", "code", "secret",
+		"token", "key", "otp", "cvv", "credential":
+		return true
+	}
+	if len(f) >= 2 {
+		switch strings.ToLower(strings.Trim(f[len(f)-2], ".,;:!?\"'")) {
+		case "is", "are", "was", "were", "be", "equals", ":":
+			return true
+		}
+	}
+	return false
+}
+
 // validateProposal checks one model-proposed update against the
 // session it claims to come from. Anything malformed is dropped by
 // the caller, never stored and never "fixed up" silently.
@@ -403,6 +434,31 @@ func validateProposal(p Proposal, validRefs, userRefs map[int]bool, knownTools m
 		// manufactures a long mixed-case token out of innocent
 		// title+description+body+session text. Ordered pairs (and
 		// the provenance triples below) cover split secrets.
+		//
+		// Derived-repetition relief (fix round 24, P2): the
+		// pipeline derives title/description/body from one
+		// authored statement (title = its first words,
+		// description = body = the statement), so splicing
+		// those fields together manufactures a value that was
+		// never authored ("my badge is shiny" + "my badge is
+		// shiny" -> badge value "shinymy") and refused
+		// innocent descriptive facts end-to-end. A pair where
+		// one field repeats/contain the other is therefore
+		// not join-checked at all (even clause-separated
+		// repetition re-triggers: the value phrase spans
+		// the repeat); each field is still
+		// checked individually above with the full detector,
+		// so a secret value in any derived field still
+		// refuses, and non-repetition pairs keep the splice
+		// check that catches a secret split across fields.
+		// Provenance (session/source, fields 7-8) is
+		// identifier metadata, not prose: splicing it onto a
+		// content field that ends in a descriptive/status
+		// complement ("…is shiny" + "sess-1") likewise
+		// manufactures the value, so that splice is replaced
+		// by the merged-boundary-token check; a content field
+		// ending in anything else keeps the full splice, and
+		// provenance-first splits keep theirs.
 		lastToken := func(s string) string {
 			f := strings.Fields(s)
 			if len(f) == 0 {
@@ -410,13 +466,77 @@ func validateProposal(p Proposal, validRefs, userRefs map[int]bool, knownTools m
 			}
 			return strings.Trim(f[len(f)-1], ".,;:!?\"'")
 		}
+		firstToken := func(s string) string {
+			f := strings.Fields(s)
+			if len(f) == 0 {
+				return ""
+			}
+			return strings.Trim(f[0], ".,;:!?\"'")
+		}
 		for i, a := range fields {
 			for j, b := range fields {
 				if i == j || a == "" || b == "" {
 					continue
 				}
+				if derivedRepetition(a, b) {
+					continue
+				}
+				provenance := i >= 7 || j >= 7
+				if provenance && i >= 7 {
+					// Provenance-first: identifier
+					// metadata spliced onto a
+					// complete content field
+					// manufactures label shapes
+					// ("sess-1" + "serial number:
+					// checked"). A token split
+					// across the boundary is caught
+					// by the merged-token check and
+					// the fragment check below; a
+					// provenance field that is
+					// itself a secret label word
+					// keeps the clause join.
+					checks = append(checks,
+						lastToken(a)+firstToken(b))
+					switch strings.ToLower(strings.TrimSpace(a)) {
+					case "password", "passcode", "pin",
+						"code", "secret", "token",
+						"key", "otp", "cvv", "credential":
+						checks = append(checks, a+"\n"+b)
+					}
+					if len([]rune(a)) <= 128 {
+						checks = append(checks, a+lastToken(b))
+					}
+					continue
+				}
+				if memory.DescriptiveComplementWord(lastToken(a)) {
+					// A field ending in a
+					// descriptive/status complement
+					// states no value; splicing the
+					// next field onto it ("…is
+					// shiny" + "Badge note" /
+					// "sess-1") manufactures the
+					// value. Only the merged
+					// boundary token itself can be
+					// secret-shaped.
+					checks = append(checks,
+						lastToken(a)+firstToken(b))
+					continue
+				}
+				if provenance && i < 7 &&
+					!endsValueFragment(a) {
+					// Content + provenance where
+					// the content does not end in
+					// a value fragment awaiting a
+					// continuation ("Badge note" +
+					// "user-stated"): merged-token
+					// check only, as above.
+					checks = append(checks,
+						lastToken(a)+firstToken(b))
+					continue
+				}
 				checks = append(checks, a+b)
-				if len([]rune(a)) <= 128 {
+				if len([]rune(a)) <= 128 &&
+					(!provenance || i >= 7) {
 					// Short field (provenance/title) + the other
 					// field's closing fragment: the split-secret
 					// shape via source/session + statement ending.
