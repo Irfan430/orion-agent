@@ -112,11 +112,14 @@ var heuristicRules = []heuristicRule{
 // "heads up, …" and "keep this/that/it in mind: …", and the
 // fix round 8 P2 residue "note to self: …", "reminder: …",
 // "just a reminder, …", "important: …", "memo: …", "quick
-// heads up, …" and "forgetfulness aside, …" (the note/
-// reminder/important/memo heads require their separator, so
-// an ordinary sentence starting with those words is not
-// stripped).
-var rememberPrefixRe = regexp.MustCompile(`(?i)^(please\s+)?(?:just so you know|for the record|by the way|note to self\s*[:,—–-]?|memo(?:\s+to self)?\s*[:,—–-]|(?:just\s+)?(?:a\s+)?(?:quick\s+)?reminder\s*[:,—–-]|important(?:\s+note)?\s*[:,—–-]|forgetfulness aside\s*[:,—–-]?|(?:a\s+)?quick[ -]note|fyi|(?:(?:just|quick)\s+)?(?:a\s+)?heads[ -]up|keep\s+(?:this|that|it)\s+in mind|help\s+me\s+(?:to\s+)?remember(?:ing)?|note(?:\s+that|\s*:)|(?:(?:i|we)\s+)?(?:(?:want|need|must|should|will|would\s+like|have|ought|try|hope|wish)\s+(?:to\s+)?)?(?:remember(?:ing)?|keep in mind|remind me))(\s+that)?\s*[:,—–-]?\s*`)
+// heads up, …" and "forgetfulness aside, …", and the fix
+// round 9 P2 residue "small/gentle/friendly reminder, …",
+// "just noting, …", "for future reference, …", "save/keep
+// this: …" and "one thing: …" (the note/reminder/important/
+// memo/noting/save/keep/one-thing heads require their
+// separator, so an ordinary sentence starting with those
+// words is not stripped).
+var rememberPrefixRe = regexp.MustCompile(`(?i)^(please\s+)?(?:just so you know|for the record|by the way|for future reference\s*[:,—–-]|(?:just\s+)?noting\s*[:,—–-]|(?:save|keep)\s+(?:this|that|it)\s*[:,—–-]|one thing\s*[:,—–-]|note to self\s*[:,—–-]?|memo(?:\s+to self)?\s*[:,—–-]|(?:just\s+)?(?:a\s+)?(?:(?:small|gentle|friendly|quick|kind|little)\s+)?reminder\s*[:,—–-]|important(?:\s+note)?\s*[:,—–-]|forgetfulness aside\s*[:,—–-]?|(?:a\s+)?quick[ -]note|fyi|(?:(?:just|quick)\s+)?(?:a\s+)?heads[ -]up|keep\s+(?:this|that|it)\s+in mind|help\s+me\s+(?:to\s+)?remember(?:ing)?|note(?:\s+that|\s*:)|(?:(?:i|we)\s+)?(?:(?:want|need|must|should|will|would\s+like|have|ought|try|hope|wish)\s+(?:to\s+)?)?(?:remember(?:ing)?|keep in mind|remind me))(\s+that)?\s*[:,—–-]?\s*`)
 
 // forgettingBadRe / terribleForgetRe: "Forgetting that <fact>
 // would be terrible" and "It would be terrible to forget that
@@ -788,7 +791,7 @@ func bengaliFact(stmt string) string {
 	}
 	fact := stmt
 	for _, prefix := range []string{
-		"একটা কথা বলি", "একটা কথা",
+		"একটা কথা বলি", "একটা কথা", "একটা জিনিস",
 		"আমি ভুলে যেতে চাই না", "আমি ভুলতে চাই না", "ভুলে যেতে চাই না",
 		"ভুলতে চাই না", "আমি মনে রাখতে চাই", "মনে রাখতে চাই",
 		"মনে রাখবেন", "মনে রাখবে", "মনে রাখিস", "মনে রাখো", "মনে রেখো",
@@ -847,9 +850,11 @@ func analyzeFraming(stmt string) framing {
 	if m := lostForgetRe.FindStringSubmatch(stmt); m != nil {
 		return framing{keep: true, fact: strings.TrimSpace(m[1])}
 	}
-	// Bengali একটা কথা framing (fix round 8, P2): "একটা
-	// কথা, <fact>" / "একটা কথা বলি, <fact>" is keep-this.
-	if strings.HasPrefix(stmt, "একটা কথা") {
+	// Bengali একটা কথা/একটা জিনিস framing (fix rounds 8-9,
+	// P2): "একটা কথা, <fact>" / "একটা জিনিস, <fact>" is
+	// keep-this.
+	if strings.HasPrefix(stmt, "একটা কথা") ||
+		strings.HasPrefix(stmt, "একটা জিনিস") {
 		return framing{keep: true, fact: bengaliFact(stmt)}
 	}
 	// Bengali keep/removal shapes (fix round 4, P2): মনে রাখা /
