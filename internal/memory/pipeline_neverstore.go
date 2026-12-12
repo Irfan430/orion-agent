@@ -327,6 +327,8 @@ var predicateWords = map[string]bool{
 	"shorter": true, "easier": true, "harder": true,
 	"better": true, "worse": true,
 	"চালু": true, "বন্ধ": true, "দেখায়": true, "দেখাচ্ছে": true,
+	"ভালো": true, "খারাপ": true, "ভাঙা": true, "নতুন": true,
+	"পুরনো": true, "শক্ত": true, "নষ্ট": true, "ঠিক": true,
 }
 
 // changePredicates + "to" + value states the NEW value
@@ -365,7 +367,7 @@ var adverbWords = map[string]bool{
 var labelExtensions = map[string]bool{
 	"number": true, "no": true, "code": true, "id": true,
 	"details": true, "detail": true, "info": true,
-	"information": true, "value": true,
+	"information": true, "value": true, "নম্বর": true, "কোড": true,
 }
 
 // lengthUnits make a preceding digit a length description, not a
@@ -506,6 +508,17 @@ func connectorValueAheadRefuses(label secretLabel, tokens []scanToken, start int
 					next.lower == "summary") &&
 				bareFragmentAhead(label, tokens, nextIdx+1) {
 				return true
+			}
+			// "in a/one word sunshine", "in a nutshell
+			// sunshine" (fix round 8, P1-1X): same summary
+			// lead, three words.
+			if w1, idx1, ok1 := nextWordInClause(tokens, i+1); ok1 {
+				if w2, idx2, ok2 := nextWordInClause(tokens, idx1+1); ok2 &&
+					(((w1.lower == "a" || w1.lower == "one") && w2.lower == "word") ||
+						(w1.lower == "a" && w2.lower == "nutshell")) &&
+					bareFragmentAhead(label, tokens, idx2+1) {
+					return true
+				}
 			}
 		}
 		if t.lower == "and" || t.lower == "but" || t.lower == "or" ||
@@ -748,6 +761,14 @@ func stripSegmentLead(words []scanToken) []scanToken {
 		// Multiword leads ("in short sunshine", "in brief …",
 		// "that is …", fix round 7 P1-1W): the summary phrase
 		// does not shield the value behind it.
+		if len(words) > 3 && words[0].lower == "in" &&
+			(((words[1].lower == "a" || words[1].lower == "one") &&
+				words[2].lower == "word") ||
+				(words[1].lower == "a" && words[2].lower == "nutshell")) {
+			// "in a/one word sunshine" (fix round 8, P1-1X).
+			words = words[3:]
+			continue
+		}
 		if len(words) > 2 &&
 			((words[0].lower == "in" &&
 				(words[1].lower == "short" || words[1].lower == "brief" ||
@@ -1732,12 +1753,17 @@ func loginLabelAt(tokens []scanToken, i int) (secretLabel, bool) {
 }
 
 // bengaliLockLabelAt judges bare Bengali লক as a credential
-// label only in the possessive shapes (fix round 7, P1-1W):
-// a definite suffix on the label itself ("লকটা/লকটি হলো
-// ৪৮২১") or a possessive/genitive modifier before it ("আমার
-// লক হলো ৪৮২১", "গেটের লক …" via the explicit labels). A bare
-// লক in ordinary prose ("দরজায় লক আছে", "লক ভালো") is not a
-// label.
+// label only in the possessive shapes (fix round 7, P1-1W;
+// structural genitive fix round 8, P1-1X): a definite or
+// genitive suffix on the label itself ("লকটা/লকটি হলো
+// ৪৮২১", "লকটির নম্বর ৪৮২১", "লকের নম্বর …") or ANY
+// genitive possessor before it — a word ending in the
+// genitive suffix এর/র ("বাসার লক", "ঘরের লক", "অফিসের
+// লক", "ওয়াইফাইয়ের লক", "আলমারির লক"), not an enumerated
+// possessor list. A bare লক in ordinary prose ("দরজায় লক
+// আছে", "লক ভালো") is not a label, and a predicate after
+// the label ("ফোনের লক ভালো আছে", "দরজার লক ভাঙা") states
+// no value.
 func bengaliLockLabelAt(tokens []scanToken, i int) (secretLabel, bool) {
 	if tokens[i].symbol {
 		return secretLabel{}, false
@@ -1745,7 +1771,7 @@ func bengaliLockLabelAt(tokens []scanToken, i int) (secretLabel, bool) {
 	w := tokens[i].lower
 	label := secretLabel{seq: []string{"লক"}, kind: labelCred, category: "credential"}
 	switch w {
-	case "লকটা", "লকটি", "লকটার", "লকগুলো":
+	case "লকটা", "লকটি", "লকটার", "লকটির", "লকের", "লকগুলো", "লকগুলোর":
 		return label, true
 	case "লক":
 	default:
@@ -1755,10 +1781,16 @@ func bengaliLockLabelAt(tokens []scanToken, i int) (secretLabel, bool) {
 	if !ok {
 		return secretLabel{}, false
 	}
+	// Genitive possessor shape: এর/র suffix on any possessor
+	// noun/pronoun (আমার/বাসার/ঘরের/অফিসের/আলমারির …). The
+	// bare conjunction আর is too short to be a possessor.
+	if len([]rune(prev.lower)) >= 3 &&
+		(strings.HasSuffix(prev.lower, "এর") ||
+			strings.HasSuffix(prev.lower, "র")) {
+		return label, true
+	}
 	switch prev.lower {
-	case "আমার", "তোমার", "তার", "আমাদের", "তাদের",
-		"ফোনের", "মোবাইলের", "দরজার", "গেটের", "স্ক্রিনের",
-		"অ্যাকাউন্টের", "অ্যাপের":
+	case "আমার", "তোমার", "তার", "আমাদের", "তাদের":
 		return label, true
 	}
 	return secretLabel{}, false
@@ -1791,7 +1823,10 @@ var accessObjects = map[string]bool{
 	"internet": true, "hotspot": true, "sim": true,
 	"channel": true, "group": true, "screen": true,
 	"payment": true, "identity": true, "mobile": true,
-	"keypad": true,
+	"keypad": true, "locker": true, "suitcase": true,
+	"bicycle": true, "bike": true, "wallet": true,
+	"modem": true, "alarm": true, "luggage": true,
+	"drawer": true, "cupboard": true,
 }
 
 var innocentAccessSubjects = map[string]bool{
@@ -1921,7 +1956,9 @@ func valueVerbRefuses(text string) bool {
 			}
 			continue
 		}
-		if !isAccessValue(t) {
+		if !isAccessValue(t) || innocentValueWords[t.lower] {
+			// Abstract subject ("education/music opens the
+			// door…", fix round 8 P2) states no value.
 			continue
 		}
 		// The value heads its clause, or follows a framing
@@ -1967,11 +2004,19 @@ func valueVerbRefuses(text string) bool {
 				}
 			}
 			if directAccessVerbs[verb.lower] {
-				if _, ok := accessObjectAfter(tokens, verbIdx+1); ok {
+				if end, ok := accessObjectAfter(tokens, verbIdx+1); ok &&
+					!doorMetaphor(tokens, end, t) {
 					return true
 				}
 			}
-			if pronounAccessVerbs[verb.lower] {
+			if pronounAccessVerbs[verb.lower] &&
+				!((verb.lower == "gives" || verb.lower == "give" ||
+					verb.lower == "grants" || verb.lower == "grant") &&
+					isPersonName(t)) {
+				// "Rahim gives me access to the office" is a
+				// person granting access, not a value (fix
+				// round 8, P2); a lowercase/digit subject
+				// still refuses in the structural scan.
 				j := verbIdx + 1
 				if pron, ok := wordAt(j); ok && pronouns[pron.lower] {
 					j++
@@ -2043,6 +2088,12 @@ var accessVerbLemmas = map[string]bool{
 	"grant": true, "give": true, "provide": true, "take": true,
 	"input": true, "press": true, "punch": true, "insert": true,
 	"try": true,
+	// Fix round 8 (P1-1X): connect/join with a value,
+	// disable/turn off alarm, activate account, works
+	// on/for a device.
+	"connect": true, "join": true, "disable": true,
+	"deactivate": true, "activate": true, "work": true,
+	"turn": true, "switch": true,
 }
 
 // accessVerbLemma stems a word to an access-verb lemma, or "":
@@ -2108,6 +2159,20 @@ var innocentValueWords = map[string]bool{
 	"fingerprint": true, "face": true, "biometric": true,
 	"biometrics": true, "recognition": true, "pattern": true,
 	"gesture": true, "remote": true, "button": true,
+	// Abstract subjects/objects (fix round 8, P2): "hard
+	// work/education/music/patience/money opens doors",
+	// "unlocking my phone takes patience", "the wifi
+	// requires patience", "patience is needed for the gate
+	// job" state no credential.
+	"patience": true, "strength": true, "courage": true,
+	"knowledge": true, "education": true, "money": true,
+	"music": true, "kindness": true, "honesty": true,
+	"discipline": true, "practice": true, "experience": true,
+	"luck": true, "love": true, "faith": true, "wisdom": true,
+	"energy": true, "focus": true, "care": true,
+	"attention": true, "determination": true,
+	"persistence": true, "talent": true, "confidence": true,
+	"creativity": true, "work": true,
 }
 
 // modalAuxWords are ignored between a value and its access
@@ -2149,6 +2214,73 @@ func isStructuralValue(t scanToken) bool {
 	return isValueLike(t) && len([]rune(t.text)) >= 3
 }
 
+// isPersonName reports whether a token is a capitalised
+// name/place shape with no digit ("Rahim", "Dhaka"): in
+// person-verb positions (gives/verifies/connects/works/
+// disables, passive by-agent, entry object) it is a person
+// or place, not a stated value (fix round 8, P2). A
+// lowercase or digit-bearing token in the same position is
+// still judged as a value.
+func isPersonName(t scanToken) bool {
+	return isCapitalised(t.text) && !hasDigit(t.text)
+}
+
+// abstractDoorDestinations: "opens the door to happiness/a
+// better life/success" is the metaphor, not a door code.
+var abstractDoorDestinations = map[string]bool{
+	"happiness": true, "life": true, "success": true,
+	"future": true, "opportunity": true, "opportunities": true,
+	"freedom": true, "peace": true, "joy": true,
+	"health": true, "wealth": true, "prosperity": true,
+	"greatness": true, "excellence": true, "growth": true,
+	"learning": true, "knowledge": true, "wisdom": true,
+}
+
+// doorMetaphor reports whether the access object ending at
+// token end in tokens is a metaphorical door: plural bare
+// "doors" ("hard work opens doors in Singapore") or "door
+// to <abstract>" ("education opens the door to a better
+// life"), with a non-digit subject (fix round 8, P2). A
+// digit subject ("4821 opens doors") and a concrete
+// destination ("sunshine opens the door to my office")
+// still refuse.
+func doorMetaphor(tokens []scanToken, end int, subject scanToken) bool {
+	if hasDigit(subject.text) || end == 0 || end > len(tokens) {
+		return false
+	}
+	obj := tokens[end-1].lower
+	if obj == "doors" {
+		return true
+	}
+	if obj != "door" {
+		return false
+	}
+	words := 0
+	for i := end; i < len(tokens) && words < 5; i++ {
+		t := tokens[i]
+		if t.symbol {
+			if isClauseEnd(t) {
+				return false
+			}
+			continue
+		}
+		words++
+		if words == 1 {
+			if t.lower != "to" {
+				return false
+			}
+			continue
+		}
+		if abstractDoorDestinations[t.lower] {
+			return true
+		}
+		if isAccessObjectWord(t.lower) {
+			return false
+		}
+	}
+	return false
+}
+
 // structuralAccessRefuses is the positional scan described
 // above, sentence by sentence, plus the Bengali দিলে shape.
 func structuralAccessRefuses(text string) bool {
@@ -2186,22 +2318,42 @@ func structuralSentenceRefuses(words []scanToken) bool {
 		}
 		return false
 	}
-	// subjectValue: the value heads the verb phrase, modals/
-	// auxiliaries ignored; a determiner-led or biometric-led
-	// subject states no value.
-	subjectValue := func(verbIdx int) bool {
+	// subjectIndex: the token heading the verb phrase,
+	// modals/auxiliaries ignored.
+	subjectIndex := func(verbIdx int) int {
 		j := verbIdx - 1
 		for j >= 0 && modalAuxWords[words[j].lower] {
 			j--
 		}
+		return j
+	}
+	// subjectValue: a value-like subject; a determiner-led
+	// or biometric-led word subject states no value ("the
+	// cafe opens…", "face id unlocks…"), but a determiner
+	// before a digit value does not shield it ("the 4821
+	// unlocks my phone", fix round 8 P1-1X).
+	subjectValue := func(verbIdx int) bool {
+		j := subjectIndex(verbIdx)
 		if j < 0 || !isStructuralValue(words[j]) {
 			return false
 		}
-		if j > 0 && (determiners[words[j-1].lower] ||
-			innocentAccessSubjects[words[j-1].lower]) {
+		if j > 0 && !hasDigit(words[j].text) &&
+			(determiners[words[j-1].lower] ||
+				innocentAccessSubjects[words[j-1].lower]) {
 			return false
 		}
 		return true
+	}
+	// personSubjectValue is subjectValue for person verbs
+	// (give/verify/connect/work/disable/activate, fix
+	// round 8 P2): a capitalised name subject ("Rahim
+	// gives me access…", "Rahim verifies my identity…")
+	// is a person, not a value.
+	personSubjectValue := func(verbIdx int) bool {
+		if !subjectValue(verbIdx) {
+			return false
+		}
+		return !isPersonName(words[subjectIndex(verbIdx)])
 	}
 	// objectValue: the value is the verb's object, an entry
 	// particle ("key in / put in / punch in") ignored.
@@ -2220,6 +2372,50 @@ func structuralSentenceRefuses(words []scanToken) bool {
 		}
 		return j, true
 	}
+	// mediaCompound: the value is a modifier of an ordinary
+	// media noun ("my phone takes sunshine photos", fix
+	// round 8 P2), not the verb's object value.
+	mediaCompound := func(v int) bool {
+		if v+1 >= len(words) {
+			return false
+		}
+		switch words[v+1].lower {
+		case "photos", "photo", "pictures", "picture", "videos",
+			"video", "screenshots", "calls", "messages",
+			"notifications", "recordings":
+			return true
+		}
+		return false
+	}
+	// entryContext: an access object in the sentence, or a
+	// press-enter / log-in / sign-in phrase ("type sunshine
+	// and press enter", "to log in, enter sunshine", fix
+	// round 8 P1-1X).
+	entryContext := func(v int) bool {
+		if hasObject(0, len(words), v) {
+			return true
+		}
+		for k := 0; k+1 < len(words); k++ {
+			a, b := words[k].lower, words[k+1].lower
+			if (a == "press" && b == "enter") ||
+				((a == "log" || a == "sign") && b == "in") {
+				return true
+			}
+		}
+		return false
+	}
+	// isParticiple: an access-verb past participle
+	// (unlocked/opened/accepted/entered/typed/verified…).
+	isParticiple := func(w string) (string, bool) {
+		lemma := accessVerbLemma(w)
+		return lemma, lemma != "" &&
+			(strings.HasSuffix(w, "ed") || strings.HasSuffix(w, "en"))
+	}
+	beAux := map[string]bool{
+		"is": true, "are": true, "was": true, "were": true,
+		"be": true, "been": true, "being": true, "gets": true,
+		"got": true,
+	}
 	for i, t := range words {
 		// "<value> is the way into <object>".
 		if isStructuralValue(t) && i+4 < len(words) &&
@@ -2231,14 +2427,45 @@ func structuralSentenceRefuses(words []scanToken) bool {
 			hasObject(i+5, len(words), -1) {
 			return true
 		}
-		// "<access verb> <object> with <value>".
-		if t.lower == "with" && i+1 < len(words) &&
-			isStructuralValue(words[i+1]) && hasObject(0, i, -1) {
+		// Reduced relative: "<value> entered/typed/accepted
+		// … <access object>" ("4821 entered on the keypad
+		// unlocks my phone", fix round 8 P1-1X).
+		if isStructuralValue(t) && !isPersonName(t) &&
+			i+1 < len(words) {
+			if lemma, ok := isParticiple(words[i+1].lower); ok &&
+				(lemma == "enter" || lemma == "type" ||
+					lemma == "accept" || lemma == "input") &&
+				hasObject(0, len(words), i) {
+				return true
+			}
+		}
+		// "<access verb> <object> with/by/using <value>":
+		// "my phone unlocks with 4821", "my gate opens by
+		// 4821", "I connect to the wifi with sunshine",
+		// "join the wifi with sunshine", "connect to the
+		// wifi using sunshine" (fix round 8, P1-1X). A
+		// person/determiner after the preposition states
+		// no value ("join the meeting with Rahim" — also
+		// no access object — "connect with my phone").
+		if (t.lower == "with" || t.lower == "by" || t.lower == "using") &&
+			i+1 < len(words) && isStructuralValue(words[i+1]) &&
+			!isPersonName(words[i+1]) {
 			for k := 0; k < i; k++ {
 				switch accessVerbLemma(words[k].lower) {
 				case "unlock", "open", "bypass", "access",
-					"log", "sign", "get", "let":
-					return true
+					"log", "sign", "get", "let",
+					"disable", "deactivate", "activate",
+					"verify", "authenticate", "authorize",
+					"authorise", "accept":
+					if hasObject(0, i, -1) {
+						return true
+					}
+				case "connect", "join":
+					// "I connect with sunshine to the wifi":
+					// the object may follow the value.
+					if hasObject(0, len(words), i+1) {
+						return true
+					}
 				}
 			}
 		}
@@ -2246,20 +2473,90 @@ func structuralSentenceRefuses(words []scanToken) bool {
 		if lemma == "" {
 			continue
 		}
+		// Passive voice (fix round 8, P1-1X): be + access
+		// participle. The value is the by/with agent
+		// ("my phone is unlocked by 4821", "the gate is
+		// opened by sunshine" — handled by the with/by
+		// rule above, which requires the access-object
+		// subject before it) or the passive subject
+		// ("4821 is accepted by my phone", "sunshine is
+		// accepted by the wifi", "my phone unlocks when
+		// 4821 is entered/typed in").
+		if _, ok := isParticiple(t.lower); ok && i > 0 &&
+			beAux[words[i-1].lower] {
+			switch lemma {
+			case "accept", "enter", "type", "input", "verify",
+				"authenticate", "authorize", "authorise",
+				"connect", "join":
+				if subjectValue(i) &&
+					(hasDigit(words[subjectIndex(i)].text) ||
+						hasObject(0, len(words), subjectIndex(i))) {
+					return true
+				}
+			}
+		}
 		switch lemma {
 		case "unlock", "open", "bypass", "access":
 			// Subject value + access object (or pronoun
-			// object) after the verb.
+			// object) after the verb; the opens-doors
+			// metaphor ("education opens the door to a
+			// better life") states no value.
 			if subjectValue(i) && (hasObject(i+1, len(words), -1) ||
 				(i+1 < len(words) && (words[i+1].lower == "it" ||
 					words[i+1].lower == "me" || words[i+1].lower == "us"))) {
-				return true
+				metaphor := false
+				for k := i + 1; k < len(words); k++ {
+					if isAccessObjectWord(words[k].lower) {
+						metaphor = doorMetaphor(words, k+1,
+							words[subjectIndex(i)])
+						break
+					}
+				}
+				if !metaphor {
+					return true
+				}
 			}
 		case "get", "let", "log", "sign":
-			// Subject value + into/in + access object, or
-			// pronoun + bare "in" ("logs me in").
+			// Subject value + into/in + access object, any
+			// service name after into ("sunshine logs me
+			// into messenger/youtube", fix round 8 P1-1X:
+			// a bare noun after into is the service; a
+			// determiner-led noun must be an access
+			// object, so "music gets me into a good mood"
+			// allows), or pronoun + bare "in".
 			if !subjectValue(i) {
 				continue
+			}
+			abstractInto := map[string]bool{
+				"trouble": true, "debt": true, "mood": true,
+				"shape": true, "form": true, "practice": true,
+				"focus": true, "rhythm": true, "groove": true,
+				"spirit": true, "character": true,
+			}
+			for k := i + 1; k < min(i+6, len(words)); k++ {
+				w := words[k].lower
+				if w != "into" && !(w == "in" && k+1 < len(words) &&
+					words[k+1].lower == "to") {
+					continue
+				}
+				n := k + 1
+				if w == "in" {
+					n = k + 2
+				}
+				if n >= len(words) {
+					continue
+				}
+				if determiners[words[n].lower] {
+					if hasObject(n, min(n+4, len(words)), -1) {
+						return true
+					}
+					continue
+				}
+				if isStructuralValue(words[n]) &&
+					!abstractInto[words[n].lower] &&
+					accessVerbLemma(words[n].lower) == "" {
+					return true // bare service name
+				}
 			}
 			if hasObject(i+1, min(i+6, len(words)), -1) {
 				for k := i + 1; k < min(i+6, len(words)); k++ {
@@ -2275,9 +2572,68 @@ func structuralSentenceRefuses(words []scanToken) bool {
 				(i+3 >= len(words) || adverbWords[words[i+3].lower]) {
 				return true
 			}
+		case "connect", "join":
+			// Subject value + pronoun/to + access object
+			// ("sunshine connects me to the wifi"), or
+			// object value with an access object ("connect
+			// sunshine to the wifi"). The with-value form
+			// is the with/by rule above. A person subject
+			// ("Rahim connects me…") states no value.
+			if personSubjectValue(i) &&
+				hasObject(i+1, min(i+7, len(words)), -1) {
+				for k := i + 1; k < min(i+7, len(words)); k++ {
+					w := words[k].lower
+					if w == "to" || w == "into" || pronouns[w] {
+						return true
+					}
+				}
+			}
+			if v, ok := objectValue(i, lemma); ok &&
+				!isPersonName(words[v]) &&
+				hasObject(0, len(words), v) {
+				return true
+			}
+		case "disable", "deactivate", "activate":
+			// Subject value + access object ("4821
+			// disables the alarm", "sunshine activates my
+			// account"); a person/system subject allows.
+			if personSubjectValue(i) &&
+				hasObject(i+1, len(words), -1) {
+				return true
+			}
+		case "turn", "switch":
+			// Subject value + off/on + access object
+			// ("4821 turns off the alarm", "4821 switches
+			// off the alarm", "4821 turns the alarm off").
+			if personSubjectValue(i) {
+				particle, object := false, false
+				for k := i + 1; k < min(i+5, len(words)); k++ {
+					if words[k].lower == "off" || words[k].lower == "on" {
+						particle = true
+					}
+					if isAccessObjectWord(words[k].lower) {
+						object = true
+					}
+				}
+				if particle && object {
+					return true
+				}
+			}
+		case "work":
+			// Subject value + on/for + access object
+			// ("4821 works on my phone", "sunshine works
+			// for the wifi"); a person subject ("Rahim
+			// works for the bank") and a non-access object
+			// ("sunshine works on the flowers") allow.
+			if personSubjectValue(i) && i+1 < len(words) &&
+				(words[i+1].lower == "on" || words[i+1].lower == "for") &&
+				hasObject(i+2, min(i+6, len(words)), -1) {
+				return true
+			}
 		case "give", "grant", "provide":
-			// Subject value + the access noun.
-			if subjectValue(i) {
+			// Subject value + the access noun; a person
+			// subject ("Rahim gives me access…") allows.
+			if personSubjectValue(i) {
 				for k := i + 1; k < min(i+4, len(words)); k++ {
 					if words[k].lower == "access" {
 						return true
@@ -2287,8 +2643,9 @@ func structuralSentenceRefuses(words []scanToken) bool {
 		case "verify", "authenticate", "authorize", "authorise":
 			// Subject value + identity/payment/pronoun/object
 			// context, or object value with an access object
-			// in the sentence.
-			if subjectValue(i) {
+			// in the sentence. A person subject ("Rahim
+			// verifies my identity at the gate") allows.
+			if personSubjectValue(i) {
 				for k := i + 1; k < min(i+6, len(words)); k++ {
 					w := words[k].lower
 					if isAccessObjectWord(w) || w == "me" ||
@@ -2299,6 +2656,7 @@ func structuralSentenceRefuses(words []scanToken) bool {
 				}
 			}
 			if v, ok := objectValue(i, lemma); ok &&
+				!isPersonName(words[v]) &&
 				hasObject(0, len(words), v) {
 				return true
 			}
@@ -2307,7 +2665,9 @@ func structuralSentenceRefuses(words []scanToken) bool {
 			// wifi") needs access context after the verb;
 			// object value ("you need sunshine…", "the wifi
 			// requires sunshine") needs an access object in
-			// the sentence.
+			// the sentence. Abstract values ("patience is
+			// needed…", "the wifi requires patience") are
+			// innocentValueWords and never reach here.
 			if subjectValue(i) && hasObject(i+1, len(words), -1) {
 				return true
 			}
@@ -2320,6 +2680,7 @@ func structuralSentenceRefuses(words []scanToken) bool {
 			// context; a plural ordinary object ("accepts
 			// calls/connections") states no value.
 			if v, ok := objectValue(i, lemma); ok &&
+				!mediaCompound(v) &&
 				hasObject(0, len(words), v) &&
 				(hasDigit(words[v].text) ||
 					!strings.HasSuffix(words[v].lower, "s")) {
@@ -2327,17 +2688,27 @@ func structuralSentenceRefuses(words []scanToken) bool {
 			}
 		case "take":
 			// Object value with the access context before
-			// the verb ("unlocking my phone takes 4821").
+			// the verb ("unlocking my phone takes 4821");
+			// abstract objects (patience/strength) are
+			// innocentValueWords, and a media compound
+			// ("takes sunshine photos") is a modifier.
 			if v, ok := objectValue(i, lemma); ok &&
-				hasObject(0, i, v) {
+				!mediaCompound(v) && hasObject(0, i, v) {
 				return true
 			}
 		default:
 			// Entry verbs (enter/type/tap/dial/key/put/use/
 			// input/press/punch/insert/try): object value
-			// with an access object in the sentence.
+			// with an access object or press-enter/log-in
+			// context in the sentence. A capitalised
+			// name/place object ("enter Dhaka into the
+			// app") and a food/drink object ("type coffee
+			// into the app") state no credential (fix
+			// round 8, P2).
 			if v, ok := objectValue(i, lemma); ok &&
-				hasObject(0, len(words), v) {
+				!isPersonName(words[v]) &&
+				!entryInnocentWords[words[v].lower] &&
+				entryContext(v) {
 				return true
 			}
 		}
@@ -2345,17 +2716,35 @@ func structuralSentenceRefuses(words []scanToken) bool {
 	return false
 }
 
-// bengaliDileRefuses judges "<value> দিলে <access context>"
-// ("৪৮২১ দিলে ফোন খোলে", fix round 7 P1-1W): a digit group or
-// word value before দিলে/দিলেই/বসালে with a phone/door/gate/
-// lock/open context in the sentence. Ordinary giving ("টাকা
-// দিলে ফোন কিনতে পারবো") states no credential.
+// entryInnocentWords are ordinary entry-verb objects that
+// state no credential ("type coffee/tea into the app").
+var entryInnocentWords = map[string]bool{
+	"coffee": true, "tea": true, "water": true, "juice": true,
+	"milk": true, "food": true, "lunch": true, "dinner": true,
+	"breakfast": true, "rice": true, "bread": true,
+}
+
+// bengaliDileRefuses judges the Bengali value-verb shapes
+// (fix round 7 P1-1W, extended fix round 8 P1-1X): a digit
+// group or word value before দিলে/টিপলে/লিখলে/চাপলে/বসালে/
+// দিয়ে ("৪৮২১ টিপলে ফোন খোলে", "৪৮২১ দিয়ে ফোন খোলে",
+// "ফোনে sunshine টা দিলে খোলে" — the টা/টি particle between
+// value and verb is skipped) or before লাগে with a খুলতে
+// context ("ফোন খুলতে ৪৮২১ লাগে"), with a phone/door/gate/
+// lock/open context in the sentence. Ordinary giving/
+// pressing/needing ("টাকা দিলে ফোন কিনতে পারবো", "বোতাম
+// টিপলে ফোন খোলে", "চাবি দিয়ে দরজা খোলে", "ফোন খুলতে
+// সময় লাগে") states no credential.
 func bengaliDileRefuses(words []scanToken) bool {
 	innocent := map[string]bool{
 		"টাকা": true, "সময়": true, "খাবার": true, "পানি": true,
 		"ভালোবাসা": true, "মন": true, "হাত": true,
+		"বোতাম": true, "বাটন": true, "আঙুল": true, "চাবি": true,
+		"কষ্ট": true, "শক্তি": true, "ধৈর্য": true,
+		"পাসওয়ার্ড": true, "পিন": true, "কোড": true,
 	}
 	context := false
+	openContext := false
 	for _, t := range words {
 		for _, prefix := range []string{
 			"ফোন", "মোবাইল", "দরজা", "গেট", "লক", "স্ক্রিন",
@@ -2365,27 +2754,45 @@ func bengaliDileRefuses(words []scanToken) bool {
 				context = true
 			}
 		}
+		if strings.HasPrefix(t.lower, "খুল") ||
+			strings.HasPrefix(t.lower, "খোল") {
+			openContext = true
+		}
 	}
 	if !context {
 		return false
 	}
-	for i, t := range words {
-		if t.lower != "দিলে" && t.lower != "দিলেই" &&
-			t.lower != "বসালে" {
-			continue
+	// valueBefore judges the token before index i as a
+	// stated value, skipping a টা/টি particle.
+	valueBefore := func(i int) bool {
+		j := i - 1
+		if j >= 0 && (words[j].lower == "টা" || words[j].lower == "টি") {
+			j--
 		}
-		if i == 0 {
-			continue
+		if j < 0 {
+			return false
 		}
-		v := words[i-1]
+		v := words[j]
 		if innocent[v.lower] {
-			continue
+			return false
 		}
 		if hasDigit(v.text) && len(digitsOnly(v.text)) >= 2 {
 			return true
 		}
-		if isValueLike(v) && len([]rune(v.text)) >= 3 {
-			return true
+		return isValueLike(v) && len([]rune(v.text)) >= 3
+	}
+	for i, t := range words {
+		switch t.lower {
+		case "দিলে", "দিলেই", "বসালে", "টিপলে", "টিপলেই",
+			"লিখলে", "লিখলেই", "চাপলে", "চাপলেই", "দিয়ে":
+			if valueBefore(i) {
+				return true
+			}
+		case "লাগে", "লাগবে":
+			// "ফোন খুলতে ৪৮২১ লাগে": needed-to-open shape.
+			if openContext && valueBefore(i) {
+				return true
+			}
 		}
 	}
 	return false
