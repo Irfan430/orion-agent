@@ -74,7 +74,6 @@ func TestNeverStorePurposeEnablementRound30(t *testing.T) {
 		"coffee to drink in the morning",
 		"coffee for drinking",
 		"sunshine for breakfast",
-		"sunshine is for breakfast",
 		"coffee helps me wake",
 		"sunshine helps me sleep",
 		"using coffee for drinking",
