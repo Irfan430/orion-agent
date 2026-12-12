@@ -90,6 +90,22 @@ type ChatRequest struct {
 	// sampling) can be sent: nil means "provider default", while
 	// a pointer to 0.0 is sent as temperature 0.
 	Temperature *float64 `json:"temperature,omitempty"`
+	// StableTools is the number of leading Tools definitions
+	// that are byte-stable across turns (M-H2): the core set.
+	// Definitions after that boundary are the volatile tail —
+	// tools revealed mid-session append there, so a reveal
+	// changes the tail without moving the stable prefix. A
+	// provider with explicit cache breakpoints (Anthropic)
+	// places its tools breakpoint on the last stable tool;
+	// automatic-cache providers ignore the field. The values
+	// are distinct (fix round 1, F3): negative means
+	// "unspecified" (the whole list is treated as stable),
+	// zero means NO tool is stable (no tools breakpoint — the
+	// safe zero value for a caller that never sets the field),
+	// and a count beyond the list clamps to the whole list.
+	// Callers sending tools with a stable core (the agent loop)
+	// set the exact count.
+	StableTools int `json:"-"`
 }
 
 // Usage reports token consumption when the provider supplies it.

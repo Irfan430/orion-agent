@@ -62,6 +62,24 @@ type anthropicContentBlock struct {
 	Content   any    `json:"content,omitempty"`
 	// image
 	Source *anthropicImageSource `json:"source,omitempty"`
+	// CacheControl marks a prompt-cache breakpoint (M-H2):
+	// Anthropic caching is explicit, so without breakpoints the
+	// stable prefix is re-priced in full on every call however
+	// byte-stable it is. Set only by buildRequest, on the
+	// system block and the last message block.
+	CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
+}
+
+// anthropicCacheControl is the ephemeral (5-minute TTL) cache
+// breakpoint marker. The 5-minute default matches conversation
+// cadence; the 1-hour TTL costs a 2x write premium and is not
+// used (docs/prompt-cache-discipline.md).
+type anthropicCacheControl struct {
+	Type string `json:"type"` // "ephemeral"
+}
+
+func ephemeralBreakpoint() *anthropicCacheControl {
+	return &anthropicCacheControl{Type: "ephemeral"}
 }
 
 // anthropicImageSource is the base64 payload of an image block.
@@ -80,12 +98,19 @@ type anthropicTool struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description,omitempty"`
 	InputSchema map[string]any `json:"input_schema"`
+	// CacheControl on the last stable tool caches the whole
+	// stable tools prefix (M-H2); revealed tools append after
+	// it, so a reveal does not move the breakpoint.
+	CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
 }
 
 type anthropicRequest struct {
-	Model       string             `json:"model"`
-	MaxTokens   int                `json:"max_tokens"`
-	System      string             `json:"system,omitempty"`
+	Model     string `json:"model"`
+	MaxTokens int    `json:"max_tokens"`
+	// System is a []anthropicContentBlock carrying the cache
+	// breakpoint when a system prompt is present (the string
+	// form cannot carry cache_control), omitted when absent.
+	System      any                `json:"system,omitempty"`
 	Messages    []anthropicMessage `json:"messages"`
 	Tools       []anthropicTool    `json:"tools,omitempty"`
 	Temperature *float64           `json:"temperature,omitempty"`
@@ -111,8 +136,8 @@ type anthropicResponse struct {
 		// stays distinct from "reported zero" — a first turn
 		// that cached nothing still reports 0 honestly instead
 		// of "unknown". Anthropic reports this only when the
-		// request asked for caching (cache_control breakpoints,
-		// which Orion does not yet send); parsing it here means
+		// request asked for caching (the cache_control breakpoints
+		// buildRequest now sends, M-H2); parsing it here means
 		// the split is read whenever the provider reports it.
 		// cache_creation_input_tokens (the tokens written to the
 		// cache, billed at a write premium) stay inside
@@ -146,9 +171,28 @@ func (e *anthropicAPIError) describe() string {
 
 // --- conversion ---
 
-// toAnthropicMessages extracts system prompts to a top-level string and
-// converts the remaining turns, turning tool results into tool_result
-// blocks and assistant tool calls into tool_use blocks.
+// toAnthropicMessages extracts the FIRST system message to a
+// top-level string and converts the remaining turns, turning tool
+// results into tool_result blocks and assistant tool calls into
+// tool_use blocks.
+//
+// Only the first system message is extracted (M-H2, fix round
+// 1): it is the stable prompt (identity, rules, personality,
+// skill catalogue). Every later system message is volatile by
+// construction — the agent loop's recall/typed-memory sections,
+// placed after the history precisely because they change every
+// turn — and hoisting one into the top-level system prompt
+// would put that churn at the very front of the wire prefix,
+// invalidating the cached tools+system+history on every turn.
+// "Leading" is not a safe test for that: on a first turn the
+// history is empty, and a budget trim can drop every history
+// turn, so recall becomes leading-adjacent in both shapes.
+// Position in the system sequence is the invariant instead:
+// first extracts, the rest ride in position as user text
+// blocks — after the stable prefix, before the question they
+// inform. A whitespace-only first system message extracts to
+// nothing (no system block, no breakpoint) and does not promote
+// the next system message into its place.
 //
 // Consecutive tool messages are merged into a single user turn carrying
 // one tool_result block per result: Anthropic requires strictly
@@ -166,12 +210,24 @@ func (e *anthropicAPIError) describe() string {
 // (or are an empty string): silently substituting {} would mask a
 // malformed turn and send the model a call it never made.
 func toAnthropicMessages(msgs []Message) (system string, out []anthropicMessage, err error) {
-	var systemParts []string
+	seenSystem := false
 	for i := 0; i < len(msgs); i++ {
 		m := msgs[i]
 		switch m.Role {
 		case "system":
-			systemParts = append(systemParts, m.Content)
+			if !seenSystem {
+				seenSystem = true
+				if strings.TrimSpace(m.Content) != "" {
+					system = m.Content
+				}
+			} else if strings.TrimSpace(m.Content) != "" {
+				// Volatile system content (recall): in
+				// position, never hoisted (see above).
+				out = appendAnthropicMessage(out, anthropicMessage{
+					Role:    "user",
+					Content: []anthropicContentBlock{{Type: "text", Text: m.Content}},
+				})
+			}
 		case "tool":
 			blocks := []anthropicContentBlock{}
 			for i < len(msgs) && msgs[i].Role == "tool" {
@@ -225,7 +281,7 @@ func toAnthropicMessages(msgs []Message) (system string, out []anthropicMessage,
 			out = appendAnthropicMessage(out, anthropicMessage{Role: "user", Content: m.Content})
 		}
 	}
-	return strings.Join(systemParts, "\n"), out, nil
+	return system, out, nil
 }
 
 // anthropicToolResultContent renders a tool result for a tool_result
@@ -322,23 +378,132 @@ func mergeAnthropicContent(a, b any) any {
 	}
 }
 
-func toAnthropicTools(tools []ToolDefinition) []anthropicTool {
+// toAnthropicTools converts the definitions and marks the
+// tools cache breakpoint (M-H2) on the last STABLE tool:
+// stable is ChatRequest.StableTools (the core count); revealed
+// tools append after it, so a mid-session reveal changes the
+// tail without moving the breakpoint or invalidating the cached
+// core prefix. The count's semantics (fix round 1, F3):
+// negative means unspecified — the whole list is treated as
+// stable, breakpoint on the last tool; zero means NO tool is
+// stable (a skill filter kept only revealed tools) — no tools
+// breakpoint at all, never one on a volatile tail tool; beyond
+// the list clamps to the last tool.
+func toAnthropicTools(tools []ToolDefinition, stable int) []anthropicTool {
 	if len(tools) == 0 {
 		return nil
 	}
+	if stable < 0 || stable > len(tools) {
+		stable = len(tools)
+	}
 	out := make([]anthropicTool, 0, len(tools))
-	for _, t := range tools {
+	for i, t := range tools {
 		schema := t.Parameters
 		if schema == nil {
 			schema = map[string]any{"type": "object", "properties": map[string]any{}}
 		}
-		out = append(out, anthropicTool{
+		tool := anthropicTool{
 			Name:        t.Name,
 			Description: t.Description,
 			InputSchema: schema,
-		})
+		}
+		if i == stable-1 {
+			tool.CacheControl = ephemeralBreakpoint()
+		}
+		out = append(out, tool)
 	}
 	return out
+}
+
+// lastMessageIsMultiStep reports whether the request already
+// carries a tool result in its last message — the turn has
+// executed at least one tool step, so a further step re-reading
+// this prefix is likely. A merged reminder after the tool
+// result still counts: the tool_result block is in the same
+// final user turn.
+func lastMessageIsMultiStep(messages []anthropicMessage) bool {
+	if len(messages) == 0 {
+		return false
+	}
+	blocks, ok := messages[len(messages)-1].Content.([]anthropicContentBlock)
+	if !ok {
+		return false
+	}
+	for _, b := range blocks {
+		if b.Type == "tool_result" {
+			return true
+		}
+	}
+	return false
+}
+
+// markLastMessageBreakpoint puts the messages cache breakpoint
+// (M-H2) on the last content-bearing block of the last
+// message: within a multi-step turn the conversation only
+// grows by appending, so the next step's prefix up to this
+// point is byte-identical and can be served from cache instead
+// of re-pricing the whole history + tool results. Callers gate
+// it on lastMessageIsMultiStep (fix round 1, F2): on an
+// initial user turn the mark would pay the 1.25x cache-write
+// premium on the history+recall+question delta and a
+// single-step turn — the common case — never re-reads it.
+//
+// Empty shapes never carry the mark (F4): empty/whitespace text
+// blocks and empty tool results are skipped, walking back to
+// the last block with actual content; if none has content,
+// nothing is marked. A plain-string last message becomes a
+// one-block array (the string form cannot carry cache_control).
+func markLastMessageBreakpoint(messages []anthropicMessage) {
+	if len(messages) == 0 {
+		return
+	}
+	last := &messages[len(messages)-1]
+	switch content := last.Content.(type) {
+	case string:
+		if strings.TrimSpace(content) == "" {
+			return
+		}
+		last.Content = []anthropicContentBlock{{
+			Type:         "text",
+			Text:         content,
+			CacheControl: ephemeralBreakpoint(),
+		}}
+	case []anthropicContentBlock:
+		for i := len(content) - 1; i >= 0; i-- {
+			if anthropicBlockHasContent(content[i]) {
+				content[i].CacheControl = ephemeralBreakpoint()
+				last.Content = content
+				return
+			}
+		}
+	}
+}
+
+// anthropicBlockHasContent reports whether a block carries
+// anything worth a cache breakpoint: non-whitespace text, a
+// tool result with non-whitespace text or image blocks, a tool
+// call, or an image.
+func anthropicBlockHasContent(b anthropicContentBlock) bool {
+	switch b.Type {
+	case "text":
+		return strings.TrimSpace(b.Text) != ""
+	case "tool_result":
+		switch c := b.Content.(type) {
+		case string:
+			return strings.TrimSpace(c) != ""
+		case []anthropicContentBlock:
+			for _, sub := range c {
+				if anthropicBlockHasContent(sub) {
+					return true
+				}
+			}
+			return false
+		default:
+			return c != nil
+		}
+	default:
+		return true
+	}
 }
 
 func mapAnthropicStopReason(reason string) string {
@@ -388,13 +553,37 @@ func (p *anthropicProvider) buildRequest(req ChatRequest, stream bool) (anthropi
 		// here with a clear error instead of sending it.
 		return anthropicRequest{}, errors.New("anthropic: request has no messages (a system prompt alone is not a conversation)")
 	}
+	// Cache breakpoints (M-H2, up to 3 of Anthropic's 4): last
+	// stable tool, system block, last message block. Each sits
+	// on the last byte-stable content at its cadence — tools
+	// change on reveal, system on personality/skill-catalogue
+	// change, messages grow append-only within a turn. The
+	// last-message breakpoint fires only once the turn is
+	// already multi-step (fix round 1, F2): the request ends
+	// with a tool result, so a next step is likely to re-read
+	// the prefix. On an initial user turn it would pay the
+	// 1.25x write premium on the whole history+recall+question
+	// delta, and a single-step turn never re-reads it; tool-less
+	// side calls (selector, extraction, compaction) never carry
+	// a tool result, so their volatile transcripts stay
+	// uncached by the same gate.
+	// See docs/prompt-cache-discipline.md.
+	if len(req.Tools) > 0 && lastMessageIsMultiStep(messages) {
+		markLastMessageBreakpoint(messages)
+	}
 	r := anthropicRequest{
 		Model:     p.cfg.Model,
 		MaxTokens: maxTokens,
-		System:    system,
 		Messages:  messages,
-		Tools:     toAnthropicTools(req.Tools),
+		Tools:     toAnthropicTools(req.Tools, req.StableTools),
 		Stream:    stream,
+	}
+	if system != "" {
+		r.System = []anthropicContentBlock{{
+			Type:         "text",
+			Text:         system,
+			CacheControl: ephemeralBreakpoint(),
+		}}
 	}
 	if req.Temperature != nil {
 		r.Temperature = req.Temperature

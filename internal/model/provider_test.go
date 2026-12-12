@@ -346,8 +346,19 @@ func TestAnthropicChatSuccessWithToolUse(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Fatalf("decode request: %v", err)
 		}
-		if body["system"] != "You are helpful." {
-			t.Errorf("system = %v, want extracted system prompt", body["system"])
+		// M-H2: the system prompt rides as a content block
+		// carrying the cache breakpoint (the string form cannot
+		// carry cache_control).
+		sysBlocks, _ := body["system"].([]any)
+		if len(sysBlocks) != 1 {
+			t.Fatalf("system = %v, want one content block", body["system"])
+		}
+		sysBlock, _ := sysBlocks[0].(map[string]any)
+		if sysBlock["text"] != "You are helpful." {
+			t.Errorf("system block = %v, want extracted system prompt", sysBlock)
+		}
+		if cc, _ := sysBlock["cache_control"].(map[string]any); cc["type"] != "ephemeral" {
+			t.Errorf("system block cache_control = %v, want ephemeral breakpoint", sysBlock["cache_control"])
 		}
 		if body["max_tokens"] != float64(100) {
 			t.Errorf("max_tokens = %v, want 100", body["max_tokens"])

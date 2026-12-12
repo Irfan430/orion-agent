@@ -803,10 +803,15 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 		// replaced by a text summary in the copy only — the
 		// in-flight transcript keeps its images.
 		reqMessages = evictOldScreenshotImages(reqMessages)
+		toolDefs, stableTools := a.toolDefinitionsWithStable()
 		req := model.ChatRequest{
 			Messages:    append([]model.Message(nil), reqMessages...),
-			Tools:       a.toolDefinitions(),
+			Tools:       toolDefs,
 			Temperature: a.cfg.Temperature,
+			// M-H2: the leading core definitions are the
+			// byte-stable prefix; revealed tools are the
+			// volatile tail after it.
+			StableTools: stableTools,
 		}
 		// One provider call per step, under its own timeout. The
 		// step timeout is released as soon as the provider call

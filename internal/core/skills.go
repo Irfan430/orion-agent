@@ -197,7 +197,22 @@ func truncateSkillDesc(s string) string {
 // the same way. Deferred tools stay registered and callable; they
 // are simply not offered until revealed (see deferral.go).
 func (a *Agent) toolDefinitions() []model.ToolDefinition {
+	defs, _ := a.toolDefinitionsWithStable()
+	return defs
+}
+
+// toolDefinitionsWithStable is toolDefinitions plus the stable
+// prefix length (M-H2): how many leading definitions are the
+// byte-stable core set. Revealed tools append after the core
+// (sorted, so re-revealing is a byte-level no-op), and the
+// skill filter preserves core-before-revealed order, so the
+// boundary is exact in both paths. The count rides on the
+// request as ChatRequest.StableTools so an explicit-breakpoint
+// provider (Anthropic) can cache the core prefix even after a
+// reveal changes the tail.
+func (a *Agent) toolDefinitionsWithStable() ([]model.ToolDefinition, int) {
 	defs := a.tools.CoreDefinitions()
+	stable := len(defs)
 	for _, name := range a.revealedToolNames() {
 		if t, ok := a.tools.Get(name); ok {
 			defs = append(defs, t.Definition())
@@ -205,17 +220,21 @@ func (a *Agent) toolDefinitions() []model.ToolDefinition {
 	}
 	active, ok := a.activeSkillState()
 	if !ok || active.allowed == nil {
-		return defs
+		return defs, stable
 	}
 	out := make([]model.ToolDefinition, 0, len(defs))
-	for _, d := range defs {
+	stableOut := 0
+	for i, d := range defs {
 		// Folded comparison, matching skillAllows: the allowed
 		// set holds folded names (setActiveSkill).
 		if folded := permissions.NormalizeToolName(d.Name); folded == "skill" || active.allowed[folded] {
 			out = append(out, d)
+			if i < stable {
+				stableOut++
+			}
 		}
 	}
-	return out
+	return out, stableOut
 }
 
 // skillAllows reports whether tool may run right now: always true

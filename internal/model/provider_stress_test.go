@@ -1040,7 +1040,7 @@ func TestStressMaximalHistoryPassesThrough(t *testing.T) {
 			var gotBytes int
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var raw struct {
-					System   string `json:"system"`
+					System   json.RawMessage `json:"system"`
 					Messages []struct {
 						Role string `json:"role"`
 					} `json:"messages"`
@@ -1049,7 +1049,7 @@ func TestStressMaximalHistoryPassesThrough(t *testing.T) {
 				gotBytes = len(body)
 				_ = json.Unmarshal(body, &raw)
 				gotMsgs = len(raw.Messages)
-				gotSystem = raw.System
+				gotSystem = string(raw.System)
 				w.Header().Set("Content-Type", "application/json")
 				fmt.Fprint(w, stressChatOK(name))
 			}))
