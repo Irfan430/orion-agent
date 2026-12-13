@@ -827,6 +827,13 @@ func run(args []string) int {
 	// so the probe ctx carries this chat and no sender. All
 	// four hooks are installed before PollStream starts.
 	gw.SetBusyModeFor(func(chatID int64) messaging.BusyMode { return store.BusyMode(chatID) })
+	// Voice replies (M-J2): the gateway speaks a voice-origin
+	// turn's reply only when the chat's /voice toggle is on;
+	// the synthesizer itself stays gated by config
+	// text_to_speech.enabled (default OFF).
+	gw.SetVoiceReplyFor(store.VoiceReply)
+	speechSynth := a.SpeechSynthesizer()
+	gw.SetVoiceSynthesizer(speechSynth.Synthesize, speechSynth.Enabled)
 	gw.SetPlanPendingFor(func(chatID int64) bool {
 		ctx := permissions.WithApprovalContext(context.Background(), chatID, 0)
 		blocked, _ := a.Tools.PlanModeBlocks(ctx, "shell_exec")
@@ -1707,8 +1714,20 @@ func buildCommandEnv(a *app.App, store *messaging.SessionStore, botUsername stri
 		// in the session store, like the footer preference.
 		BusyMode:    store.BusyMode,
 		SetBusyMode: store.SetBusyMode,
-		MemoryInfo:  a.MemorySummary,
-		ForgetFact:  a.ForgetFact,
+		// Voice replies (/voice, M-J2): per-chat toggle in the
+		// session store; config TTS state read live so the
+		// status never claims synthesis the config disables.
+		VoiceReply:    store.VoiceReply,
+		SetVoiceReply: store.SetVoiceReply,
+		VoiceTTSStatus: func() (bool, string, string) {
+			if a.Config == nil {
+				return false, "indic", "female"
+			}
+			st := a.Config.TextToSpeechSettings()
+			return st.Enabled, st.Backend, st.Voice
+		},
+		MemoryInfo: a.MemorySummary,
+		ForgetFact: a.ForgetFact,
 		// Memory v2: typed memories, session memory, and the
 		// /compress variant that draws on session memory. The App
 		// methods degrade gracefully when the typed layer is

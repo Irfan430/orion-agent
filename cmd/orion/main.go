@@ -1454,6 +1454,15 @@ func daemonTurnHandler(a *app.App) messaging.TurnFunc {
 		}
 		defer cancel()
 		senderID, _ := messaging.SenderIDFromContext(c)
+		if name, _, ok := messaging.Parse(text); ok && name == "voice" {
+			// /voice honesty (M-J2 fix round 1, P3): this
+			// entrypoint has no session store or synthesizer
+			// wiring, so the toggle cannot work here. Answer
+			// unavailable instead of letting an agent turn
+			// claim it changed. This is a refusal, not a
+			// second dispatched command — oriond owns /voice.
+			return "🎙️ Voice replies are unavailable in this entrypoint (not wired — use oriond).", nil, nil
+		}
 		if name, _, ok := messaging.Parse(text); ok && name == "rules" {
 			// Per-turn copy of the env with this chat's ID:
 			// the shared env must never carry mutable

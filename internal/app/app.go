@@ -655,6 +655,18 @@ func browserDeps(cfg *config.Config) tools.BrowserDeps {
 	}
 }
 
+// SpeechSynthesizer returns the gated local synthesizer the
+// Telegram voice-reply pipeline speaks through (M-J2). It is
+// disabled unless config text_to_speech.enabled is set —
+// constructing it never enables synthesis, and the per-chat
+// /voice toggle is checked separately by the gateway.
+func (a *App) SpeechSynthesizer() *tools.SpeechSynthesizer {
+	if a == nil || a.Config == nil {
+		return tools.NewSpeechSynthesizer(tools.TTSDeps{}, tools.MediaDeps{})
+	}
+	return tools.NewSpeechSynthesizer(ttsDeps(a.Config), mediaDeps(a.Config))
+}
+
 // mediaDeps converts the config's media section to the
 // tools-side MEDIA policy (M-J1 fix round 1): screenshot's
 // send_to_user staging validates sendability against it

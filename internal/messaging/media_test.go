@@ -413,7 +413,7 @@ func TestValidateMediaPathHardlinkRefused(t *testing.T) {
 	// and nothing reaches the server.
 	fake := &mediaFake{}
 	g, _ := mediaGateway(t, fake, allow)
-	cleaned, report := g.deliverMedia(context.Background(), 77, "Here.\nMEDIA:"+link+"\n")
+	cleaned, report, _ := g.deliverMedia(context.Background(), 77, "Here.\nMEDIA:"+link+"\n")
 	calls, _ := fake.snapshot()
 	if len(calls) != 0 {
 		t.Fatalf("server saw %d file calls, want 0 (hardlinked file must not be sent)", len(calls))
@@ -559,7 +559,7 @@ func TestMediaConfigValidation(t *testing.T) {
 	g, _ := mediaGateway(t, fake, t.TempDir())
 	g.mediaCfg.Enabled = false
 	reply := "Done.\nMEDIA:/tmp/a.csv\n"
-	if cleaned, report := g.deliverMedia(context.Background(), 77, reply); cleaned != reply || report != "" {
+	if cleaned, report, _ := g.deliverMedia(context.Background(), 77, reply); cleaned != reply || report != "" {
 		t.Errorf("disabled deliverMedia: cleaned=%q report=%q, want reply untouched", cleaned, report)
 	}
 	// No option at all also disables extraction.
@@ -567,7 +567,7 @@ func TestMediaConfigValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewTelegramGateway: %v", err)
 	}
-	if cleaned, report := g2.deliverMedia(context.Background(), 77, reply); cleaned != reply || report != "" {
+	if cleaned, report, _ := g2.deliverMedia(context.Background(), 77, reply); cleaned != reply || report != "" {
 		t.Errorf("no-option deliverMedia: cleaned=%q report=%q, want reply untouched", cleaned, report)
 	}
 }
@@ -597,7 +597,7 @@ func TestWithMediaDeliveryDefaultIsDenylistOnly(t *testing.T) {
 		t.Fatalf("default mediaAllow = %v, want empty (denylist-only, no default dirs)", g.mediaAllow)
 	}
 	reply := "Done.\nMEDIA:" + song + "\nMEDIA:" + notes + "\nMEDIA:" + secret + "\n"
-	cleaned, report := g.deliverMedia(context.Background(), 77, reply)
+	cleaned, report, _ := g.deliverMedia(context.Background(), 77, reply)
 	calls, _ := fake.snapshot()
 	if len(calls) != 2 {
 		t.Fatalf("server saw %d file calls, want 2 (Downloads + Documents sent, denylisted file refused)", len(calls))
@@ -1013,7 +1013,7 @@ func TestDeliverMediaEndToEnd(t *testing.T) {
 	fake := &mediaFake{}
 	g, _ := mediaGateway(t, fake, dir)
 	reply := "Done — the report is ready.\nMEDIA:" + csv + "\nMEDIA:" + png + "\n"
-	cleaned, report := g.deliverMedia(context.Background(), 77, reply)
+	cleaned, report, _ := g.deliverMedia(context.Background(), 77, reply)
 	calls, texts := fake.snapshot()
 	if len(texts) != 0 {
 		t.Fatalf("deliverMedia sent %d text messages, want 0 (the caller sends the text)", len(texts))
@@ -1051,7 +1051,7 @@ func TestDeliverMediaRefusalIsVisible(t *testing.T) {
 	t.Setenv("HOME", home)
 	secret := writeMediaFile(t, filepath.Join(home, ".orion"), "config.json", "x")
 	reply := "Done.\nMEDIA:" + outside + "\nMEDIA:" + secret + "\n"
-	cleaned, report := g.deliverMedia(context.Background(), 77, reply)
+	cleaned, report, _ := g.deliverMedia(context.Background(), 77, reply)
 	calls, _ := fake.snapshot()
 	if len(calls) != 0 {
 		t.Fatalf("server saw %d file calls, want 0", len(calls))
@@ -1077,7 +1077,7 @@ func TestDeliverMediaOneFailureDoesNotBlockOthers(t *testing.T) {
 	fake := &mediaFake{failNames: map[string]bool{"first.csv": true}}
 	g, _ := mediaGateway(t, fake, dir)
 	reply := "Here.\nMEDIA:" + first + "\nMEDIA:" + second + "\n"
-	cleaned, report := g.deliverMedia(context.Background(), 77, reply)
+	cleaned, report, _ := g.deliverMedia(context.Background(), 77, reply)
 	calls, _ := fake.snapshot()
 	if len(calls) != 2 {
 		t.Fatalf("server saw %d file calls, want 2 (the failed one still reached the server)", len(calls))
@@ -1105,7 +1105,7 @@ func TestDeliverMediaDedupesByResolvedPath(t *testing.T) {
 	fake := &mediaFake{}
 	g, _ := mediaGateway(t, fake, dir)
 	reply := "Here.\nMEDIA:" + real + "\nMEDIA:" + alias + "\n"
-	_, report := g.deliverMedia(context.Background(), 77, reply)
+	_, report, _ := g.deliverMedia(context.Background(), 77, reply)
 	calls, _ := fake.snapshot()
 	if len(calls) != 1 {
 		t.Fatalf("server saw %d file calls, want 1 (same file twice)", len(calls))

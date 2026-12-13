@@ -432,25 +432,31 @@ func shortUploadError(err error) string {
 }
 
 // deliverMedia extracts MEDIA: tags from the agent's reply, uploads
-// each deliverable file, and returns (cleanedReply, report).
-// cleanedReply is the reply with every MEDIA: line removed. report
-// is "" when there were no tags, otherwise one line per file:
-// "📎 Sent <name> (<size>)" or "⛔ Could not send <path>: <reason>".
-// A failure to upload one file never blocks the others or the text
-// reply. When extraction is disabled (no option, or Enabled=false)
-// the reply is returned untouched and no file is sent.
+// each deliverable file, and returns (cleanedReply, report,
+// audioDelivered). cleanedReply is the reply with every MEDIA: line
+// removed. report is "" when there were no tags, otherwise one line
+// per file: "📎 Sent <name> (<size>)" or "⛔ Could not send <path>:
+// <reason>". audioDelivered reports whether an audio file was
+// ACTUALLY uploaded (M-J2 fix round 1, P2-2): the voice-reply
+// double-answer guard keys on this, never on tag presence — a
+// refused audio tag delivered nothing and must not suppress the
+// spoken reply. A failure to upload one file never blocks the
+// others or the text reply. When extraction is disabled (no
+// option, or Enabled=false) the reply is returned untouched and no
+// file is sent.
 //
 // Invariant: every extracted tag is either delivered or replaced by
 // a visible refusal/failure note. No MEDIA: line ever reaches the
 // chat.
-func (g *TelegramGateway) deliverMedia(ctx context.Context, chatID int64, reply string) (string, string) {
+func (g *TelegramGateway) deliverMedia(ctx context.Context, chatID int64, reply string) (string, string, bool) {
 	if g == nil || !g.mediaCfg.Enabled {
-		return reply, ""
+		return reply, "", false
 	}
 	cleaned, reqs, excess := extractMediaTags(reply, g.mediaCfg.MaxFiles)
 	if len(reqs) == 0 && len(excess) == 0 {
-		return reply, ""
+		return reply, "", false
 	}
+	audioDelivered := false
 	var lines []string
 	// Dedupe by resolved path, first occurrence wins: the model
 	// sometimes repeats a tag, and double-sending the same file is
@@ -483,6 +489,9 @@ func (g *TelegramGateway) deliverMedia(ctx context.Context, chatID int64, reply 
 		}
 		lines = append(lines, "📎 Sent "+filepath.Base(resolved)+" ("+formatMediaSize(size)+")")
 		g.logf("telegram media: sent %s via %s (%d bytes)", filepath.Base(resolved), method, size)
+		if method == "sendAudio" || method == "sendVoice" {
+			audioDelivered = true
+		}
 	}
 	for _, path := range excess {
 		if seen[path] {
@@ -493,9 +502,9 @@ func (g *TelegramGateway) deliverMedia(ctx context.Context, chatID int64, reply 
 		g.logf("telegram media: refused %s: too many files in one reply", path)
 	}
 	if len(lines) == 0 {
-		return cleaned, ""
+		return cleaned, "", audioDelivered
 	}
-	return cleaned, strings.Join(lines, "\n")
+	return cleaned, strings.Join(lines, "\n"), audioDelivered
 }
 
 // uploadMedia sends one validated file with the Bot API method the

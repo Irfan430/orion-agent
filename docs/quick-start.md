@@ -86,13 +86,28 @@ to (×N). Displayed commands are redacted, so secrets never leak
 into the chat. The final reply is a structured message in your
 language, with a runtime footer (model, tokens, steps, duration,
 plus `sandbox on/off · redaction on` trust state — hide that segment
-with `"footer_trust_state": false`) you can toggle with `/footer`. On `oriond`, the `/` menu offers 23 commands
+with `"footer_trust_state": false`) you can toggle with `/footer`. On `oriond`, the `/` menu offers 24 commands
 (`/help`, `/new`, `/sessions`, `/resume`, `/stop`, `/status`, `/model`,
-`/usage`, `/budget`, `/busy`, `/undo`, `/retry`, `/pause`, `/agents`, `/title`, `/compress`,
+`/usage`, `/budget`, `/busy`, `/voice`, `/undo`, `/retry`, `/pause`, `/agents`, `/title`, `/compress`,
 `/save`, `/restart`, `/rules`, `/whoami`, `/footer`, `/memory`, `/skills`); per-chat
-command state (title, footer preference, pause flag, usage totals, busy-input mode)
+command state (title, footer preference, pause flag, usage totals, busy-input mode, voice-reply toggle)
 persists in `~/.orion/sessions.json`, while conversation transcripts
 persist separately as per-session JSONL files (see [Sessions](cost-and-sessions.md#sessions)).
+
+Voice: with `speech_to_text` enabled in config, a Telegram voice note is
+transcribed (Groq Whisper, Bengali by default) and runs as a normal turn.
+`/voice on` (owner-only, per chat, persisted, default off; oriond +
+Telegram only — the `orion` CLI entrypoint and Discord answer
+unavailable) also speaks the reply to voice-note turns — but only while
+`text_to_speech` is enabled in config (default off; `/voice` never enables
+synthesis itself, and turning config TTS off afterwards makes voice
+replies silently text-only again, explained by `/voice` status). The
+text reply is always sent first; the spoken reply obeys the same MEDIA
+delivery policy as `MEDIA:` files (`media.enabled` / `media_allow_dirs`),
+a synthesis/upload failure adds an honest Bengali note (remaining chunks
+still speak), and audio the model already delivered via `MEDIA:` is
+never spoken twice. Currency/math symbols (৳ $ € £ + = × ÷) are spoken
+as Bengali words; decimals stay intact.
 
 While a turn runs, a new message from the same chat is acknowledged
 at once instead of waiting silently: the bot sends a short status
@@ -132,8 +147,8 @@ fresh binaries in `bin/`.
 
 ## Tests
 
-31/31 packages, 3,051 tests total (3,047 passing, 0 failing, 4 skipped)
+31/31 packages, 3,080 tests total (3,076 passing, 0 failing, 4 skipped)
 (recount in the working tree after the Audit 22 fix batch, the
-provider-auto context-window change, the cron tool, the behavior fix, the busy-input acknowledgement, the computer-use M3 input tool, 2026-11-15, and the Audit 23 fix batch, 2026-11-16, and the Audit 23 fix follow-up batch, 2026-11-17, and the Audit 23 F-A23W2-9 element re-check, 2026-11-17, and the provider-switching fallback chain, 2026-11-19, and the M-A1 per-turn usage logging fix, 2026-12-11, and the M-B1b config-show fallback_providers line, 2026-12-11, and the M-B3b config-show budget lines, 2026-12-11, the M-B4b config-show debug_pprof line, 2026-12-11, and the M-C1 generic custom provider, 2026-12-11, and the M-C2 live context-window detection, 2026-12-11, and the M-C3 credential pool / rotation, 2026-12-11, and the M-C4 Telegram reply streaming, 2026-12-11, and the M-C6 session-persistent tool reveals, 2026-12-11, and the M-C7 head+tail tool-result truncation, 2026-12-11, and the M-C8 answer-from-search fetch budget, 2026-12-11, and the M-C9a image generation tool, 2026-12-11, and the TTS explicit toggle + Indic Bengali backend, 2026-12-11, and the M-C9d sandboxed code_exec tool, 2026-12-11, and the STT Groq Whisper voice input, 2026-12-11, and the /budget off form + download-log token redaction, 2026-12-11, and the unlimited-by-default daily budget + download build-path redaction pin, 2026-12-11, and the M-D2 curated default skills, 2026-12-12, and the M-D1 background-review loop, 2026-12-12, and the M-D3 typed-memory backfill, 2026-12-12, and the M-D4 repeated-mistake feedback loop, 2026-12-12, and the M-E2 input scroll+drag ops, 2026-12-12, and the M-E3 input key chords, 2026-12-12, and the M-E2/E3 review fix round 1, 2026-12-12, and the M-E3 review fix round 2, 2026-12-12, and the M-E7 multi-agent rooms, 2026-12-12, and the M-E7 review fix round 1, 2026-12-12, and the M-E1 Discord channel adapter, 2026-12-12, and the M-F4 cron_once one-shot jobs, 2026-12-12, and the M-F7 per-job cron timezone, 2026-12-12, and the M-F8 dedicated error log, 2026-12-12, and the M-F8 review fix round 1, 2026-12-12, and the M-F6 screenshot Wayland backend chain, 2026-12-12, and the M-F6 review fix rounds 1-2, 2026-12-12, and the M-F3 symlink denylist + M-F9 persistent approval cards, 2026-12-12, and the P0 #9 Telegram auth fail-closed + explicit owner, 2026-12-12, and the P0 #2/#6 file_edit truncation + CAS/lock data-loss fixes, 2026-12-12, and the P0 #3 calculator unary-minus/power precedence fix, 2026-12-12, and the P0 #5 MCP-delimiter follow-up, 2026-12-12, and the M-G1 failure-trace baseline + golden set, 2026-12-12, and the M-I2 hybrid retrieval + fix round 1, 2026-12-12, and the M-I1 memory write pipeline + M-I4 skill lifecycle merge reconcile, 2026-12-13, and the M-I3 background-review loop, 2026-12-13, and the M-J1 computer-use sensitive matrix, 2026-12-13; rc25 clean-clone baseline was 1,389 total / 1,385 passing).
+provider-auto context-window change, the cron tool, the behavior fix, the busy-input acknowledgement, the computer-use M3 input tool, 2026-11-15, and the Audit 23 fix batch, 2026-11-16, and the Audit 23 fix follow-up batch, 2026-11-17, and the Audit 23 F-A23W2-9 element re-check, 2026-11-17, and the provider-switching fallback chain, 2026-11-19, and the M-A1 per-turn usage logging fix, 2026-12-11, and the M-B1b config-show fallback_providers line, 2026-12-11, and the M-B3b config-show budget lines, 2026-12-11, the M-B4b config-show debug_pprof line, 2026-12-11, and the M-C1 generic custom provider, 2026-12-11, and the M-C2 live context-window detection, 2026-12-11, and the M-C3 credential pool / rotation, 2026-12-11, and the M-C4 Telegram reply streaming, 2026-12-11, and the M-C6 session-persistent tool reveals, 2026-12-11, and the M-C7 head+tail tool-result truncation, 2026-12-11, and the M-C8 answer-from-search fetch budget, 2026-12-11, and the M-C9a image generation tool, 2026-12-11, and the TTS explicit toggle + Indic Bengali backend, 2026-12-11, and the M-C9d sandboxed code_exec tool, 2026-12-11, and the STT Groq Whisper voice input, 2026-12-11, and the /budget off form + download-log token redaction, 2026-12-11, and the unlimited-by-default daily budget + download build-path redaction pin, 2026-12-11, and the M-D2 curated default skills, 2026-12-12, and the M-D1 background-review loop, 2026-12-12, and the M-D3 typed-memory backfill, 2026-12-12, and the M-D4 repeated-mistake feedback loop, 2026-12-12, and the M-E2 input scroll+drag ops, 2026-12-12, and the M-E3 input key chords, 2026-12-12, and the M-E2/E3 review fix round 1, 2026-12-12, and the M-E3 review fix round 2, 2026-12-12, and the M-E7 multi-agent rooms, 2026-12-12, and the M-E7 review fix round 1, 2026-12-12, and the M-E1 Discord channel adapter, 2026-12-12, and the M-F4 cron_once one-shot jobs, 2026-12-12, and the M-F7 per-job cron timezone, 2026-12-12, and the M-F8 dedicated error log, 2026-12-12, and the M-F8 review fix round 1, 2026-12-12, and the M-F6 screenshot Wayland backend chain, 2026-12-12, and the M-F6 review fix rounds 1-2, 2026-12-12, and the M-F3 symlink denylist + M-F9 persistent approval cards, 2026-12-12, and the P0 #9 Telegram auth fail-closed + explicit owner, 2026-12-12, and the P0 #2/#6 file_edit truncation + CAS/lock data-loss fixes, 2026-12-12, and the P0 #3 calculator unary-minus/power precedence fix, 2026-12-12, and the P0 #5 MCP-delimiter follow-up, 2026-12-12, and the M-G1 failure-trace baseline + golden set, 2026-12-12, and the M-I2 hybrid retrieval + fix round 1, 2026-12-12, and the M-I1 memory write pipeline + M-I4 skill lifecycle merge reconcile, 2026-12-13; rc25 clean-clone baseline was 1,389 total / 1,385 passing).
 Run the suite with
 `go test ./...` or `make test`.

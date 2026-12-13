@@ -248,8 +248,10 @@ func TestTextToSpeechBinaryMissingAndFailure(t *testing.T) {
 	}
 	tool, out = ttsToolForTest(t, []string{script, "{output}"})
 	_, err = tool.Execute(context.Background(), json.RawMessage(`{"text":"hello"}`))
-	if err == nil || !strings.Contains(err.Error(), "no voice data") {
-		t.Fatalf("failing binary err = %v, want its stderr surfaced", err)
+	// Stderr is withheld verbatim (P2-6: it can echo the
+	// spoken text); the failure itself stays explicit.
+	if err == nil || strings.Contains(err.Error(), "no voice data") || !strings.Contains(err.Error(), "withheld") {
+		t.Fatalf("failing binary err = %v, want failure with stderr withheld", err)
 	}
 	if entries, _ := os.ReadDir(out); len(entries) != 0 {
 		t.Fatalf("output dir has %d entries after failure, want 0 (no partial file)", len(entries))

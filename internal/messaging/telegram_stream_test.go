@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -51,6 +53,7 @@ type streamFake struct {
 	failGetFile bool
 	getFileIDs  []string
 	nextMsgID   int64
+	audios      []string // sendAudio multipart filenames, in order
 	// failFirstEdit makes the first editMessageText call fail with a
 	// "message to edit not found" error, to exercise the fallback.
 	failFirstEdit bool
@@ -134,6 +137,25 @@ func (f *streamFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		default:
 			fmt.Fprint(w, `{"ok":true,"result":true}`)
 		}
+	case strings.HasSuffix(r.URL.Path, "/sendAudio"):
+		// M-J2 voice replies: record the uploaded filename.
+		name := ""
+		if _, params, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err == nil {
+			mr := multipart.NewReader(strings.NewReader(string(body)), params["boundary"])
+			for {
+				part, err := mr.NextPart()
+				if err != nil {
+					break
+				}
+				if part.FormName() == "audio" {
+					name = part.FileName()
+				}
+			}
+		}
+		f.mu.Lock()
+		f.audios = append(f.audios, name)
+		f.mu.Unlock()
+		fmt.Fprint(w, `{"ok":true,"result":{"message_id":1}}`)
 	case strings.HasSuffix(r.URL.Path, "/sendChatAction"):
 		var req struct {
 			ChatID int64  `json:"chat_id"`
@@ -207,6 +229,13 @@ func (f *streamFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 		fmt.Fprint(w, `{"ok":false,"description":"not found"}`)
 	}
+}
+
+// audioSnapshot returns the sendAudio filenames seen so far.
+func (f *streamFake) audioSnapshot() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.audios...)
 }
 
 func (f *streamFake) snapshot() (sent []streamSent, edits []streamEdit, actions []string) {

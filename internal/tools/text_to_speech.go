@@ -69,7 +69,9 @@ import (
 
 func init() {
 	RegisterFactory("text_to_speech", func(deps ToolDeps) (Tool, error) {
-		return newTextToSpeechTool(deps.TTS), nil
+		tool := newTextToSpeechTool(deps.TTS)
+		tool.media = deps.Media
+		return tool, nil
 	})
 }
 
@@ -139,6 +141,63 @@ func ValidTTSVoice(voice string) bool { return ttsVoicePattern.MatchString(voice
 
 type textToSpeechTool struct {
 	deps TTSDeps
+	// media is the MEDIA delivery policy the result's MEDIA:
+	// line is validated against before it is promised (M-J2,
+	// the J1 screenshot pattern). Zero (unwired) keeps the
+	// previous behaviour.
+	media MediaDeps
+}
+
+// SpeechSynthesizer is the exported synthesis seam for the
+// Telegram voice-reply pipeline (M-J2): the same gated local
+// synthesizer as the text_to_speech tool, without the tool
+// result formatting. It is OFF unless the deps enable it —
+// constructing one never enables synthesis.
+type SpeechSynthesizer struct {
+	tool *textToSpeechTool
+}
+
+// NewSpeechSynthesizer builds the seam from resolved deps.
+func NewSpeechSynthesizer(deps TTSDeps, media MediaDeps) *SpeechSynthesizer {
+	tool := newTextToSpeechTool(deps)
+	tool.media = media
+	return &SpeechSynthesizer{tool: tool}
+}
+
+// Enabled reports whether config enables synthesis.
+func (s *SpeechSynthesizer) Enabled() bool {
+	return s != nil && s.tool != nil && s.tool.deps.Enabled
+}
+
+// Synthesize speaks one chunk (at most maxTTSTextRunes runes)
+// with the configured voice and returns the saved WAV path;
+// cleanup removes it after delivery. The caller bounds the
+// whole reply with ctx (the per-synthesis timeout still
+// applies inside).
+func (s *SpeechSynthesizer) Synthesize(ctx context.Context, text string) (string, func(), error) {
+	if !s.Enabled() {
+		return "", nil, fmt.Errorf("text-to-speech is disabled: set \"enabled\": true in the text_to_speech section of ~/.orion/config.json to enable it (backend %s is configured)", s.tool.backend())
+	}
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return "", nil, fmt.Errorf("text must not be empty: give the words to speak")
+	}
+	if n := utf8.RuneCountInString(text); n > maxTTSTextRunes {
+		return "", nil, fmt.Errorf("text is %d characters, over the %d limit: shorten it or split it across calls", n, maxTTSTextRunes)
+	}
+	voice, err := s.tool.resolveVoice("")
+	if err != nil {
+		return "", nil, err
+	}
+	outDir, err := resolveMediaOutputDir(s.tool.deps.OutputDir, []string{"Music", "orion-generated"}, "audio", "text_to_speech.output_dir")
+	if err != nil {
+		return "", nil, err
+	}
+	path, _, _, err := s.tool.synthesize(ctx, text, voice, outDir)
+	if err != nil {
+		return "", nil, err
+	}
+	return path, func() { _ = os.Remove(path) }, nil
 }
 
 func newTextToSpeechTool(deps TTSDeps) *textToSpeechTool {
@@ -205,7 +264,45 @@ func (t *textToSpeechTool) Execute(ctx context.Context, args json.RawMessage) (s
 	if n := utf8.RuneCountInString(text); n > maxTTSTextRunes {
 		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: fmt.Errorf("text is %d characters, over the %d limit: shorten it or split it across calls", n, maxTTSTextRunes)}
 	}
-	voice := strings.TrimSpace(parsed.Voice)
+	voice, err := t.resolveVoice(parsed.Voice)
+	if err != nil {
+		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: err}
+	}
+	outDir, err := resolveMediaOutputDir(t.deps.OutputDir, []string{"Music", "orion-generated"}, "audio", "text_to_speech.output_dir")
+	if err != nil {
+		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: err}
+	}
+
+	start := time.Now()
+	path, size, duration, err := t.synthesize(ctx, text, voice, outDir)
+	if err != nil {
+		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: err}
+	}
+	latency := time.Since(start)
+	dur := ""
+	if duration > 0 {
+		dur = fmt.Sprintf(", %.1fs", duration.Seconds())
+	}
+	head := fmt.Sprintf("Speech audio saved to %s (WAV, %d bytes%s, voice %s, synthesized in %s).",
+		path, size, dur, voice, latency.Round(time.Millisecond))
+	// MEDIA sendability (M-J2): promise the MEDIA: line only
+	// when the gateway would actually deliver it. When media
+	// delivery is disabled, the output dir is outside
+	// media_allow_dirs, or the file is over the MEDIA size
+	// cap, the file stays saved for local use and the result
+	// says so instead of promising a refused delivery.
+	if note := t.mediaSendable(outDir, size); note != "" {
+		return head + " " + note + " Do not put a MEDIA: line in your reply; tell the user the audio was saved locally but cannot be sent here.", nil
+	}
+	return head + fmt.Sprintf(" Send it to the user by putting this line in your reply:\nMEDIA:%s", path), nil
+}
+
+// resolveVoice picks the voice for one synthesis: the
+// requested voice, else the configured one, else the backend
+// default — pattern-validated before it can reach argv or the
+// ffmpeg filter string.
+func (t *textToSpeechTool) resolveVoice(requested string) (string, error) {
+	voice := strings.TrimSpace(requested)
 	if voice == "" {
 		voice = strings.TrimSpace(t.deps.Voice)
 	}
@@ -216,26 +313,56 @@ func (t *textToSpeechTool) Execute(ctx context.Context, args json.RawMessage) (s
 		}
 	}
 	if !ValidTTSVoice(voice) {
-		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: fmt.Errorf("voice %q is not a valid voice name (letters, digits, - and _ only)", voice)}
+		return "", fmt.Errorf("voice %q is not a valid voice name (letters, digits, - and _ only)", voice)
 	}
 	if t.backend() == "indic" && len(t.deps.Command) == 0 && voice != "female" && voice != "male" {
-		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: fmt.Errorf("voice %q is not an Indic Bengali voice (choose female or male)", voice)}
+		return "", fmt.Errorf("voice %q is not an Indic Bengali voice (choose female or male)", voice)
 	}
-	outDir, err := resolveMediaOutputDir(t.deps.OutputDir, []string{"Music", "orion-generated"}, "audio", "text_to_speech.output_dir")
-	if err != nil {
-		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: err}
-	}
+	return voice, nil
+}
 
-	path, size, duration, err := t.synthesize(ctx, text, voice, outDir)
+// mediaSendable mirrors the gateway's MEDIA policy steps that
+// can refuse the saved WAV (delivery enabled, media_allow_dirs,
+// size cap), returning "" when sendable or the honest reason
+// it is not. Unwired policy (Configured false) is sendable, as
+// before. The denylist leg is already enforced on the output
+// dir by resolveMediaOutputDir.
+func (t *textToSpeechTool) mediaSendable(outDir string, size int64) string {
+	if !t.media.Configured {
+		return ""
+	}
+	if !t.media.Enabled {
+		return "MEDIA delivery is disabled in config, so the audio cannot be sent to the user here (enable media delivery to allow it)."
+	}
+	if t.media.MaxBytes > 0 && size > t.media.MaxBytes {
+		return fmt.Sprintf("The audio is %d bytes, over the configured MEDIA size cap of %d bytes, so it cannot be sent to the user here.", size, t.media.MaxBytes)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		// Fail closed (fix round 1 P3): sendability that
+		// cannot be verified must not promise a MEDIA: line.
+		return "The audio's sendability could not be verified (home directory unknown), so it cannot be promised to the user here."
+	}
+	var allow []string
+	for _, d := range t.media.AllowDirs {
+		if strings.TrimSpace(d) == "" {
+			continue
+		}
+		allow = append(allow, resolveMediaAllowDir(home, d))
+	}
+	if len(allow) == 0 {
+		return ""
+	}
+	resolved, err := resolveSymlinks(outDir)
 	if err != nil {
-		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: err}
+		return fmt.Sprintf("The output dir %s could not be resolved, so MEDIA sendability cannot be verified and the audio cannot be promised to the user here.", outDir)
 	}
-	dur := ""
-	if duration > 0 {
-		dur = fmt.Sprintf(", %.1fs", duration.Seconds())
+	for _, d := range allow {
+		if within(resolved, d) {
+			return ""
+		}
 	}
-	return fmt.Sprintf("Speech audio saved to %s (WAV, %d bytes%s, voice %s). Send it to the user by putting this line in your reply:\nMEDIA:%s",
-		path, size, dur, voice, path), nil
+	return fmt.Sprintf("The output dir %s is outside media_allow_dirs (%s), so MEDIA would refuse the audio: add %s to media_allow_dirs in ~/.orion/config.json to send speech audio to the user.", outDir, strings.Join(t.media.AllowDirs, ", "), outDir)
 }
 
 // synthesize runs the synthesizer once and returns the final
@@ -312,12 +439,14 @@ func (t *textToSpeechTool) synthesize(ctx context.Context, text, voice, outDir s
 		if runCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
 			return "", 0, 0, fmt.Errorf("speech synthesizer %q timed out after %s; nothing saved", argv[0], timeout)
 		}
-		msg := strings.TrimSpace(stderr.String())
-		if len(msg) > 300 {
-			msg = msg[:300] + "..."
-		}
-		if msg != "" {
-			return "", 0, 0, fmt.Errorf("speech synthesizer %q failed: %v: %s", argv[0], err, msg)
+		// Stderr is withheld verbatim (M-J2 fix round 1,
+		// P2-6): a synthesizer can echo the plain input text
+		// itself, and key-shaped redaction cannot know that
+		// text is private. This error reaches the model, the
+		// chat and the log, so only the exit status and the
+		// stderr byte count travel — never its content.
+		if n := len(strings.TrimSpace(stderr.String())); n > 0 {
+			return "", 0, 0, fmt.Errorf("speech synthesizer %q failed: %v (stderr withheld, %d bytes: it can echo the spoken text)", argv[0], err, n)
 		}
 		return "", 0, 0, fmt.Errorf("speech synthesizer %q failed: %v", argv[0], err)
 	}

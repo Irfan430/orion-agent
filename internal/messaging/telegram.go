@@ -380,6 +380,15 @@ type TelegramGateway struct {
 	// the transcription HTTP client (tests).
 	sttCfg    config.STTSettings
 	sttClient *http.Client
+	// voiceReplyHook / voiceSynthHook (M-J2, see voice_reply.go):
+	// the per-chat /voice preference and the synthesizer a
+	// voice-origin turn's reply is spoken through. Both nil —
+	// the default, and the cmd/orion turn-only entrypoint —
+	// means text replies only. Installed before PollStream
+	// starts; guarded by mu like the busy hooks.
+	voiceReplyHook        func(chatID int64) bool
+	voiceSynthHook        VoiceSynthesizer
+	voiceSynthEnabledHook func() bool
 	// mediaCfg holds the resolved media-delivery config (see
 	// WithMediaDelivery in media.go). When Enabled is false —
 	// including when no option was ever passed — deliverMedia is a

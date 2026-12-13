@@ -249,7 +249,7 @@ func cannotProcessMediaMessage(kind string) string {
 	case "sticker":
 		return "😀 I can't process stickers yet — Orion can't interpret sticker images, so please describe what you meant in words and I'll help from that."
 	case "voice":
-		return "🎙️ I can't process voice notes right now — voice transcription (speech_to_text) is turned off, so please type your message in words and I'll help from that."
+		return "🎙️ ভয়েস নোটটা এখন শুনতে পারছি না — I can't process voice notes right now, কারণ voice transcription (speech_to_text) বন্ধ আছে। কথাটা লিখে পাঠান, তাহলে সাহায্য করতে পারব।"
 	case "video":
 		return "🎬 I can't process videos yet — Orion has no video support, so I can't watch video clips sent here. Please describe what you need in words and I'll help from that."
 	case "document":
@@ -259,7 +259,7 @@ func cannotProcessMediaMessage(kind string) string {
 	case "animation":
 		return "🎞️ I can't process animations yet — Orion can't see GIFs or video clips sent here, so please describe what's in it in words and I'll help from that."
 	case "audio":
-		return "🎵 I can't process audio files right now — voice transcription (speech_to_text) is turned off, so please type what's in the audio in words and I'll help from that."
+		return "🎵 অডিও ফাইলটা এখন শুনতে পারছি না — I can't process audio files right now, কারণ voice transcription (speech_to_text) বন্ধ আছে। অডিওতে যা আছে তা লিখে পাঠান, তাহলে সাহায্য করতে পারব।"
 	case "video_note":
 		return "🎥 I can't process video messages yet — Orion can't see or hear round video messages, so please describe what's in it in words and I'll help from that."
 	case "contact":

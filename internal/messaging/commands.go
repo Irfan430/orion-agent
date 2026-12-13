@@ -162,6 +162,19 @@ type CommandEnv struct {
 	// reports that setting the mode is unavailable. The daemon
 	// wires it to the session store.
 	SetBusyMode func(chatID int64, mode BusyMode) error
+	// VoiceReply / SetVoiceReply read and persist a chat's
+	// voice-reply preference (/voice, M-J2): voice-note turns
+	// also get the reply spoken. Default off. Nil in hand-built
+	// envs and in the cmd/orion turn-only entrypoint, where
+	// /voice reports unavailability instead of pretending.
+	VoiceReply    func(chatID int64) bool
+	SetVoiceReply func(chatID int64, on bool) error
+	// VoiceTTSStatus reports the config text_to_speech toggle
+	// and resolved backend/voice for /voice: the per-chat
+	// toggle can only turn on while synthesis is enabled in
+	// config (the owner's enable decision, parked default OFF);
+	// /voice never enables config TTS itself. Nil = unwired.
+	VoiceTTSStatus func() (enabled bool, backend, voice string)
 	// Undo removes the last n user turns from memory and returns
 	// their texts.
 	Undo func(chatID int64, n int) ([]string, error)
@@ -825,7 +838,7 @@ func autoRouteNote(route string) string {
 	return "\nAuto: the model is picked server-side per call (or-free aggregator cascade when or-free is the default/fallback, else openrouter/auto) — the reply footer names the model that actually served each turn."
 }
 
-// DefaultRegistry returns a registry with the 24 core commands. env
+// DefaultRegistry returns a registry with the 25 core commands. env
 // is captured by the handlers; /help closes over the registry itself
 // so its list can never go stale.
 func DefaultRegistry(env *CommandEnv) *Registry {
@@ -1150,6 +1163,15 @@ func DefaultRegistry(env *CommandEnv) *Registry {
 		Name:        "busy",
 		Description: "Show or set how new messages are handled while a turn runs (interrupt/queue/steer)",
 		Handler:     busyHandler,
+	})
+
+	// /voice is the per-chat voice-reply toggle (M-J2,
+	// owner-only): voice-note turns also get the reply spoken
+	// while it is on AND text_to_speech is enabled in config.
+	r.Register(Command{
+		Name:        "voice",
+		Description: "Show or set voice replies to voice notes (owner-only; needs text_to_speech in config)",
+		Handler:     voiceHandler,
 	})
 
 	r.Register(Command{

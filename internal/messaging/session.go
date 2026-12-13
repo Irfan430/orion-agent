@@ -45,6 +45,12 @@ type Session struct {
 	// default (interrupt); an unknown stored value also reads
 	// as interrupt, never crashes. Persisted.
 	BusyMode string `json:"busy_mode,omitempty"`
+	// VoiceReply is this chat's voice-reply preference (/voice,
+	// M-J2): while set, a voice-note turn also gets the reply
+	// spoken (text_to_speech must ALSO be enabled in config —
+	// this toggle alone never enables synthesis). Default
+	// false. Persisted.
+	VoiceReply bool `json:"voice_reply,omitempty"`
 	// TotalTokens and Turns accumulate finished turns for this chat.
 	TotalTokens int `json:"total_tokens"`
 	Turns       int `json:"turns"`
@@ -349,6 +355,39 @@ func (s *SessionStore) SetBusyMode(chatID int64, mode BusyMode) error {
 	defer s.mu.Unlock()
 	s.sessionLocked(chatID).BusyMode = mode.String()
 	return s.saveLocked()
+}
+
+// VoiceReply reports whether the chat opted into spoken
+// replies to voice notes (/voice). Default false.
+func (s *SessionStore) VoiceReply(chatID int64) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if sess, ok := s.sessions[chatID]; ok && sess != nil {
+		return sess.VoiceReply
+	}
+	return false
+}
+
+// SetVoiceReply sets the chat's voice-reply preference and
+// persists it. A save failure rolls the in-memory value back
+// (M-J2 fix round 1, P2-4): memory, disk and the /voice reply
+// message must never diverge — a toggle reported as failed
+// must not silently take effect until restart.
+func (s *SessionStore) SetVoiceReply(chatID int64, on bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prev, existed := s.sessions[chatID]
+	prevOn := existed && prev != nil && prev.VoiceReply
+	s.sessionLocked(chatID).VoiceReply = on
+	if err := s.saveLocked(); err != nil {
+		if existed && prev != nil {
+			prev.VoiceReply = prevOn
+		} else {
+			delete(s.sessions, chatID)
+		}
+		return err
+	}
+	return nil
 }
 
 // Totals sums TotalTokens and Turns across all chats (daemon-wide

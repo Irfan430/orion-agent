@@ -569,7 +569,7 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 	// pending ask_user_question: replyChainTryAnswer reads the
 	// message text, which is empty for a photo, so it returns
 	// false and the photo runs as a normal turn.
-	handleTurn := func(upd Update, text string, images []model.ImageContent) {
+	handleTurn := func(upd Update, text string, images []model.ImageContent, voiceOrigin bool) {
 		// panicStream is the running turn's reply streamer, set
 		// once the turn starts (below): a handler panic after text
 		// already streamed must finalise that message with the
@@ -895,7 +895,10 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 		// never gets media treatment: an apology must not
 		// trigger a file send. Best effort throughout: a failed
 		// send never fails the turn or polling.
-		sendTurnResult := func(reply string, stats *core.TurnStats, herr error, stream *replyStreamer) {
+		// sendTurnResult returns whether MEDIA actually
+		// delivered audio with this reply (P2-2): the
+		// voice-reply guard keys on delivery, not tag presence.
+		sendTurnResult := func(reply string, stats *core.TurnStats, herr error, stream *replyStreamer) bool {
 			if herr != nil {
 				msg := userErrorMessage(herr)
 				// Mid-stream failure: the streamed message's
@@ -906,16 +909,16 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 				if !stream.finishError(msg) {
 					g.sendFinalReply(ctx, chatID, "error reply", msg)
 				}
-				return
+				return false
 			}
 			if reply == "" {
 				// Suppressed reply (owner cancel): mark any
 				// already-visible partial stopped; nothing
 				// shown means nothing sent, as before.
 				stream.finishStopped()
-				return
+				return false
 			}
-			reply, report := g.deliverMedia(ctx, chatID, reply)
+			reply, report, audioDelivered := g.deliverMedia(ctx, chatID, reply)
 			if stats != nil {
 				reply += "\n\n" + FormatFooter(stats)
 			}
@@ -930,6 +933,7 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 			if !stream.finish(reply) {
 				g.sendFinalReply(ctx, chatID, "final reply", reply)
 			}
+			return audioDelivered
 		}
 
 		// Steered leftovers: messages the run did not consume
@@ -979,7 +983,17 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 			}
 		}
 		stopTyping()
-		sendTurnResult(reply, stats, herr, mainStream)
+		audioDelivered := sendTurnResult(reply, stats, herr, mainStream)
+		// Voice-origin turn (M-J2): with /voice on for this chat
+		// and a synthesizer wired, the reply is also spoken
+		// after its text. sendVoiceReply re-checks every gate
+		// and never loses the text on failure. It runs under
+		// turnCtx so a busy interrupt cancels synthesis too,
+		// and under the per-chat lock so the audio cannot be
+		// overtaken by the next turn's reply.
+		if voiceOrigin && herr == nil && reply != "" {
+			g.sendVoiceReply(turnCtx, chatID, reply, audioDelivered)
+		}
 	}
 
 	// handle runs one plain-text turn: the text path into
@@ -994,7 +1008,7 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 		// (F-A8-2) — never at spawn.
 		defer markDecided(upd.UpdateID)
 		defer func() { <-sem }()
-		handleTurn(upd, upd.Message.Text, nil)
+		handleTurn(upd, upd.Message.Text, nil, false)
 	}
 
 	// handlePhoto answers a photo message (F-A17-9). Two paths:
@@ -1066,7 +1080,7 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 			text = PhotoDefaultPrompt
 		}
 		g.logf("telegram poll: photo from chat %d (%d bytes, %s) running as a vision turn", chatID, len(data), mime)
-		handleTurn(upd, text, []model.ImageContent{{Data: data, MIMEType: mime}})
+		handleTurn(upd, text, []model.ImageContent{{Data: data, MIMEType: mime}}, false)
 	}
 
 	// handleVoice answers a voice note / audio file when
@@ -1110,6 +1124,7 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 			replyHonest(VoiceTooLargeMessage)
 			return
 		}
+		voiceStart := time.Now()
 		data, filePath, err := g.downloadVoice(ctx, fileID)
 		if err != nil {
 			if errors.Is(err, errVoiceTooLarge) {
@@ -1132,9 +1147,9 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 			replyHonest(VoiceTranscriptionFailedMessage)
 			return
 		}
-		g.logf("telegram poll: %s from chat %d (%d bytes, %ds) transcribed to %d chars (language %s), running as a turn",
-			kind, chatID, len(data), duration, len([]rune(transcript)), g.sttCfg.Language)
-		handleTurn(upd, voiceTurnText(transcript, upd.Message.Caption), nil)
+		g.logf("telegram poll: %s from chat %d (%d bytes, %ds) transcribed to %d chars (language %s) in %dms, running as a turn",
+			kind, chatID, len(data), duration, len([]rune(transcript)), g.sttCfg.Language, time.Since(voiceStart).Milliseconds())
+		handleTurn(upd, voiceTurnText(transcript, upd.Message.Caption), nil, true)
 	}
 
 	// handleCallback answers one callback query (an inline-keyboard
