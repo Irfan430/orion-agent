@@ -77,7 +77,7 @@ func TestPollStreamReplyStreamsProgressively(t *testing.T) {
 	cancel, errCh := runPollStream(t, g, handler)
 	defer stopPollStream(t, cancel, errCh)
 
-	wantFinal := part1 + part2 + part3 + "\n\n— or-free · 1,240 tokens · 1 steps · 4.2s"
+	wantFinal := part1 + part2 + part3 + "\n\n— 1,240 tokens"
 	waitFor(t, "final streamed edit with footer", func() bool {
 		_, edits, _ := fake.snapshot()
 		pe := plainEdits(edits)
@@ -137,7 +137,7 @@ func TestPollStreamShortReplySingleMessage(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	sent, edits, _ := fake.snapshot()
 	plain := plainSends(sent)
-	if len(plain) != 1 || plain[0].Text != "ok done\n\n— or-free · 10 tokens · 1 steps · 1.0s" {
+	if len(plain) != 1 || plain[0].Text != "ok done\n\n— 10 tokens" {
 		t.Fatalf("plain sends = %+v, want one whole reply with footer", plain)
 	}
 	if pe := plainEdits(edits); len(pe) != 0 {
@@ -227,7 +227,7 @@ func TestPollStreamLongReplySplitsLikeWholePath(t *testing.T) {
 	cancel, errCh := runPollStream(t, g, handler)
 	defer stopPollStream(t, cancel, errCh)
 
-	want := reply + "\n\n— or-free · 10 tokens · 1 steps · 1.0s"
+	want := reply + "\n\n— 10 tokens"
 	wantChunks := splitMessage(want)
 	waitFor(t, "long reply chunks", func() bool {
 		sent, edits, _ := fake.snapshot()

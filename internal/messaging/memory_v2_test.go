@@ -390,35 +390,27 @@ func TestCompressSessionMemoryNothingToCompress(t *testing.T) {
 	}
 }
 
-// TestFormatFooterWithMemories verifies the memory segment reads
-// core.TurnStats.MemoriesUsed (workstream B): omitted at 0 (existing
-// rendering unchanged), singular at 1, plural above.
+// TestFormatFooterWithMemories: memories are not tokens — the
+// footer (tokens + cache hit only) never carries a memory
+// segment, whatever MemoriesUsed says. The count still rides
+// TurnStats for logs/other surfaces.
 func TestFormatFooterWithMemories(t *testing.T) {
 	stats := &core.TurnStats{Provider: "deepseek", Model: "deepseek-chat", Tokens: 1240, Steps: 3, Duration: 4200 * time.Millisecond}
-	if got, want := FormatFooter(stats), "— deepseek-chat · 1,240 tokens · 3 steps · 4.2s"; got != want {
-		t.Errorf("0 memories: got %q, want %q", got, want)
-	}
-	stats.MemoriesUsed = 1
-	if got, want := FormatFooter(stats), "— deepseek-chat · 1,240 tokens · 3 steps · 4.2s · 1 memory"; got != want {
-		t.Errorf("1 memory: got %q, want %q", got, want)
-	}
-	stats.MemoriesUsed = 3
-	if got, want := FormatFooter(stats), "— deepseek-chat · 1,240 tokens · 3 steps · 4.2s · 3 memories"; got != want {
-		t.Errorf("3 memories: got %q, want %q", got, want)
-	}
-	stats.MemoriesUsed = -1
-	if got := FormatFooter(stats); strings.Contains(got, "memor") {
-		t.Errorf("negative MemoriesUsed should omit the segment, got %q", got)
+	for _, n := range []int{0, 1, 3, -1} {
+		stats.MemoriesUsed = n
+		if got, want := FormatFooter(stats), "— 1,240 tokens"; got != want {
+			t.Errorf("MemoriesUsed=%d: got %q, want %q", n, got, want)
+		}
 	}
 }
 
 // TestFooterHelpDocumentsMemories verifies /footer documents the
-// new memory segment.
+// tokens-only footer (and that the rest lives in the turn log).
 func TestFooterHelpDocumentsMemories(t *testing.T) {
 	s := newStubMemoryEnv()
 	reply := dispatch(t, s, "/footer")
-	if !strings.Contains(reply, "memories") {
-		t.Errorf("/footer help should document the memory segment:\n%s", reply)
+	if !strings.Contains(reply, "tokens") || !strings.Contains(reply, "cached") {
+		t.Errorf("/footer help should document the tokens + cache footer:\n%s", reply)
 	}
 }
 

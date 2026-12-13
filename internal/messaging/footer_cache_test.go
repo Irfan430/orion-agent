@@ -19,7 +19,7 @@ func TestFormatFooterWithCacheHit(t *testing.T) {
 		CacheHitTokens: 10527, CacheReported: true,
 		Steps: 1, Duration: 2400 * time.Millisecond,
 	}
-	want := "— deepseek-flash · 10,534 tokens (prompt 10,530, 10,527 cached) · 1 steps · 2.4s"
+	want := "— 10,534 tokens (prompt 10,530, 10,527 cached)"
 	if got := FormatFooter(turn); got != want {
 		t.Fatalf("FormatFooter = %q, want %q", got, want)
 	}
@@ -33,7 +33,7 @@ func TestFormatFooterWithoutCacheReport(t *testing.T) {
 		Tokens: 10534, PromptTokens: 10530, CompletionTokens: 3,
 		Steps: 1, Duration: 2400 * time.Millisecond,
 	}
-	want := "— deepseek-flash · 10,534 tokens · 1 steps · 2.4s"
+	want := "— 10,534 tokens"
 	if got := FormatFooter(turn); got != want {
 		t.Fatalf("FormatFooter = %q, want %q", got, want)
 	}
@@ -50,7 +50,7 @@ func TestFormatFooterWithReportedZeroCacheHit(t *testing.T) {
 		CacheHitTokens: 0, CacheReported: true,
 		Steps: 1, Duration: 2400 * time.Millisecond,
 	}
-	want := "— deepseek-flash · 10,534 tokens · 1 steps · 2.4s"
+	want := "— 10,534 tokens"
 	if got := FormatFooter(turn); got != want {
 		t.Fatalf("FormatFooter = %q, want %q", got, want)
 	}

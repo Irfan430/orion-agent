@@ -230,8 +230,8 @@ func TestExtractMediaTags(t *testing.T) {
 }
 
 func TestExtractMediaTagsStripsOnlyTagLines(t *testing.T) {
-	reply := "Done — the report is ready.\n\nMEDIA:/tmp/a.csv\n\nSome more prose.\nMEDIA:/tmp/b.png\n— deepseek-chat · 1,240 tokens · 3 steps · 4.2s\n"
-	want := "Done — the report is ready.\n\n\nSome more prose.\n— deepseek-chat · 1,240 tokens · 3 steps · 4.2s\n"
+	reply := "Done — the report is ready.\n\nMEDIA:/tmp/a.csv\n\nSome more prose.\nMEDIA:/tmp/b.png\n— 1,240 tokens\n"
+	want := "Done — the report is ready.\n\n\nSome more prose.\n— 1,240 tokens\n"
 	cleaned, reqs, _ := extractMediaTags(reply, 5)
 	if cleaned != want {
 		t.Fatalf("cleaned=%q, want %q", cleaned, want)

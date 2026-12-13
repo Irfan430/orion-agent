@@ -210,7 +210,10 @@
 Environment overrides: `ORION_PROVIDER`, `ORION_API_KEY`, `ORION_MODEL`,
 `ORION_TELEGRAM_TOKEN`, `ORION_TELEGRAM_BASE_URL` (Bot API endpoint —
 honoured by `oriond`, `orion daemon` and `orion telegram poll`), `ORION_DATA_DIR`, `ORION_SANDBOX` (`on`/`off`),
-`ORION_SANDBOX_ROOT`. Secrets are never printed:
+`ORION_SANDBOX_ROOT`, `ORION_DEBUG_USAGE` (`1` logs each
+provider call's raw usage object verbatim — usage only, never
+content or credentials — so a `cached=0` is provable
+provider-side). Secrets are never printed:
 `orion config show` masks them, and the secret scanner redacts them
 from logs and audit entries.
 
@@ -220,14 +223,18 @@ Steps are the main cost driver — every step re-sends the whole
 prompt — so a turn also runs under a **soft** step budget
 (`soft_step_budget`, default `0` = 8, allowed `1`–`200`). Past
 it, the model gets one in-flight wrap-up notice (a cost guide,
-never a limit) and the reply footer shows steps used against it
-(`3/8 steps`) beside the pre-turn prompt estimate. The hard cap
-stays `max_steps`; a turn that genuinely needs more steps
-continues. Set `soft_step_budget` to any **negative** value to
-turn it off (no notice, no footer fraction). A value at or past
-`max_steps` disables it effectively too — its notice could never
-fire before the hard cap ends the turn — and the footer then
-shows plain steps. In the turn-usage log the plan tags
+never a limit). A **tool-heavy** turn — batching at least 2 tool
+calls per soft step — escalates the budget in tiers first
+(16 calls at base 8 raise it to 16 steps, 32 calls to 24, capped
+below `max_steps`), so parallel work is not nagged at the base
+budget. The hard cap stays `max_steps`; a turn that genuinely
+needs more steps continues. Set `soft_step_budget` to any
+**negative** value to turn it off (no notice, no escalation). A
+value at or past `max_steps` disables it effectively too — its
+notice could never fire before the hard cap ends the turn. The
+reply footer shows only tokens + cache hit; steps, the pre-turn
+estimate and the effective budget live in the turn-usage log,
+where the plan tags
 (`est_prompt=`, `soft_steps=`) are omitted when there is no plan
 (a turn that failed before planning) or the budget is disabled:
 absence means unknown, never zero.

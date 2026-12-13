@@ -830,7 +830,7 @@ func availableProviders(providers []string) string {
 }
 
 // autoRouteNote explains the `auto` route choice after a switch to
-// it (M-F1): selection happens server-side, and the footer names
+// it (M-F1): selection happens server-side, and the turn log names
 // the concrete model that served each turn. Empty for any other
 // route, so ordinary switch replies render exactly as before. The
 // resolved target itself is named by the switch reply (ModelInfo)
@@ -845,7 +845,7 @@ func autoRouteNote(route string) string {
 	default:
 		return ""
 	}
-	return "\nAuto: the model is picked server-side per call (or-free aggregator cascade when or-free is the default/fallback, else openrouter/auto) — the reply footer names the model that actually served each turn."
+	return "\nAuto: the model is picked server-side per call (or-free aggregator cascade when or-free is the default/fallback, else openrouter/auto) — the turn log names the model that actually served each turn."
 }
 
 // DefaultRegistry returns a registry with the 26 core commands. env
@@ -1004,7 +1004,7 @@ func DefaultRegistry(env *CommandEnv) *Registry {
 						b.WriteString(detail)
 					}
 				}
-				b.WriteString("\n\n/model auto switches to server-side model selection (the or-free aggregator cascade when or-free is the default/fallback, else openrouter/auto when openrouter has a key); the footer names the model that actually served each turn.")
+				b.WriteString("\n\n/model auto switches to server-side model selection (the or-free aggregator cascade when or-free is the default/fallback, else openrouter/auto when openrouter has a key); the turn log names the model that actually served each turn.")
 				b.WriteString("\n/model <name> switches this chat's provider (persisted for this chat, effective from the next turn). Other chats are unaffected.\n/model <name> --once switches for the next turn only.\n/model <name> --global switches the daemon default for chats without an override.\n/model reset clears this chat's override and returns to the daemon default.")
 				return b.String(), nil
 			}
@@ -1478,13 +1478,13 @@ func DefaultRegistry(env *CommandEnv) *Registry {
 
 	r.Register(Command{
 		Name:        "footer",
-		Description: "Toggle the runtime footer on final replies (includes memory usage when memories were used)",
+		Description: "Toggle the runtime footer on final replies (tokens + cache hit only)",
 		Handler: func(ctx context.Context, env *CommandEnv, args string) (string, error) {
 			chatID := env.ChatID
 			switch strings.ToLower(strings.TrimSpace(args)) {
 			case "":
 				state := onOff(env.Session(chatID).FooterEnabled)
-				return fmt.Sprintf("Footer: %s.\nThe footer is the line appended to final replies: “— <model> · <tokens> · <steps> · <duration>”, plus “· sandbox on · redaction on” showing the safety state (sandbox off is shown as “sandbox off”; hide the segment with footer_trust_state=false in config), plus “· <N> memories” when typed memories were used in that turn (e.g. “· 3 memories”; omitted when none were used).\nUse /footer on or /footer off to change it.", state), nil
+				return fmt.Sprintf("Footer: %s.\nThe footer is the line appended to final replies: “— <tokens> tokens”, plus “(prompt <N>, <M> cached)” when the provider reported a cache hit. Model, steps, duration, sandbox and redaction stay in the daemon turn log, not in the reply.\nUse /footer on or /footer off to change it.", state), nil
 			case "on", "off":
 				on := args == "on"
 				if err := env.SetFooter(chatID, on); err != nil {

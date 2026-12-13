@@ -9,11 +9,13 @@ import (
 )
 
 // TestAnthropicChatReportsCacheRead: usage.cache_read_input_tokens
-// lands on the ChatResponse as the hit count.
+// lands on the ChatResponse as the hit count. Anthropic
+// input_tokens is only the UNCACHED part (200 here), so the
+// prompt total is 200+800=1000 and the miss is 200 (E).
 func TestAnthropicChatReportsCacheRead(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `{"content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":1000,"output_tokens":10,"cache_read_input_tokens":800}}`)
+		fmt.Fprint(w, `{"content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":200,"output_tokens":10,"cache_read_input_tokens":800}}`)
 	}))
 	defer srv.Close()
 
@@ -56,7 +58,7 @@ func TestAnthropicChatWithoutCacheRead(t *testing.T) {
 func TestAnthropicStreamReportsCacheRead(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprint(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1000,\"cache_read_input_tokens\":800}}}\n\n")
+		fmt.Fprint(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":200,\"cache_read_input_tokens\":800}}}\n\n")
 		fmt.Fprint(w, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n")
 		fmt.Fprint(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n")
 		fmt.Fprint(w, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n")

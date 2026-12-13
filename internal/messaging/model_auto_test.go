@@ -1,5 +1,5 @@
 // M-F1 (P3-1): /model auto explains the route choice (beyond a
-// bare switch): what auto resolves to and that the footer names
+// bare switch): what auto resolves to and that the turn log names
 // the model that actually served each turn.
 package messaging
 
@@ -14,7 +14,7 @@ func TestModelAutoExplainsRoute(t *testing.T) {
 	if len(s.switchCalls) != 1 || s.switchCalls[0] != "auto" {
 		t.Fatalf("SwitchProvider calls = %v, want [auto]", s.switchCalls)
 	}
-	for _, want := range []string{"auto", "server-side", "footer"} {
+	for _, want := range []string{"auto", "server-side", "turn log"} {
 		if !strings.Contains(reply, want) {
 			t.Errorf("reply missing %q:\n%s", want, reply)
 		}

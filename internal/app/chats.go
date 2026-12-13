@@ -913,10 +913,9 @@ func (a *App) logTurnUsage(chatID int64, stats *core.TurnStats, turnErr error) {
 	// these a turn record cannot be judged pass/fail at all —
 	// usage alone says what a turn cost, not whether it worked.
 	// `orion stats failures` aggregates exactly these fields.
-	outcome := failstats.OutcomeOK
-	if turnErr != nil {
-		outcome = failstats.OutcomeError
-	}
+	// D: tool_errors>0 is never outcome=ok, even when the turn
+	// recovered and answered (turnErr == nil).
+	outcome := failstats.OutcomeFor(turnErr, stats.ToolErrors)
 	firstError := failstats.FirstErrorCategory(turnErr, stats.ToolErrors, stats.GateDeniedCalls)
 	// M-H1 cost tags, appended after every pre-existing field:
 	// side-call and subagent spend were folded into tokens=
@@ -942,6 +941,23 @@ func (a *App) logTurnUsage(chatID int64, stats *core.TurnStats, turnErr error) {
 	}
 	if stats.SoftStepBudget > 0 {
 		planTags += fmt.Sprintf(" soft_steps=%d", stats.SoftStepBudget)
+	}
+	// Footer slimming: model/steps/latency already ride this
+	// line; sandbox/redaction join them here (appended last)
+	// now that the user-facing footer shows only tokens +
+	// cache hit. Unstamped stats omit the tags, like planTags.
+	if stats.TrustState {
+		sandboxWord := "off"
+		if stats.SandboxOn && stats.SandboxUnavailable {
+			sandboxWord = "unavailable"
+		} else if stats.SandboxOn {
+			sandboxWord = "on"
+		}
+		redactionWord := "off"
+		if stats.RedactionOn {
+			redactionWord = "on"
+		}
+		planTags += fmt.Sprintf(" sandbox=%s redaction=%s", sandboxWord, redactionWord)
 	}
 	a.Logger.Printf("app: chat %d: turn usage tokens=%d prompt=%d completion=%d cached=%d steps=%d latency=%s model=%s provider=%s source=%s estimated=%d delta=%+d%s outcome=%s first_error=%s tools=%d tool_errors=%d gate_denied=%d side=%d subagent=%d cache_reported=%d%s",
 		chatID, stats.Tokens, stats.PromptTokens, stats.CompletionTokens, stats.CacheHitTokens, stats.Steps, stats.Duration, stats.Model, stats.Provider, source, stats.EstimatedTokens, stats.UsageDelta, models, outcome, firstError, stats.ToolCalls, stats.ToolErrors, stats.GateDeniedCalls, stats.SideTokens, stats.SubagentTokens, cacheReported, planTags)

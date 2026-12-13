@@ -831,6 +831,7 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 		planMessages = trimmed
 	}
 	plan = estimateTurnPlan(planMessages, a.toolDefinitions(), a.cfg.SoftStepBudget, a.maxSteps())
+	softBase := plan.SoftStepBudget
 	softNoticeSent := false
 
 	for step := 0; step < a.maxSteps(); step++ {
@@ -852,6 +853,16 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 		// it (the no-loss invariant on Steer: consumed by the
 		// run, or returned by DrainPendingSteer).
 		a.drainSteerForStep(&messages)
+		// D: a tool-heavy turn escalates its soft budget in
+		// tiers (effectiveSoftBudget) instead of being nagged
+		// at the base budget while it is batching real work.
+		// plan carries the EFFECTIVE budget, so the notice
+		// wording, the turn log's soft_steps= and TurnFinished
+		// all name the budget the turn actually ran under.
+		if escalated := effectiveSoftBudget(softBase, turnToolCalls, a.maxSteps()); escalated > plan.SoftStepBudget {
+			a.logf("step %d: tool-heavy turn (%d tool calls) escalates soft step budget %d -> %d", step+1, turnToolCalls, plan.SoftStepBudget, escalated)
+			plan.SoftStepBudget = escalated
+		}
 		// M-H7 soft budget: the first step past it carries one
 		// in-flight wrap-up notice (never recorded to memory,
 		// like the deferred-call reminder). It informs; it

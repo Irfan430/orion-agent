@@ -134,7 +134,24 @@ already parsed and reported per turn. Whether each provider
 includes `tools[]` in its cached prefix, and at what position,
 is provider-specific and **unproven** here; the append-only
 tail is the best shape under either answer. **Verdict: no
-gate.**
+gate.** One exception (E): OpenRouter with an `anthropic/*`
+model gets an explicit `cache_control` breakpoint on the stable
+system prefix, because OpenRouter forwards breakpoints to
+Anthropic, whose caching is explicit — without it that route
+never caches however stable the prefix. Volatile recall
+sections never carry the mark; every other OpenAI-compatible
+route sends no `cache_control` field at all.
+
+**Proving a cached=0 (E).** Parsed counts cannot distinguish
+"provider reported zero" from "provider reported nothing" in
+the log after the fact. `ORION_DEBUG_USAGE=1` logs each call's
+**raw usage object verbatim** (`raw usage provider=… usage={…}`,
+or `usage=absent`), so a zero hit is provable provider-side
+before anyone claims the cache is or is not working. Anthropic
+accounting note: `input_tokens` is only the *uncached* part —
+the prompt total is `input + cache_read + cache_creation`
+(fixed in E; treating input as the total clamped real hits
+away).
 
 **Ollama (local).** No cache pricing; prefix stability is
 cost-irrelevant. No claim made about KV reuse.
@@ -149,10 +166,13 @@ the bot is available)
 - `cache_control` acceptance on a `tool_result` last block
   (documented shape; not exercised live).
 - Cache-write tokens (`cache_creation_input_tokens`) are
-  counted inside input tokens at the plain input rate, not
-  the 1.25x write premium — cost reports slightly understate
-  the first call after a prefix change. Pre-existing, noted
-  in `anthropic.go`.
+  counted in the prompt total (E) but priced at the plain
+  input rate, not the 1.25x write premium — cost reports
+  slightly understate the first call after a prefix change.
+- OpenRouter `anthropic/*` cache_control forwarding is the
+  documented shape, wire-pinned by unit test, not exercised
+  live; the raw-usage debug log (`ORION_DEBUG_USAGE=1`) is
+  how a live zero would be proven provider-side.
 - Automatic-cache providers: tools-in-prefix behaviour and
   stream-flag keying (invalidator 14).
 - Golden-set regression: no live run (bot off); the change is

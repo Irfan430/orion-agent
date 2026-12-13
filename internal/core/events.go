@@ -250,28 +250,25 @@ type TurnStats struct {
 	UsageSource     string
 	EstimatedTokens int
 	UsageDelta      int
-	// TrustState / SandboxOn / RedactionOn carry the footer trust
-	// segment (M-G5): when TrustState is set, the footer appends
-	// "· sandbox on|off · redaction on|off" so the safety core's
-	// state is visible on every reply. Stamped by internal/app
-	// from the effective config after the turn (config
-	// footer_trust_state, nil = on); zero values render exactly
-	// as before. Redaction has no off switch in the codebase
-	// (security.RedactSecrets is unconditional), so RedactionOn is
-	// stamped true; the field exists so the footer states the
-	// fact rather than implying it.
+	// TrustState / SandboxOn / RedactionOn carry the trust state
+	// (M-G5) for the turn log's sandbox=/redaction= tags: the
+	// reply footer shows only tokens + cache hit, so the safety
+	// core's state is auditable in the log instead. Stamped by
+	// internal/app from the effective config after the turn
+	// (config footer_trust_state, nil = on). Redaction has no
+	// off switch in the codebase (security.RedactSecrets is
+	// unconditional), so RedactionOn is stamped true.
 	// EstPromptTokens / SoftStepBudget: the M-H7 pre-turn
-	// plan copied from TurnFinished (see ProgressEvent). The
-	// footer shows the estimate labelled as one and steps used
-	// vs the soft budget; zero values (unknown/disabled) render
-	// exactly as before — no fraction, no estimate.
+	// plan copied from TurnFinished (see ProgressEvent), for the
+	// turn log's est_prompt=/soft_steps= tags. SoftStepBudget is
+	// the EFFECTIVE budget (tool-heavy escalation applied, D).
 	EstPromptTokens int
 	SoftStepBudget  int
 	TrustState      bool
 	SandboxOn       bool
 	// SandboxUnavailable: sandbox enabled in config but the host
-	// probe failed (M-G5 fix round 1, P3) — the footer must say
-	// "sandbox unavailable", not claim "on" for a mechanism that
+	// probe failed (M-G5 fix round 1, P3) — the turn log must say
+	// sandbox=unavailable, not claim "on" for a mechanism that
 	// cannot run. Only meaningful when SandboxOn is true.
 	SandboxUnavailable bool
 	RedactionOn        bool

@@ -17,7 +17,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/irfan/orion/internal/core"
 	"github.com/irfan/orion/internal/model"
@@ -30,104 +29,35 @@ import (
 // to the final reply; nil means no footer.
 type TurnFunc func(ctx context.Context, chatID int64, text string, images []model.ImageContent, emit func(core.ProgressEvent)) (reply string, stats *core.TurnStats, err error)
 
-// FormatFooter renders the one-line runtime footer appended to a final
-// reply, e.g. "— deepseek-chat · 1,240 tokens · 3 steps · 4.2s". It
-// returns "" when stats is nil. The model name is used when set, else
-// the provider name. Durations under 1s render as milliseconds
-// ("850ms"); otherwise seconds with one decimal ("4.2s"). When typed
-// memories were used this turn (stats.MemoriesUsed, workstream B),
-// " · <N> memories" is appended ("1 memory" for one); it is omitted
-// when no memories were used, so footers with zero memories render
-// exactly as before. When subagent results were consumed this turn
-// (stats.SubagentTokens), the tokens segment breaks them out —
-// "1,240 tokens (incl. 300 subagent)" — so the footer number
-// honestly includes delegated work instead of silently folding it
-// into the parent's total; it is omitted when zero, so footers with
-// no subagent work render exactly as before. When the provider
-// reported a cache split with a non-zero hit (stats.CacheReported,
-// stats.CacheHitTokens), the tokens segment also breaks out the
-// prompt — "1,240 tokens (prompt 1,200, 900 cached)" — so a cached
-// turn shows what the cache saved; it is omitted when unreported
-// or zero, so footers with no cache data render exactly as before.
+// FormatFooter renders the one-line runtime footer appended to a
+// final reply: ONLY tokens + cache hit are user-facing, e.g.
+// "— 1,240 tokens" or, when the provider reported a cache hit,
+// "— 10,534 tokens (prompt 10,530, 10,527 cached)". Model,
+// pre-turn estimate, steps, duration, sandbox and redaction are
+// deliberately NOT shown here — they stay in the daemon turn log
+// (logTurnUsage), where they are auditable without cluttering
+// every reply. An estimated count is marked "(est.)" and
+// subagent tokens are broken out ("incl. 300 subagent"): both
+// are part of the token number itself, so the footer total stays
+// honest about what it includes. A cache split renders only
+// when the provider reported one with a non-zero hit — never
+// "0 cached" for an unreported or zero split. Returns "" when
+// stats is nil.
 func FormatFooter(stats *core.TurnStats) string {
 	if stats == nil {
 		return ""
 	}
-	name := stats.Model
-	if name == "" {
-		name = stats.Provider
-	}
-	// P2-3: a multi-step turn served by several concrete models
-	// (auto/or-free cascade) lists them all, in step order —
-	// naming only the last step's model would misattribute the
-	// earlier steps. A single serving model renders as before.
-	if len(stats.ServingModels) > 1 {
-		name = strings.Join(stats.ServingModels, ", ")
-	}
 	tokens := formatThousands(stats.Tokens) + " tokens"
-	// M-F10: an estimated count (provider reported no usage) is
-	// marked as estimated; provider-reported counts render
-	// exactly as before.
 	if stats.UsageSource == model.UsageSourceEstimated || stats.UsageSource == model.UsageSourceMixed {
 		tokens += " (est.)"
 	}
 	if stats.SubagentTokens > 0 {
 		tokens += fmt.Sprintf(" (incl. %s subagent)", formatThousands(stats.SubagentTokens))
 	}
-	// A reported cache hit breaks out of the prompt total —
-	// "10,534 tokens (prompt 10,530, 10,527 cached)" — so the
-	// reader sees how much of the prompt the provider served from
-	// cache instead of re-reading. Shown only when the provider
-	// reported a split and the hit is non-zero; an unreported
-	// split renders exactly as before, never as "0 cached".
 	if stats.CacheReported && stats.CacheHitTokens > 0 {
 		tokens += fmt.Sprintf(" (prompt %s, %s cached)", formatThousands(stats.PromptTokens), formatThousands(stats.CacheHitTokens))
 	}
-	// M-H7: steps render against the soft budget ("3/8 steps")
-	// and the pre-turn prompt estimate rides labelled as an
-	// estimate, so the owner sees what a step costs before
-	// judging how many were spent. Stats without a plan — or
-	// with the soft budget disabled / at-or-past max_steps,
-	// which the plan reports as 0 — render exactly as before:
-	// no fraction implying a budget that does not exist (F4).
-	steps := fmt.Sprintf("%d steps", stats.Steps)
-	if stats.SoftStepBudget > 0 {
-		steps = fmt.Sprintf("%d/%d steps", stats.Steps, stats.SoftStepBudget)
-	}
-	if stats.EstPromptTokens > 0 {
-		tokens += fmt.Sprintf(" · pre-turn est. ~%s prompt", formatThousands(stats.EstPromptTokens))
-	}
-	footer := fmt.Sprintf("— %s · %s · %s · %s",
-		name, tokens, steps, formatFooterDuration(stats.Duration))
-	// M-G5 trust segment: sandbox + redaction state on the same
-	// one line, post-turn text only (no provider tokens). Shown
-	// only when the app stamped TrustState (config
-	// footer_trust_state, nil = on); unstamped stats render
-	// exactly as before.
-	if stats.TrustState {
-		sandboxWord := onOffWord(stats.SandboxOn)
-		if stats.SandboxOn && stats.SandboxUnavailable {
-			sandboxWord = "unavailable"
-		}
-		footer += fmt.Sprintf(" · sandbox %s · redaction %s",
-			sandboxWord, onOffWord(stats.RedactionOn))
-	}
-	switch {
-	case stats.MemoriesUsed <= 0:
-		return footer
-	case stats.MemoriesUsed == 1:
-		return footer + " · 1 memory"
-	default:
-		return fmt.Sprintf("%s · %d memories", footer, stats.MemoriesUsed)
-	}
-}
-
-// onOffWord renders a footer trust-state boolean.
-func onOffWord(on bool) string {
-	if on {
-		return "on"
-	}
-	return "off"
+	return "— " + tokens
 }
 
 // formatThousands renders n with "," thousands separators ("1240" ->
@@ -152,14 +82,6 @@ func formatThousands(n int) string {
 		b.WriteString(s[i : i+3])
 	}
 	return b.String()
-}
-
-// formatFooterDuration renders d as "850ms" under 1s, else "4.2s".
-func formatFooterDuration(d time.Duration) string {
-	if d < time.Second {
-		return fmt.Sprintf("%dms", d.Milliseconds())
-	}
-	return fmt.Sprintf("%.1fs", d.Seconds())
 }
 
 // maxCardRunes is the Telegram card budget: Telegram caps a message at

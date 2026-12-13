@@ -271,7 +271,7 @@ func TestFormatFooterPerTurnTokens(t *testing.T) {
 	// The turn as measured: 1 step, 59,732 tokens total (59,559
 	// prompt + 173 completion), ~4.0s.
 	turn := &core.TurnStats{Provider: "deepseek", Model: "deepseek-chat", Tokens: 59732, Steps: 1, Duration: 4 * time.Second}
-	if got, want := FormatFooter(turn), "— deepseek-chat · 59,732 tokens · 1 steps · 4.0s"; got != want {
+	if got, want := FormatFooter(turn), "— 59,732 tokens"; got != want {
 		t.Fatalf("FormatFooter = %q, want %q", got, want)
 	}
 	// The same turn with a much larger session cumulative total
@@ -290,13 +290,13 @@ func TestFormatFooter(t *testing.T) {
 		t.Fatalf("FormatFooter(nil) = %q, want empty", got)
 	}
 	stats := &core.TurnStats{Provider: "deepseek", Model: "deepseek-chat", Tokens: 1240, Steps: 3, Duration: 4200 * time.Millisecond}
-	if got, want := FormatFooter(stats), "— deepseek-chat · 1,240 tokens · 3 steps · 4.2s"; got != want {
+	if got, want := FormatFooter(stats), "— 1,240 tokens"; got != want {
 		t.Fatalf("FormatFooter = %q, want %q", got, want)
 	}
 	// Model empty: fall back to the provider name. Sub-second:
 	// milliseconds, no decimal.
 	stats2 := &core.TurnStats{Provider: "ollama", Tokens: 42, Steps: 1, Duration: 850 * time.Millisecond}
-	if got, want := FormatFooter(stats2), "— ollama · 42 tokens · 1 steps · 850ms"; got != want {
+	if got, want := FormatFooter(stats2), "— 42 tokens"; got != want {
 		t.Fatalf("FormatFooter = %q, want %q", got, want)
 	}
 	// Thousands separators on a big token count.

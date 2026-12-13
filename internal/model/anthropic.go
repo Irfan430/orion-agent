@@ -117,6 +117,61 @@ type anthropicRequest struct {
 	Stream      bool               `json:"stream,omitempty"`
 }
 
+// anthropicUsage is the usage object of a Messages response (or
+// a stream message_start/message_delta event). Anthropic splits
+// the prompt three ways: input_tokens is ONLY the uncached part;
+// cache_read_input_tokens were served from cache and
+// cache_creation_input_tokens were written to it (billed at a
+// write premium, priced here at the plain input rate — counted,
+// not hidden, but not at the premium). The prompt total is the
+// SUM of the three (E): treating input_tokens as the total made
+// a mostly-cached prompt report prompt < cached, and the hit
+// clamped away. Cache fields are pointers so "provider did not
+// report" (nil) stays distinct from "reported zero".
+type anthropicUsage struct {
+	InputTokens              int  `json:"input_tokens"`
+	OutputTokens             int  `json:"output_tokens"`
+	CacheReadInputTokens     *int `json:"cache_read_input_tokens,omitempty"`
+	CacheCreationInputTokens *int `json:"cache_creation_input_tokens,omitempty"`
+	// raw is the verbatim usage object, for the
+	// ORION_DEBUG_USAGE raw-usage log (E).
+	raw json.RawMessage
+}
+
+// UnmarshalJSON captures the verbatim usage object before the
+// typed decode (see openAIUsage).
+func (u *anthropicUsage) UnmarshalJSON(data []byte) error {
+	type alias anthropicUsage
+	var a alias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	*u = anthropicUsage(a)
+	u.raw = append(json.RawMessage(nil), data...)
+	return nil
+}
+
+// promptTokens is the full prompt size: uncached input + cache
+// reads + cache writes, each clamped at zero so a malformed
+// negative field cannot shrink the total.
+func (u anthropicUsage) promptTokens() int {
+	total := 0
+	for _, n := range []int{u.InputTokens, ptrOrZero(u.CacheReadInputTokens), ptrOrZero(u.CacheCreationInputTokens)} {
+		if n > 0 {
+			total += n
+		}
+	}
+	return total
+}
+
+// ptrOrZero dereferences a usage pointer, 0 when absent.
+func ptrOrZero(p *int) int {
+	if p == nil {
+		return 0
+	}
+	return *p
+}
+
 type anthropicResponse struct {
 	Model   string `json:"model"`
 	Content []struct {
@@ -126,26 +181,9 @@ type anthropicResponse struct {
 		Name  string          `json:"name,omitempty"`
 		Input json.RawMessage `json:"input,omitempty"`
 	} `json:"content"`
-	StopReason string `json:"stop_reason"`
-	Usage      struct {
-		InputTokens  int `json:"input_tokens"`
-		OutputTokens int `json:"output_tokens"`
-		// CacheReadInputTokens is usage.cache_read_input_tokens:
-		// the prompt tokens Anthropic served from its prompt
-		// cache. A pointer so "provider did not report" (nil)
-		// stays distinct from "reported zero" — a first turn
-		// that cached nothing still reports 0 honestly instead
-		// of "unknown". Anthropic reports this only when the
-		// request asked for caching (the cache_control breakpoints
-		// buildRequest now sends, M-H2); parsing it here means
-		// the split is read whenever the provider reports it.
-		// cache_creation_input_tokens (the tokens written to the
-		// cache, billed at a write premium) stay inside
-		// InputTokens and are priced at the plain input rate:
-		// counted, not hidden, but not at the write premium.
-		CacheReadInputTokens *int `json:"cache_read_input_tokens,omitempty"`
-	} `json:"usage"`
-	Error *anthropicAPIError `json:"error,omitempty"`
+	StopReason string             `json:"stop_reason"`
+	Usage      anthropicUsage     `json:"usage"`
+	Error      *anthropicAPIError `json:"error,omitempty"`
 }
 
 // anthropicAPIError is one provider error object. Message may be
@@ -653,11 +691,12 @@ func (p *anthropicProvider) Chat(ctx context.Context, req ChatRequest) (*ChatRes
 	// estimateUsage normalises it (clamp hit, derive miss) and a
 	// provider that reported no cache fields leaves the split
 	// unreported, never a fabricated 0.
+	logRawUsage(p.Name(), strings.TrimSpace(resp.Model), resp.Usage.raw)
 	cacheHit, cacheHitOK := intPtrValue(resp.Usage.CacheReadInputTokens)
 	usage := estimateUsage(req, msg, Usage{
-		PromptTokens:         resp.Usage.InputTokens,
+		PromptTokens:         resp.Usage.promptTokens(),
 		CompletionTokens:     resp.Usage.OutputTokens,
-		TotalTokens:          resp.Usage.InputTokens + resp.Usage.OutputTokens,
+		TotalTokens:          resp.Usage.promptTokens() + resp.Usage.OutputTokens,
 		PromptCacheHitTokens: cacheHit,
 		CacheReported:        cacheHitOK,
 	})
@@ -731,9 +770,9 @@ func (p *anthropicProvider) Stream(ctx context.Context, req ChatRequest, fn func
 			}
 			return blocks[index]
 		}
-		inputTokens, outputTokens := 0, 0
+		var streamUsage anthropicUsage
+		outputTokens := 0
 		servingModel := ""
-		cacheHit, cacheHitOK := 0, false
 		stopReason := ""
 		emitted := 0
 
@@ -778,24 +817,14 @@ func (p *anthropicProvider) Stream(ctx context.Context, req ChatRequest, fn func
 			case "message_start":
 				var ev struct {
 					Message struct {
-						Model string `json:"model"`
-						Usage struct {
-							InputTokens int `json:"input_tokens"`
-							// cache_read_input_tokens, when the
-							// provider reports it: the prompt
-							// tokens served from cache on this
-							// stream (see the Chat path).
-							CacheReadInputTokens *int `json:"cache_read_input_tokens,omitempty"`
-						} `json:"usage"`
+						Model string         `json:"model"`
+						Usage anthropicUsage `json:"usage"`
 					} `json:"message"`
 				}
 				if err := json.Unmarshal([]byte(data), &ev); err == nil {
 					servingModel = strings.TrimSpace(ev.Message.Model)
-					inputTokens = ev.Message.Usage.InputTokens
-					if ev.Message.Usage.CacheReadInputTokens != nil {
-						cacheHit = *ev.Message.Usage.CacheReadInputTokens
-						cacheHitOK = true
-					}
+					streamUsage = ev.Message.Usage
+					logRawUsage(p.Name(), servingModel, streamUsage.raw)
 				}
 			case "content_block_start":
 				var ev struct {
@@ -865,9 +894,7 @@ func (p *anthropicProvider) Stream(ctx context.Context, req ChatRequest, fn func
 					Delta struct {
 						StopReason string `json:"stop_reason,omitempty"`
 					} `json:"delta"`
-					Usage struct {
-						OutputTokens int `json:"output_tokens"`
-					} `json:"usage"`
+					Usage anthropicUsage `json:"usage"`
 				}
 				if err := json.Unmarshal([]byte(data), &ev); err == nil {
 					if ev.Delta.StopReason != "" {
@@ -876,6 +903,7 @@ func (p *anthropicProvider) Stream(ctx context.Context, req ChatRequest, fn func
 					if ev.Usage.OutputTokens != 0 {
 						outputTokens = ev.Usage.OutputTokens
 					}
+					logRawUsage(p.Name(), servingModel, ev.Usage.raw)
 				}
 			}
 		}
@@ -938,10 +966,11 @@ func (p *anthropicProvider) Stream(ctx context.Context, req ChatRequest, fn func
 			return p.streamFallback(ctx, req, fn)
 		}
 		msg := Message{Role: "assistant", Content: content.String(), ToolCalls: toolCalls}
+		cacheHit, cacheHitOK := intPtrValue(streamUsage.CacheReadInputTokens)
 		usage := estimateUsage(req, msg, Usage{
-			PromptTokens:         inputTokens,
+			PromptTokens:         streamUsage.promptTokens(),
 			CompletionTokens:     outputTokens,
-			TotalTokens:          inputTokens + outputTokens,
+			TotalTokens:          streamUsage.promptTokens() + outputTokens,
 			PromptCacheHitTokens: cacheHit,
 			CacheReported:        cacheHitOK,
 		})

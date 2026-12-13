@@ -27,17 +27,13 @@ func TestFooterMarksEstimatedUsage(t *testing.T) {
 	}
 }
 
-// P2-3: a multi-model turn's footer lists every serving model,
-// not just the last step's.
+// Footer slimming: serving models are log-only now (turn log
+// model=/models= tags) — a multi-model turn's footer names no
+// model at all, only its tokens.
 func TestFooterListsServingModels(t *testing.T) {
 	stats := &core.TurnStats{Model: "vendor/model-b", Tokens: 330, Steps: 2, Duration: time.Second,
 		ServingModels: []string{"vendor/model-a", "vendor/model-b"}}
-	got := FormatFooter(stats)
-	if !strings.Contains(got, "vendor/model-a") || !strings.Contains(got, "vendor/model-b") {
-		t.Errorf("footer = %q, want both serving models listed", got)
-	}
-	stats.ServingModels = []string{"vendor/model-b"}
-	if got := FormatFooter(stats); strings.Count(got, "vendor/model-b") != 1 {
-		t.Errorf("single-model footer = %q, want the model named once", got)
+	if got, want := FormatFooter(stats), "— 330 tokens"; got != want {
+		t.Errorf("footer = %q, want %q (no model names user-facing)", got, want)
 	}
 }

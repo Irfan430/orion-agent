@@ -156,6 +156,20 @@ type openAIContentPart struct {
 	Type     string          `json:"type"` // "text" | "image_url"
 	Text     string          `json:"text,omitempty"`
 	ImageURL *openAIImageURL `json:"image_url,omitempty"`
+	// CacheControl marks a prompt-cache breakpoint (E). Set only
+	// for OpenRouter + an Anthropic model, on the stable system
+	// prefix: OpenRouter forwards breakpoints to Anthropic,
+	// whose caching is explicit. Automatic-cache providers
+	// (OpenAI, DeepSeek, other OpenRouter models) never see the
+	// field — the byte-stable prefix is their mechanism, and a
+	// strict endpoint could 400 on an unknown field.
+	CacheControl *openAICacheControl `json:"cache_control,omitempty"`
+}
+
+// openAICacheControl is the ephemeral cache breakpoint marker,
+// same wire shape the Anthropic provider sends directly.
+type openAICacheControl struct {
+	Type string `json:"type"` // "ephemeral"
 }
 
 // openAIImageURL is the payload of an image_url content part: a data
@@ -211,6 +225,24 @@ type openAIUsage struct {
 	PromptTokensDetails   struct {
 		CachedTokens *int `json:"cached_tokens,omitempty"`
 	} `json:"prompt_tokens_details,omitempty"`
+	// raw is the verbatim usage object as it arrived, kept for
+	// the ORION_DEBUG_USAGE raw-usage log (E): parsed counts
+	// alone cannot prove a cached=0 was provider-side.
+	raw json.RawMessage
+}
+
+// UnmarshalJSON captures the verbatim usage object before the
+// typed decode, so the debug log can show exactly what the
+// provider reported (including fields this client ignores).
+func (u *openAIUsage) UnmarshalJSON(data []byte) error {
+	type alias openAIUsage
+	var a alias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	*u = openAIUsage(a)
+	u.raw = append(json.RawMessage(nil), data...)
+	return nil
 }
 
 // toModelUsage converts a wire usage object to the provider-neutral
@@ -499,6 +531,24 @@ func (p *openAIProvider) buildRequest(req ChatRequest, stream bool) openAIChatRe
 		Tools:    toOpenAITools(req.Tools),
 		Stream:   stream,
 	}
+	// E: OpenRouter + Anthropic model — explicit cache_control
+	// on the stable system prefix (first message, when it is the
+	// system prompt). Volatile recall sections ride after the
+	// history as later system messages and never carry a
+	// breakpoint, so per-turn churn cannot invalidate the cached
+	// prefix. The prefix bytes are otherwise unchanged: the
+	// system text rides as one text part, byte-identical across
+	// turns (stable-prefix discipline, M-H2).
+	if p.Name() == "openrouter" && strings.HasPrefix(strings.ToLower(strings.TrimSpace(p.cfg.Model)), "anthropic/") &&
+		len(r.Messages) > 0 && r.Messages[0].Role == "system" {
+		if text, ok := r.Messages[0].Content.(string); ok && strings.TrimSpace(text) != "" {
+			r.Messages[0].Content = []openAIContentPart{{
+				Type:         "text",
+				Text:         text,
+				CacheControl: &openAICacheControl{Type: "ephemeral"},
+			}}
+		}
+	}
 	if stream {
 		// Ask for the usage chunk on the final SSE event: without
 		// it a streamed turn can never report the cache split —
@@ -595,6 +645,7 @@ func (p *openAIProvider) Chat(ctx context.Context, req ChatRequest) (*ChatRespon
 	// provider that reports no usage leaves the estimator to fill
 	// the counts, and a provider that reports no cache fields
 	// leaves the split unreported, never a fabricated 0.
+	logRawUsage(p.Name(), strings.TrimSpace(resp.Model), resp.Usage.raw)
 	usage := estimateUsage(req, msg, toModelUsage(resp.Usage))
 	return &ChatResponse{Message: msg, FinishReason: choice.FinishReason, Usage: usage, ServingModel: strings.TrimSpace(resp.Model)}, nil
 }
@@ -792,6 +843,11 @@ func (p *openAIProvider) Stream(ctx context.Context, req ChatRequest, fn func(ch
 		// zero and the estimator fills the counts — with no cache
 		// data, so the split stays unreported rather than a
 		// fabricated 0 hits.
+		if streamUsage != nil {
+			logRawUsage(p.Name(), servingModel, streamUsage.raw)
+		} else {
+			logRawUsage(p.Name(), servingModel, nil)
+		}
 		var usage Usage
 		if streamUsage != nil {
 			usage = estimateUsage(req, msg, toModelUsage(*streamUsage))

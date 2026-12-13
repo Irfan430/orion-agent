@@ -21,8 +21,9 @@ import (
 //     and the p90 tail are measurable on aggregate evidence
 //     (M-H1) instead of guessed.
 //   - A soft step budget: past it, the model gets one in-flight
-//     wrap-up notice and the footer shows steps used vs the soft
-//     budget. Soft means inform, never kill: the hard cap stays
+//     wrap-up notice; a tool-heavy turn escalates the budget in
+//     tiers first (D, effectiveSoftBudget). Soft means inform,
+//     never kill: the hard cap stays
 //     max_steps, and a turn that genuinely needs more steps
 //     continues — only the owner can change either number
 //     (config soft_step_budget / max_steps).
@@ -103,6 +104,33 @@ func estimateTurnPlan(messages []model.Message, defs []model.ToolDefinition, con
 	}
 	plan.EstPromptTokens = plan.EstimatedContextTokens + plan.EstimatedToolTokens
 	return plan
+}
+
+// effectiveSoftBudget escalates the soft budget for a tool-heavy
+// turn (D): a turn batching at least 2 tool calls per soft step
+// is demonstrably doing parallel work, not wandering, so each
+// further 2*base calls raises the budget by another base tier
+// (base 8: 16 calls -> 16 steps, 32 calls -> 24). A turn at one
+// call per step never escalates and keeps the base budget
+// exactly. The result is capped below maxSteps (a budget at the
+// hard cap could never fire its notice) and never below base;
+// a disabled budget (base <= 0) stays disabled however many
+// calls the turn makes.
+func effectiveSoftBudget(base, toolCalls, maxSteps int) int {
+	if base <= 0 {
+		return 0
+	}
+	budget := base
+	if toolCalls >= 2*base {
+		budget = base * (1 + toolCalls/(2*base))
+	}
+	if maxSteps > 0 && budget >= maxSteps {
+		budget = maxSteps - 1
+		if budget < base {
+			budget = base
+		}
+	}
+	return budget
 }
 
 // softBudgetNoticeMarker identifies the in-flight notice (tests,

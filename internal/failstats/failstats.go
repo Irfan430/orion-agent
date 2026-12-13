@@ -254,6 +254,13 @@ func ParseTurnLine(line string) (TurnRecord, bool) {
 			return TurnRecord{}, false // not the writer's shape
 		}
 		if o := Outcome(kv["outcome"]); o == OutcomeOK || o == OutcomeError {
+			// D: tool_errors>0 is never ok, including on
+			// historical lines written before OutcomeFor —
+			// the record is judged by what happened, not by
+			// the claim the old writer made.
+			if o == OutcomeOK && rec.ToolErrors > 0 {
+				o = OutcomeError
+			}
 			rec.HasOutcome = true
 			rec.Outcome = o
 			if _, ok := kv["first_error"]; ok {
@@ -406,6 +413,20 @@ func isGateDenial(s string) bool {
 	return false
 }
 
+// OutcomeFor judges a finished turn's outcome (D): a turn-level
+// error is OutcomeError, and so is a turn that recovered and
+// answered after tool errors — tool_errors>0 is NEVER outcome=ok.
+// Judging a recovered tool failure "ok" (the old writer rule:
+// ok whenever turnErr was nil) hid exactly the failures the
+// baseline exists to count; first_error=tool already named them,
+// so outcome and category now agree.
+func OutcomeFor(turnErr error, toolErrors int) Outcome {
+	if turnErr != nil || toolErrors > 0 {
+		return OutcomeError
+	}
+	return OutcomeOK
+}
+
 // FirstErrorCategory judges a finished turn: a turn-level error is
 // the failure the user saw and outranks recovered tool errors;
 // otherwise the first recovered failure (tool error, then gate
@@ -435,7 +456,7 @@ type Report struct {
 	Turns     int // every per-turn record found
 	Judged    int // records carrying an outcome (pass/fail known)
 	Legacy    int // pre-M-G1 records: usage only, unjudgeable
-	Passed    int // judged ok (including recovered tool errors)
+	Passed    int // judged ok (tool_errors>0 is never ok, D)
 	Failed    int // judged error + refused, excluding cancelled
 	Cancelled int // judged turns the user cancelled: not failures
 	Thin      bool

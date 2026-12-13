@@ -128,7 +128,7 @@ func TestResolveRouteAutoAliasStillWins(t *testing.T) {
 func TestAutoRouteExplanation(t *testing.T) {
 	cfg := loadMergedConfig(t, `"default_provider":"or-free"`)
 	explain := cfg.AutoRouteExplanation()
-	for _, want := range []string{"auto", "or-free", "footer"} {
+	for _, want := range []string{"auto", "or-free", "turn log"} {
 		if !strings.Contains(explain, want) {
 			t.Errorf("AutoRouteExplanation() = %q, want it to mention %q", explain, want)
 		}

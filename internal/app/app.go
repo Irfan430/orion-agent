@@ -1106,12 +1106,13 @@ func (a *App) Handle(ctx context.Context, input string) (string, error) {
 	return reply, err
 }
 
-// stampTrustState fills the footer trust segment fields (M-G5)
-// from the effective config: sandbox state as loaded (config file
-// + ORION_SANDBOX env already applied by config.Load), redaction
-// always on (security.RedactSecrets has no off switch), segment
-// shown unless footer_trust_state=false. Nil stats/config is a
-// no-op, so hand-built apps render the pre-M-G5 footer.
+// stampTrustState fills the trust-state fields (M-G5) from the
+// effective config: sandbox state as loaded (config file +
+// ORION_SANDBOX env already applied by config.Load), redaction
+// always on (security.RedactSecrets has no off switch), stamped
+// unless footer_trust_state=false. The state is log-only now
+// (turn log sandbox=/redaction= tags; the reply footer shows
+// only tokens + cache hit). Nil stats/config is a no-op.
 func (a *App) stampTrustState(stats *core.TurnStats) {
 	if stats == nil || a == nil || a.Config == nil {
 		return

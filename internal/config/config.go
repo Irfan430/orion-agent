@@ -296,12 +296,12 @@ type Config struct {
 	DataDir                            string `json:"data_dir"`
 	MaxSteps                           int    `json:"max_steps"`
 	// SoftStepBudget is the M-H7 cost guide: past this many steps
-	// in one turn the model gets one wrap-up notice and the
-	// footer shows steps used vs this budget. It never stops a
-	// turn — MaxSteps stays the only hard cap. 0 means the
+	// in one turn the model gets one wrap-up notice (a tool-heavy
+	// turn escalates the budget in tiers first, D). It never stops
+	// a turn — MaxSteps stays the only hard cap. 0 means the
 	// default (8, see internal/core); 1-200 sets it explicitly;
-	// any negative value turns it OFF (no notice, no footer
-	// fraction). A value at or past MaxSteps also disables it
+	// any negative value turns it OFF (no notice). A value at or
+	// past MaxSteps also disables it
 	// effectively: its notice could never fire before the hard
 	// cap ends the turn.
 	SoftStepBudget int `json:"soft_step_budget,omitempty"`
@@ -368,11 +368,11 @@ type Config struct {
 	// over this default.
 	TelegramFooter *bool `json:"telegram_footer,omitempty"`
 
-	// FooterTrustState, when set false, hides the sandbox/redaction
-	// trust segment ("· sandbox on · redaction on", M-G5) from the
-	// runtime footer. Nil means ON, mirroring TelegramFooter: the
-	// safety state is visible unless the operator opts out. It has
-	// no effect when the footer itself is off.
+	// FooterTrustState, when set false, stops stamping the
+	// sandbox/redaction trust state onto turn stats (M-G5). The
+	// state is log-only now (turn log sandbox=/redaction= tags;
+	// the reply footer shows only tokens + cache hit), so this
+	// controls whether those log tags are written. Nil means ON.
 	FooterTrustState *bool `json:"footer_trust_state,omitempty"`
 
 	// PriceRefresh, when set false, opts out of the daemon-startup
@@ -2566,14 +2566,14 @@ func (c *Config) ResolveRoute(route string) (provider, modelName string, err err
 // AutoRouteExplanation explains, in one line, what `/model auto`
 // resolves to under this config and why (M-F1): the route choice is
 // stated, not hidden — which backend does the server-side
-// selection, and that the reply footer names the model that
+// selection, and that the turn log names the model that
 // actually served each turn. It never consults the network.
 func (c *Config) AutoRouteExplanation() string {
 	if provider, _, ok := c.autoTarget(); ok {
 		if provider == "or-free" {
-			return "Auto route: /model auto -> or-free/or-free (the local aggregator cascades across live free models server-side, tool-capable first, with cooldown + retry; the footer names the model that actually served each turn)"
+			return "Auto route: /model auto -> or-free/or-free (the local aggregator cascades across live free models server-side, tool-capable first, with cooldown + retry; the turn log names the model that actually served each turn)"
 		}
-		return "Auto route: /model auto -> openrouter/openrouter/auto (OpenRouter picks the model server-side; the footer names the model that actually served each turn)"
+		return "Auto route: /model auto -> openrouter/openrouter/auto (OpenRouter picks the model server-side; the turn log names the model that actually served each turn)"
 	}
 	return "Auto route: /model auto is unavailable (make or-free the default provider or a fallback, or set an openrouter API key, for server-side model selection)"
 }

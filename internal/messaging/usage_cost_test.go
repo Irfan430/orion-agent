@@ -17,18 +17,19 @@ func TestFormatFooterWithSubagentTokens(t *testing.T) {
 	// 1,240 tokens this turn, 300 of them from subagent results the
 	// parent consumed: the footer total includes them AND says so.
 	stats := &core.TurnStats{Provider: "deepseek", Model: "deepseek-chat", Tokens: 1240, SubagentTokens: 300, Steps: 3, Duration: 4200 * time.Millisecond}
-	if got, want := FormatFooter(stats), "— deepseek-chat · 1,240 tokens (incl. 300 subagent) · 3 steps · 4.2s"; got != want {
+	if got, want := FormatFooter(stats), "— 1,240 tokens (incl. 300 subagent)"; got != want {
 		t.Fatalf("FormatFooter = %q, want %q", got, want)
 	}
-	// The breakout composes with the memories segment.
+	// Memories are not tokens: they no longer ride the footer
+	// (tokens + cache hit only).
 	stats.MemoriesUsed = 2
-	if got, want := FormatFooter(stats), "— deepseek-chat · 1,240 tokens (incl. 300 subagent) · 3 steps · 4.2s · 2 memories"; got != want {
+	if got, want := FormatFooter(stats), "— 1,240 tokens (incl. 300 subagent)"; got != want {
 		t.Fatalf("FormatFooter with memories = %q, want %q", got, want)
 	}
 	// Zero subagent tokens: the footer renders exactly as before —
 	// no "(incl. 0 subagent)" noise on ordinary turns.
 	plain := &core.TurnStats{Provider: "deepseek", Model: "deepseek-chat", Tokens: 1240, Steps: 3, Duration: 4200 * time.Millisecond}
-	if got, want := FormatFooter(plain), "— deepseek-chat · 1,240 tokens · 3 steps · 4.2s"; got != want {
+	if got, want := FormatFooter(plain), "— 1,240 tokens"; got != want {
 		t.Fatalf("FormatFooter without subagents = %q, want %q", got, want)
 	}
 }

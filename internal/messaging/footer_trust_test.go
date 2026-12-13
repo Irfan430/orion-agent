@@ -8,38 +8,32 @@ import (
 	"github.com/irfan/orion/internal/core"
 )
 
-// M-G5: the footer trust segment — sandbox + redaction state on
-// the same one line, only when the app stamped it (config
-// footer_trust_state, nil = on). Unstamped stats render exactly
-// as before.
+// Footer slimming: sandbox/redaction trust state is log-only now
+// (turn log sandbox=/redaction= tags). Whatever the stamped
+// trust state, the user-facing footer is tokens only.
 func TestFormatFooterTrustSegment(t *testing.T) {
 	base := core.TurnStats{Provider: "deepseek", Model: "deepseek-chat", Tokens: 1240, Steps: 3, Duration: 4200 * time.Millisecond}
-
-	stats := base
-	if got, want := FormatFooter(&stats), "— deepseek-chat · 1,240 tokens · 3 steps · 4.2s"; got != want {
-		t.Errorf("unstamped: got %q, want %q", got, want)
-	}
-
-	stats = base
-	stats.TrustState, stats.SandboxOn, stats.RedactionOn = true, true, true
-	if got, want := FormatFooter(&stats), "— deepseek-chat · 1,240 tokens · 3 steps · 4.2s · sandbox on · redaction on"; got != want {
-		t.Errorf("sandbox on: got %q, want %q", got, want)
-	}
-
-	// Enabled but host-unavailable must not claim "on" (P3).
-	stats.SandboxUnavailable = true
-	if got, want := FormatFooter(&stats), "— deepseek-chat · 1,240 tokens · 3 steps · 4.2s · sandbox unavailable · redaction on"; got != want {
-		t.Errorf("sandbox unavailable: got %q, want %q", got, want)
-	}
-	stats.SandboxUnavailable = false
-
-	stats.SandboxOn = false
-	stats.MemoriesUsed = 2
-	got := FormatFooter(&stats)
-	if want := "— deepseek-chat · 1,240 tokens · 3 steps · 4.2s · sandbox off · redaction on · 2 memories"; got != want {
-		t.Errorf("sandbox off + memories: got %q, want %q", got, want)
-	}
-	if strings.Contains(got, "\n") {
-		t.Errorf("footer must stay one line: %q", got)
+	for _, tc := range []struct {
+		name  string
+		apply func(*core.TurnStats)
+	}{
+		{"unstamped", func(s *core.TurnStats) {}},
+		{"sandbox on", func(s *core.TurnStats) { s.TrustState, s.SandboxOn, s.RedactionOn = true, true, true }},
+		{"sandbox unavailable", func(s *core.TurnStats) {
+			s.TrustState, s.SandboxOn, s.SandboxUnavailable, s.RedactionOn = true, true, true, true
+		}},
+		{"sandbox off + memories", func(s *core.TurnStats) {
+			s.TrustState, s.RedactionOn, s.MemoriesUsed = true, true, 2
+		}},
+	} {
+		stats := base
+		tc.apply(&stats)
+		got := FormatFooter(&stats)
+		if want := "— 1,240 tokens"; got != want {
+			t.Errorf("%s: got %q, want %q", tc.name, got, want)
+		}
+		if strings.Contains(got, "\n") {
+			t.Errorf("%s: footer must stay one line: %q", tc.name, got)
+		}
 	}
 }

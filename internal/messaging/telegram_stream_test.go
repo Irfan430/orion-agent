@@ -441,7 +441,7 @@ func TestPollStreamCardEndToEnd(t *testing.T) {
 	// The footer is appended to the plain reply.
 	for _, m := range sent {
 		if m.ParseMode == "" && strings.HasPrefix(m.Text, "done: 396") {
-			if want := "done: 396\n\n— deepseek-chat · 1,240 tokens · 3 steps · 4.2s"; m.Text != want {
+			if want := "done: 396\n\n— 1,240 tokens"; m.Text != want {
 				t.Fatalf("reply = %q, want %q", m.Text, want)
 			}
 			return

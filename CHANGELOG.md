@@ -6,6 +6,32 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### D+E+footer: soft-budget escalation, cache proof, tokens-only footer (2026-12-13)
+
+- **Tool-heavy turns escalate the soft step budget** in tiers
+  (batching >=2 tool calls per soft step: 16 calls at base 8
+  raise it to 16 steps, 32 to 24, capped below `max_steps`)
+  instead of getting the wrap-up notice at the base budget.
+  One-call-per-step turns keep the base budget exactly.
+- **`tool_errors>0` is never `outcome=ok`** in the turn log —
+  including historical lines when `orion stats failures` parses
+  them. A recovered tool failure is judged `error` with
+  `first_error=tool`.
+- **Cache proof + breakpoints (E)**: `ORION_DEBUG_USAGE=1` logs
+  each provider call's raw usage object verbatim (or
+  `usage=absent`), so a `cached=0` is provable provider-side.
+  OpenRouter with an `anthropic/*` model now sends explicit
+  `cache_control` on the byte-stable system prefix (volatile
+  recall never carries the mark); automatic-cache routes send
+  no such field. Anthropic prompt totals now sum
+  `input + cache_read + cache_creation` (`input_tokens` alone
+  is only the uncached part and clamped real hits away).
+- **Reply footer is tokens + cache hit only**
+  (`— 10,534 tokens (prompt 10,530, 10,527 cached)`). Model,
+  pre-turn estimate, steps, duration, sandbox and redaction
+  stay in the daemon turn log (`model=`/`steps=`/`latency=`/
+  `est_prompt=`/`soft_steps=`/`sandbox=`/`redaction=`).
+
 ### M-H3 parallel tool calls (2026-12-12)
 
 - **Independent tool calls from one model step now execute in
