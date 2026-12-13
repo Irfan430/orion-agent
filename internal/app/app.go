@@ -122,6 +122,14 @@ type App struct {
 	// so provider switches and per-chat agent rebuilds re-apply
 	// it instead of silently dropping the ledger.
 	mistakeRecorder *mistakeLedgerAdapter
+	// reviewLoop is the M-I3 daemon review trigger (rotation +
+	// nightly), created lazily by ensureReviewLoop; nil while
+	// background_review is disabled. reviewMu guards creation;
+	// reviewLoopBroken records a corrupt state file so the
+	// trigger stays off (loudly, once) instead of resetting.
+	reviewMu         sync.Mutex
+	reviewLoop       *reviewLoop
+	reviewLoopBroken bool
 	// priceTable is the live-merged price table (M-F2): nil until
 	// RefreshPrices succeeds, when /usage and the switch-cost
 	// warning price from the dated table and /usage warns if it

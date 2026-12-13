@@ -332,7 +332,7 @@ func TestW3WireGateApprovesRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newTelegramGateway: %v", err)
 	}
-	gate, cards, err := wireGate(a, gw)
+	gate, cards, err := wireGate(context.Background(), a, gw)
 	if err != nil {
 		t.Fatalf("wireGate: %v", err)
 	}

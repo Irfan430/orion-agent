@@ -173,6 +173,28 @@ func (e *Engine) Run(ctx context.Context, sess Session) (Result, error) {
 	if userTurns < minTurns {
 		return finish(Result{Outcome: OutcomeSkippedMinTurns}, nil)
 	}
+	// Cross-process run lock (M-I3 fix 1; moved after the cheap
+	// gates in fix 2): e.mu only serialises THIS Engine value,
+	// but the daemon builds a fresh Engine per trigger and the
+	// CLI is another process — rotation + nightly + CLI could
+	// each spend a model call on the same session. Taken only
+	// once the run will actually spend: a disabled or too-short
+	// run neither reports busy nor blocks a real run.
+	// Non-blocking: the loser skips busy (watermark untouched,
+	// the winner's run covers the session) instead of queueing
+	// spend. Lock ordering: e.mu -> run flock -> decision flock
+	// (via Store.Add) -> store.mu; decision holders never take
+	// the run lock, so no cycle.
+	if e.Store != nil {
+		unlock, ok, err := e.Store.TryLockRun()
+		if err != nil {
+			return finish(Result{Outcome: OutcomeError}, fmt.Errorf("review: run lock: %w", err))
+		}
+		if !ok {
+			return finish(Result{Outcome: OutcomeSkippedBusy}, nil)
+		}
+		defer unlock()
+	}
 	signals := DetectSignals(sess.Turns)
 	if len(signals) == 0 {
 		return finish(Result{Outcome: OutcomeSkippedNoSignal}, nil)
@@ -442,6 +464,17 @@ func (e *Engine) ApplyForce(idOrPrefix string) (Proposal, error) {
 }
 
 func (e *Engine) apply(idOrPrefix string, force bool) (Proposal, error) {
+	// Owner gate exactly-once (M-I3 fix 1, P1): the decision lock
+	// spans Get -> pending check -> act -> Update -> audit, across
+	// processes (daemon card tap vs CLI apply/reject, fresh Engine
+	// per tap). A Deny can never be overridden by a racing Apply:
+	// the loser re-reads the decided status under the lock and
+	// gets the honest not-pending error below.
+	unlock, err := e.Store.LockDecision()
+	if err != nil {
+		return Proposal{}, err
+	}
+	defer unlock()
 	p, err := e.Store.Get(idOrPrefix)
 	if err != nil {
 		return Proposal{}, err
@@ -795,6 +828,11 @@ func (e *Engine) applySkill(p Proposal) (string, error) {
 // and nothing is created anywhere. Only pending proposals can be
 // rejected, exactly once.
 func (e *Engine) Reject(idOrPrefix string) (Proposal, error) {
+	unlock, err := e.Store.LockDecision()
+	if err != nil {
+		return Proposal{}, err
+	}
+	defer unlock()
 	p, err := e.Store.Get(idOrPrefix)
 	if err != nil {
 		return Proposal{}, err

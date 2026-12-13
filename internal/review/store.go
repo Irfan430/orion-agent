@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -17,12 +18,34 @@ import (
 // atomically (temp + fsync + rename), matching the typed-memory
 // store's discipline: a crash never leaves a torn proposal.
 //
-// The mutex is in-process only: two concurrent `orion review apply`
-// processes can both pass the pending check (memory: double-save of
-// identical content, or one --force overwriting the other; skill:
-// the hard-link lets exactly one win). Acceptable for a single-owner
-// CLI gate; a cross-process lock is future work if a daemon trigger
-// ever applies concurrently.
+// The mutex is in-process only, so the sequences that must be
+// exactly-once across processes take an flock on a dedicated lock
+// file in the review dir (the audit-log pattern,
+// internal/security): the owner DECISION lock (LockDecision,
+// bounded wait) and the review RUN (TryLockRun, non-blocking: a
+// second concurrent run skips instead of double-spending a model
+// call). flock is per open-file-description, so fresh Store/Engine
+// values in the same process contend exactly like separate
+// processes (CLI vs daemon card tap), and a crashed holder
+// releases it.
+//
+// EVERY proposal-status writer holds the decision lock for its
+// whole read-modify-write (M-I3 fix 2, P1 — a Deny must never be
+// resurrected by a racing writer): Engine.Apply/Reject
+// (Get -> pending check -> act -> Update -> audit), Store.Add
+// (list -> dedup check -> write; a stale list must not overwrite
+// a rejection that landed between list and write), and the
+// mistake ledger's pending-provenance update (re-Get -> pending
+// check -> Update). Store.Update itself does not lock: its
+// callers already hold the decision lock (flock is not
+// reentrant, so a caller holding it must never call Add).
+//
+// Lock ordering (acyclic, checked M-I3 fix 2): engine run
+// (e.mu -> run flock -> decision flock via Add -> store.mu) and
+// ledger (ledger.mu -> decision flock -> store.mu) both acquire
+// decision before store.mu; the decision holder (Apply/Reject)
+// takes only store.mu inside and never waits on the run lock,
+// the ledger, or the delivery loop, so no cycle exists.
 type Store struct {
 	mu           sync.Mutex
 	dir          string // <dataDir>/review
@@ -72,7 +95,20 @@ func (s *Store) Dir() string { return s.dir }
 // and id. If a proposal with the same dedup hash already exists —
 // in ANY status, so a rejected suggestion is not re-proposed
 // forever — Add returns it with deduped=true and writes nothing.
+//
+// The whole list -> dedup-check -> write sequence holds the
+// decision lock (M-I3 fix 2, P1): without it, two concurrent
+// Adds of the same substance (fresh Stores, cross-process) could
+// both list empty, and the second write would land after the
+// owner's Deny and resurrect the rejected proposal to pending.
+// Callers must NOT already hold the decision lock (flock is not
+// reentrant); no current caller does — Apply/Reject never Add.
 func (s *Store) Add(p Proposal) (stored Proposal, deduped bool, err error) {
+	unlock, err := s.LockDecision()
+	if err != nil {
+		return Proposal{}, false, err
+	}
+	defer unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p.DedupHash = dedupHashFor(p)
@@ -203,7 +239,11 @@ func (s *Store) listLocked() ([]Proposal, error) {
 	}
 	var out []Proposal
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+		// Skip writeLocked's temp files: a reader racing a writer
+		// must not try to parse (or fail on the rename of) a
+		// half-written ".tmp-*.json" (M-I3 fix 2).
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") ||
+			strings.HasPrefix(entry.Name(), ".tmp-") {
 			continue
 		}
 		data, err := os.ReadFile(filepath.Join(s.proposalsDir, entry.Name()))
@@ -269,4 +309,80 @@ func syncDir(dir string) error {
 		return fmt.Errorf("review: sync dir: %w", err)
 	}
 	return nil
+}
+
+// decisionLockTimeout bounds the decision-lock wait (M-I3 fix 2,
+// P3): a wedged holder (hung process that has not died, so the
+// kernel has not released its flock) must not hang a card tap,
+// CLI decide, or proposal Add forever. Holders do bounded file
+// work only (apply/reject/add/ledger update), so 30s is generous;
+// on expiry the caller gets an honest error and nothing is
+// decided or written. A var so tests can shrink it.
+var decisionLockTimeout = 30 * time.Second
+
+// LockDecision takes the cross-process owner-decision lock
+// (flock on <dir>/decision.lock, bounded wait — see
+// decisionLockTimeout), spanning the whole read-modify-write of
+// every proposal-status writer (see the Store header). Exactly
+// one decider wins; the loser then re-reads the decided status
+// and gets the honest already-decided error. The lock file is
+// never removed.
+func (s *Store) LockDecision() (func(), error) {
+	deadline := time.Now().Add(decisionLockTimeout)
+	for {
+		unlock, err := s.flock("decision.lock", false)
+		if err == nil {
+			return unlock, nil
+		}
+		if !errors.Is(err, errFlockBusy) {
+			return nil, err
+		}
+		if !time.Now().Before(deadline) {
+			return nil, fmt.Errorf("review: decision lock not acquired within %s; another process may be deciding a proposal or is wedged — nothing was decided or written, retry", decisionLockTimeout)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TryLockRun takes the cross-process review-run lock
+// (non-blocking flock on <dir>/run.lock). ok=false means another
+// run (rotation, nightly, or CLI) is already reviewing: the
+// caller skips rather than double-spending a model call.
+func (s *Store) TryLockRun() (unlock func(), ok bool, err error) {
+	unlock, err = s.flock("run.lock", false)
+	if err != nil {
+		if errors.Is(err, errFlockBusy) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	return unlock, true, nil
+}
+
+var errFlockBusy = errors.New("review: lock busy")
+
+func (s *Store) flock(name string, blocking bool) (func(), error) {
+	if s == nil || s.dir == "" {
+		return nil, errors.New("review: store not open")
+	}
+	path := filepath.Join(s.dir, name)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("review: open lock %s: %w", path, err)
+	}
+	how := syscall.LOCK_EX
+	if !blocking {
+		how |= syscall.LOCK_NB
+	}
+	if err := syscall.Flock(int(f.Fd()), how); err != nil {
+		_ = f.Close()
+		if !blocking && errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, errFlockBusy
+		}
+		return nil, fmt.Errorf("review: lock %s: %w", path, err)
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, nil
 }

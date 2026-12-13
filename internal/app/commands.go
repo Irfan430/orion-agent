@@ -1006,6 +1006,7 @@ func (a *App) NewSession() error {
 	if a.Config == nil || a.Config.DataDir == "" {
 		return nil
 	}
+	oldSessionID := a.globalSessionID
 	tr, id, err := rotateTranscript(a.Config.DataDir)
 	if err != nil {
 		if a.Logger != nil {
@@ -1028,6 +1029,9 @@ func (a *App) NewSession() error {
 	if oldTr != nil && oldTr != tr {
 		_ = oldTr.Close()
 	}
+	// M-I3: the rotated-away session is reviewed in the
+	// background (no-op unless background_review is enabled).
+	a.onSessionRotated(a.Config.DataDir, oldSessionID)
 	return nil
 }
 

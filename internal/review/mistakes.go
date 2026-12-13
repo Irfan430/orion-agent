@@ -35,23 +35,20 @@ package review
 //     proposals (<dataDir>/review/mistake-ledger.json). A
 //     corrupt ledger is an error, never a silent wipe.
 //
-// Finding sources NOT wired, deliberately: user corrections and
-// repeated tool failures have no clean deterministic hook today.
-// DetectSignals recognises correction phrases at session-review
-// scope, but a signal alone identifies neither subject nor rule
-// without a model, and scanning every user turn for "never" /
-// "instead" would fingerprint ordinary requests as mistakes.
-// Those stay with the opt-in model review (Engine.Run); the
-// ledger wires only findings whose kind/subject/rule are known
-// exactly at the point they are produced.
+// Finding sources (M-I3 completed the set): drift, extraction-gate,
+// repeated tool failures (tool ran and failed; subject = tool name
+// only, never args/error text), and user corrections (only an
+// extractable, bounded don't/stop/never phrase from an interactive
+// turn; a bare signal records nothing). The ledger wires only
+// findings whose kind/subject/rule are known exactly at the point
+// they are produced — see internal/core/mistakes.go.
 //
 // Concurrency: the mutex is in-process, like Store's. The owner
 // rejecting a proposal from a second process (orion review
 // reject) is picked up by status sync on the next Record; the
-// read-modify-write of a pending proposal's count re-checks the
-// status immediately before writing, so a rejection landing
-// mid-update is honoured except for a residual sub-millisecond
-// race of the same class Store already documents.
+// read-modify-write of a pending proposal's count runs under
+// the store's decision lock (M-I3 fix 2), so a rejection landing
+// mid-update can never be overwritten back to pending.
 //
 // Cost (m-d4-review.md P3-1, documented, not yet optimised):
 // Record is synchronous on its caller's goroutine. Same-source
@@ -557,11 +554,19 @@ func (l *Ledger) createProposalLocked(fp string, entry *ledgerEntry) (Proposal, 
 }
 
 // updatePendingLocked refreshes a pending proposal's occurrence
-// provenance, count and confidence. It re-reads the proposal
-// immediately before writing and writes only if it is still
-// pending, so an owner's reject/apply is not overwritten back
-// to pending (beyond the residual race documented above).
+// provenance, count and confidence. The re-read -> pending-check
+// -> write sequence holds the decision lock (M-I3 fix 2, P1):
+// re-checking outside the lock left a window where the owner's
+// Deny landed between Get and Update and was overwritten back
+// to pending. Lock ordering: ledger.mu (held by Record) ->
+// decision flock -> store.mu; Apply/Reject hold decision and
+// never take ledger.mu, so this cannot deadlock.
 func (l *Ledger) updatePendingLocked(entry *ledgerEntry) error {
+	unlock, err := l.store.LockDecision()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	p, err := l.store.Get(entry.ProposalID)
 	if err != nil {
 		return fmt.Errorf("review: reload mistake proposal %s: %w", entry.ProposalID, err)

@@ -1207,7 +1207,7 @@ func cmdTelegram(ctx context.Context, args []string) error {
 		// /restart owner-only therefore holds vacuously on this
 		// path: there is no /restart command to refuse, only a
 		// text turn about restarting.
-		if _, _, err := wireGate(a, gw); err != nil {
+		if _, _, err := wireGate(ctx, a, gw); err != nil {
 			return err
 		}
 		// F-A16-7: the same localhost-only pprof endpoint as
@@ -1281,7 +1281,7 @@ Run Telegram polling until interrupted. Takes no arguments.
 	// starts — before rc11 this path never called
 	// SetPermissionGate, so destructive/network tools ran
 	// without approval here while oriond gated them.
-	if _, _, err := wireGate(a, gw); err != nil {
+	if _, _, err := wireGate(ctx, a, gw); err != nil {
 		return err
 	}
 	username, err := gw.GetMe(ctx)
@@ -1591,7 +1591,7 @@ func newTelegramGateway(a *app.App) (*messaging.TelegramGateway, error) {
 // daemon-wide decisions
 // are owner-only in oriond, and here the owner is the only
 // approver besides the requester.
-func wireGate(a *app.App, gw *messaging.TelegramGateway) (*permissions.Gate, *messaging.ApprovalCards, error) {
+func wireGate(ctx context.Context, a *app.App, gw *messaging.TelegramGateway) (*permissions.Gate, *messaging.ApprovalCards, error) {
 	cards := messaging.NewApprovalCards()
 	ownerID := messaging.ResolveOwnerID(a.Config.TelegramOwnerID, a.Config.TelegramAllowedChats)
 	gate, err := a.NewPermissionGate(messaging.ApprovalPrompter(gw, cards, "orion"))
@@ -1632,5 +1632,10 @@ func wireGate(a *app.App, gw *messaging.TelegramGateway) (*permissions.Gate, *me
 		}
 		return gw.SendMessage(ctx, ownerID, text)
 	})
+	// M-I3 review loop: same wiring as oriond — proposal cards +
+	// nightly trigger only when background_review is enabled.
+	if _, err := app.WireReviewCards(ctx, a, gw, ownerID); err != nil {
+		return nil, nil, err
+	}
 	return gate, cards, nil
 }

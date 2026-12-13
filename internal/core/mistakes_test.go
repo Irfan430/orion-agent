@@ -7,6 +7,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"sync"
@@ -14,6 +15,8 @@ import (
 	"time"
 
 	"github.com/irfan/orion/internal/model"
+	"github.com/irfan/orion/internal/permissions"
+	"github.com/irfan/orion/internal/tools"
 )
 
 type recordedMistake struct {
@@ -214,5 +217,128 @@ func TestExtractionBackgroundContextDropsTurnValues(t *testing.T) {
 	}
 	if len(entries) != 1 || entries[0].kind != "extraction-gate" || entries[0].source != "session:xyz" {
 		t.Fatalf("recorded = %+v, want one extraction-gate finding from session:xyz", entries)
+	}
+}
+
+// --- M-I3: repeated tool failures + user corrections -----------------
+
+type ledgerFailingTool struct{ kind string }
+
+func (t *ledgerFailingTool) Name() string        { return "calculator" }
+func (t *ledgerFailingTool) Description() string { return "Always fails." }
+func (t *ledgerFailingTool) RiskClass() permissions.Class {
+	return permissions.ClassSafe
+}
+func (t *ledgerFailingTool) Definition() model.ToolDefinition {
+	return model.ToolDefinition{Name: "calculator", Description: t.Description(),
+		Parameters: map[string]any{"type": "object"}}
+}
+func (t *ledgerFailingTool) Execute(_ context.Context, _ json.RawMessage) (string, error) {
+	return "", &tools.ToolError{Tool: "calculator", Kind: t.kind, Err: errors.New("boom with secret-arg-value")}
+}
+
+func toolFailureAgent(t *testing.T, rec *fakeMistakeRecorder, kind string) *Agent {
+	t.Helper()
+	reg := tools.NewRegistry()
+	if err := reg.Register(&ledgerFailingTool{kind: kind}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	a := newTestAgent(t, testConfig(5), &fakeProvider{}, reg, newFakeStore())
+	if rec != nil {
+		a.SetMistakeRecorder(rec)
+	}
+	return a
+}
+
+func TestToolFailureRecordedWithoutArgsOrErrorText(t *testing.T) {
+	rec := &fakeMistakeRecorder{}
+	a := toolFailureAgent(t, rec, "execution")
+	ctx := WithMistakeSource(context.Background(), "session:abc")
+	out, denied := a.executeTool(ctx, model.ToolCall{ID: "c1", Name: "calculator", Arguments: `{"text":"secret-arg-value"}`})
+	if denied || !strings.Contains(out, "Error executing tool") {
+		t.Fatalf("executeTool = %q denied=%v, want execution error text", out, denied)
+	}
+	entries := rec.all()
+	if len(entries) != 1 {
+		t.Fatalf("recorded = %v, want exactly 1 tool-failure finding", entries)
+	}
+	e := entries[0]
+	if e.kind != "tool-failure" || e.subject != "the calculator tool" || e.source != "session:abc" {
+		t.Fatalf("finding = %+v, want tool-failure/the calculator tool/session:abc", e)
+	}
+	if e.rule == "" || e.how == "" {
+		t.Fatalf("finding rule/how empty: %+v", e)
+	}
+	// Arguments and raw error text may carry secrets: neither may
+	// enter the ledger finding.
+	if strings.Contains(e.subject+e.rule+e.how, "secret-arg-value") || strings.Contains(e.rule, "boom") {
+		t.Fatalf("finding leaks args/error text: %+v", e)
+	}
+}
+
+func TestToolDeniedAndCancelledRecordNothing(t *testing.T) {
+	rec := &fakeMistakeRecorder{}
+	a := toolFailureAgent(t, rec, "denied")
+	ctx := WithMistakeSource(context.Background(), "session:abc")
+	a.executeTool(ctx, model.ToolCall{ID: "c1", Name: "calculator", Arguments: `{}`})
+	if entries := rec.all(); len(entries) != 0 {
+		t.Fatalf("security-denied tool recorded %v, want none (a denial is a decision, not a failure)", entries)
+	}
+	// A cancelled context is the user interrupting, not a mistake.
+	b := toolFailureAgent(t, rec, "execution")
+	cctx, cancel := context.WithCancel(WithMistakeSource(context.Background(), "session:abc"))
+	cancel()
+	b.executeTool(cctx, model.ToolCall{ID: "c2", Name: "calculator", Arguments: `{}`})
+	if entries := rec.all(); len(entries) != 0 {
+		t.Fatalf("cancelled tool recorded %v, want none", entries)
+	}
+}
+
+func TestUserCorrectionRecorded(t *testing.T) {
+	rec := &fakeMistakeRecorder{}
+	a := newV2TestAgent(t)
+	a.SetMistakeRecorder(rec)
+	ctx := WithMistakeSource(context.Background(), "session:abc")
+	if _, err := a.Run(ctx, "No, don't use tabs for indentation, use spaces."); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	entries := rec.all()
+	if len(entries) != 1 {
+		t.Fatalf("recorded = %v, want exactly 1 user-correction finding", entries)
+	}
+	e := entries[0]
+	if e.kind != "user-correction" || e.source != "session:abc" {
+		t.Fatalf("finding = %+v, want user-correction/session:abc", e)
+	}
+	if !strings.Contains(strings.ToLower(e.subject), "use tabs") {
+		t.Fatalf("subject %q does not name the corrected behaviour", e.subject)
+	}
+	if e.rule == "" || e.how == "" {
+		t.Fatalf("finding rule/how empty: %+v", e)
+	}
+}
+
+func TestOrdinaryAndUnattendedTurnsRecordNoCorrection(t *testing.T) {
+	rec := &fakeMistakeRecorder{}
+	a := newV2TestAgent(t)
+	a.SetMistakeRecorder(rec)
+	ctx := WithMistakeSource(context.Background(), "session:abc")
+	for _, input := range []string{
+		"please summarise this file for me",
+		"don't forget to check the logs",
+		"that's wrong",
+	} {
+		if _, err := a.Run(ctx, input); err != nil {
+			t.Fatalf("Run(%q): %v", input, err)
+		}
+	}
+	// A scheduled (unattended) turn's prompt is not a user correction,
+	// even when it contains a don't-phrase.
+	uctx := permissions.WithUnattendedContext(ctx)
+	if _, err := a.Run(uctx, "don't use tabs for indentation"); err != nil {
+		t.Fatalf("Run unattended: %v", err)
+	}
+	if entries := rec.all(); len(entries) != 0 {
+		t.Fatalf("recorded = %v, want none", entries)
 	}
 }

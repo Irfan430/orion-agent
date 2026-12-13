@@ -37,13 +37,13 @@
 //     its outcome (proposals N / none / skipped_* / disabled /
 //     error) and the tokens used, so the loop is auditable.
 //
-// Trigger: command-triggered (`orion review run [session]`) for
-// now. The daemon's session-rotation points (App.NewSession /
-// NewSessionForChat) are the documented future trigger: they know
-// the old transcript, but wiring an async, budget-metered model
-// call into rotation (per-chat roots, provider switching, drain
-// semantics) deserves its own milestone rather than a fragile hook
-// bolted onto /new.
+// Trigger (M-I3): the daemon reviews the rotated-away session on
+// /new and sweeps grown sessions nightly (internal/app
+// review_loop.go), delivering each proposal as a Telegram
+// approve/deny card (review_cards.go) — still opt-in, still
+// owner-gated, nothing applies without the tap. The CLI
+// (`orion review run|list|apply|reject`) remains as the manual
+// path.
 package review
 
 import (
@@ -122,6 +122,7 @@ const (
 	OutcomeSkippedMinTurns Outcome = "skipped_min_turns"
 	OutcomeSkippedNoSignal Outcome = "skipped_no_signal"
 	OutcomeSkippedBudget   Outcome = "skipped_budget"
+	OutcomeSkippedBusy     Outcome = "skipped_busy" // another run holds the run lock
 	OutcomeProposals       Outcome = "proposals"
 	OutcomeNone            Outcome = "none"
 	OutcomeError           Outcome = "error"
@@ -248,7 +249,7 @@ type Result struct {
 // (<dataDir>/review/review-log.jsonl).
 type LogEntry struct {
 	Time       time.Time `json:"time"`
-	Event      string    `json:"event"` // run|apply|reject
+	Event      string    `json:"event"` // run|apply|reject|card-delivered|card-tap-refused|mistake-proposal
 	SessionID  string    `json:"session_id,omitempty"`
 	Outcome    Outcome   `json:"outcome,omitempty"`
 	Proposals  int       `json:"proposals,omitempty"`

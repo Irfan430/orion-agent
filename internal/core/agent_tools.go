@@ -301,6 +301,29 @@ func (a *Agent) executePreparedToolCall(ctx context.Context, p *preparedToolCall
 			a.logf("tool %q denied: %v", tc.Name, err)
 		} else {
 			a.logf("tool %q failed: %v", tc.Name, err)
+			// M-I3 mistake source: only a tool that actually
+			// RAN and failed (M-I3 fix 1 P2-6). Security
+			// denials (above) are decisions, unknown_tool
+			// never existed, invalid_args was rejected by
+			// schema/argument validation before execution,
+			// and a cancelled context is the user
+			// interrupting — none is a repeated-mistake
+			// finding. A plain (non-ToolError) error came
+			// from the tool's own Execute: it ran.
+			ranAndFailed := true
+			if errors.As(err, &toolErr) {
+				switch toolErr.Kind {
+				case "denied", "unknown_tool", "invalid_args":
+					ranAndFailed = false
+				}
+			}
+			if ranAndFailed && ctx.Err() == nil {
+				kind := ""
+				if errors.As(err, &toolErr) {
+					kind = toolErr.Kind
+				}
+				a.recordToolFailure(ctx, tc.Name, kind)
+			}
 		}
 		result = fmt.Sprintf("Error executing tool %q: %v", boundedName, err)
 		// The tool RAN (and failed): its error result is recorded

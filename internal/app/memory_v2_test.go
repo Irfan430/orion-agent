@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/irfan/orion/internal/memory"
 	"github.com/irfan/orion/internal/model"
@@ -223,5 +224,97 @@ func TestWireMistakeLedgerOptIn(t *testing.T) {
 	}
 	if all[0].Source != review.ProposalSourceMistakeLedger || all[0].OccurrenceCount != 2 {
 		t.Fatalf("proposal = %+v, want mistake-ledger proposal at count 2", all[0])
+	}
+}
+
+// M-I3: a finding whose subject/rule matches the never-store list
+// (e.g. an extracted user correction naming a secret) must be
+// dropped at the adapter — never persisted in the ledger file,
+// never proposed. The gate code itself is untouched (freeze line);
+// this only calls it.
+func TestMistakeAdapterNeverStoreGuard(t *testing.T) {
+	dir := t.TempDir()
+	rec := wireMistakeLedger(nil, dir, true)
+	if rec == nil {
+		t.Fatal("enabled wiring returned nil recorder")
+	}
+	subject := "use the wifi password sunshine42"
+	rule := "The user has corrected this in multiple sessions: do not " + subject + "."
+	for _, src := range []string{"session:a", "session:b"} {
+		if err := rec.RecordMistake("user-correction", subject, rule, "Follow it.", src); err != nil {
+			t.Fatalf("RecordMistake(%s): %v (guard drops silently, never breaks a turn)", src, err)
+		}
+	}
+	store, err := review.NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if all, err := store.List(""); err != nil || len(all) != 0 {
+		t.Fatalf("proposals = %v (err %v), want none for a never-store finding", all, err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "review", "mistake-ledger.json"))
+	if err == nil && strings.Contains(string(data), "sunshine42") {
+		t.Fatalf("ledger file persisted the secret: %s", data)
+	}
+}
+
+// M-I3: when a finding crosses the threshold and creates a
+// proposal, the adapter reports it through onProposed so the app
+// can deliver an approve/deny card. Below threshold: no call.
+func TestMistakeAdapterOnProposed(t *testing.T) {
+	dir := t.TempDir()
+	rec := wireMistakeLedger(nil, dir, true)
+	if rec == nil {
+		t.Fatal("enabled wiring returned nil recorder")
+	}
+	// Delivery is async (M-I3 fix 1 P2-7): RecordMistake must
+	// not block the turn on the hook.
+	gotCh := make(chan review.Proposal, 2)
+	rec.setOnProposed(func(p review.Proposal) { gotCh <- p })
+	rule := "Tool \"calculator\" has failed in multiple sessions; verify before retrying."
+	if err := rec.RecordMistake("tool-failure", "calculator", rule, "Check first.", "session:a"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case p := <-gotCh:
+		t.Fatalf("onProposed below threshold = %+v, want none", p)
+	default:
+	}
+	if err := rec.RecordMistake("tool-failure", "calculator", rule, "Check first.", "session:b"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-gotCh:
+		if got.Status != review.StatusPending || got.Source != review.ProposalSourceMistakeLedger {
+			t.Fatalf("onProposed = %+v, want one pending mistake-ledger proposal", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("onProposed never fired after threshold crossing")
+	}
+}
+
+// M-I3 regression: the exact core tool-failure wording for a real
+// tool name must survive proposal validation (never-store field
+// splices included) and actually propose.
+func TestMistakeAdapterToolFailureWordingProposes(t *testing.T) {
+	dir := t.TempDir()
+	rec := wireMistakeLedger(nil, dir, true)
+	if rec == nil {
+		t.Fatal("enabled wiring returned nil recorder")
+	}
+	rule := "Tool \"web_fetch\" has failed in multiple sessions; verify its inputs and preconditions before retrying, and do not repeat the same failing call unchanged."
+	how := "Before calling \"web_fetch\", check the arguments and environment it needs; after a failure, change something material or report the blocker instead of retrying identically."
+	for _, src := range []string{"session:a", "session:b"} {
+		if err := rec.RecordMistake("tool-failure", "the web_fetch tool", rule, how, src); err != nil {
+			t.Fatalf("RecordMistake(%s): %v", src, err)
+		}
+	}
+	store, err := review.NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	all, err := store.List(review.StatusPending)
+	if err != nil || len(all) != 1 {
+		t.Fatalf("pending = %v (err %v), want 1 tool-failure proposal", all, err)
 	}
 }

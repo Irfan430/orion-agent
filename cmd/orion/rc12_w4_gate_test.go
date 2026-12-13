@@ -47,7 +47,7 @@ func TestW4WireGateInstallsGateAndCallbackHandler(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newTelegramGateway: %v", err)
 	}
-	gate, _, err := wireGate(a, gw)
+	gate, _, err := wireGate(context.Background(), a, gw)
 	if err != nil {
 		t.Fatalf("wireGate: %v", err)
 	}

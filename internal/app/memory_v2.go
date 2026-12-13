@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/irfan/orion/internal/config"
 	"github.com/irfan/orion/internal/core"
@@ -101,15 +102,63 @@ func (a *typedStoreAdapter) MarkTypedMemoryStale(name string) error {
 // core names no review types).
 type mistakeLedgerAdapter struct {
 	ledger *review.Ledger
+	// store is the proposal store the ledger writes to, shared
+	// with the review trigger/cards so one in-process Store (one
+	// mutex) serves every proposal path in the daemon (M-I3).
+	store *review.Store
+	// onProposed, when set, is called with each NEW pending
+	// proposal a finding creates (threshold crossing or
+	// re-proposal), so the app can deliver an approve/deny card
+	// (M-I3). Set once at wiring time by the review loop; nil
+	// means proposals wait for `orion review list` / the nightly
+	// delivery sweep. Guarded by mu (M-I3 fix 1 P3: the wiring
+	// write raced RecordMistake reads) and always invoked
+	// ASYNCHRONOUSLY (P2-7: card delivery must never block the
+	// user turn that recorded the finding).
+	mu         sync.RWMutex
+	onProposed func(review.Proposal)
+}
+
+func (a *mistakeLedgerAdapter) setOnProposed(fn func(review.Proposal)) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.onProposed = fn
+}
+
+func (a *mistakeLedgerAdapter) proposedHook() func(review.Proposal) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.onProposed
 }
 
 func (a *mistakeLedgerAdapter) RecordMistake(kind, subject, rule, how, source string) error {
 	if a == nil || a.ledger == nil {
 		return fmt.Errorf("app: mistake ledger unavailable")
 	}
-	_, err := a.ledger.Record(review.Finding{
+	// Never-store guard (M-I3): an extracted user correction can
+	// name a secret ("don't use the wifi password …"). Such a
+	// finding is dropped here, before the ledger persists its
+	// subject/rule to disk — silently, like every best-effort
+	// finding, and with no content logged. This only CALLS the
+	// existing gate; the gate code is frozen (M-I1).
+	if _, refused := memory.NeverStoreCategoryFields(subject, rule, how); refused {
+		return nil
+	}
+	res, err := a.ledger.Record(review.Finding{
 		Kind: kind, Subject: subject, Rule: rule, How: how, Source: source,
 	})
+	if err == nil && res.Proposed && a.store != nil {
+		if hook := a.proposedHook(); hook != nil {
+			if p, gerr := a.store.Get(res.ProposalID); gerr == nil {
+				// Async (P2-7): delivery (a Telegram send) must
+				// not block the turn. The hook itself bounds
+				// its context; claim-before-send in
+				// deliverProposal keeps this exactly-once
+				// against the nightly sweep.
+				go hook(p)
+			}
+		}
+	}
 	return err
 }
 
@@ -143,7 +192,7 @@ func wireMistakeLedger(logger *log.Logger, dataDir string, enabled bool) *mistak
 	if logger != nil {
 		logger.Printf("memory: mistake ledger wired (deterministic, threshold %d distinct sessions; proposals are owner-gated)", review.MistakeThreshold)
 	}
-	return &mistakeLedgerAdapter{ledger: ledger}
+	return &mistakeLedgerAdapter{ledger: ledger, store: store}
 }
 
 // wireMemoryV2 opens the typed-memory layer (migrating the JSON facts

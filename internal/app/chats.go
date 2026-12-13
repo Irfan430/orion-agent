@@ -1710,6 +1710,7 @@ func (a *App) NewSessionForChat(chatID int64) error {
 	if cs.dir == "" {
 		return nil
 	}
+	oldSessionID := cs.sessionID
 	tr, id, err := rotateTranscript(cs.dir)
 	if err != nil {
 		if a.Logger != nil {
@@ -1737,6 +1738,9 @@ func (a *App) NewSessionForChat(chatID int64) error {
 	if oldTr != nil && oldTr != tr {
 		_ = oldTr.Close()
 	}
+	// M-I3: the rotated-away session is reviewed in the
+	// background (no-op unless background_review is enabled).
+	a.onSessionRotated(cs.dir, oldSessionID)
 	return nil
 }
 

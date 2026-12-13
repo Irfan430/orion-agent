@@ -493,6 +493,10 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 		return "", fmt.Errorf("core: run cancelled before start: %w", err)
 	}
 
+	// M-I3 mistake source: an extractable user correction in this
+	// turn (interactive turns only; no-op without a recorder).
+	a.recordUserCorrection(ctx, input)
+
 	// A new turn starts back on the chain head when the previous
 	// turn ended on a fallback provider and the head is healthy
 	// again (restorePrimaryIfNeeded). It runs before anything

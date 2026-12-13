@@ -801,6 +801,13 @@ func run(args []string) int {
 		fmt.Fprintf(os.Stderr, "oriond: %v\n", err)
 		return 1
 	}
+	// M-I3 review loop: proposal approve/deny cards + nightly
+	// trigger, only when background_review is enabled (default
+	// OFF, owner enable decision) and an owner chat is known.
+	if _, err := app.WireReviewCards(ctx, a, gw, ownerID); err != nil {
+		fmt.Fprintf(os.Stderr, "oriond: %v\n", err)
+		return 1
+	}
 	env.ShowModelPicker = func(ctx context.Context, chatID int64) error {
 		senderID, _ := messaging.SenderIDFromContext(ctx)
 		return picker.Show(ctx, gw, chatID, senderID)
