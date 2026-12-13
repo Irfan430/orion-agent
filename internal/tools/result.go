@@ -532,6 +532,11 @@ type DelimitedResultTool interface {
 type ToolResult struct {
 	Text   string
 	Images []ToolImage
+	// Usage is provider spend the tool itself incurred (aux
+	// vision describing a capture for a text-only main model).
+	// The agent loop folds it into side-channel usage so the
+	// turn budget counts it, on success and failure alike.
+	Usage *model.Usage
 }
 
 // TextOnly builds a text-only result (the legacy shape, for tools

@@ -100,8 +100,8 @@ func TestVisionInfoContext(t *testing.T) {
 	if _, _, _, known := VisionInfoFromContext(nil); known {
 		t.Errorf("nil context known = true, want false")
 	}
-	if err := visionGateError(context.Background(), "ground"); err != nil {
-		t.Errorf("visionGateError(unmarked) = %v, want nil", err)
+	if mainModelBlind(context.Background()) {
+		t.Errorf("mainModelBlind(unmarked) = true, want false (unknown is not blind)")
 	}
 	cases := []struct {
 		provider, model string
@@ -128,68 +128,67 @@ func TestVisionInfoContext(t *testing.T) {
 		if capable != c.capable {
 			t.Errorf("WithVisionInfo(%q, %q): capable = %v, want %v", c.provider, c.model, capable, c.capable)
 		}
-		if err := visionGateError(ctx, "screenshot"); (err != nil) == c.capable {
-			t.Errorf("visionGateError(%q, %q) = %v, want the opposite of capable=%v", c.provider, c.model, err, c.capable)
+		if mainModelBlind(ctx) == c.capable {
+			t.Errorf("mainModelBlind(%q, %q) = %v, want %v", c.provider, c.model, mainModelBlind(ctx), !c.capable)
 		}
 	}
-	// The refusal names the model, so the user knows what to switch.
+	// The no-route refusal names the model and the aux_vision config.
 	ctx := WithVisionInfo(context.Background(), "deepseek", "deepseek-chat")
-	err := visionGateError(ctx, "ground")
-	if err == nil || !strings.Contains(err.Error(), "deepseek-chat") {
-		t.Errorf("vision refusal = %v, want it to name deepseek-chat", err)
+	err := noVisionRouteError(ctx, "ground")
+	if !strings.Contains(err.Error(), "deepseek-chat") || !strings.Contains(err.Error(), "aux_vision") {
+		t.Errorf("no-route refusal = %v, want it to name deepseek-chat and aux_vision", err)
 	}
 }
 
-// TestGroundVisionGateRefused pins F-M2R-3 for ground: on a
-// text-only model the grounding is refused before anything is
-// captured — the image would be unreadable, so capturing it is
-// pure waste (and a silent "[Unsupported Image]" substitution
-// would let the model answer about a screen it never saw).
+// TestGroundVisionGateRefused: aux-vision supersedes F-M2R-3 —
+// on a text-only model with no aux route, ground captures and
+// returns text elements only (no image bytes), never a denial.
 func TestGroundVisionGateRefused(t *testing.T) {
 	resetGroundSnapshots()
 	env := newFakeGroundEnv(t)
 	ctx := WithVisionInfo(context.Background(), "deepseek", "deepseek-chat")
-	_, err := env.tool.ExecuteResult(ctx, json.RawMessage(`{}`))
-	if err == nil {
-		t.Fatal("ground on a text-only model = nil, want a denial")
+	res, err := env.tool.ExecuteResult(ctx, json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("ground on a text-only model = %v, want text elements", err)
 	}
-	var terr *ToolError
-	if !errors.As(err, &terr) || terr.Kind != "denied" {
-		t.Errorf("error = %v, want denied ToolError", err)
+	if len(res.Images) != 0 {
+		t.Errorf("ground returned %d image(s) to a text-only model, want 0", len(res.Images))
 	}
-	if !strings.Contains(err.Error(), "cannot see images") {
-		t.Errorf("refusal = %q, want the no-vision explanation", err.Error())
+	if env.captures != 1 {
+		t.Errorf("captures = %d, want 1 (capture first)", env.captures)
 	}
-	if env.captures != 0 {
-		t.Errorf("vision-gated grounding still captured %d screenshot(s)", env.captures)
-	}
-	// A vision-capable model on the same env proceeds.
+	// A vision-capable model on the same env gets the image.
+	env.advance()
 	visionCtx := WithVisionInfo(context.Background(), "deepseek", "deepseek-flash")
-	res, err := env.tool.ExecuteResult(visionCtx, json.RawMessage(`{}`))
+	res, err = env.tool.ExecuteResult(visionCtx, json.RawMessage(`{}`))
 	if err != nil {
 		t.Fatalf("ground on deepseek-flash = %v, want nil", err)
 	}
 	if s := parseGroundSummary(t, res); s.Coverage != "grounded" {
 		t.Errorf("coverage on deepseek-flash = %q, want grounded", s.Coverage)
 	}
+	if len(res.Images) != 1 {
+		t.Errorf("vision ground images = %d, want 1", len(res.Images))
+	}
 }
 
-// TestScreenshotVisionGateRefused pins F-M2R-3 for screenshot:
-// same gate, same refusal, no capture on a text-only model.
+// TestScreenshotVisionGateRefused: aux-vision supersedes
+// F-M2R-3 — capture first, deny only when no vision route exists.
 func TestScreenshotVisionGateRefused(t *testing.T) {
 	env := newFakeScreenshotEnv(t)
 	ctx := WithVisionInfo(context.Background(), "openai", "gpt-3.5-turbo")
 	_, err := env.tool.ExecuteResult(ctx, json.RawMessage(`{}`))
 	if err == nil {
-		t.Fatal("screenshot on a text-only model = nil, want a denial")
+		t.Fatal("screenshot on a text-only model with no aux route = nil, want a denial")
 	}
 	var terr *ToolError
 	if !errors.As(err, &terr) || terr.Kind != "denied" {
 		t.Errorf("error = %v, want denied ToolError", err)
 	}
-	if env.captures != 0 {
-		t.Errorf("vision-gated screenshot still captured %d time(s)", env.captures)
+	if env.captures != 1 {
+		t.Errorf("captures = %d, want 1 (capture first; deny only no vision route)", env.captures)
 	}
+	env.advance()
 	visionCtx := WithVisionInfo(context.Background(), "openai", "gpt-4o")
 	if _, err := env.tool.ExecuteResult(visionCtx, json.RawMessage(`{}`)); err != nil {
 		t.Fatalf("screenshot on gpt-4o = %v, want nil", err)

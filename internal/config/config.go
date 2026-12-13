@@ -477,6 +477,15 @@ type Config struct {
 	// See SideCallConfig.
 	SideCalls *SideCallConfig `json:"side_calls,omitempty"`
 
+	// AuxVision names the vision model screenshot/ground describe
+	// captures through when the main model cannot see images
+	// (e.g. or-free). Nil (absent) means auto-discovery: an
+	// already-configured vision route (free-pool openrouter, or a
+	// keyed deepseek-flash / gpt-4o / Claude 4.5 / ollama vision
+	// entry) is used; with none, captures are denied only the
+	// description. See AuxVisionConfig.
+	AuxVision *AuxVisionConfig `json:"aux_vision,omitempty"`
+
 	// HybridRetrieval, when true, fuses typed-memory recall's
 	// selector leg with a local BM25 keyword leg over memory
 	// bodies (M-I2, internal/core/hybrid.go), protecting exact
@@ -1037,6 +1046,41 @@ func (c *Config) SideCallSettings() SideCallSettings {
 		s.Escalate = *c.SideCalls.Escalate
 	}
 	return s
+}
+
+// AuxVisionConfig is the aux-vision route: Provider names a
+// configured provider entry, Model the vision model on it (empty
+// = entry's configured model). The named model MUST support image
+// input — Orion trusts the owner's explicit naming for providers
+// whose vision models it cannot enumerate (openrouter/custom
+// vision ids); a text-only model here fails at describe time and
+// the failure is reported, never faked. Unknown keys are
+// rejected at load (spend-bearing section, side_calls rule).
+type AuxVisionConfig struct {
+	Provider string `json:"provider,omitempty"`
+	Model    string `json:"model,omitempty"`
+}
+
+// UnmarshalJSON decodes aux_vision strictly.
+func (c *AuxVisionConfig) UnmarshalJSON(data []byte) error {
+	type alias AuxVisionConfig
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var v alias
+	if err := dec.Decode(&v); err != nil {
+		return fmt.Errorf("config: aux_vision: %w", err)
+	}
+	*c = AuxVisionConfig(v)
+	return nil
+}
+
+// AuxVisionSettings resolves aux_vision. Configured=false means
+// auto-discovery (app layer).
+func (c *Config) AuxVisionSettings() (provider, model string, configured bool) {
+	if c == nil || c.AuxVision == nil {
+		return "", "", false
+	}
+	return strings.ToLower(strings.TrimSpace(c.AuxVision.Provider)), strings.TrimSpace(c.AuxVision.Model), true
 }
 
 // HybridRetrievalEnabled reports whether M-I2 hybrid retrieval
@@ -1827,6 +1871,14 @@ func (c *Config) Validate() error {
 				return fmt.Errorf("config: duplicate side_calls.tasks entry %q", task)
 			}
 			seen[key] = true
+		}
+	}
+	if av := c.AuxVision; av != nil {
+		if strings.TrimSpace(av.Provider) == "" {
+			return errors.New("config: aux_vision.provider must name a configured provider (or remove the aux_vision section for auto-discovery)")
+		}
+		if _, _, err := c.ResolveProviderModel(av.Provider, av.Model); err != nil {
+			return fmt.Errorf("config: aux_vision: %w", err)
 		}
 	}
 	// Every trusted egress CIDR must parse: a typo here would

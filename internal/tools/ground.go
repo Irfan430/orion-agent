@@ -151,7 +151,9 @@ var kwinHelperSource string
 
 func init() {
 	RegisterFactory("ground", func(deps ToolDeps) (Tool, error) {
-		return newGroundToolWithBudget(deps.CaptureBudget, deps.CaptureBudgetOwner), nil
+		t := newGroundToolWithBudget(deps.CaptureBudget, deps.CaptureBudgetOwner)
+		t.aux = deps.AuxVision
+		return t, nil
 	})
 }
 
@@ -322,6 +324,15 @@ type groundSummary struct {
 	// grounding is refused outright, so no summary ever
 	// carries "unavailable" — the refusal is the label.
 	SensitiveCheck string `json:"sensitive_check"`
+	// VisionRoute/Description: see screenshotSummary. "aux"
+	// means the annotated image was described by the aux vision
+	// model and no image is returned; "none" means text elements
+	// only (no vision route); "main" means the image is returned.
+	VisionRoute      string `json:"vision_route,omitempty"`
+	AuxProvider      string `json:"aux_provider,omitempty"`
+	AuxModel         string `json:"aux_model,omitempty"`
+	Description      string `json:"description,omitempty"`
+	DescriptionError string `json:"description_error,omitempty"`
 }
 
 // groundWindowSummary is one window's share of a grounding
@@ -1011,6 +1022,7 @@ type groundTool struct {
 	// tool's budget (and never charges it — the grounding
 	// already paid for the capture).
 	shot *screenshotTool
+	aux  AuxVisionDeps
 
 	// Seams, overridable in tests. Defaults run the real helpers.
 	execCmd         func(ctx context.Context, name string, args ...string) (string, error)
@@ -1057,7 +1069,7 @@ func newGroundToolWithBudget(budget *CaptureBudget, owner bool) *groundTool {
 func (t *groundTool) Name() string { return "ground" }
 
 func (t *groundTool) Description() string {
-	return "Ground the screen: capture a screenshot with numbered markers and return the exact name, role and bounding box of every interactive element on screen, so a click can target an element number instead of a guessed coordinate. Read-only on the desktop: it takes no input from the screen and changes nothing. DISCLOSURE: the captured image is sent to the model provider (data leaves this machine) — this call is gated and needs approval. Returns a snapshot_id plus the element list; a later click must quote that snapshot_id and an element id from it (stale snapshots are refused). When no accessibility tree is available the screenshot is still returned with an empty element list and coverage \"vision_only\" — never faked elements — unless this model cannot see images, in which case that is an error instead. The walk visits every window (focused window first, each with its own node budget), the element list is shared fairly across windows, and when the walk or the list is truncated the summary says so (truncated plus per-window counts) — a window with 0 listed elements was not reached, so re-ground with a region zoom on it. Refuses on sensitive windows (password manager / bank / payment / one-time-code) and in unattended (cron) turns."
+	return "Ground the screen: capture a screenshot with numbered markers and return the exact name, role and bounding box of every interactive element on screen, so a click can target an element number instead of a guessed coordinate. Read-only on the desktop: it takes no input from the screen and changes nothing. DISCLOSURE: the captured image is sent to the model provider (data leaves this machine) — this call is gated and needs approval. Returns a snapshot_id plus the element list; a later click must quote that snapshot_id and an element id from it (stale snapshots are refused). When no accessibility tree is available the screenshot is still returned with an empty element list and coverage \"vision_only\" — never faked elements — on a text-only main model the annotated image is described by the configured aux vision model and returned as text (elements always return as text). The walk visits every window (focused window first, each with its own node budget), the element list is shared fairly across windows, and when the walk or the list is truncated the summary says so (truncated plus per-window counts) — a window with 0 listed elements was not reached, so re-ground with a region zoom on it. Refuses on sensitive windows (password manager / bank / payment / one-time-code) and in unattended (cron) turns."
 }
 
 func (t *groundTool) Definition() model.ToolDefinition {
@@ -1148,11 +1160,10 @@ func (t *groundTool) ExecuteResult(ctx context.Context, args json.RawMessage) (T
 		return denied("computer-use is off in unattended (cron) turns: ground refused")
 	}
 
-	// Vision gate (F-M2R-3): the grounding's value is the image,
-	// and a text-only model can never read it.
-	if err := visionGateError(ctx, "ground"); err != nil {
-		return denied("%v", err)
-	}
+	// No vision gate before capture: elements are text, and the
+	// annotated image is aux-described for a text-only main
+	// model after capture. Denial only for vision_only with no
+	// aux route (below).
 
 	var a groundArgs
 	if len(args) > 0 {
@@ -1337,9 +1348,12 @@ func (t *groundTool) ExecuteResult(ctx context.Context, args json.RawMessage) (T
 	// (F-M2R-32). The model is known only when the caller marked
 	// the context (WithVisionSupport); unknown keeps the old
 	// vision_only behaviour — tools must not guess the model.
-	if tree == nil {
+	if tree == nil && !t.aux.available() {
 		if supported, known := VisionSupportedFromContext(ctx); known && !supported {
-			return failed("no accessibility tree is available and this model cannot see images: grounding is unavailable without a tree — the screenshot would be unusable")
+			return failed("no accessibility tree is available, this model cannot see images, and no aux vision route is configured: grounding is unavailable without a tree — set \"aux_vision\" in config.json or switch to a vision-capable model")
+		}
+		if mainModelBlind(ctx) {
+			return denied("%v", noVisionRouteError(ctx, "ground"))
 		}
 	}
 
@@ -1460,7 +1474,7 @@ func (t *groundTool) ExecuteResult(ctx context.Context, args json.RawMessage) (T
 		"max_width": 1920,
 		"region":    a.Region,
 	})
-	shotRes, err := t.shot.executeResult(WithSensitiveVerified(ctx, sensitiveCheck), shotArgs, false)
+	shotRes, err := t.shot.executeResult(withRawCapture(WithSensitiveVerified(ctx, sensitiveCheck)), shotArgs, false)
 	var shotErr error
 	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
@@ -1619,6 +1633,11 @@ func (t *groundTool) ExecuteResult(ctx context.Context, args json.RawMessage) (T
 		// F-M2R-8) as the full path, so a click from the partial
 		// grounding is validated the same way.
 		summary.ScreenshotError = shotErr.Error()
+		if mainModelBlind(ctx) {
+			summary.VisionRoute = "none"
+		} else {
+			summary.VisionRoute = "main"
+		}
 		groundSnapshots.register(summary.SnapshotID, chatIDFromContext(ctx), now, summary.Elements, elemWindows)
 		text, err := json.Marshal(summary)
 		if err != nil {
@@ -1663,15 +1682,43 @@ func (t *groundTool) ExecuteResult(ctx context.Context, args json.RawMessage) (T
 	// snapshot is bound to this turn's chat (F-A23W2-19): a
 	// click from any other chat refuses, even on an id collision.
 	groundSnapshots.register(summary.SnapshotID, chatIDFromContext(ctx), now, summary.Elements, elemWindows)
-
+	if !mainModelBlind(ctx) {
+		summary.VisionRoute = "main"
+		text, err := json.Marshal(summary)
+		if err != nil {
+			return failed("cannot encode the grounding summary: %v", err)
+		}
+		return ToolResult{
+			Text:   string(text),
+			Images: []ToolImage{{Data: encoded, MIMEType: "image/jpeg"}},
+		}, nil
+	}
+	if !t.aux.available() {
+		// Text elements only: coordinates stay usable, no image
+		// bytes reach the text-only model or history.
+		summary.VisionRoute = "none"
+		text, err := json.Marshal(summary)
+		if err != nil {
+			return failed("cannot encode the grounding summary: %v", err)
+		}
+		return ToolResult{Text: string(text)}, nil
+	}
+	summary.VisionRoute = "aux"
+	summary.AuxProvider = t.aux.Provider
+	summary.AuxModel = t.aux.Model
+	// Aux describe runs on the parent context: ground's capture
+	// budget must not strangle a model call.
+	desc, usage, derr := describeWithAux(parentCtx, t.aux, encoded, "image/jpeg", groundDescribePrompt)
+	if derr != nil {
+		summary.DescriptionError = derr.Error()
+	} else {
+		summary.Description = desc
+	}
 	text, err := json.Marshal(summary)
 	if err != nil {
 		return failed("cannot encode the grounding summary: %v", err)
 	}
-	return ToolResult{
-		Text:   string(text),
-		Images: []ToolImage{{Data: encoded, MIMEType: "image/jpeg"}},
-	}, nil
+	return ToolResult{Text: string(text), Usage: usage}, nil
 }
 
 // probeHelper reports whether the AT-SPI backend is present: a

@@ -115,6 +115,7 @@ func init() {
 	RegisterFactory("screenshot", func(deps ToolDeps) (Tool, error) {
 		t := newScreenshotToolWithBudget(deps.CaptureBudget, deps.CaptureBudgetOwner)
 		t.media = deps.Media
+		t.aux = deps.AuxVision
 		return t, nil
 	})
 }
@@ -220,6 +221,16 @@ type screenshotSummary struct {
 	// the capture still returns, honestly noting why no tag
 	// is promised (M-J1 fix round 1).
 	MediaError string `json:"media_error,omitempty"`
+	// VisionRoute: "main" (image returned), "aux" (described by
+	// the aux vision model; Description set, no image returned),
+	// or "none" (no vision route; send_to_user only).
+	VisionRoute string `json:"vision_route,omitempty"`
+	AuxProvider string `json:"aux_provider,omitempty"`
+	AuxModel    string `json:"aux_model,omitempty"`
+	Description string `json:"description,omitempty"`
+	// DescriptionError: aux describe failed; capture/media still
+	// stand, usage still counted.
+	DescriptionError string `json:"description_error,omitempty"`
 }
 
 // cursorPos is a numeric cursor position: screenshots on this laptop
@@ -245,6 +256,7 @@ type screenshotTool struct {
 	// media is the MEDIA delivery policy send_to_user staging
 	// validates against before promising a media_tag.
 	media MediaDeps
+	aux   AuxVisionDeps
 
 	// Per-exec timeouts (M-F6 review P2-1); fields so tests can
 	// shrink them. Defaults are the screenshot*Timeout consts.
@@ -368,7 +380,7 @@ func truncateForError(s string) string {
 func (t *screenshotTool) Name() string { return "screenshot" }
 
 func (t *screenshotTool) Description() string {
-	return "Take a screenshot of the desktop and return it as an image the model can see, with a JSON summary (focused window, numeric cursor position, file). Read-only on the desktop: it takes no input and changes nothing on screen. DISCLOSURE: the captured image is sent to the model provider (data leaves this machine) — this call is gated and needs approval. The pointer is NOT visible in the screenshot image on this machine — use the numeric cursor position in the JSON, never look for the pointer in the picture. Refuses when a password manager, bank/payment app or one-time-code dialog is focused or visible (native Wayland windows included via KWin on Plasma and on unclassifiable Wayland desktops, which fail closed if KWin cannot verify), and never runs in unattended (cron) turns. With send_to_user:true the capture is also staged to ~/Pictures/orion-screenshots and the summary carries media_tag — put that MEDIA: line in your reply to send the screenshot to the user; if staging or MEDIA sendability fails the summary carries media_error instead and no tag is promised. Backends: the desktop's own capture tool, detected per call — spectacle (KDE), grim (wlroots Wayland), gnome-screenshot (GNOME), scrot (X11) — with fall-through when one cannot capture on this compositor; portal ScreenCast/PipeWire is not supported yet (it needs a portal dialog click per session)."
+	return "Take a screenshot of the desktop and return it as an image the model can see (on a text-only main model the capture is instead described by the configured aux vision model and returned as text), with a JSON summary (focused window, numeric cursor position, file). Read-only on the desktop: it takes no input and changes nothing on screen. DISCLOSURE: the captured image is sent to the model provider (data leaves this machine) — this call is gated and needs approval. The pointer is NOT visible in the screenshot image on this machine — use the numeric cursor position in the JSON, never look for the pointer in the picture. Refuses when a password manager, bank/payment app or one-time-code dialog is focused or visible (native Wayland windows included via KWin on Plasma and on unclassifiable Wayland desktops, which fail closed if KWin cannot verify), and never runs in unattended (cron) turns. With send_to_user:true the capture is also staged to ~/Pictures/orion-screenshots and the summary carries media_tag — put that MEDIA: line in your reply to send the screenshot to the user; if staging or MEDIA sendability fails the summary carries media_error instead and no tag is promised. Backends: the desktop's own capture tool, detected per call — spectacle (KDE), grim (wlroots Wayland), gnome-screenshot (GNOME), scrot (X11) — with fall-through when one cannot capture on this compositor; portal ScreenCast/PipeWire is not supported yet (it needs a portal dialog click per session)."
 }
 
 func (t *screenshotTool) Definition() model.ToolDefinition {
@@ -460,11 +472,11 @@ func (t *screenshotTool) executeResult(ctx context.Context, args json.RawMessage
 		return denied("computer-use is off in unattended (cron) turns: screenshot refused")
 	}
 
-	// Vision gate (F-M2R-3): the capture's value is the image,
-	// and a text-only model can never read it.
-	if err := visionGateError(ctx, "screenshot"); err != nil {
-		return denied("%v", err)
-	}
+	// No vision gate before capture: a text-only main model
+	// (or-free) routes the capture to the aux vision model for a
+	// text description after capture; denial only when no vision
+	// route exists (and no send_to_user purpose). Sensitive and
+	// unattended refusals above/below still precede any capture.
 
 	var a screenshotArgs
 	if len(args) > 0 {
@@ -699,14 +711,51 @@ func (t *screenshotTool) executeResult(ctx context.Context, args json.RawMessage
 	if cur, ok := t.cursor(ctx); ok {
 		summary.Cursor = &cur
 	}
+	if rawCaptureFromContext(ctx) || !mainModelBlind(ctx) {
+		summary.VisionRoute = "main"
+		text, err := json.Marshal(summary)
+		if err != nil {
+			return failed("cannot encode the screenshot summary: %v", err)
+		}
+		return ToolResult{
+			Text:   string(text),
+			Images: []ToolImage{{Data: encoded, MIMEType: mediaType}},
+		}, nil
+	}
+	// Text-only main model: describe via aux, return text only —
+	// image bytes never reach the main model or history.
+	if !t.aux.available() {
+		if summary.MediaTag == "" {
+			return denied("%v", noVisionRouteError(ctx, "screenshot"))
+		}
+		summary.VisionRoute = "none"
+		text, err := json.Marshal(summary)
+		if err != nil {
+			return failed("cannot encode the screenshot summary: %v", err)
+		}
+		return ToolResult{Text: string(text)}, nil
+	}
+	summary.VisionRoute = "aux"
+	summary.AuxProvider = t.aux.Provider
+	summary.AuxModel = t.aux.Model
+	desc, usage, derr := describeWithAux(ctx, t.aux, encoded, mediaType, screenshotDescribePrompt)
+	if derr != nil {
+		summary.DescriptionError = derr.Error()
+		text, err := json.Marshal(summary)
+		if err != nil {
+			return failed("cannot encode the screenshot summary: %v", err)
+		}
+		if summary.MediaTag != "" {
+			return ToolResult{Text: string(text), Usage: usage}, nil
+		}
+		return ToolResult{Text: fmt.Sprintf("Error: screenshot captured but aux vision model %s/%s failed to describe it: %v\n%s", t.aux.Provider, t.aux.Model, derr, text), Usage: usage}, nil
+	}
+	summary.Description = desc
 	text, err := json.Marshal(summary)
 	if err != nil {
 		return failed("cannot encode the screenshot summary: %v", err)
 	}
-	return ToolResult{
-		Text:   string(text),
-		Images: []ToolImage{{Data: encoded, MIMEType: mediaType}},
-	}, nil
+	return ToolResult{Text: string(text), Usage: usage}, nil
 }
 
 // --- capture backend chain (M-F6) ---

@@ -12,6 +12,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -339,6 +340,7 @@ func Build(path string) (built *App, buildErr error) {
 		TTS:                   ttsDeps(cfg),
 		Browser:               browserDeps(cfg),
 		Media:                 mediaDeps(cfg),
+		AuxVision:             auxVisionDeps(cfg),
 	})
 	if err != nil {
 		return nil, err
@@ -621,6 +623,116 @@ func imageGenDeps(cfg *config.Config) tools.ImageGenDeps {
 	}
 }
 
+// auxVisionDeps resolves the aux-vision route screenshot/ground
+// describe captures through when the main model cannot see
+// images (or-free). Explicit aux_vision config wins; otherwise
+// auto-discovery over already-configured entries, in order:
+// free-pool openrouter (pool filters to vision models), then a
+// keyed vision entry (deepseek-flash, Claude 4.5, gpt-4o), then
+// an ollama vision entry. Merged default entries without keys
+// never count — presence is not configuration. No route = zero
+// deps; the tools capture first and deny only the description.
+// A provider that fails to build yields zero deps (explicit
+// misconfig already failed config validation at load).
+func auxVisionDeps(cfg *config.Config) tools.AuxVisionDeps {
+	if cfg == nil {
+		return tools.AuxVisionDeps{}
+	}
+	providerName, modelName, explicit := cfg.AuxVisionSettings()
+	var entry config.ProviderConfig
+	var found bool
+	if explicit {
+		providerName, modelName, err := cfg.ResolveProviderModel(providerName, modelName)
+		if err != nil {
+			return tools.AuxVisionDeps{}
+		}
+		entry, found = lookupEntry(cfg, providerName)
+		if !found {
+			return tools.AuxVisionDeps{}
+		}
+		entry.Name = providerName
+		// Pin rule (side_calls precedent): an explicit model
+		// different from the entry's bypasses its free pool.
+		if entry.FreePool != nil && entry.FreePool.Enabled &&
+			!strings.EqualFold(strings.TrimSpace(modelName), entryModel(cfg, entry)) {
+			fp := *entry.FreePool
+			fp.Enabled = false
+			entry.FreePool = &fp
+		}
+		entry.Model = modelName
+	} else {
+		entry, providerName, modelName, found = discoverAuxVision(cfg)
+		if !found {
+			return tools.AuxVisionDeps{}
+		}
+	}
+	provider, err := model.NewProvider(ModelProviderConfig(entry))
+	if err != nil {
+		return tools.AuxVisionDeps{}
+	}
+	return tools.AuxVisionDeps{
+		Provider: providerName,
+		Model:    modelName,
+		Describe: func(ctx context.Context, image []byte, mimeType, prompt string) (string, model.Usage, error) {
+			resp, err := provider.Chat(ctx, model.ChatRequest{
+				MaxTokens: 1024,
+				Messages: []model.Message{
+					{Role: "system", Content: "You describe screenshots accurately for a text-only assistant. Transcribe visible text exactly; never invent text, buttons or state you cannot see."},
+					{Role: "user", Content: prompt, Images: []model.ImageContent{{Data: image, MIMEType: mimeType}}},
+				},
+			})
+			if err != nil {
+				if resp != nil {
+					return "", resp.Usage, err
+				}
+				return "", model.Usage{}, err
+			}
+			return resp.Message.Content, resp.Usage, nil
+		},
+	}
+}
+
+func lookupEntry(cfg *config.Config, name string) (config.ProviderConfig, bool) {
+	for k, e := range cfg.Providers {
+		if strings.EqualFold(strings.TrimSpace(k), strings.TrimSpace(name)) {
+			return e, true
+		}
+	}
+	return config.ProviderConfig{}, false
+}
+
+func entryModel(cfg *config.Config, e config.ProviderConfig) string {
+	if m := strings.TrimSpace(e.Model); m != "" {
+		return m
+	}
+	return strings.TrimSpace(cfg.Model)
+}
+
+func discoverAuxVision(cfg *config.Config) (config.ProviderConfig, string, string, bool) {
+	if e, ok := lookupEntry(cfg, "openrouter"); ok && e.FreePool != nil && e.FreePool.Enabled && e.HasAPIKey() {
+		e.Name = "openrouter"
+		e.Model = model.FreePoolModelName
+		return e, "openrouter", model.FreePoolModelName, true
+	}
+	for _, name := range []string{"deepseek", "anthropic", "openai", "ollama"} {
+		e, ok := lookupEntry(cfg, name)
+		if !ok {
+			continue
+		}
+		m := entryModel(cfg, e)
+		if !model.SupportsVision(name, m) {
+			continue
+		}
+		if providerNeedsAPIKey(name) && !e.HasAPIKey() {
+			continue
+		}
+		e.Name = name
+		e.Model = m
+		return e, name, m, true
+	}
+	return config.ProviderConfig{}, "", "", false
+}
+
 // ttsDeps converts the config's text_to_speech section to the
 // tools-side local synthesizer (P2-8b). The backend/model stay
 // resolved while the toggle is OFF so the tool's disabled
@@ -714,6 +826,7 @@ func BuildLocal(path string) (built *Local, buildErr error) {
 		TTS:                   ttsDeps(cfg),
 		Browser:               browserDeps(cfg),
 		Media:                 mediaDeps(cfg),
+		AuxVision:             auxVisionDeps(cfg),
 	})
 	if err != nil {
 		return nil, err

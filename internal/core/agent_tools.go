@@ -343,6 +343,11 @@ func (a *Agent) executePreparedToolCall(ctx context.Context, p *preparedToolCall
 	} else {
 		result = res.Text
 		images = res.Images
+		if res.Usage != nil {
+			// Tool-incurred spend (aux vision): count it in the
+			// turn budget via side-channel usage.
+			a.AddSideChannelUsage(*res.Usage)
+		}
 	}
 	// M-I4: attribute the executed tool call (and its error,
 	// the friction proxy) to the skill active while it ran.

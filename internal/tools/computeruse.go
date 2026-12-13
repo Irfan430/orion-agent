@@ -40,7 +40,6 @@ package tools
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"strings"
 	"unicode"
@@ -127,12 +126,13 @@ func UnattendedTurnFromContext(ctx context.Context) bool {
 
 // --- vision gate (F-M2R-3) ---
 //
-// ground and screenshot return an image the model must SEE: on a
-// text-only provider/model the capture is pure waste — the image
-// can never be read, and worse, a provider that silently
-// substitutes "[Unsupported Image]" lets the model answer about
-// a screen it never saw. The gate refuses the capture when the
-// run's provider/model is known not to support vision.
+// ground and screenshot capture first; on a text-only
+// provider/model the image is routed to the aux vision model
+// for a text description (aux_vision.go) — the main model never
+// receives image bytes it cannot read (a provider silently
+// substituting "[Unsupported Image]" would let it answer about
+// a screen it never saw). Denial only when no vision route
+// exists.
 //
 // The tool cannot know the provider/model itself, so the app layer
 // (which resolves the chat's provider/model per turn) marks the
@@ -177,18 +177,6 @@ func VisionInfoFromContext(ctx context.Context) (provider, modelName string, cap
 		return "", "", false, false
 	}
 	return info.provider, info.model, info.capable, true
-}
-
-// visionGateError is the computer-use vision gate: nil when the
-// capture may proceed (vision-capable model, or an unmarked
-// context where the model is unknown), otherwise a refusal that
-// names the model so the user can switch to a vision-capable one.
-func visionGateError(ctx context.Context, tool string) error {
-	provider, modelName, capable, known := VisionInfoFromContext(ctx)
-	if !known || capable {
-		return nil
-	}
-	return fmt.Errorf("the current model %s/%s cannot see images (no vision support): %s refused — switch to a vision-capable model (e.g. deepseek-flash) to capture the screen", provider, modelName, tool)
 }
 
 // --- sensitive-verified marker (F-M2R-5) ---

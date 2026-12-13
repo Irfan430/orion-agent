@@ -91,6 +91,12 @@ func SupportsVision(provider, model string) bool {
 		default:
 			return false
 		}
+	case "openrouter":
+		// The native free-pool router filters to vision-capable
+		// free models when a request carries images
+		// (freepool eligible), so the virtual pool model can see.
+		// A pinned openrouter model is unknown here: false.
+		return m == FreePoolModelName
 	default:
 		return false
 	}

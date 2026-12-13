@@ -146,6 +146,23 @@
   //   "side_calls": {"provider": "openrouter", "model": "vendor/cheap:free"},
   //   "side_calls": {"provider": "openrouter"},  // reuse entry + free pool
   //   "side_calls": {"provider": "ollama", "model": "tiny", "tasks": ["selector"], "escalate": true},
+  // Aux vision (screenshot/ground on a text-only main model such
+  // as or-free): the capture is taken first (sensitive-window
+  // refusal still precedes it), then routed to this vision model,
+  // whose text description is returned to the main model — image
+  // bytes never reach the main model or history, and the aux
+  // call's tokens count in the turn budget. Absent = auto-discovery
+  // of an already-configured vision route (free-pool openrouter,
+  // else a keyed deepseek-flash / Claude 4.5 / gpt-4o entry, else
+  // an ollama vision entry); with no route at all, screenshot is
+  // denied only the description (send_to_user still works) and
+  // ground returns text elements only. The named model MUST
+  // support image input. "model" empty = that provider's
+  // configured model; naming a different model pins it and
+  // bypasses that entry's free_pool for aux calls. Unknown keys
+  // are rejected at load.
+  //   "aux_vision": {"provider": "deepseek", "model": "deepseek-flash"},
+  //   "aux_vision": {"provider": "openrouter", "model": "vendor/vision:free"},
   // Hybrid retrieval (OFF unless true; M-I2): typed-memory recall
   // fuses the selector leg with a local BM25 keyword leg over
   // memory bodies (pure Go, no embeddings/vector DB), protecting

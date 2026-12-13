@@ -603,6 +603,16 @@ func cmdConfig(args []string) error {
 			}
 			fmt.Printf("side_calls: %s/%s tasks=%s escalate=%v\n", s.Provider, modelName, strings.Join(s.Tasks, ","), s.Escalate)
 		}
+		// Aux vision route for screenshot/ground on a text-only
+		// main model. Unconfigured means auto-discovery.
+		if p, m, ok := cfg.AuxVisionSettings(); !ok {
+			fmt.Printf("aux_vision: auto-discovery (not configured)\n")
+		} else {
+			if m == "" {
+				m = "(provider's configured model)"
+			}
+			fmt.Printf("aux_vision: %s/%s\n", p, m)
+		}
 		// M-E7: multi-agent rooms state (opt-in, CLI-only).
 		if cfg.RoomsEnabled() {
 			fmt.Printf("rooms: enabled (CLI-only, no Telegram surface)\n")

@@ -106,6 +106,11 @@ type ToolDeps struct {
 	// (Configured false) means the app did not wire it: no
 	// allowlist knowledge, staging behaves as before.
 	Media MediaDeps
+	// AuxVision is the configured vision route screenshot/ground
+	// describe captures through when the main model cannot see
+	// images. Zero value = no route (capture still happens; the
+	// tools then deny only the description).
+	AuxVision AuxVisionDeps
 }
 
 // MediaDeps is the tools-side view of the MEDIA delivery
