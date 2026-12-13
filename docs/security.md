@@ -235,34 +235,45 @@ syntax never rescues anything:
    small-cap/ligature/diacritic forms (Latin Extended A/B,
    Vietnamese, IPA lookalikes), every Unicode digit form
    (decimal-digit scripts and superscript/subscript/enclosed
-   digits) and confusables (Cyrillic/Greek/Armenian/
-   Cherokee, letterlike symbols, Greek symbol forms,
-   Cyrillic Extended, Latin Extended-D) fold to ASCII/Latin; case folds before camelCase splitting;
+   digits), confusables (Cyrillic/Greek/Armenian/Cherokee/
+   Coptic, letterlike symbols, Greek symbol forms, Cyrillic
+   Extended, Latin Extended-D/E, Roman numerals, ordinals,
+   ©/®, math-Greek) and Bengali canonical equivalents
+   (precomposed য়/ড়/ঢ়, decomposed ো/ৌ) fold to
+   ASCII/Latin/one Bengali form; case folds before camelCase splitting;
    and every token matches under its canonical forms (plural,
    leading/trailing/interior digits, leet digit readings
    (6/9 edges included) and @/$/!/€/£/+ symbol runs
-   including spaced chunks, ligature collapse, Bengali
-   suffix trimming as one iterative class — classifier/
-   plural/case endings, emphatic/question particles
-   -ই/-ও/-তো/-নাকি/-কি/-যে/-ইবা, glued copula
-   -হলো/-আছে/-নেই, attached postpositions) — for phrase tokens too, and labels split
+   including spaced chunks, masking symbols (p*n),
+   ligature/visual collapse, Bengali spelling variants
+   (অ্যাকাউন্ট/একাউন্ট) and Bengali suffix trimming as one
+   iterative class — classifier/plural/case endings
+   including dialect -ডা, emphatic/question particles
+   -ই/-ও/-তো/-নাকি/-কি/-যে/-ইবা/-না/-যেন/-বলে, glued
+   copula/existentials -হলো/-আছে/-নেই/-রয়েছে/-আছেন/
+   -হইলো/-হইছে/-ছিলো, attached postpositions and bare
+   stems, chandrabindu) — for phrase tokens too, and labels split
    into chunks rejoin over a sliding window sized by joined
    length, so "api keys", "apikey", "t w o f a c t o r c o d e",
    "PaSsWoRd", "pấssword" and "পাসওয়ার্ডটাইতো" refuse exactly
    like "api key". Bare
    "key"/"চাবি" and bare "combination"/"combo" are ordinary
    words and only refuse in secret phrases/contexts (the
-   Bengali transliteration phrases …কী/…কোড are derived from
-   the English lexicon, so parity holds by construction;
+   a digital modifier refuses with both key/code heads and
+   the Bengali transliteration phrases …কী/…কোড are derived
+   from the English lexicon, so parity holds by construction
+   (native Bengali নিরাপত্তা/প্রবেশ/ব্যক্তিগত/সিন্দুক/তালা
+   take both heads too);
    physical-
    key mentions refuse too — physical and digital keys are
    lexically indistinguishable, the safe direction); weak
    labels seed/wallet/card/account/passport/routing/swift and
    Bengali কার্ড/অ্যাকাউন্ট/পাসপোর্ট/ওয়ালেট/সিড only refuse
    with a digit value — a strong non-year digit-bearing
-   token anywhere in the field, or any digit-bearing token
-   of any length/grouping beside the label ("card 421",
-   "card 42 42 42 42"); a bare year in prose position is not
+   token anywhere in the field, split/short digit chunks
+   summed at any distance ("card is blue and green and red
+   42 42"), or any digit-bearing token beside the label
+   ("card 421"); a bare year is not
    a value, so "my passport expires in 2028" passes; bare "cookie" and "client
    id" (a public identifier) stay allowed, "session id"/
    "session cookie" refuse as bearer-equivalent.
@@ -279,9 +290,11 @@ syntax never rescues anything:
    including E.164 "+880…" numbers and non-Luhn
    order/tracking/ISBN numbers in labelled context — a
    Luhn-valid card-length run refuses whatever its label),
-   SSN/NRIC shapes with any separator run, IBAN shapes,
-   mnemonic word runs (ASCII words only, so ordinary Bengali
-   prose never fragments into one), and a
+   SSN shapes (any grouping of nine digits), NRIC/IBAN/PAN/
+   IFSC shapes, grouped base64 and spaced token bodies,
+   mnemonic word runs (English or Banglish grammar breaks
+   the run, so Bengali and romanised-Bengali prose never
+   read as a seed phrase), and a
    high-entropy token heuristic (20+ chars, mixed classes,
    Shannon entropy ≥ 4.3 bits/char). Threshold edges just
    below the detectors (31-char hex, bare 9-digit runs,

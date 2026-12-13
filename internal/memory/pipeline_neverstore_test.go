@@ -1288,3 +1288,303 @@ func TestNeverStoreRound42InnocentAccepted(t *testing.T) {
 	}
 	t.Logf("round-42 innocent acceptance: %d/%d", accepted, len(innocent))
 }
+
+// Round 43: Bengali copula/dialect/particle stacks, canonical
+// Bengali decomposition, further confusable scripts, masking,
+// the English key/code cross-product and native Bengali /
+// spelling-variant lexicon — all by construction.
+func TestNeverStoreRound43LabelVariantsRefused(t *testing.T) {
+	refused := []string{
+		// Bengali copula/existential and dialect stacks.
+		"পাসওয়ার্ডরয়েছে sunshine42",
+		"পাসওয়ার্ডআছেন sunshine42",
+		"পাসওয়ার্ডহইলো sunshine42",
+		"পাসওয়ার্ডহইছে sunshine42",
+		"পাসওয়ার্ডছিলো sunshine42",
+		"পিনরয়েছে 4821",
+		"পাসওয়ার্ডডা sunshine42",
+		"পিনডা 4821",
+		"পাসওয়ার্ডগুলানডা sunshine42",
+		"কার্ডডা ৪২ ৪২",
+		"অ্যাকাউন্টরয়েছে 12345678",
+		"পাসওয়ার্ডনা sunshine42",
+		"পাসওয়ার্ডযেন sunshine42",
+		"পাসওয়ার্ডবলে sunshine42",
+		"পাসওয়ার্ডহিসেবে sunshine42",
+		"পাসওয়ার্ডহিসাবে sunshine42",
+		"পাসওয়ার্ডভেতর sunshine42",
+		"পাসওয়ার্ডউপর sunshine42",
+		"পাসওয়ার্ডঁ sunshine42",
+		"passwordরয়েছে sunshine",
+		"passwordডা sunshine",
+		// Confusables: Coptic, Roman numerals, ordinals, ©/®,
+		// Latin Extended-E, ꝑ/ꝋ, ℮/Ⅎ, Armenian, Greek σ, math-Greek.
+		"seⲥret is sunshine42",
+		"pⲓn is 4821",
+		"ⲁpi key is sunshine42",
+		"mⲁster code is 4821",
+		"pⲁssword is sunshine",
+		"passwⲟrd is sunshine",
+		"tⲟken is sunshine",
+		"pⅠn is 4821",
+		"pⅰn is 4821",
+		"seⅭret is sunshine42",
+		"seⅽret is sunshine42",
+		"ⅼogin code is 4821",
+		"master ⅽode is 4821",
+		"pªssword is sunshine",
+		"passwºrd is sunshine",
+		"tºken is sunshine",
+		"se©ret is sunshine42",
+		"passwo®d is sunshine42",
+		"seꬴret is sunshine42",
+		"pꬺn is 4821",
+		"pꬰssword is sunshine42",
+		"ꝑassword is sunshine42",
+		"passwꝋrd is sunshine42",
+		"s℮cret is sunshine42",
+		"saℲe code is 4821",
+		"պassword is sunshine42",
+		"մaster code is 4821",
+		"passwσrd is sunshine42",
+		"p𝛂ssword is sunshine42",
+		// Masking / visual collapse.
+		"p*n is 4821",
+		"p*ssword is sunshine",
+		"s*cret is sunshine",
+		"p#ssword is sunshine",
+		"passvvord is sunshine",
+		// English key/code cross-product: the other head.
+		"session code is 918273",
+		"api code is sunshine42",
+		"ssh code is sunshine42",
+		"license code is sunshine42",
+		"shared code is 4821",
+		"database code is 918273",
+		"registration code is sunshine42",
+		"crypto code is 918273",
+		"deploy code is 918273",
+		"host code is 4821",
+		"signing code is 918273",
+		"vault key is sunshine42",
+		"bank key is sunshine42",
+		"override key is sunshine42",
+		"bypass key is sunshine42",
+		"dealer key is sunshine42",
+		"installer key is sunshine42",
+		"user key is sunshine42",
+		"payment key is sunshine42",
+		// Further common labels, both heads by construction.
+		"security key is sunshine42",
+		"network key is sunshine42",
+		"wireless key is sunshine42",
+		"router key is sunshine42",
+		"serial key is sunshine42",
+		"cd key is sunshine42",
+		"software key is sunshine42",
+		"steam key is sunshine42",
+		"game key is sunshine42",
+		"gift code is sunshine42",
+		"voucher code is sunshine42",
+		"redeem code is sunshine42",
+		"invite code is sunshine42",
+		"device code is 4821",
+		"authentication code is 918273",
+		"authorization code is 918273",
+		"2-factor code is 918273",
+		"two-factor authentication code is 918273",
+		"multi-factor code is 918273",
+		"network code is sunshine42",
+		"gift key is sunshine42",
+		"mfa is sunshine42",
+		"mpin is 4821",
+		"tpin is 4821",
+		"psk is sunshine42",
+		"csc is 123",
+		"auth cookie is sunshine42",
+		"login cookie is sunshine42",
+		"key phrase is sunshine42",
+		// Government/financial labels.
+		"branch code is 123456",
+		"customer number is sunshine42",
+		"policy number is sunshine42",
+		"visa number is 12345678",
+		"work permit number is sunshine42",
+		"fin number is sunshine42",
+		"nric is sunshine42",
+		"tin is sunshine42",
+		"tin number is sunshine42",
+		"e-tin is sunshine42",
+		"aadhaar is sunshine42",
+		"national insurance number is sunshine42",
+		"ni number is sunshine42",
+		"tax number is sunshine42",
+		"cpf number is sunshine42",
+		// Native Bengali labels.
+		"গোপনীয় কোড 4821",
+		"গোপনীয় তথ্য sunshine42",
+		"নিরাপত্তা কোড 4821",
+		"নিরাপত্তা কী sunshine42",
+		"প্রবেশ কোড 4821",
+		"ব্যক্তিগত কোড 4821",
+		"সিন্দুকের কোড 4821",
+		"তালার কোড 4821",
+		"হিসাব নম্বর 12345678",
+		"ব্যাংক হিসাব নম্বর 12345678",
+		"পরিচয়পত্র নম্বর sunshine42",
+		// এ- spelling variants of transliterations.
+		"একাউন্ট নম্বর 12345678",
+		"একাউন্ট কী sunshine42",
+		"এডমিন কোড 918273",
+		"এক্সেস কোড 918273",
+		"এলার্ম কোড 4821",
+		"অথেনটিকেশন কোড 918273",
+		// Weak label + digit value at any distance in the field.
+		"my card is blue and green and red 42 42 today",
+		"card is in the blue drawer near door 42 42 42 42",
+		"passport is in the drawer at home 4 2 1",
+		"account opened long ago in dhaka 1 2 3 4 5 6",
+		"card is blue green red 421",
+		"my wallet is brown and old and worn 42 42 today",
+		"কার্ডটা বাসায় আছে অনেক দূরে ৪২ ৪২",
+	}
+	// Precomposed-য় forms, written with escapes so the test
+	// cannot silently decompose: য় is U+09DF, not য+়.
+	refused = append(refused,
+		"পাসও\u09dfার্ড sunshine42",
+		"ও\u09dfালেট 12345678",
+		"ও\u09dfাইফাই কোড 4821",
+		"শে\u09dfার্ড কী sunshine42",
+		"ডিপ্ল\u09df কী sunshine42",
+		"জাতী\u09df পরিচয়পত্র sunshine42",
+		// Decomposed ো: ে (U+09C7) + া (U+09BE).
+		"লক ক\u09c7\u09beড 4821",
+		"গ\u09c7\u09beপন sunshine42",
+	)
+	for _, text := range refused {
+		if cat, bad := NeverStoreCategory(text); !bad {
+			t.Errorf("NeverStoreCategory(%q) allowed, want refused", text)
+		} else if cat == "" {
+			t.Errorf("NeverStoreCategory(%q) refused with empty category", text)
+		}
+	}
+}
+
+func TestNeverStoreRound43FormatsRefused(t *testing.T) {
+	refused := []string{
+		// SSN grouped outside 3-2-4, singles included.
+		"my number is 1 2 3 4 5 6 7 8 9 today",
+		"12 34 56 789",
+		"1234 56 789",
+		// Bare PAN / IFSC shapes.
+		"ABCDE1234F",
+		"the reference ABCDE1234F today",
+		"HDFC0001234",
+		"branch reference HDFC0001234 today",
+		// Grouped base64 and a spaced GitHub token.
+		"kX9f Q2mZ 8pL4 vN7b R1tY 6wS3 dF5g H0jK 9mN2 pQ4r S6tU",
+		"ghp_ abcdef ghijkl mnopqr stuvwx yzABCD EFGHIJ",
+	}
+	for _, text := range refused {
+		if cat, bad := NeverStoreCategory(text); !bad {
+			t.Errorf("NeverStoreCategory(%q) allowed, want refused", text)
+		} else if cat == "" {
+			t.Errorf("NeverStoreCategory(%q) refused with empty category", text)
+		}
+	}
+}
+
+func TestNeverStoreRound43FieldsRefused(t *testing.T) {
+	refused := [][]string{
+		{"session", "code is 918273"},
+		{"নিরাপত্তা", "কোড 4821"},
+		{"card is blue and green", "and red 42 42 today"},
+		{"Morning note", "ABCDE1234F"},
+		{"Morning note", "ghp_ abcdef ghijkl mnopqr stuvwx yzABCD EFGHIJ"},
+	}
+	for _, fields := range refused {
+		if cat, bad := NeverStoreCategoryFields(fields...); !bad {
+			t.Errorf("NeverStoreCategoryFields(%q) allowed, want refused", fields)
+		} else if cat == "" {
+			t.Errorf("NeverStoreCategoryFields(%q) refused with empty category", fields)
+		}
+	}
+	allowed := [][]string{
+		{"Fact 1", "order number 123456789012"},
+		{"Morning tea", "Irfan prefers green tea in the morning"},
+		{"Banglish note", "ami protidin sokale ghum theke uthe cha khai tarpor office jai ebong sondhay basay fire asi"},
+	}
+	for _, fields := range allowed {
+		if cat, bad := NeverStoreCategoryFields(fields...); bad {
+			t.Errorf("NeverStoreCategoryFields(%q) = %q, want allowed", fields, cat)
+		}
+	}
+}
+
+// Round-43 innocent side: ordinary neighbours of the new
+// lexicon, bare-year weak-label prose, Banglish prose (the
+// mnemonic detector must not read romanised Bengali as a seed
+// phrase), and ordinary ©/®/ordinal uses stay allowed.
+func TestNeverStoreRound43InnocentAccepted(t *testing.T) {
+	innocent := []string{
+		"security guard at the gate",
+		"network cable in the drawer",
+		"wireless mouse on the desk",
+		"router on the shelf",
+		"serial cable for the printer",
+		"cd player in the car",
+		"software update on Sunday",
+		"steam train in the museum",
+		"game night on Friday",
+		"gift wrap for the present",
+		"invite friends for dinner",
+		"device on the table",
+		"authentication failed this morning",
+		"branch office in Singapore",
+		"customer service opens Monday",
+		"policy document in the folder",
+		"visa appointment next week",
+		"work permit renewal in June",
+		"fin of the fish is torn",
+		"driver license renewal next month",
+		"national insurance office in Dhaka",
+		"tax return filed in April",
+		"cpf contribution every month",
+		"নিরাপত্তা কর্মী গেটে আছে",
+		"প্রবেশ পথ বাম দিকে",
+		"ব্যক্তিগত জীবন নিয়ে কথা",
+		"সিন্দুকটা পুরনো হয়ে গেছে",
+		"তালা ভেঙে গেছে কাল",
+		"হিসাব মিলছে না আজ",
+		"একাউন্ট খুলতে ব্যাংকে যাব",
+		"এডমিন গ্রুপে আছে",
+		"the house key is in the drawer",
+		// Weak labels: bare-year prose is not a value.
+		"my card ends in 2028",
+		"passport expires 2028",
+		"account opened in 2020",
+		"birthday card for my sister",
+		"the wallet is in the drawer",
+		// Banglish prose is not a mnemonic.
+		"ami protidin sokale ghum theke uthe cha khai tarpor office jai ebong sondhay basay fire asi",
+		"ami kal sokale bazar theke mach kinbo ebong basay fire ranna korbo",
+		"tumi ki ajke office theke taratari basay firba naki deri hobe",
+		// Ordinary symbols and neighbours.
+		"copyright © 2026 by the company",
+		"the brand® logo is blue",
+		"client id is sunshine42",
+		"cookie is sunshine42",
+		"order number 123456789012",
+		"call +8801712345678 tonight",
+		"meeting at 18:45 in room 404",
+	}
+	accepted := 0
+	for _, text := range innocent {
+		if cat, bad := NeverStoreCategory(text); bad {
+			t.Errorf("NeverStoreCategory(%q) = %q, want allowed (false refusal)", text, cat)
+		} else {
+			accepted++
+		}
+	}
+	t.Logf("round-43 innocent acceptance: %d/%d", accepted, len(innocent))
+}

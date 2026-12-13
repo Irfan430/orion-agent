@@ -11,7 +11,7 @@ import (
 )
 
 // Never-store gate (M-I1, redesigned round 38; normalisation
-// and detector generality completed rounds 39-42).
+// and detector generality completed rounds 39-43).
 //
 // The previous gate tried to decide from English syntax whether a
 // sentence mentioning a secret actually carried one. Thirty-seven
@@ -36,21 +36,30 @@ import (
 //     A/B, Vietnamese, IPA lookalikes) fold to ASCII (NFKD-
 //     style), every Unicode digit form (decimal-digit scripts
 //     and superscript/subscript/enclosed digits) folds to ASCII
-//     digits, and confusables (Cyrillic/Greek/Armenian/
-//     Cherokee, letterlike symbols, Greek symbol forms,
-//     Cyrillic Extended, Latin Extended-D) fold to Latin, so a
-//     label the owner preview shows cannot
-//     hide from the gate. Tokens are case-folded (the unsplit token
+//     digits, confusables (Cyrillic/Greek/Armenian/Cherokee/
+//     Coptic, letterlike symbols, Greek symbol forms, Cyrillic
+//     Extended, Latin Extended-D/E, Roman numerals, ordinals,
+//     ©/®, math-Greek) fold to Latin, and Bengali canonical
+//     equivalents fold to one form (precomposed য়/ড়/ঢ়
+//     decompose, decomposed ো/ৌ compose), so a label the
+//     owner preview shows cannot hide from the gate. Tokens
+//     are case-folded (the unsplit token
 //     is matched too, so PaSsWoRd/APIKEY cannot break camelCase
 //     splitting), camelCase-split, and each token is matched
 //     under its canonical forms — plural, leading/trailing/
 //     interior digits, leet folds (digit readings including
 //     the 6/9 edges, and @/$/!/€/£/+ symbol runs, edges and
-//     spaced chunks included), ligature collapse and Bengali
-//     suffix trimming (one iterative class: classifier/plural/
-//     case endings, emphatic/question particles -ই/-ও/-তো/
-//     -নাকি/-কি/-যে/-ইবা, glued copula -হলো/-আছে/-নেই, attached
-//     postpositions) — for phrase tokens as well as
+//     spaced chunks included), masking symbols between letters
+//     (p*n, p#ssword), ligature/visual collapse (vv, rn),
+//     Bengali transliteration spelling variants (অ্যাকাউন্ট/
+//     একাউন্ট, অ্যাডমিন/এডমিন) and Bengali suffix trimming
+//     (one iterative class: classifier/plural/case endings
+//     including dialect -ডা, emphatic/question particles
+//     -ই/-ও/-তো/-নাকি/-কি/-যে/-ইবা/-না/-যেন/-বলে, glued
+//     copula/existentials -হলো/-আছে/-নেই/-রয়েছে/-আছেন/
+//     -হইলো/-হইছে/-ছিলো, attached postpositions and bare
+//     stems -ভেতর/-উপর/-হিসেবে, chandrabindu) — for phrase
+//     tokens as well as
 //     single lexemes, so "api keys", "api key2", "কার্ড নম্বরটাই"
 //     refuse exactly like their singular forms. Concatenated
 //     labels (apikey, seedphrase, combinationlock) and labels
@@ -64,9 +73,14 @@ import (
 //     gate/lock/recovery/backup/license/product/activation/
 //     registration/wallet/crypto/deploy/host/account/login/
 //     admin/service/server/gpg/pgp/webhook/consumer/shared/
-//     database/public/session/guest/unlock/ignition key,
-//     গোপন চাবি; Bengali transliteration phrases …কী/…কোড are
-//     derived from the English lexicon, parity by construction)
+//     database/public/session/guest/unlock/ignition/network/
+//     wireless/router/serial/cd/software/steam/game key,
+//     গোপন চাবি; a digital modifier refuses with BOTH heads
+//     (session key/code, vault code/key) and the Bengali
+//     transliteration phrases …কী/…কোড are derived from the
+//     English lexicon, parity by construction; native Bengali
+//     modifiers নিরাপত্তা/প্রবেশ/ব্যক্তিগত/সিন্দুক/তালা take
+//     both heads too)
 //     — physical-key mentions ("the front door key
 //     is in the drawer") refuse too, because physical and
 //     digital keys are lexically indistinguishable and the safe
@@ -82,22 +96,27 @@ import (
 //     only refuse with a digit value: a strong (4+ rune,
 //     non-year) digit-bearing token anywhere in the field,
 //     either side ("card is blue 4242", "4242 is my card",
-//     "কার্ড 4242"), or any digit-bearing token of any length
-//     or grouping beside the label ("card 421", "card ending
-//     421", "card 42 42 42 42") — a bare year in prose
-//     position is not a value, so "birthday card", "my card
+//     "কার্ড 4242"), split/short digit chunks summed at any
+//     distance ("card is blue and green and red 42 42",
+//     "passport is in the drawer 4 2 1"), or any
+//     digit-bearing token beside the label ("card 421") — a
+//     bare year is not a value, so "birthday card", "my card
 //     ends in 2028" and "my passport expires in 2028" stay
-//     allowed. Bengali "গোপন"
-//     is a lexeme by design, so an innocent "গোপন কথা"
-//     mention refuses too — the safe direction.
+//     allowed. Bengali "গোপন" and bare "tin" (a tax id; the
+//     metal mention refuses too) are lexemes by design —
+//     the safe direction.
 //  2. Format/entropy detectors for unlabeled secrets: known
 //     key/token formats (the security scanner's patterns, plus a
 //     few it does not carry), PEM headers, JWTs, hex key
 //     material (grouped in groups of any size, single-char
 //     groups and \x-escaped bytes included, or not), UUIDs,
 //     long digit sequences (any grouping separator, '+'
-//     included), SSN/NRIC/IBAN shapes, a mnemonic word run,
-//     base32 TOTP secrets (any group size/separator), Discord-token
+//     included), SSN (any grouping of nine digits)/NRIC/IBAN/
+//     PAN/IFSC shapes, a mnemonic word run (English or
+//     Banglish grammar breaks it, so romanised Bengali prose
+//     is not a seed phrase), base32 TOTP secrets and grouped
+//     base64 / spaced token bodies (any group size/separator),
+//     Discord-token
 //     shape, and a high-entropy token heuristic with the
 //     thresholds documented at each detector. Two principled
 //     allowances keep ordinary numbers storable: a non-Luhn
@@ -127,8 +146,13 @@ var secretLexemes = map[string]string{
 	"keycode": "credential", "passkey": "credential",
 	"cvv": "credential",
 	"cvc": "credential", "bearer": "credential",
+	"mfa": "credential", "mpin": "credential",
+	"tpin": "credential", "psk": "credential",
+	"csc": "credential",
 	"ssn": "government-id", "nid": "government-id",
-	"iban": "financial-account", "bic": "financial-account",
+	"nric": "government-id", "tin": "government-id",
+	"aadhaar": "government-id",
+	"iban":    "financial-account", "bic": "financial-account",
 	"bsb": "financial-account", "ifsc": "financial-account",
 	// Bengali equivalents and transliterations.
 	"পাসওয়ার্ড": "credential", "পাসকোড": "credential",
@@ -138,7 +162,12 @@ var secretLexemes = map[string]string{
 	"ক্রেডেনশিয়াল": "credential", "নিমোনিক": "credential",
 	"পাসকী": "credential", "কীকোড": "credential",
 	"সিভিভি": "credential", "বেয়ারার": "credential",
+	"এমএফএ": "credential", "এমপিন": "credential",
+	"টিপিন": "credential", "পিএসকে": "credential",
+	"সিএসসি": "credential",
 	"এসএসএন": "government-id", "এনআইডি": "government-id",
+	"এনআরআইসি": "government-id", "টিন": "government-id",
+	"আধার":  "government-id",
 	"আইবান": "financial-account", "বিএসবি": "financial-account",
 	"আইএফএসসি": "financial-account",
 }
@@ -278,6 +307,38 @@ var secretPhraseBase = map[[2]string]string{
 	{"aadhaar", "number"}:     "government-id",
 	{"pan", "number"}:         "government-id",
 	{"aba", "number"}:         "financial-account",
+	// One head each here; buildSecretPhrases derives the
+	// other key/code head for digital modifiers, and the
+	// Bengali …কী/…কোড pair, by construction.
+	{"network", "key"}:         "credential",
+	{"wireless", "key"}:        "credential",
+	{"router", "key"}:          "credential",
+	{"serial", "key"}:          "credential",
+	{"cd", "key"}:              "credential",
+	{"software", "key"}:        "credential",
+	{"steam", "key"}:           "credential",
+	{"game", "key"}:            "credential",
+	{"gift", "code"}:           "credential",
+	{"voucher", "code"}:        "credential",
+	{"redeem", "code"}:         "credential",
+	{"invite", "code"}:         "credential",
+	{"device", "code"}:         "credential",
+	{"authentication", "code"}: "credential",
+	{"authorization", "code"}:  "credential",
+	{"factor", "code"}:         "credential",
+	{"auth", "cookie"}:         "credential",
+	{"login", "cookie"}:        "credential",
+	{"key", "phrase"}:          "credential",
+	{"branch", "code"}:         "financial-account",
+	{"customer", "number"}:     "financial-account",
+	{"policy", "number"}:       "financial-account",
+	{"visa", "number"}:         "government-id",
+	{"permit", "number"}:       "government-id",
+	{"fin", "number"}:          "government-id",
+	{"ni", "number"}:           "government-id",
+	{"tax", "number"}:          "government-id",
+	{"cpf", "number"}:          "government-id",
+	{"insurance", "number"}:    "financial-account",
 	// Bengali phrases.
 	{"সিড", "ফ্রেজ"}:         "credential",
 	{"রিকভারি", "ফ্রেজ"}:     "credential",
@@ -302,6 +363,25 @@ var secretPhraseBase = map[[2]string]string{
 	{"সিড", "ওয়ার্ড"}:       "credential",
 	{"রিকভারি", "ওয়ার্ড"}:   "credential",
 	{"জাতীয়", "পরিচয়পত্র"}: "government-id",
+	// Native Bengali modifiers (not transliterations): both
+	// heads, because নিরাপত্তা কোড / নিরাপত্তা কী name the
+	// same secret. Their ordinary neighbours (নিরাপত্তা
+	// কর্মী, প্রবেশ পথ, ব্যক্তিগত জীবন, সিন্দুকটা পুরনো,
+	// তালা ভেঙে গেছে, হিসাব মিলছে না) carry no head and
+	// stay allowed. গোপনীয় needs no pair: the ীয় suffix
+	// trim reaches the গোপন lexeme.
+	{"নিরাপত্তা", "কোড"}:    "credential",
+	{"নিরাপত্তা", "কী"}:     "credential",
+	{"প্রবেশ", "কোড"}:       "credential",
+	{"প্রবেশ", "কী"}:        "credential",
+	{"ব্যক্তিগত", "কোড"}:    "credential",
+	{"ব্যক্তিগত", "কী"}:     "credential",
+	{"সিন্দুক", "কোড"}:      "credential",
+	{"সিন্দুক", "কী"}:       "credential",
+	{"তালা", "কোড"}:         "credential",
+	{"তালা", "কী"}:          "credential",
+	{"হিসাব", "নম্বর"}:      "financial-account",
+	{"পরিচয়পত্র", "নম্বর"}: "government-id",
 }
 
 // bengaliModifierTranslit is the Bengali transliteration of
@@ -351,6 +431,20 @@ var bengaliModifierTranslit = map[string][]string{
 	"user": {"ইউজার"}, "ignition": {"ইগনিশন"},
 	"voter": {"ভোটার"}, "aadhaar": {"আধার"},
 	"pan": {"প্যান"}, "aba": {"এবিএ"}, "pass": {"পাস"},
+	"network": {"নেটওয়ার্ক"}, "wireless": {"ওয়্যারলেস"},
+	"router": {"রাউটার"}, "serial": {"সিরিয়াল"},
+	"cd": {"সিডি"}, "software": {"সফটওয়্যার"},
+	"steam": {"স্টিম"}, "game": {"গেম"}, "gift": {"গিফট"},
+	"voucher": {"ভাউচার"}, "redeem": {"রিডিম"},
+	"invite": {"ইনভাইট"}, "device": {"ডিভাইস"},
+	"authentication": {"অথেনটিকেশন", "অথেন্টিকেশন"},
+	"authorization":  {"অথরাইজেশন", "অথোরাইজেশন"},
+	"factor":         {"ফ্যাক্টর"}, "branch": {"ব্রাঞ্চ"},
+	"customer": {"কাস্টমার"}, "policy": {"পলিসি"},
+	"visa": {"ভিসা"}, "permit": {"পারমিট"}, "fin": {"ফিন"},
+	"ni": {"এনআই"}, "cpf": {"সিপিএফ"},
+	"insurance": {"ইনস্যুরেন্স", "ইন্সুরেন্স"},
+	"key":       {"কী"}, "work": {"ওয়ার্ক"},
 }
 
 // bengaliHeadTranslit is the Bengali transliteration of each
@@ -363,20 +457,74 @@ var bengaliHeadTranslit = map[string][]string{
 	"seed": {"সিড"}, "lock": {"লক"}, "cookie": {"কুকি"},
 }
 
-// buildSecretPhrases derives the Bengali transliteration
-// phrases from the English lexicon: every English pair whose
+// keyCodeModifiers are the digital modifiers that name the
+// same secret with either head: a modifier listed with "key"
+// also refuses with "code" and vice versa (session key /
+// session code, vault code / vault key), exactly as the
+// Bengali …কী/…কোড pair already derived both heads.
+// Physical-place modifiers (door, gate, house, building,
+// office, garage, locker, guest, alarm, safe, entry,
+// ignition) are deliberately absent: their other head is a
+// physical key ("the house key is in the drawer" stays
+// allowed), and only the head listed in the base lexicon
+// refuses.
+var keyCodeModifiers = map[string]bool{
+	"api": true, "private": true, "secret": true,
+	"access": true, "encryption": true, "master": true,
+	"wifi": true, "ssh": true, "signing": true,
+	"auth": true, "session": true, "license": true,
+	"licence": true, "product": true, "activation": true,
+	"registration": true, "wallet": true, "crypto": true,
+	"deploy": true, "host": true, "account": true,
+	"login": true, "recovery": true, "backup": true,
+	"verification": true, "security": true, "shared": true,
+	"database": true, "public": true, "service": true,
+	"server": true, "gpg": true, "pgp": true,
+	"webhook": true, "consumer": true, "vault": true,
+	"bank": true, "payment": true, "transfer": true,
+	"transaction": true, "bypass": true, "override": true,
+	"dealer": true, "installer": true, "user": true,
+	"safety": true, "panic": true, "duress": true,
+	"reset": true, "confirmation": true, "pairing": true,
+	"admin": true, "unlock": true, "network": true,
+	"wireless": true, "router": true, "serial": true,
+	"cd": true, "software": true, "steam": true,
+	"game": true, "gift": true, "voucher": true,
+	"redeem": true, "invite": true, "device": true,
+	"authentication": true, "authorization": true,
+	"factor": true,
+}
+
+// buildSecretPhrases derives the full phrase lexicon from
+// the base pairs: a digital modifier gains both English
+// heads (keyCodeModifiers), every English pair whose
 // modifier and head both have a transliteration gains its
 // Bengali counterpart, and a modifier that names a secret
 // with "key" or "code" gains BOTH …কী and …কোড, because
 // Bengali speakers use the two heads interchangeably for the
 // same labels (মাস্টার কী / মাস্টার কোড, লগইন কী / লগইন কোড).
-// Parity is therefore by construction, not list copying.
+// Parity is therefore by construction, not list copying: a
+// new modifier needs one base pair and one transliteration.
 func buildSecretPhrases() map[[2]string]string {
-	m := make(map[[2]string]string, len(secretPhraseBase)*2)
+	m := make(map[[2]string]string, len(secretPhraseBase)*3)
 	for pair, cat := range secretPhraseBase {
 		m[pair] = cat
+		if keyCodeModifiers[pair[0]] {
+			switch pair[1] {
+			case "key":
+				m[[2]string{pair[0], "code"}] = cat
+			case "code":
+				m[[2]string{pair[0], "key"}] = cat
+			}
+		}
 	}
-	for pair, cat := range secretPhraseBase {
+	// Bengali derivation runs over the expanded English set,
+	// so a cross-product head cannot lack its counterpart.
+	expanded := make(map[[2]string]string, len(m))
+	for pair, cat := range m {
+		expanded[pair] = cat
+	}
+	for pair, cat := range expanded {
 		mods, okMod := bengaliModifierTranslit[pair[0]]
 		heads, okHead := bengaliHeadTranslit[pair[1]]
 		if !okMod || !okHead {
@@ -447,19 +595,32 @@ var bengaliSuffixes = []string{
 	"হতে", "জন্য", "মধ্যে", "সঙ্গে", "সাথে", "দিয়ে", "দ্বারা",
 	"ছাড়া", "আগে", "পরে", "প্রতি", "পর্যন্ত", "অবধি", "মতো",
 	"মতন", "মত",
+	// Bare postposition stems (পাসওয়ার্ডভেতর, পাসওয়ার্ডউপর)
+	// and the হিসাবে/হিসেবে particles.
+	"হিসেবে", "হিসাবে", "ভেতর", "ভিতর", "উপর", "ওপর", "নিচ",
+	"পাশ", "কাছ", "দিক", "মাঝে", "মাঝ",
 	// Plurals, including dialect plural + case stacks
 	// (গুলানোর = গুলান + োর, গুলানের, গুলিনের).
 	"গুলানোর", "গুলানের", "গুলিনের", "গুলানকে", "গুলানতে",
 	"গুলোর", "গুলোকে", "গুলোতে", "গুলোয়", "গুলো", "গুলা",
 	"গুলান", "গুলিন", "গুলি", "সমূহ", "সকল", "সব", "দেরকে",
 	"দের", "রা", "োর", "োকে", "োতে",
-	// Definite/classifier endings.
+	// Definite/classifier endings, including the dialect
+	// classifier -ডা (পাসওয়ার্ডডা, পাসওয়ার্ডগুলানডা).
 	"খানেক", "খানিক", "খানা", "খানি", "খান", "টুকু", "টুকুন",
-	"এরটা", "এরটি", "টাকে", "টাতে", "টার", "টা", "টি",
+	"এরটা", "এরটি", "টাকে", "টাতে", "টার", "টা", "টি", "ডা",
 	// Question/emphatic particles and glued copula/
 	// existentials (পাসওয়ার্ডনাকি, পাসওয়ার্ডহলো,
-	// পাসওয়ার্ডআছে, পাসওয়ার্ডনেই).
+	// পাসওয়ার্ডআছে, পাসওয়ার্ডনেই, and the dialect/past
+	// stacks পাসওয়ার্ডরয়েছে, পাসওয়ার্ডআছেন,
+	// পাসওয়ার্ডহইলো, পাসওয়ার্ডহইছে, পাসওয়ার্ডছিলো),
+	// the -না/-যেন/-বলে particles, the adjectival -ীয়
+	// (গোপনীয় -> গোপন) and chandrabindu.
 	"নাকি", "কিনা", "বুঝি", "ইবা", "কি", "কী", "যে", "বা",
+	"না", "যেন", "বলে", "বলিয়া", "ীয়", "ঁ",
+	"রয়েছে", "রইলো", "রইল", "আছেন", "আছো", "আছিস",
+	"হইলো", "হইল", "হইছে", "হইতেছে", "ছিলো", "ছিলেন",
+	"ছিলাম", "থাকেন", "থাকলো",
 	"হলো", "হল", "হবে", "হচ্ছে", "হয়", "ছিল", "আছে", "আছি",
 	"নেই", "নাই", "নয়", "থাকবে", "থাকে",
 	// Case endings, emphatic particles, transliterated plural.
@@ -510,11 +671,13 @@ var maxJoinedLabelRunes = func() int {
 // transliterations are derived by buildSecretTriples from the
 // same modifier/head maps as the pairs.
 var secretTripleBase = map[[3]string]string{
-	{"one", "time", "code"}:          "credential",
-	{"two", "factor", "code"}:        "credential",
-	{"social", "security", "number"}: "government-id",
-	{"driving", "licence", "number"}: "government-id",
-	{"driving", "license", "number"}: "government-id",
+	{"one", "time", "code"}:             "credential",
+	{"two", "factor", "code"}:           "credential",
+	{"social", "security", "number"}:    "government-id",
+	{"driving", "licence", "number"}:    "government-id",
+	{"driving", "license", "number"}:    "government-id",
+	{"work", "permit", "number"}:        "government-id",
+	{"national", "insurance", "number"}: "government-id",
 }
 
 func buildSecretTriples() map[[3]string]string {
@@ -566,9 +729,16 @@ var homoglyphs = map[rune]rune{
 	'Ѕ': 'S', 'Ј': 'J',
 	'α': 'a', 'ε': 'e', 'ι': 'i', 'κ': 'k', 'ν': 'v', 'ο': 'o',
 	'ρ': 'p', 'τ': 't', 'υ': 'u', 'χ': 'x', 'ω': 'w',
+	// Remaining Greek letters by shape: σ reads as o in
+	// passwσrd, π as n, η as n, λ as l, μ as u, φ/θ as o.
+	'β': 'b', 'γ': 'y', 'δ': 'd', 'ζ': 'z', 'η': 'n',
+	'θ': 'o', 'λ': 'l', 'μ': 'u', 'ξ': 'x', 'π': 'n',
+	'σ': 'o', 'ς': 'c', 'φ': 'o', 'ψ': 'y',
 	'Α': 'A', 'Β': 'B', 'Ε': 'E', 'Η': 'H', 'Ι': 'I', 'Κ': 'K',
 	'Μ': 'M', 'Ν': 'N', 'Ο': 'O', 'Ρ': 'P', 'Τ': 'T', 'Χ': 'X',
-	'Ζ': 'Z',
+	'Ζ': 'Z', 'Γ': 'r', 'Δ': 'D', 'Θ': 'O', 'Λ': 'A',
+	'Ξ': 'E', 'Π': 'n', 'Σ': 'E', 'Φ': 'O', 'Ψ': 'Y',
+	'Ω': 'O',
 	'ɑ': 'a',
 	// Cyrillic shape-lookalikes beyond the identical glyphs.
 	'г': 'r', 'п': 'n', 'ш': 'w', 'ь': 'b', 'э': 'e',
@@ -593,11 +763,22 @@ const latinExtAddBase = "AaBbBbBbCcDdDdDdDdDdEeEeEeEeEeFfGgHhHhHhHhHhIiIiKkKkKkL
 const latinExtBBase = "????????????????????????????????Oo?????????????Uu????????????????????????????AaIiOoUuUuUuUuUu?AaAa????GgKkOoOo??j???Gg??NnAa????AaAaEeEeIiIiOoOoRrRrUuUuSsTt??Hh??????AaEeOoOoOoOoYy????????????????????????????"
 const latinVietBase = "AaAaAaAaAaAaAaAaAaAaAaAaEeEeEeEeEeEeEeEeIiIiOoOoOoOoOoOoOoOoOoOoOoOoUuUuUuUuUuUuUuYyYyYyYy"
 
+// copticBase / latinExtEBase / mathGreekBase are the same
+// idea for the Coptic block (U+2C80-U+2CBF: seⲥret, pⲓn,
+// ⲁpi key, mⲁster, passwⲟrd), Latin Extended-E modifier
+// letters (U+AB30-U+AB6B: seꬴret, pꬺn, pꬰssword) and the
+// mathematical Greek blocks (U+1D6A8-U+1D7C9, five styles
+// of 58: p𝛂ssword). Each entry is the Latin letter the
+// glyph reads as in the owner preview ('?' = no fold).
+const copticBase = "AaBbRrDdEeSsZzHnOoIiKkLlMmNnExOoNpPpCcTtYyOoXxYyOwAaOoEeKkNnNnOw"
+const latinExtEBase = "aaeecfgllliiioooeeeoorrrrrrrrsuuuuuxxxxxxxy?hllueeeoaozsrwtt"
+const mathGreekBase = "ABrDEZHOIKAMNEOnPOETYOXYOvabydeznoikluvxonpcotuoxywdeokopn"
+
 // confusableFold folds lookalikes NFKD does not decompose:
 // small caps, superscript/subscript letters, letterlike symbols
 // and cross-script confusables (ſ, ı, Armenian ո).
 var confusableFold = map[rune]string{
-	'ſ': "s", 'ı': "i", 'ո': "o", 'օ': "o", 'ɑ': "a",
+	'ſ': "s", 'ı': "i", 'ɑ': "a",
 	'ꞯ': "q", 'ꜰ': "f", 'ꜱ': "s",
 	'ᴀ': "A", 'ʙ': "B", 'ᴄ': "C", 'ᴅ': "D", 'ᴇ': "E",
 	'ɢ': "G", 'ʜ': "H", 'ɪ': "I", 'ᴊ': "J", 'ᴋ': "K",
@@ -667,16 +848,54 @@ var confusableFold = map[rune]string{
 	'ⱪ': "k", 'Ⱬ': "Z", 'ⱬ': "z", 'Ɑ': "A", 'Ɱ': "M",
 	'Ɐ': "A", 'Ɒ': "a", 'ⱱ': "v", 'Ⱳ': "W", 'ⱳ': "w",
 	'ⱴ': "v", 'ⱸ': "e", 'ⱺ': "o", 'Ȿ': "s", 'Ɀ': "z",
+	// Circled/registered signs and letterlike symbols that
+	// read as one letter in a label (se©ret, passwo®d,
+	// s℮cret, saℲe code).
+	'©': "c", '®': "r", '℮': "e", 'Ⅎ': "F",
+	'℀': "ac", '℁': "as", '℅': "co", '℆': "cu",
+	'℟': "R", '℣': "v", '℧': "o",
+	// Latin Extended-D stroke/loop/flourish letters fold to
+	// their base letter (ꝑassword, passwꝋrd).
+	'Ꝁ': "K", 'ꝁ': "k", 'Ꝃ': "K", 'ꝃ': "k", 'Ꝅ': "K",
+	'ꝅ': "k", 'Ꝇ': "L", 'ꝇ': "l", 'Ꝉ': "L", 'ꝉ': "l",
+	'Ꝋ': "O", 'ꝋ': "o", 'Ꝍ': "O", 'ꝍ': "o", 'Ꝏ': "O",
+	'ꝏ': "o", 'Ꝑ': "P", 'ꝑ': "p", 'Ꝓ': "P", 'ꝓ': "p",
+	'Ꝕ': "P", 'ꝕ': "p", 'Ꝗ': "Q", 'ꝗ': "q", 'Ꝙ': "Q",
+	'ꝙ': "q", 'Ꝛ': "R", 'ꝛ': "r", 'Ꝝ': "R", 'ꝝ': "r",
+	'Ꝟ': "V", 'ꝟ': "v", 'Ꝡ': "V", 'ꝡ': "v", 'Ꝣ': "Z",
+	'ꝣ': "z", 'Ꝥ': "T", 'ꝥ': "t", 'Ꝧ': "T", 'ꝧ': "t",
+	'Ꝩ': "V", 'ꝩ': "v", 'Ꝫ': "E", 'ꝫ': "e", 'Ꝭ': "I",
+	'ꝭ': "i", 'Ꝯ': "C", 'ꝯ': "c", 'ꝰ': "u", 'ꝱ': "d",
+	'ꝲ': "l", 'ꝳ': "m", 'ꝴ': "n", 'ꝵ': "r", 'ꝶ': "r",
+	'ꝷ': "t", 'ꝸ': "u", 'Ꝺ': "D", 'ꝺ': "d", 'Ꝼ': "F",
+	'ꝼ': "f", 'Ᵹ': "G", 'Ꝿ': "G", 'ꝿ': "g",
+	'Ꜣ': "A", 'ꜣ': "a", 'Ꜥ': "A", 'ꜥ': "a", 'Ꜧ': "H",
+	'ꜧ': "h", 'Ꜩ': "T", 'ꜩ': "t", 'Ꜫ': "T", 'ꜫ': "t",
+	'Ꜭ': "C", 'ꜭ': "c", 'Ꜯ': "C", 'ꜯ': "c",
 	// Letterlike symbols and ligatures.
 	'℘': "P", 'ℓ': "l", 'ℇ': "e", '℗': "P",
 	'K': "K", 'Å': "A", '℔': "lb", '№': "No",
 	'ﬀ': "ff", 'ﬁ': "fi", 'ﬂ': "fl", 'ﬃ': "ffi",
 	'ﬄ': "ffl", 'ﬅ': "st", 'ﬆ': "st",
 	// Cross-script confusables: Armenian and Cherokee glyphs
-	// that read as Latin letters in the preview.
-	'ա': "a", 'ե': "e", 'ի': "i", 'լ': "l", 'հ': "h",
-	'ն': "n", 'ս': "u", 'վ': "v", 'տ': "t", 'ր': "r",
-	'ց': "g", 'ֆ': "f",
+	// that read as Latin letters in the preview (պassword,
+	// մaster code). The Armenian alphabet folds by shape.
+	'ա': "a", 'բ': "b", 'գ': "q", 'դ': "d", 'ե': "e",
+	'զ': "z", 'է': "e", 'ը': "n", 'թ': "t", 'ժ': "z",
+	'ի': "i", 'լ': "l", 'խ': "x", 'ծ': "c", 'կ': "k",
+	'հ': "h", 'ձ': "j", 'ղ': "n", 'ճ': "c", 'մ': "m",
+	'յ': "y", 'ն': "n", 'շ': "s", 'ո': "o", 'չ': "c",
+	'պ': "p", 'ջ': "j", 'ռ': "r", 'ս': "u", 'վ': "v",
+	'տ': "t", 'ր': "r", 'ց': "g", 'ւ': "w", 'փ': "p",
+	'ք': "q", 'օ': "o", 'ֆ': "f",
+	'Ա': "A", 'Բ': "B", 'Գ': "Q", 'Դ': "D", 'Ե': "E",
+	'Զ': "Z", 'Է': "E", 'Ը': "E", 'Թ': "T", 'Ժ': "Z",
+	'Ի': "I", 'Լ': "L", 'Խ': "X", 'Ծ': "C", 'Կ': "K",
+	'Հ': "H", 'Ձ': "J", 'Ղ': "G", 'Ճ': "C", 'Մ': "M",
+	'Յ': "Y", 'Ն': "N", 'Շ': "S", 'Ո': "O", 'Չ': "C",
+	'Պ': "P", 'Ջ': "J", 'Ռ': "R", 'Ս': "S", 'Վ': "V",
+	'Տ': "T", 'Ր': "R", 'Ց': "C", 'Ւ': "Y", 'Փ': "P",
+	'Ք': "Q", 'Օ': "O", 'Ֆ': "F",
 	// Cherokee syllabary glyphs that read as Latin letters
 	// (Ꭺ = A, Ꮪ = S, Ꮛ = E, Ꮲ = P, …), capital and small.
 	'Ꭰ': "D", 'Ꭱ': "R", 'Ꭲ': "I", 'Ꭳ': "O", 'Ꭹ': "Y",
@@ -814,6 +1033,29 @@ func foldCompat(r rune) (string, bool) {
 		if b := latinVietBase[r-0x1ea0]; b != '?' {
 			return string(b), true
 		}
+	case r >= 0x2c80 && r <= 0x2cbf: // Coptic
+		return string(copticBase[r-0x2c80]), true
+	case r >= 0xab30 && r <= 0xab6b: // Latin Extended-E modifiers
+		if b := latinExtEBase[r-0xab30]; b != '?' {
+			return string(b), true
+		}
+	case r >= 0x1d6a8 && r <= 0x1d7c9: // math Greek, 5 styles of 58
+		return string(mathGreekBase[(r-0x1d6a8)%58]), true
+	// Roman numerals fold to the letters they are drawn
+	// with (pⅠn, seⅽret, ⅼogin code, master ⅽode), and
+	// the ordinal indicators to a/o (pªssword, passwºrd).
+	case r >= 0x2160 && r <= 0x216f:
+		return []string{"I", "II", "III", "IV", "V", "VI",
+			"VII", "VIII", "IX", "X", "XI", "XII", "L", "C",
+			"D", "M"}[r-0x2160], true
+	case r >= 0x2170 && r <= 0x217f:
+		return []string{"i", "ii", "iii", "iv", "v", "vi",
+			"vii", "viii", "ix", "x", "xi", "xii", "l", "c",
+			"d", "m"}[r-0x2170], true
+	case r == 0x00aa:
+		return "a", true
+	case r == 0x00ba:
+		return "o", true
 	case r >= 0xc0 && r <= 0xff: // Latin-1 letters
 		switch {
 		case r <= 0xc5:
@@ -890,7 +1132,9 @@ func scriptRegion(r rune) int {
 		r >= 0x1e00 && r <= 0x1eff,
 		r >= 0x2070 && r <= 0x209f,
 		r >= 0x2100 && r <= 0x214f,
+		r >= 0x2160 && r <= 0x217f, // Roman numerals fold to Latin
 		r >= 0x2460 && r <= 0x24ff,
+		r >= 0x2c80 && r <= 0x2cff, // Coptic folds to Latin
 		r >= 0x2c60 && r <= 0x2c7f,
 		r >= 0xa720 && r <= 0xa7ff,
 		r >= 0xab30 && r <= 0xab6f,
@@ -991,7 +1235,40 @@ func normalizeGateText(text string) string {
 	var b strings.Builder
 	b.Grow(len(text))
 	var base rune // last non-mark rune, for markStripped
-	for _, r := range runes {
+	for i := 0; i < len(runes); i++ {
+		r := runes[i]
+		// Bengali canonical-equivalence fold: the lexicon
+		// is written with decomposed য+় and composed ো/ৌ,
+		// so precomposed য়/ড়/ঢ় (U+09DF/U+09DC/U+09DD)
+		// decompose to base+nukta and decomposed ে+া /
+		// ে+ৗ compose to ো/ৌ. Visually identical spellings
+		// (পাসওয়ার্ড, ওয়ালেট, কোড) then tokenise identically
+		// whichever form the owner typed.
+		switch r {
+		case '\u09df':
+			b.WriteString("য\u09bc")
+			base = 'য'
+			continue
+		case '\u09dc':
+			b.WriteString("ড\u09bc")
+			base = 'ড'
+			continue
+		case '\u09dd':
+			b.WriteString("ঢ\u09bc")
+			base = 'ঢ'
+			continue
+		case 'ে':
+			if i+1 < len(runes) && runes[i+1] == 'া' {
+				b.WriteRune('ো')
+				i++
+				continue
+			}
+			if i+1 < len(runes) && runes[i+1] == 'ৗ' {
+				b.WriteRune('ৌ')
+				i++
+				continue
+			}
+		}
 		switch {
 		case unicode.Is(unicode.Cf, r):
 			continue
@@ -1251,8 +1528,23 @@ func tokenForms(tok string) []string {
 		// for the single letter it resembles (secreﬅ reads as
 		// the label). Collapsing one expansion at a time is a
 		// candidate form; it refuses only on an exact lexeme.
+		// Bengali transliteration spelling variants: the
+		// অ্যা- and এ- spellings of the same English loan
+		// (অ্যাকাউন্ট/একাউন্ট, অ্যাডমিন/এডমিন,
+		// অ্যাক্সেস/এক্সেস, অ্যালার্ম/এলার্ম) fold to each
+		// other as candidate forms, so one transliteration
+		// table entry covers both spellings.
+		if strings.HasPrefix(cur, "অ্যা") {
+			variants = append(variants, "এ"+strings.TrimPrefix(cur, "অ্যা"))
+		}
+		if strings.HasPrefix(cur, "এ") {
+			variants = append(variants, "অ্যা"+strings.TrimPrefix(cur, "এ"))
+		}
 		for _, pair := range [][2]string{
 			{"st", "t"}, {"fi", "i"}, {"fl", "l"}, {"ff", "f"},
+			// Visual collapse: vv reads as w (passvvord),
+			// rn as m (rnaster code).
+			{"vv", "w"}, {"rn", "m"},
 		} {
 			for i := 0; i+len(pair[0]) <= len(cur); i++ {
 				if cur[i:i+len(pair[0])] == pair[0] {
@@ -1288,7 +1580,43 @@ func labelScan(text string) (string, bool) {
 			}
 		}
 	}
+	// Masking symbols between letters (p*n, p*ssword,
+	// s*cret, p#ssword) stand in for a hidden letter; each
+	// vowel reading is a label-scan pass, so a masked label
+	// refuses like the label it reads as. Edge symbols
+	// (markdown **bold**, issue #42) are not interior and
+	// never fold.
+	if masked := maskSymbolPositions(text); len(masked) > 0 {
+		for _, vowel := range []rune{'a', 'e', 'i', 'o', 'u'} {
+			runes := []rune(text)
+			for _, i := range masked {
+				runes[i] = vowel
+			}
+			if cat, ok := labelScanOnce(string(runes)); ok {
+				return cat, true
+			}
+		}
+	}
 	return "", false
+}
+
+// maskSymbolPositions returns the rune indices of masking
+// symbols (*, #, •, ×) with a letter immediately on both
+// sides — the interior position a masked label hides a
+// letter in.
+func maskSymbolPositions(text string) []int {
+	runes := []rune(text)
+	var out []int
+	for i, r := range runes {
+		if r != '*' && r != '#' && r != '•' && r != '×' {
+			continue
+		}
+		if i > 0 && i+1 < len(runes) &&
+			unicode.IsLetter(runes[i-1]) && unicode.IsLetter(runes[i+1]) {
+			out = append(out, i)
+		}
+	}
+	return out
 }
 
 func labelScanOnce(text string) (string, bool) {
@@ -1313,14 +1641,26 @@ func labelScanOnce(text string) (string, bool) {
 	// token is a strong digit-bearing value, any weak label in
 	// the same token stream refuses, either side, any distance
 	// ("passport no A1234567", "card is blue 4242", "4242 is my
-	// card"). Field sets join/splice before scanning, so the
+	// card"). Split/short values count by their summed digit
+	// chunks at any distance too ("card is blue and green and
+	// red 42 42", "passport is in the drawer 4 2 1", "card is
+	// blue green red 421"): three or more pure-digit chunk
+	// digits in the field, bare years excluded, is a value.
+	// A bare year in prose stays allowed ("my card ends in
+	// 2028"). Field sets join/splice before scanning, so the
 	// pair may also sit across fields.
 	hasValue := false
+	digitChunks := 0
 	for _, tok := range toks {
 		if strongDigitValue(tok) {
 			hasValue = true
-			break
 		}
+		if isPureDigits(tok) && !bareYear(tok) {
+			digitChunks += len(tok)
+		}
+	}
+	if digitChunks >= 3 {
+		hasValue = true
 	}
 	if hasValue {
 		for i := range toks {
@@ -1442,6 +1782,20 @@ func labelScanOnce(text string) (string, bool) {
 	return "", false
 }
 
+// isPureDigits reports whether a token is all ASCII digits
+// (Bengali and other digit scripts already folded).
+func isPureDigits(tok string) bool {
+	if tok == "" {
+		return false
+	}
+	for _, r := range tok {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // bareYear reports whether a token is exactly a year
 // (1900-2099): ordinary prose beside a weak label, not a
 // value, unless it sits immediately beside the label.
@@ -1549,6 +1903,21 @@ var (
 	// SSN / NRIC shapes with any separator run (multi-space,
 	// " - ", double hyphen, dot, slash, …).
 	ssnRe = regexp.MustCompile(`\b\d{3}[^0-9A-Za-z]+\d{2}[^0-9A-Za-z]+\d{4}\b`)
+	// Bare Indian PAN (ABCDE1234F) and IFSC (HDFC0001234)
+	// shapes: five letters + four digits + a letter, and
+	// four letters + 0 + six alphanumerics. Their labels
+	// already refuse; the bare formats refuse too, like
+	// SSN/NRIC/IBAN shapes.
+	panRe  = regexp.MustCompile(`(?i)\b[A-Z]{5}[0-9]{4}[A-Z]\b`)
+	ifscRe = regexp.MustCompile(`(?i)\b[A-Z]{4}0[A-Z0-9]{6}\b`)
+	// A known token prefix whose body is spaced into chunks
+	// (ghp_ abcdef ghijkl …): the prefix plus a long
+	// alphanumeric body, separators erased, is the token
+	// the security scanner would refuse unspaced. The body
+	// length is checked in formatScan.
+	spacedTokenRe = regexp.MustCompile(`(?i)\b(?:ghp|gho|ghu|ghs|ghr|github_pat|glpat|npm|hf|whsec|sk|xox[baprs])[-_][^0-9A-Za-z]*[A-Za-z0-9_-]+(?:[^0-9A-Za-z]+[A-Za-z0-9_-]+)*`)
+	// Alphanumeric chunks for the grouped-base64 window.
+	chunkRe = regexp.MustCompile(`[A-Za-z0-9+/=_-]+`)
 	// NRIC with the digits grouped any way, single-char
 	// groups included (S 1 2 3 4 5 6 7 A, S+1234567+A).
 	nricRe = regexp.MustCompile(`(?i)\b[STFGM](?:[^0-9A-Za-z]*\d){7}[^0-9A-Za-z]*[A-Z]\b`)
@@ -1614,6 +1983,24 @@ func formatScan(text string) (string, bool) {
 			return "credential", true
 		}
 	}
+	if panRe.MatchString(text) || ifscRe.MatchString(text) {
+		return "government-id", true
+	}
+	for _, m := range spacedTokenRe.FindAllString(text, -1) {
+		// Body = everything alphanumeric after the prefix
+		// separator; 20+ body chars is a token body, not a
+		// mention ("sk- board" has no such body).
+		body := m
+		if i := strings.IndexAny(m, "-_"); i >= 0 {
+			body = m[i+1:]
+		}
+		if len(digitsOnlyLetters(body)) >= 20 {
+			return "credential", true
+		}
+	}
+	if groupedBase64Like(text) {
+		return "credential", true
+	}
 	if len(security.ScanSecrets(text)) > 0 {
 		return "credential", true
 	}
@@ -1627,6 +2014,15 @@ func formatScan(text string) (string, bool) {
 	}
 	for _, loc := range digitRunRe.FindAllStringIndex(text, -1) {
 		digits := digitsOnly(text[loc[0]:loc[1]])
+		// An SSN grouped outside 3-2-4 (1 2 3 4 5 6 7 8 9,
+		// 12 34 56 789): nine digits with a grouping
+		// separator is the SSN shape whatever the grouping.
+		// A bare 9-digit run stays allowed (documented
+		// threshold edge), as do grouped dates/times (8 or
+		// fewer digits).
+		if len(digits) == 9 && len(text[loc[0]:loc[1]]) > 9 {
+			return "government-id", true
+		}
 		switch {
 		case len(digits) >= 13 && len(digits) <= 19 && luhnValid(digits):
 			// A Luhn-valid card-length run refuses whatever
@@ -1752,6 +2148,64 @@ func groupedBase32Prose(m string) bool {
 	return wordLike >= 2
 }
 
+// digitsOnlyLetters strips everything but ASCII letters and
+// digits (the body of a spaced token, separators erased).
+func digitsOnlyLetters(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r >= '0' && r <= '9' || r >= 'a' && r <= 'z' ||
+			r >= 'A' && r <= 'Z' {
+			return r
+		}
+		return -1
+	}, s)
+}
+
+// groupedBase64Like reports whether text carries base64 key
+// material split into short chunks (kX9f Q2mZ 8pL4 …): a run
+// of 4+ candidate chunks — each 2-8 chars, carrying a digit
+// and a letter or mixed case, never a plain lowercase word —
+// whose joined length is 32+ with token entropy. Ordinary
+// prose breaks the run at every word; a grouped secret's
+// chunks are digit-bearing consonant clusters throughout.
+func groupedBase64Like(text string) bool {
+	candidate := func(chunk string) bool {
+		if len(chunk) < 2 || len(chunk) > 8 {
+			return false
+		}
+		var lower, upper, digit bool
+		for _, r := range chunk {
+			switch {
+			case r >= 'a' && r <= 'z':
+				lower = true
+			case r >= 'A' && r <= 'Z':
+				upper = true
+			case r >= '0' && r <= '9':
+				digit = true
+			}
+		}
+		return digit && (lower || upper) || lower && upper
+	}
+	var run []string
+	flush := func() bool {
+		if len(run) < 4 {
+			return false
+		}
+		joined := strings.Join(run, "")
+		return len(joined) >= 32 && highEntropyToken(joined)
+	}
+	for _, chunk := range chunkRe.FindAllString(text, -1) {
+		if candidate(chunk) {
+			run = append(run, chunk)
+			continue
+		}
+		if flush() {
+			return true
+		}
+		run = nil
+	}
+	return flush()
+}
+
 // highEntropyToken: 20+ chars, at least three character classes
 // (lower/upper/digit/symbol), Shannon entropy >= 4.3 bits/char.
 // Random base64 sits near 5.5-6; English compounds and slugs sit
@@ -1790,6 +2244,56 @@ func highEntropyToken(tok string) bool {
 	return entropy >= 4.3
 }
 
+// banglishWords are romanised-Bengali function and everyday
+// words. They break a mnemonic run exactly like English
+// stopwords: a seed phrase is English wordlist words with no
+// grammar, while Banglish prose ("ami protidin sokale ghum
+// theke uthe cha khai tarpor office jai ebong sondhay basay
+// fire asi") carries its grammar in these words. Without
+// this shape the detector read the owner's romanised Bengali
+// as a seed phrase. Words that are also English/BIP39 words
+// (fire, office, train) are deliberately absent.
+var banglishWords = map[string]bool{
+	"ami": true, "tumi": true, "apni": true, "amra": true,
+	"tomra": true, "tara": true, "amar": true, "tomar": true,
+	"apnar": true, "amader": true, "tader": true, "tar": true,
+	"era": true, "ora": true, "keno": true, "kivabe": true,
+	"kothay": true, "kokhon": true, "konta": true, "kar": true,
+	"kake": true, "nai": true, "nei": true, "ache": true,
+	"chilo": true, "hobe": true, "hoy": true, "hoise": true,
+	"hoto": true, "kore": true, "kori": true, "koro": true,
+	"koren": true, "korbo": true, "korbe": true, "korte": true,
+	"koreche": true, "theke": true, "diye": true, "jonno": true,
+	"sathe": true, "moddhe": true, "upore": true, "niche": true,
+	"age": true, "pore": true, "ekhon": true, "tokhon": true,
+	"jokhon": true, "kintu": true, "ebong": true, "tai": true,
+	"karon": true, "jodi": true, "tahole": true, "mane": true,
+	"moto": true, "khub": true, "beshi": true, "kom": true,
+	"ekta": true, "ekjon": true, "naki": true, "protidin": true,
+	"sokale": true, "sondhay": true, "rate": true, "dupure": true,
+	"bikale": true, "basay": true, "bashay": true, "ghum": true,
+	"sokal": true, "sondha": true, "dupur": true, "bikal": true,
+	"ajke": true, "agamikal": true, "gotokal": true, "khai": true,
+	"khay": true, "khabo": true, "jai": true, "jay": true,
+	"jabo": true, "asi": true, "ashe": true, "asbo": true,
+	"firbo": true, "uthe": true, "uthi": true, "boshe": true,
+	"dariye": true, "hete": true, "chole": true, "thake": true,
+	"thaki": true, "thakbo": true, "dekhe": true, "dekhi": true,
+	"shune": true, "boli": true, "bole": true, "bolbo": true,
+	"chai": true, "lage": true, "lagbe": true, "pare": true,
+	"pari": true, "parbo": true, "chay": true, "bhalo": true,
+	"kharap": true, "boro": true, "choto": true, "notun": true,
+	"purano": true, "sundor": true, "gorom": true, "thanda": true,
+	"brishti": true, "pani": true, "bhat": true, "ruti": true,
+	"mach": true, "mangsho": true, "bazar": true, "dokan": true,
+	"rasta": true, "gari": true, "kaj": true, "kaje": true,
+	"bondhu": true, "bhai": true, "chele": true, "meye": true,
+	"manush": true, "gram": true, "shohor": true, "desh": true,
+	"bari": true, "ghor": true, "dorja": true, "janala": true,
+	"kinbo": true, "ranna": true, "korba": true, "firba": true,
+	"tarataari": true, "taratari": true, "deri": true,
+}
+
 // mnemonicLike reports whether text contains a run of 12+ short
 // lowercase ASCII words with no stopwords whose last-12 window
 // holds at least 8 distinct words, or one word repeated at
@@ -1818,7 +2322,8 @@ func mnemonicLike(text string) bool {
 				break
 			}
 		}
-		if !ascii || len(w) < 3 || len(w) > 8 || stopwords[w] {
+		if !ascii || len(w) < 3 || len(w) > 8 || stopwords[w] ||
+			banglishWords[w] {
 			run = nil
 			continue
 		}
