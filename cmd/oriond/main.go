@@ -828,6 +828,8 @@ func run(args []string) int {
 		return picker.Show(ctx, gw, chatID, senderID)
 	}
 	registry := messaging.DefaultRegistry(env)
+	// Group addressing (M-J5): /cmd@OtherBot is not ours to run.
+	registry.SetBotUsername(username)
 	// A menu failure must not kill the daemon: log and keep polling.
 	if err := gw.SetMyCommands(ctx, registry.BotCommands()); err != nil {
 		fmt.Fprintf(os.Stderr, "oriond: warning: setMyCommands failed (the / menu will be stale): %v\n", err)
@@ -1577,7 +1579,7 @@ func buildTurnHandler(a *app.App, store *messaging.SessionStore, registry *messa
 			// touch another chat), but nothing isolates a
 			// restart. A non-owner is refused with a reply, not
 			// a handler error.
-			if name, _, ok := messaging.Parse(text); ok && name == "restart" {
+			if name, _, ok := messaging.ParseForBot(text, botUsername); ok && name == "restart" {
 				if senderID != ownerID {
 					return "⛔ /restart is owner-only. Your chat can use every other command, but only the owner can restart the daemon for everyone.", nil, nil
 				}

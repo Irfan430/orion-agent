@@ -489,6 +489,20 @@ func renderTypedMemories(mems []TypedMemory, now time.Time) string {
 type Registry struct {
 	mu   sync.RWMutex
 	cmds map[string]Command
+	// botUsername is this bot's Telegram username (no "@"),
+	// set by the daemon from getMe. A group command addressed
+	// to a different bot (/model@OtherBot) is not ours to run.
+	// Empty (CLI, hand-built registries) keeps strip-and-run.
+	botUsername string
+}
+
+// SetBotUsername records this bot's Telegram username so Dispatch
+// can ignore commands addressed to another bot in a group
+// (M-J5). Call before polling starts; it must not race Dispatch.
+func (r *Registry) SetBotUsername(username string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.botUsername = strings.TrimPrefix(strings.TrimSpace(username), "@")
 }
 
 // NewRegistry returns an empty registry.
@@ -561,18 +575,16 @@ func isValidBotCommandName(name string) bool {
 	return true
 }
 
-// Parse splits text into a command name and arguments. It accepts
-// "/name args" and "/name@botname args" (the @botname form is what
-// Telegram sends in groups). A lone "/" is not a command, and text
-// not starting with "/" is not a command. The name is lower-cased.
-func Parse(text string) (name, args string, ok bool) {
+// parseCommandToken splits text into command name, arguments and
+// the @mention the command was addressed to ("" when unaddressed).
+func parseCommandToken(text string) (name, args, mention string, ok bool) {
 	text = strings.TrimSpace(text)
 	if !strings.HasPrefix(text, "/") {
-		return "", "", false
+		return "", "", "", false
 	}
 	rest := strings.TrimSpace(text[1:])
 	if rest == "" {
-		return "", "", false
+		return "", "", "", false
 	}
 	// The command token ends at the first space (or the end).
 	token := rest
@@ -580,12 +592,42 @@ func Parse(text string) (name, args string, ok bool) {
 		token = rest[:i]
 		args = strings.TrimSpace(rest[i+1:])
 	}
-	// Strip a "@botname" suffix from the token.
+	// Split a "@botname" suffix from the token: in a group,
+	// Telegram addresses a command to one bot that way.
 	if i := strings.IndexByte(token, '@'); i >= 0 {
+		mention = token[i+1:]
 		token = token[:i]
 	}
 	name = strings.ToLower(strings.TrimSpace(token))
 	if name == "" {
+		return "", "", "", false
+	}
+	return name, args, mention, true
+}
+
+// Parse splits text into a command name and arguments. It accepts
+// "/name args" and "/name@botname args" (the @botname form is what
+// Telegram sends in groups). A lone "/" is not a command, and text
+// not starting with "/" is not a command. The name is lower-cased.
+// Parse ignores WHO the command was addressed to; ParseForBot is
+// the addressing-aware form.
+func Parse(text string) (name, args string, ok bool) {
+	name, args, _, ok = parseCommandToken(text)
+	return name, args, ok
+}
+
+// ParseForBot is Parse plus group addressing (M-J5): a command
+// addressed to a different bot ("/restart@OtherBot" when botUsername
+// is ours) is not a command for us and reports ok=false. An
+// unaddressed command, one addressed to us (any case), or any
+// command when botUsername is unknown, parses as Parse does.
+func ParseForBot(text, botUsername string) (name, args string, ok bool) {
+	name, args, mention, ok := parseCommandToken(text)
+	if !ok {
+		return "", "", false
+	}
+	botUsername = strings.TrimPrefix(strings.TrimSpace(botUsername), "@")
+	if mention != "" && botUsername != "" && !strings.EqualFold(mention, botUsername) {
 		return "", "", false
 	}
 	return name, args, true
@@ -597,9 +639,18 @@ func Parse(text string) (name, args string, ok bool) {
 // reply, not an error — the user mistyped, the daemon did not fail.
 // A nil env is a wiring bug and is returned as an error.
 func (r *Registry) Dispatch(ctx context.Context, env *CommandEnv, text string) (reply string, handled bool, err error) {
-	name, args, ok := Parse(text)
+	name, args, mention, ok := parseCommandToken(text)
 	if !ok {
 		return "", false, nil
+	}
+	r.mu.RLock()
+	botUsername := r.botUsername
+	r.mu.RUnlock()
+	if mention != "" && botUsername != "" && !strings.EqualFold(mention, botUsername) {
+		// Addressed to another bot in a shared group: handled
+		// silently — no reply, no handler, and no agent turn
+		// on text that was never meant for us (M-J5).
+		return "", true, nil
 	}
 	if env == nil {
 		return "", true, errors.New("messaging: command env is nil")
@@ -608,6 +659,9 @@ func (r *Registry) Dispatch(ctx context.Context, env *CommandEnv, text string) (
 	cmd, found := r.cmds[name]
 	r.mu.RUnlock()
 	if !found {
+		if suggestion := r.suggestCommand(name); suggestion != "" {
+			return fmt.Sprintf("Unknown command /%s. Did you mean /%s? Send /help for the command list.", name, suggestion), true, nil
+		}
 		return fmt.Sprintf("Unknown command /%s. Send /help for the command list.", name), true, nil
 	}
 	reply, err = cmd.Handler(ctx, env, args)
@@ -1595,4 +1649,41 @@ func onOff(b bool) string {
 		return "on"
 	}
 	return "off"
+}
+
+// suggestCommand returns the registered command nearest to a
+// mistyped name (edit distance at most 2, ties broken by sorted
+// order), or "" when nothing is near — a suggestion is offered
+// only when it is probably the command meant (M-J5).
+func (r *Registry) suggestCommand(name string) string {
+	best, bestDist := "", 3 // accept distance <= 2 only
+	for _, c := range r.Commands() {
+		if d := editDistance(name, c.Name); d < bestDist {
+			best, bestDist = c.Name, d
+		}
+	}
+	return best
+}
+
+// editDistance is the Levenshtein distance between two command
+// names, in runes (a Bengali alias is a valid command name here).
+func editDistance(a, b string) int {
+	ra, rb := []rune(a), []rune(b)
+	prev := make([]int, len(rb)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(ra); i++ {
+		cur := make([]int, len(rb)+1)
+		cur[0] = i
+		for j := 1; j <= len(rb); j++ {
+			cost := 0
+			if ra[i-1] != rb[j-1] {
+				cost = 1
+			}
+			cur[j] = min(prev[j]+1, cur[j-1]+1, prev[j-1]+cost)
+		}
+		prev = cur
+	}
+	return prev[len(rb)]
 }

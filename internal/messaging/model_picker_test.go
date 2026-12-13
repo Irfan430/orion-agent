@@ -209,37 +209,43 @@ func TestModelPickerRoute(t *testing.T) {
 	}{
 		{"deepseek", "deepseek-chat", "deepseek-flash", true, "deepseek/deepseek-chat"},
 		{"openai", "gpt-4o-mini", "", false, "openai/gpt-4o-mini"},
-		// A slashed model id is the bare provider route, and
-		// only when it IS the configured model.
-		{"openrouter", "deepseek/deepseek-chat", "deepseek/deepseek-chat", true, "openrouter"},
-		{"openrouter", "deepseek/deepseek-chat", "deepseek/deepseek-chat-v3", true, ""},
-		{"openrouter", "deepseek/deepseek-chat", "", false, ""},
+		// M-J5: a slashed vendor/model id travels in the route
+		// (provider/vendor/model), configured or not.
+		{"openrouter", "deepseek/deepseek-chat", "deepseek/deepseek-chat", true, "openrouter/deepseek/deepseek-chat"},
+		{"openrouter", "deepseek/deepseek-chat", "deepseek/deepseek-chat-v3", true, "openrouter/deepseek/deepseek-chat"},
+		{"openrouter", "meta/muse-ember-1.1:free", "", false, "openrouter/meta/muse-ember-1.1:free"},
 		{"", "deepseek-chat", "", false, ""},
 		{"deepseek", "", "", false, ""},
 	}
 	for _, tc := range cases {
-		if got := modelPickerRoute(tc.provider, tc.model, tc.configured, tc.configuredOK); got != tc.want {
+		if got := modelPickerRoute(tc.provider, tc.model); got != tc.want {
 			t.Errorf("route(%q, %q) = %q, want %q", tc.provider, tc.model, got, tc.want)
 		}
 	}
 }
 
 func TestModelPickerChoices(t *testing.T) {
-	choices := modelPickerChoices("openrouter", []string{"deepseek/deepseek-chat"}, "deepseek/deepseek-chat", true)
-	if len(choices) != 1 || choices[0].label != "deepseek/deepseek-chat" || choices[0].route != "openrouter" {
-		t.Fatalf("openrouter choices = %+v, want one {deepseek/deepseek-chat, openrouter}", choices)
+	choices := modelPickerChoices("openrouter", []string{"deepseek/deepseek-chat"}, "deepseek/deepseek-chat", true, 7429947930)
+	if len(choices) != 1 || choices[0].label != "deepseek/deepseek-chat" || choices[0].route != "openrouter/deepseek/deepseek-chat" {
+		t.Fatalf("openrouter choices = %+v, want one {deepseek/deepseek-chat, openrouter/deepseek/deepseek-chat}", choices)
 	}
-	// A slashed priced model that is NOT the configured model is
-	// not offered (the picker must never build a route
-	// ResolveRoute would reject) — but the configured model
-	// itself always is, as the bare provider route.
-	choices = modelPickerChoices("openrouter", []string{"deepseek/deepseek-chat"}, "other/model", true)
-	if len(choices) != 1 || choices[0].label != "other/model" || choices[0].route != "openrouter" {
-		t.Errorf("choices = %+v, want only the configured {other/model, openrouter}", choices)
+	// M-J5: a slashed priced model that is NOT the configured
+	// model IS offered now (its route resolves), alongside the
+	// configured model.
+	choices = modelPickerChoices("openrouter", []string{"deepseek/deepseek-chat"}, "other/model", true, 7429947930)
+	if len(choices) != 2 || choices[0].route != "openrouter/deepseek/deepseek-chat" || choices[1].route != "openrouter/other/model" {
+		t.Errorf("choices = %+v, want both slashed models with vendor/model routes", choices)
 	}
-	choices = modelPickerChoices("deepseek", []string{"deepseek-chat", "deepseek-flash"}, "deepseek-flash", true)
+	choices = modelPickerChoices("deepseek", []string{"deepseek-chat", "deepseek-flash"}, "deepseek-flash", true, 7429947930)
 	if len(choices) != 2 || choices[0].route != "deepseek/deepseek-chat" || choices[1].route != "deepseek/deepseek-flash" {
 		t.Errorf("deepseek choices = %+v, want provider/model routes", choices)
+	}
+	// A model whose callback_data would exceed Telegram's
+	// 64-byte cap is skipped, not sent to fail the keyboard.
+	long := "some-very-long-vendor/some-very-long-model-name-here:free"
+	choices = modelPickerChoices("openrouter", []string{long, "deepseek/deepseek-chat"}, "", false, 7429947930)
+	if len(choices) != 1 || choices[0].label != "deepseek/deepseek-chat" {
+		t.Errorf("choices = %+v, want the over-cap model skipped", choices)
 	}
 }
 
@@ -313,7 +319,7 @@ func TestModelPickerCallbackDataUnderCap(t *testing.T) {
 				}
 			}
 		}
-		for _, c := range modelPickerChoices(provider, models, configured, configuredOK) {
+		for _, c := range modelPickerChoices(provider, models, configured, configuredOK, 7429947930) {
 			data := modelPickerData("m", c.route, requester)
 			if len(data) > 64 {
 				t.Errorf("model button %q data %q %d bytes, over cap", c.label, data, len(data))
@@ -468,9 +474,8 @@ func TestModelPickerBackReshowsProviders(t *testing.T) {
 }
 
 func TestModelPickerOpenRouterSwitchesBare(t *testing.T) {
-	// openrouter's only model is a slashed id: the model button
-	// must switch the BARE provider route, never
-	// "openrouter/deepseek/deepseek-chat" (ResolveRoute rejects it).
+	// M-J5: openrouter's slashed model button carries the full
+	// vendor/model route "openrouter/deepseek/deepseek-chat".
 	stub := testPickerStub()
 	picker := newTestPicker(stub, 77)
 	gw := &recordingPickerGateway{}
@@ -483,15 +488,15 @@ func TestModelPickerOpenRouterSwitchesBare(t *testing.T) {
 	if len(rows) != 2 || rows[0][0].Text != "deepseek/deepseek-chat" {
 		t.Fatalf("openrouter model rows = %+v, want one model button", rows)
 	}
-	if rows[0][0].CallbackData != "mdl:m:openrouter:7429947930" {
-		t.Errorf("openrouter model data = %q, want the bare provider route", rows[0][0].CallbackData)
+	if rows[0][0].CallbackData != "mdl:m:openrouter/deepseek/deepseek-chat:7429947930" {
+		t.Errorf("openrouter model data = %q, want the vendor/model route", rows[0][0].CallbackData)
 	}
-	q = testPickerQuery("q2", "mdl:m:openrouter:7429947930", 7429947930, 111, 2)
+	q = testPickerQuery("q2", "mdl:m:openrouter/deepseek/deepseek-chat:7429947930", 7429947930, 111, 2)
 	if err := picker.HandleCallback(ctx, gw, q); err != nil {
 		t.Fatalf("model tap: %v", err)
 	}
-	if len(stub.switches) != 1 || stub.switches[0] != "openrouter" {
-		t.Fatalf("switches = %v, want [openrouter]", stub.switches)
+	if len(stub.switches) != 1 || stub.switches[0] != "openrouter/deepseek/deepseek-chat" {
+		t.Fatalf("switches = %v, want [openrouter/deepseek/deepseek-chat]", stub.switches)
 	}
 }
 

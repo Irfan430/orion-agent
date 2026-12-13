@@ -116,8 +116,18 @@ func (g *TelegramGateway) SetMyCommands(ctx context.Context, cmds []BotCommand) 
 	return err
 }
 
-// splitMessage splits text into chunks of at most MaxMessageLength runes,
-// so multi-byte characters are never split mid-rune.
+// splitMessage splits text into chunks of at most MaxMessageLength
+// runes, so multi-byte characters are never split mid-rune. A
+// chunk break lands on a paragraph break when one sits in the
+// last splitBoundaryWindow runes before the cap, else on a word
+// boundary there, else hard at the cap (one huge token) — a long
+// reply reads as ordered paragraphs, not mid-word fragments
+// (M-J5). Chunks reassemble byte-for-byte: the boundary character
+// stays at the end of its chunk. The whole-message and streamed
+// paths share this splitter, so both deliver the same chunks in
+// the same order.
+const splitBoundaryWindow = 512
+
 func splitMessage(text string) []string {
 	runes := []rune(text)
 	if len(runes) <= MaxMessageLength {
@@ -125,8 +135,25 @@ func splitMessage(text string) []string {
 	}
 	chunks := make([]string, 0, len(runes)/MaxMessageLength+1)
 	for len(runes) > MaxMessageLength {
-		chunks = append(chunks, string(runes[:MaxMessageLength]))
-		runes = runes[MaxMessageLength:]
+		cut := MaxMessageLength
+		windowStart := MaxMessageLength - splitBoundaryWindow
+		// Prefer the last paragraph break in the window, then
+		// the last space; the cut is just after the boundary.
+		for _, boundary := range []rune{'\n', ' '} {
+			found := -1
+			for i := MaxMessageLength - 1; i >= windowStart; i-- {
+				if runes[i] == boundary {
+					found = i
+					break
+				}
+			}
+			if found >= 0 {
+				cut = found + 1
+				break
+			}
+		}
+		chunks = append(chunks, string(runes[:cut]))
+		runes = runes[cut:]
 	}
 	if len(runes) > 0 {
 		chunks = append(chunks, string(runes))

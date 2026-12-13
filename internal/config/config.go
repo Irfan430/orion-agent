@@ -2521,10 +2521,17 @@ func (c *Config) ResolveRoute(route string) (provider, modelName string, err err
 	providerPart, modelPart := route, ""
 	if i := strings.Index(route, "/"); i >= 0 {
 		providerPart, modelPart = route[:i], route[i+1:]
-		// A slash promises a model: an empty or slashed model
-		// part is a malformed route, not a bare provider.
-		if strings.TrimSpace(modelPart) == "" || strings.Contains(modelPart, "/") {
-			return "", "", fmt.Errorf("config: invalid route %q (want provider or provider/model)", route)
+		// A slash promises a model. The model is everything
+		// after the FIRST slash, slashes included: a
+		// vendor/model id (openrouter's deepseek/deepseek-chat,
+		// or-free's meta/muse-ember-1.1:free) travels in the
+		// route as provider/vendor/model (M-J5). Empty
+		// segments ("openrouter//x", a trailing slash) are a
+		// typo, not a model id, and stay malformed.
+		trimmed := strings.TrimSpace(modelPart)
+		if trimmed == "" || strings.HasPrefix(trimmed, "/") ||
+			strings.HasSuffix(trimmed, "/") || strings.Contains(trimmed, "//") {
+			return "", "", fmt.Errorf("config: invalid route %q (want provider or provider/vendor/model)", route)
 		}
 	}
 	provider = strings.ToLower(strings.TrimSpace(providerPart))

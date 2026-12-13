@@ -40,11 +40,11 @@
 // split is last-colon, never first-colon.
 //
 // Routes: a model button carries the /model route that selects it.
-// ResolveRoute rejects a model part containing "/", so a
-// vendor/model id (openrouter's deepseek/deepseek-chat) cannot
-// travel in a route: it is addressable only as its provider's
-// configured model, i.e. the bare provider route — and only when
-// it IS that model. Models with no valid route are not offered.
+// A vendor/model id (openrouter's deepseek/deepseek-chat) travels
+// in the route as provider/vendor/model (M-J5: ResolveRoute splits
+// on the first slash only), so every priced model is offerable —
+// except one whose callback_data would exceed Telegram's 64-byte
+// cap, which is skipped (the typed /model route still works).
 //
 // A repeated tap re-runs the same step: the picker keeps no
 // consumed set, so a double-tap on "Switch anyway" switches
@@ -86,8 +86,8 @@ type ModelPickerDeps struct {
 	// cost table's list): the models the picker may offer.
 	ModelsFor func(provider string) []string
 	// ConfiguredModel returns the provider's configured model
-	// (its config entry), for the slashed-model route rule
-	// (see modelPickerRoute).
+	// (its config entry), so it is always offered as a button
+	// even when unpriced (see modelPickerChoices).
 	ConfiguredModel func(provider string) (string, bool)
 	// Detail renders the alias/fallback lines for the picker
 	// message (App.ModelDetail). Nil means no detail block.
@@ -175,23 +175,18 @@ func parseModelPickerCallback(data string) (modelPickerTap, bool) {
 }
 
 // modelPickerRoute returns the /model route selecting model on
-// provider, or "" when the model cannot be addressed by a route.
-// ResolveRoute rejects a model part containing "/", so a
-// vendor/model id (openrouter's deepseek/deepseek-chat) is
-// addressable only as its provider's configured model — the bare
-// provider route — and only when it IS that model.
-func modelPickerRoute(provider, model, configuredModel string, configuredOK bool) string {
+// provider, or "" when either is empty. A vendor/model id keeps
+// its slashes: ResolveRoute splits provider from model on the
+// first slash only (M-J5).
+func modelPickerRoute(provider, model string) string {
 	if provider == "" || model == "" {
 		return ""
 	}
-	if strings.Contains(model, "/") {
-		if !configuredOK || model != configuredModel {
-			return ""
-		}
-		return provider
-	}
 	return provider + "/" + model
 }
+
+// modelPickerCallbackCap is Telegram's callback_data limit.
+const modelPickerCallbackCap = 64
 
 // modelPickerData builds one button's callback_data.
 func modelPickerData(step, payload string, requester int64) string {
@@ -210,9 +205,11 @@ type modelPickerChoice struct {
 
 // modelPickerChoices builds the model buttons for provider from
 // the priced models plus the provider's configured model: each
-// model becomes its route, except a slashed model id, which is
-// offered only as the bare provider route when it is the
-// configured model — and skipped otherwise. The configured model
+// model becomes its provider/model route (vendor/model ids keep
+// their slashes). A model whose button callback_data would
+// exceed Telegram's 64-byte cap for this requester is skipped —
+// sending it would fail the whole keyboard; the typed /model
+// route still selects it. The configured model
 // is always offered when it has a route, priced or not: a custom
 // endpoint has no priced models at all, and a configured model
 // missing from the cost table must not make its provider's button
@@ -220,7 +217,7 @@ type modelPickerChoice struct {
 // current model is NOT filtered out: re-tapping it is a harmless
 // no-op switch, and hiding it would make the list lie about what
 // exists.
-func modelPickerChoices(provider string, models []string, configuredModel string, configuredOK bool) []modelPickerChoice {
+func modelPickerChoices(provider string, models []string, configuredModel string, configuredOK bool, requester int64) []modelPickerChoice {
 	labels := append([]string(nil), models...)
 	if configuredOK && strings.TrimSpace(configuredModel) != "" {
 		found := false
@@ -237,8 +234,8 @@ func modelPickerChoices(provider string, models []string, configuredModel string
 	}
 	var out []modelPickerChoice
 	for _, m := range labels {
-		route := modelPickerRoute(provider, m, configuredModel, configuredOK)
-		if route == "" {
+		route := modelPickerRoute(provider, m)
+		if route == "" || len(modelPickerData("m", route, requester)) > modelPickerCallbackCap {
 			continue
 		}
 		out = append(out, modelPickerChoice{label: m, route: route})
@@ -448,9 +445,9 @@ func (p *ModelPicker) onProvider(ctx context.Context, gw tools.CallbackGateway, 
 	if p.deps.ConfiguredModel != nil {
 		configured, configuredOK = p.deps.ConfiguredModel(provider)
 	}
-	choices := modelPickerChoices(provider, models, configured, configuredOK)
+	choices := modelPickerChoices(provider, models, configured, configuredOK, tap.requester)
 	if len(choices) == 0 {
-		return gw.AnswerCallback(ctx, q.CallbackID(), "No models known for "+provider+".")
+		return gw.AnswerCallback(ctx, q.CallbackID(), "No tappable models for "+provider+" — type /model "+provider+"/<model> instead.")
 	}
 	_, curModel, _ := p.currentInfo(chatID)
 	if err := gw.EditTextRemoveKeyboard(ctx, chatID, q.MessageID(), "Provider: "+escapeHTML(provider)+"\nChoose a model:"); err != nil {
