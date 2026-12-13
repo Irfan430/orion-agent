@@ -1725,6 +1725,10 @@ func (t *groundTool) ExecuteResult(ctx context.Context, args json.RawMessage) (T
 	// budget must not strangle a model call.
 	desc, usage, derr := describeWithAux(parentCtx, t.aux, encoded, "image/jpeg", groundDescribePrompt)
 	if derr != nil {
+		// Not typed Failed (unlike screenshot): the element tree
+		// and snapshot — ground's primary payload — still reach
+		// the model and stay clickable; only the supplementary
+		// description is missing.
 		summary.DescriptionError = derr.Error()
 	} else {
 		summary.Description = desc

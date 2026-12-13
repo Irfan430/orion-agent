@@ -355,8 +355,9 @@ func (a *Agent) clearActiveSkill() {
 // The state update parses the arguments a second time, leniently:
 // when the arguments cannot be parsed here, the registry result is
 // still returned to the model, but no state changes — a skill the
-// agent cannot name cannot be activated safely.
-func (a *Agent) executeSkillTool(ctx context.Context, tc model.ToolCall, args json.RawMessage) string {
+// agent cannot name cannot be activated safely. The second return
+// value is the typed failure signal for turn outcome counting.
+func (a *Agent) executeSkillTool(ctx context.Context, tc model.ToolCall, args json.RawMessage) (string, bool) {
 	var parsed struct {
 		Name   string `json:"name"`
 		Action string `json:"action"`
@@ -372,10 +373,10 @@ func (a *Agent) executeSkillTool(ctx context.Context, tc model.ToolCall, args js
 		// and would confirm any name, which would lie to the
 		// model about the restriction lifting.
 		if active, ok := a.activeSkillState(); !ok {
-			return "Error: no skill is active, nothing to end"
+			return "Error: no skill is active, nothing to end", true
 		} else if active.name != strings.TrimSpace(parsed.Name) {
 			// Bounded echoes: parsed.Name is model-supplied text.
-			return fmt.Sprintf("Error: skill %q is active, not %q — end the active skill, or keep working within it", tools.BoundEchoedName(active.name), tools.BoundEchoedName(strings.TrimSpace(parsed.Name)))
+			return fmt.Sprintf("Error: skill %q is active, not %q — end the active skill, or keep working within it", tools.BoundEchoedName(active.name), tools.BoundEchoedName(strings.TrimSpace(parsed.Name))), true
 		}
 	}
 	result, err := a.tools.Execute(ctx, tc.Name, args)
@@ -390,10 +391,10 @@ func (a *Agent) executeSkillTool(ctx context.Context, tc model.ToolCall, args js
 				a.recordSkillStat("invoke-failed", store.RecordInvoke(strings.TrimSpace(parsed.Name), false))
 			}
 		}
-		return fmt.Sprintf("Error executing tool %q: %v", tools.BoundEchoedName(tc.Name), err)
+		return fmt.Sprintf("Error executing tool %q: %v", tools.BoundEchoedName(tc.Name), err), true
 	}
 	if !parsable {
-		return result
+		return result, false
 	}
 	switch action {
 	case "invoke":
@@ -411,5 +412,5 @@ func (a *Agent) executeSkillTool(ctx context.Context, tc model.ToolCall, args js
 			a.recordSkillStat("end", store.RecordEnd(strings.TrimSpace(parsed.Name)))
 		}
 	}
-	return result
+	return result, false
 }

@@ -229,7 +229,8 @@ type screenshotSummary struct {
 	AuxModel    string `json:"aux_model,omitempty"`
 	Description string `json:"description,omitempty"`
 	// DescriptionError: aux describe failed; capture/media still
-	// stand, usage still counted.
+	// stand, usage still counted, and the result is typed Failed
+	// (the model never saw the screen).
 	DescriptionError string `json:"description_error,omitempty"`
 }
 
@@ -733,7 +734,10 @@ func (t *screenshotTool) executeResult(ctx context.Context, args json.RawMessage
 		if err != nil {
 			return failed("cannot encode the screenshot summary: %v", err)
 		}
-		return ToolResult{Text: string(text)}, nil
+		// Failed: the user got the image but the model never saw
+		// the screen — the turn must not record outcome=ok for a
+		// capture the model cannot use (outcome-honesty slice 2).
+		return ToolResult{Text: string(text), Failed: true}, nil
 	}
 	summary.VisionRoute = "aux"
 	summary.AuxProvider = t.aux.Provider
@@ -745,10 +749,16 @@ func (t *screenshotTool) executeResult(ctx context.Context, args json.RawMessage
 		if err != nil {
 			return failed("cannot encode the screenshot summary: %v", err)
 		}
+		// Failed on both variants: the model never saw the screen,
+		// so the turn counts a tool error. A staged media_tag (the
+		// user got a copy) must not make the same aux failure count
+		// differently than without send_to_user. A media_error
+		// alone is not Failed when the model saw the image or its
+		// description — staging is the partial leg there.
 		if summary.MediaTag != "" {
-			return ToolResult{Text: string(text), Usage: usage}, nil
+			return ToolResult{Text: string(text), Usage: usage, Failed: true}, nil
 		}
-		return ToolResult{Text: fmt.Sprintf("Error: screenshot captured but aux vision model %s/%s failed to describe it: %v\n%s", t.aux.Provider, t.aux.Model, derr, text), Usage: usage}, nil
+		return ToolResult{Text: fmt.Sprintf("Error: screenshot captured but aux vision model %s/%s failed to describe it: %v\n%s", t.aux.Provider, t.aux.Model, derr, text), Usage: usage, Failed: true}, nil
 	}
 	summary.Description = desc
 	text, err := json.Marshal(summary)

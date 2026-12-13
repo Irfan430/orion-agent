@@ -130,9 +130,8 @@ func TestOpenAIStreamNoFinalUsageFallsBackToEstimate(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Stream: %v", err)
 			}
-			// sampleRequest estimate: 10 message + 44 tool-definition
-			// prompt tokens (hand-derived in
-			// usage_estimator_tools_test.go), "Hello" = 1 completion.
+			// sampleRequest estimate: 54 prompt (10 messages + 44 sent
+			// tool definition, estimator-tools slice), "Hello" = 1 completion.
 			if resp.Usage.Source != UsageSourceEstimated {
 				t.Fatalf("Source = %q, want %q", resp.Usage.Source, UsageSourceEstimated)
 			}

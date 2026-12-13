@@ -37,26 +37,26 @@ func TestToolJournalRecordLookup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewToolJournal: %v", err)
 	}
-	if _, ok := j.Lookup(100, "echo", `{"text":"hi"}`, 0); ok {
+	if _, _, ok := j.Lookup(100, "echo", `{"text":"hi"}`, 0); ok {
 		t.Error("Lookup on an empty journal hit, want miss")
 	}
-	if err := j.Record(100, "echo", `{"text":"hi"}`, "echo:hi", 0); err != nil {
+	if err := j.Record(100, "echo", `{"text":"hi"}`, "echo:hi", 0, false); err != nil {
 		t.Fatalf("Record: %v", err)
 	}
-	if got, ok := j.Lookup(100, "echo", `{"text":"hi"}`, 0); !ok || got != "echo:hi" {
+	if got, _, ok := j.Lookup(100, "echo", `{"text":"hi"}`, 0); !ok || got != "echo:hi" {
 		t.Errorf("Lookup = %q,%v, want \"echo:hi\",true", got, ok)
 	}
 	// Occurrence, arguments and update id all discriminate.
-	if _, ok := j.Lookup(100, "echo", `{"text":"hi"}`, 1); ok {
+	if _, _, ok := j.Lookup(100, "echo", `{"text":"hi"}`, 1); ok {
 		t.Error("Lookup occurrence 1 hit, want miss")
 	}
-	if _, ok := j.Lookup(100, "echo", `{"text":"bye"}`, 0); ok {
+	if _, _, ok := j.Lookup(100, "echo", `{"text":"bye"}`, 0); ok {
 		t.Error("Lookup different args hit, want miss")
 	}
-	if _, ok := j.Lookup(101, "echo", `{"text":"hi"}`, 0); ok {
+	if _, _, ok := j.Lookup(101, "echo", `{"text":"hi"}`, 0); ok {
 		t.Error("Lookup different update hit, want miss")
 	}
-	if _, ok := j.Lookup(100, "other", `{"text":"hi"}`, 0); ok {
+	if _, _, ok := j.Lookup(100, "other", `{"text":"hi"}`, 0); ok {
 		t.Error("Lookup different tool hit, want miss")
 	}
 	if recs := j.Records(100); len(recs) != 1 {
@@ -70,7 +70,7 @@ func TestToolJournalPersistsAcrossInstances(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewToolJournal: %v", err)
 	}
-	if err := j1.Record(100, "shell_exec", `{"command":"echo hi"}`, "hi\n", 0); err != nil {
+	if err := j1.Record(100, "shell_exec", `{"command":"echo hi"}`, "hi\n", 0, false); err != nil {
 		t.Fatalf("Record: %v", err)
 	}
 	// A second instance on the same dir (a restarted daemon)
@@ -79,7 +79,7 @@ func TestToolJournalPersistsAcrossInstances(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewToolJournal (second instance): %v", err)
 	}
-	if got, ok := j2.Lookup(100, "shell_exec", `{"command":"echo hi"}`, 0); !ok || got != "hi\n" {
+	if got, _, ok := j2.Lookup(100, "shell_exec", `{"command":"echo hi"}`, 0); !ok || got != "hi\n" {
 		t.Errorf("Lookup after reopen = %q,%v, want \"hi\\n\",true", got, ok)
 	}
 }
@@ -90,7 +90,7 @@ func TestToolJournalPrunesOldFiles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewToolJournal: %v", err)
 	}
-	if err := j.Record(100, "echo", `{"text":"hi"}`, "echo:hi", 0); err != nil {
+	if err := j.Record(100, "echo", `{"text":"hi"}`, "echo:hi", 0, false); err != nil {
 		t.Fatalf("Record: %v", err)
 	}
 	// Age the file past the 24h retention, then reopen: the
@@ -104,7 +104,7 @@ func TestToolJournalPrunesOldFiles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewToolJournal (second instance): %v", err)
 	}
-	if _, ok := j2.Lookup(100, "echo", `{"text":"hi"}`, 0); ok {
+	if _, _, ok := j2.Lookup(100, "echo", `{"text":"hi"}`, 0); ok {
 		t.Error("Lookup hit a pruned record, want miss")
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
@@ -144,5 +144,32 @@ func TestUpdateIDContext(t *testing.T) {
 	}
 	if got := UpdateIDFromContext(WithUpdateID(nil, 7)); got != 7 {
 		t.Errorf("UpdateIDFromContext(nil ctx) = %d, want 7", got)
+	}
+}
+
+// Fix round 1 (P2): a journal record written before the typed
+// Failed field existed (legacy shape, no "failed" key) replays as
+// not-failed — pinned, including when its result text starts with
+// "Error" (replay must not resurrect the prefix sniff). A
+// new-shape record with "failed":true replays as failed.
+func TestToolJournalLegacyRecordReplaysNotFailed(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	legacy := `{"update_id":100,"occurrence":0,"tool":"echo","arguments":"{\"text\":\"hi\"}","result":"Error: old failure text","recorded_at":"` + now + `"}` + "\n"
+	current := `{"update_id":100,"occurrence":1,"tool":"echo","arguments":"{\"text\":\"hi\"}","result":"Error: new failure text","failed":true,"recorded_at":"` + now + `"}` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "100.jsonl"), []byte(legacy+current), 0600); err != nil {
+		t.Fatal(err)
+	}
+	j, err := NewToolJournal(dir)
+	if err != nil {
+		t.Fatalf("NewToolJournal: %v", err)
+	}
+	got, failed, ok := j.Lookup(100, "echo", `{"text":"hi"}`, 0)
+	if !ok || got != "Error: old failure text" || failed {
+		t.Errorf("legacy Lookup = %q failed=%v ok=%v, want result preserved, failed=false, ok=true", got, failed, ok)
+	}
+	got, failed, ok = j.Lookup(100, "echo", `{"text":"hi"}`, 1)
+	if !ok || got != "Error: new failure text" || !failed {
+		t.Errorf("current Lookup = %q failed=%v ok=%v, want result preserved, failed=true, ok=true", got, failed, ok)
 	}
 }

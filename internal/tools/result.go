@@ -537,6 +537,15 @@ type ToolResult struct {
 	// The agent loop folds it into side-channel usage so the
 	// turn budget counts it, on success and failure alike.
 	Usage *model.Usage
+	// Failed is the typed in-band failure signal: the tool ran
+	// and returned a payload (nil error), but the sub-operation
+	// it wraps failed — e.g. subagent_result fetching a failed
+	// or timed-out child, or a screenshot whose aux description
+	// failed so the model never saw the screen. The agent loop
+	// counts it as a tool error for the turn outcome; it must never sniff result
+	// text for an "Error" prefix instead (success content can
+	// start with "Error", and in-band failures do not).
+	Failed bool
 }
 
 // TextOnly builds a text-only result (the legacy shape, for tools

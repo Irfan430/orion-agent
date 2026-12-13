@@ -318,18 +318,35 @@ type subagentIDArgs struct {
 	ID string `json:"id"`
 }
 
+// Execute is the text-only view of execute; ExecuteResult adds
+// the typed Failed signal (a failed/timed-out child is an in-band
+// failure payload, not a tool error return) so the parent turn's
+// outcome counting never sniffs the payload text.
 func (t *subagentResultTool) Execute(ctx context.Context, args json.RawMessage) (string, error) {
+	text, _, err := t.execute(ctx, args)
+	return text, err
+}
+
+func (t *subagentResultTool) ExecuteResult(ctx context.Context, args json.RawMessage) (ToolResult, error) {
+	text, failed, err := t.execute(ctx, args)
+	if err != nil {
+		return ToolResult{}, err
+	}
+	return ToolResult{Text: text, Failed: failed}, nil
+}
+
+func (t *subagentResultTool) execute(ctx context.Context, args json.RawMessage) (string, bool, error) {
 	var a subagentIDArgs
 	if err := decodeArgs(t.Name(), args, &a); err != nil {
-		return "", err
+		return "", false, err
 	}
 	id := strings.TrimSpace(a.ID)
 	if id == "" {
-		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: fmt.Errorf("id must not be empty: pass the task id from subagent_spawn or subagent_list")}
+		return "", false, &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: fmt.Errorf("id must not be empty: pass the task id from subagent_spawn or subagent_list")}
 	}
 	status, known := t.set.mgr.Status(id)
 	if !known {
-		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: fmt.Errorf("unknown subagent task %q: use subagent_list to see known tasks", id)}
+		return "", false, &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: fmt.Errorf("unknown subagent task %q: use subagent_list to see known tasks", id)}
 	}
 	res, finished := t.set.mgr.GetResult(id)
 	if !finished {
@@ -350,9 +367,9 @@ func (t *subagentResultTool) Execute(ctx context.Context, args json.RawMessage) 
 			"elapsed_seconds": elapsed,
 		})
 		if err != nil {
-			return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: fmt.Errorf("encoding task status: %w", err)}
+			return "", false, &ToolError{Tool: t.Name(), Kind: "execution", Err: fmt.Errorf("encoding task status: %w", err)}
 		}
-		return string(out), nil
+		return string(out), false, nil
 	}
 
 	// Finished: charge the usage exactly once, for DONE, FAILED
@@ -432,9 +449,10 @@ func (t *subagentResultTool) Execute(ctx context.Context, args json.RawMessage) 
 	}
 	out, err := json.Marshal(payload)
 	if err != nil {
-		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: fmt.Errorf("encoding task result: %w", err)}
+		return "", false, &ToolError{Tool: t.Name(), Kind: "execution", Err: fmt.Errorf("encoding task result: %w", err)}
 	}
-	return string(out), nil
+	failed := status == subagent.StatusFailed || status == subagent.StatusTimeout || res.Err != nil
+	return string(out), failed, nil
 }
 
 // ---------------------------------------------------------------- stop

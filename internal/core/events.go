@@ -63,10 +63,11 @@ type ProgressEvent struct {
 	// on TurnFinished (wall time of the whole turn).
 	Duration time.Duration
 	// Err is set when the tool run failed (ToolCallFinished) or the turn
-	// ended in error (TurnFinished). Tool "errors" that are returned as
-	// result text (executeTool returns "Error: ..." strings) count as Err
-	// here too: set Err to an errors.New of that text when the result
-	// starts with "Error" (use the existing executeTool result string).
+	// ended in error (TurnFinished). For a tool call it is derived from
+	// the typed failure signal (preparedToolCall.failed / gateDenied),
+	// never from result text: a success whose content starts with
+	// "Error" has no Err, and an in-band failure whose payload does
+	// not start with "Error" does.
 	Err error
 	// Usage is the accumulated provider usage for the turn so far; set on
 	// every event after the first provider call, final on TurnFinished.
@@ -91,9 +92,11 @@ type ProgressEvent struct {
 	// instead of recording "ok".
 	ToolCalls       int
 	GateDeniedCalls int
-	// ToolErrors counts tool calls that ran and failed (result
-	// text starting "Error"), excluding gate denials, which
-	// GateDeniedCalls already counts. Set on TurnFinished only.
+	// ToolErrors counts tool calls that failed by the typed
+	// signal (execution error, prepare refusal, or an in-band
+	// Failed result such as a failed subagent child), excluding
+	// gate denials, which GateDeniedCalls already counts. Never
+	// derived from result text. Set on TurnFinished only.
 	// M-G1: with ToolCalls/GateDeniedCalls it lets the turn log
 	// record the first-error category, so a turn that recovered
 	// from a tool failure is distinguishable from a clean turn.

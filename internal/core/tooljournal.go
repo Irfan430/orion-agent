@@ -76,11 +76,17 @@ type ToolJournal struct {
 // toolJournalRecord is one completed tool call, as stored (one
 // JSON line per record).
 type toolJournalRecord struct {
-	UpdateID   int64     `json:"update_id"`
-	Occurrence int       `json:"occurrence"`
-	ToolName   string    `json:"tool"`
-	Arguments  string    `json:"arguments"`
-	Result     string    `json:"result"`
+	UpdateID   int64  `json:"update_id"`
+	Occurrence int    `json:"occurrence"`
+	ToolName   string `json:"tool"`
+	Arguments  string `json:"arguments"`
+	Result     string `json:"result"`
+	// Failed is the typed tool-failure signal at record time, so
+	// a replayed failure still counts as a tool error on the
+	// re-delivered turn without sniffing the result text.
+	// Records written before this field existed replay as
+	// not-failed (24h retention bounds the window).
+	Failed     bool      `json:"failed,omitempty"`
 	RecordedAt time.Time `json:"recorded_at"`
 }
 
@@ -186,32 +192,34 @@ func (j *ToolJournal) prune(now time.Time) {
 	}
 }
 
-// Lookup returns the recorded result for the occurrence-th
-// identical call of (tool, canonical arguments) in update id's
-// turn, and whether one exists. canonicalArgs must already be
-// canonicalised with CanonicalToolArguments.
-func (j *ToolJournal) Lookup(updateID int64, tool, canonicalArgs string, occurrence int) (string, bool) {
+// Lookup returns the recorded result (and its typed failure
+// flag) for the occurrence-th identical call of (tool, canonical
+// arguments) in update id's turn, and whether one exists.
+// canonicalArgs must already be canonicalised with
+// CanonicalToolArguments.
+func (j *ToolJournal) Lookup(updateID int64, tool, canonicalArgs string, occurrence int) (string, bool, bool) {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
 	for _, rec := range j.byUpdate[updateID] {
 		if rec.ToolName == tool && rec.Arguments == canonicalArgs && rec.Occurrence == occurrence {
-			return rec.Result, true
+			return rec.Result, rec.Failed, true
 		}
 	}
-	return "", false
+	return "", false, false
 }
 
 // Record durably appends one completed tool call to update id's
 // file (Sync before returning) and indexes it. The caller must
 // pass the same canonical arguments and occurrence index it
 // looked up with, so a later Lookup finds exactly this record.
-func (j *ToolJournal) Record(updateID int64, tool, canonicalArgs, result string, occurrence int) error {
+func (j *ToolJournal) Record(updateID int64, tool, canonicalArgs, result string, occurrence int, failed bool) error {
 	rec := toolJournalRecord{
 		UpdateID:   updateID,
 		Occurrence: occurrence,
 		ToolName:   tool,
 		Arguments:  canonicalArgs,
 		Result:     result,
+		Failed:     failed,
 		RecordedAt: time.Now(),
 	}
 	line, err := json.Marshal(rec)

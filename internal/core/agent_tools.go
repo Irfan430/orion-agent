@@ -72,7 +72,14 @@ func (a *Agent) executeToolResult(ctx context.Context, tc model.ToolCall) (tools
 	if prepared.executed {
 		a.postToolHooks(ctx, prepared.tc.Name, prepared.args, prepared.result.Text)
 	}
-	return prepared.result, prepared.gateDenied
+	// Preserve the typed failure flag on the returned result:
+	// prepared.failed is the counter's signal (prepare refusal,
+	// execution error, in-band Failed, journal replay), and
+	// single-call callers must see the same signal — the result
+	// text alone does not carry it.
+	res := prepared.result
+	res.Failed = res.Failed || prepared.failed
+	return res, prepared.gateDenied
 }
 
 // preparedToolCall is one tool call after the decision phase
@@ -87,6 +94,16 @@ type preparedToolCall struct {
 	args       json.RawMessage
 	result     tools.ToolResult
 	gateDenied bool
+	// failed is the typed tool-failure signal for turn outcome
+	// counting (tool_errors): set by prepare refusals (invalid
+	// arguments, hook block, skill/plan refusal), by an execution
+	// error, by an in-band Failed result (failed subagent child),
+	// and by journal replay of a recorded failure. Gate denials
+	// set gateDenied instead, never failed. Counting must use
+	// this flag, never sniff result text for an "Error" prefix:
+	// success content can start with "Error" and in-band
+	// failures do not.
+	failed     bool
 	done       bool
 	executed   bool
 	journal    *ToolJournal
@@ -144,6 +161,7 @@ func (a *Agent) prepareToolCall(ctx context.Context, tc model.ToolCall) *prepare
 		prefix := fmt.Sprintf("Error: invalid arguments for tool %q: ", boundedName)
 		suffix := " is not a JSON object"
 		p.result = tools.ToolResult{Text: prefix + sanitiseReason(tc.Name, tc.Arguments, len(prefix)+len(suffix)) + suffix}
+		p.failed = true
 		p.done = true
 		return p
 	}
@@ -199,6 +217,7 @@ func (a *Agent) prepareToolCall(ctx context.Context, tc model.ToolCall) *prepare
 			a.logf("tool %q blocked by hook: %s", tc.Name, out.Reason)
 			prefix := fmt.Sprintf("Error: tool %q blocked by hook: ", boundedName)
 			p.result = tools.ToolResult{Text: prefix + sanitiseReason("hook", out.Reason, len(prefix))}
+			p.failed = true
 			p.done = true
 			return p
 		} else if out.Warning != "" {
@@ -219,9 +238,10 @@ func (a *Agent) prepareToolCall(ctx context.Context, tc model.ToolCall) *prepare
 			if uid := UpdateIDFromContext(ctx); uid != 0 {
 				p.journalArg = CanonicalToolArguments(string(args))
 				p.journalOcc = a.nextJournalOccurrence(tc.Name, p.journalArg)
-				if result, ok := j.Lookup(uid, tc.Name, p.journalArg, p.journalOcc); ok {
+				if result, failed, ok := j.Lookup(uid, tc.Name, p.journalArg, p.journalOcc); ok {
 					a.logf("tool %q: replaying recorded result for update %d (occurrence %d); not re-executed", tc.Name, uid, p.journalOcc)
 					p.result = tools.ToolResult{Text: result}
+					p.failed = failed
 					p.done = true
 					return p
 				}
@@ -267,6 +287,7 @@ func (a *Agent) prepareToolCall(ctx context.Context, tc model.ToolCall) *prepare
 		prefix := fmt.Sprintf("Error: tool %q is not allowed while a skill is active: ", boundedName)
 		suffix := ". End the skill with the skill tool (action \"end\") or use an allowed tool."
 		p.result = tools.ToolResult{Text: prefix + sanitiseReason("skill", reason, len(prefix)+len(suffix)) + suffix}
+		p.failed = true
 		p.done = true
 		return p
 	} else if blocked, reason := a.tools.PlanModeBlocks(ctx, tc.Name); blocked {
@@ -280,6 +301,7 @@ func (a *Agent) prepareToolCall(ctx context.Context, tc model.ToolCall) *prepare
 		prefix := fmt.Sprintf("Error: tool %q is blocked while a plan is pending approval: ", boundedName)
 		suffix := ". Wait for the plan decision, or call exit_plan_mode to abandon the plan."
 		p.result = tools.ToolResult{Text: prefix + sanitiseReason("plan mode", reason, len(prefix)+len(suffix)) + suffix}
+		p.failed = true
 		p.done = true
 		return p
 	}
@@ -300,9 +322,9 @@ func (a *Agent) executePreparedToolCall(ctx context.Context, p *preparedToolCall
 	var images []model.ImageContent
 	toolFailed := false
 	if tc.Name == "skill" {
-		result = a.executeSkillTool(ctx, tc, args)
+		result, toolFailed = a.executeSkillTool(ctx, tc, args)
 	} else if tc.Name == "tool_search" {
-		result = a.executeToolSearchTool(ctx, tc, args)
+		result, toolFailed = a.executeToolSearchTool(ctx, tc, args)
 	} else if res, err := a.tools.ExecuteResult(ctx, tc.Name, args); err != nil {
 		toolFailed = true
 		// The registry enforces the security denylist for shell tools; log
@@ -343,6 +365,12 @@ func (a *Agent) executePreparedToolCall(ctx context.Context, p *preparedToolCall
 	} else {
 		result = res.Text
 		images = res.Images
+		// In-band failure (a failed subagent child, a screenshot
+		// the model never saw): the
+		// payload is the result, but the turn counts a tool
+		// error — outcome honesty must not depend on the
+		// payload text.
+		toolFailed = res.Failed
 		if res.Usage != nil {
 			// Tool-incurred spend (aux vision): count it in the
 			// turn budget via side-channel usage.
@@ -362,7 +390,8 @@ func (a *Agent) executePreparedToolCall(ctx context.Context, p *preparedToolCall
 	}
 	p.executed = true
 	p.done = true
-	p.result = tools.ToolResult{Text: result, Images: images}
+	p.failed = toolFailed
+	p.result = tools.ToolResult{Text: result, Images: images, Failed: toolFailed}
 	// Record the executed call durably (F-A9-1) before the result
 	// is returned to the loop: the record is on disk before the
 	// model sees the result, so a kill after this point replays
@@ -370,7 +399,7 @@ func (a *Agent) executePreparedToolCall(ctx context.Context, p *preparedToolCall
 	// loud: the turn proceeds, and a re-delivered turn may re-run
 	// this one call (the pre-journal behaviour).
 	if p.journal != nil {
-		if err := p.journal.Record(p.journalUID, tc.Name, p.journalArg, result, p.journalOcc); err != nil {
+		if err := p.journal.Record(p.journalUID, tc.Name, p.journalArg, result, p.journalOcc, p.failed); err != nil {
 			a.logf("tool %q: journal record failed for update %d: %v (a re-delivered turn may re-run this call)", tc.Name, p.journalUID, err)
 		}
 	}

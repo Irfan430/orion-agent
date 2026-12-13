@@ -159,20 +159,22 @@ func parseRevealedNames(result string) ([]string, bool) {
 // The registry call goes through the text-only Execute (the tool
 // returns no images), mirroring executeSkillTool.
 //
-// The skill restriction still applies to the reveal: a match the
-// active skill forbids stays hidden, and the result says so — the
-// model is never told a tool is available that it cannot call.
+// The second return value is the typed failure signal for turn
+// outcome counting. The skill restriction still applies to the
+// reveal: a match the active skill forbids stays hidden, and the
+// result says so — the model is never told a tool is available
+// that it cannot call.
 // The tool itself is stateless and cannot know the skill state;
 // the filter lives here, in exactly one place.
-func (a *Agent) executeToolSearchTool(ctx context.Context, tc model.ToolCall, args json.RawMessage) string {
+func (a *Agent) executeToolSearchTool(ctx context.Context, tc model.ToolCall, args json.RawMessage) (string, bool) {
 	result, err := a.tools.Execute(ctx, tc.Name, args)
 	if err != nil {
 		a.logf("tool %q failed: %v", tc.Name, err)
-		return fmt.Sprintf("Error executing tool %q: %v", tools.BoundEchoedName(tc.Name), err)
+		return fmt.Sprintf("Error executing tool %q: %v", tools.BoundEchoedName(tc.Name), err), true
 	}
 	revealed, ok := parseRevealedNames(result)
 	if !ok || len(revealed) == 0 {
-		return result
+		return result, false
 	}
 	var kept, withheld []string
 	for _, name := range revealed {
@@ -208,5 +210,5 @@ func (a *Agent) executeToolSearchTool(ctx context.Context, tc model.ToolCall, ar
 		}
 		result += note
 	}
-	return result
+	return result, false
 }

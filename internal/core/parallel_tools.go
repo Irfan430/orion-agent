@@ -34,7 +34,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 
@@ -117,6 +116,11 @@ func (a *Agent) executeToolBatch(ctx context.Context, step int, toolCalls []mode
 				ToolCallID: tc.ID,
 			})
 			stats.calls++
+			// Cancelled calls count as tool errors, consistent
+			// with the in-wave cancellation slots (failed=true):
+			// the same cancellation must not count differently
+			// depending on which wave boundary it hit.
+			stats.toolErrors++
 			a.noteToolCallExecuted(permissions.NormalizeToolName(tc.Name))
 		}
 		return fmt.Errorf("core: run cancelled during tool calls at step %d: %w", step, err)
@@ -183,6 +187,7 @@ func (a *Agent) executeToolWave(ctx context.Context, step int, wave []model.Tool
 				prepared[j] = &preparedToolCall{
 					tc: wave[j], eventName: wave[j].Name,
 					result: tools.TextOnly(fmt.Sprintf("Error: tool call %q was not executed: the turn was cancelled", tools.BoundEchoedName(permissions.NormalizeToolName(wave[j].Name)))),
+					failed: true,
 					done:   true,
 				}
 			}
@@ -211,6 +216,13 @@ func (a *Agent) executeToolWave(ctx context.Context, step int, wave []model.Tool
 			}
 			if *fetchCount >= limit {
 				a.logf("step %d: web_fetch budget reached (%d fetches this turn, searchedUsable=%v, waveHasSearch=%v); returning budget result without fetching", step, *fetchCount, *searchedUsable, waveHasSearch)
+				// Not failed: the fetch-budget refusal is a
+				// graceful cost cap, deliberately not an error
+				// result. Whether it should mark the turn
+				// degraded is a pending semantics decision
+				// (no degraded mechanism exists yet); until
+				// then it counts neither as tool error nor
+				// gate denial, exactly as before.
 				prepared[i] = &preparedToolCall{
 					tc: tc, eventName: tc.Name,
 					result: tools.TextOnly(fetchBudgetResult(*fetchCount, afterSearch)),
@@ -237,6 +249,7 @@ func (a *Agent) executeToolWave(ctx context.Context, step int, wave []model.Tool
 		for _, p := range prepared {
 			if !p.done {
 				p.result = tools.TextOnly(fmt.Sprintf("Error: tool call %q was not executed: the turn was cancelled", tools.BoundEchoedName(p.tc.Name)))
+				p.failed = true
 				p.done = true
 			}
 		}
@@ -265,6 +278,7 @@ func (a *Agent) executeToolWave(ctx context.Context, step int, wave []model.Tool
 					if rec := recover(); rec != nil {
 						a.logf("tool %q: execution panicked: %v", p.tc.Name, rec)
 						p.result = tools.TextOnly(fmt.Sprintf("Error executing tool %q: tool panicked: %v", tools.BoundEchoedName(p.tc.Name), rec))
+						p.failed = true
 						p.executed = true
 						p.done = true
 					}
@@ -293,13 +307,17 @@ func (a *Agent) executeToolWave(ctx context.Context, step int, wave []model.Tool
 			stats.gateDenied++
 		}
 		a.noteToolCallExecuted(foldedName)
+		// Typed failure counting (outcome-honesty slice 2):
+		// p.failed is set by prepare refusals, execution errors
+		// and in-band Failed results; p.gateDenied by the gate.
+		// Result text is never sniffed — success content can
+		// start with "Error" and a failed subagent child's
+		// payload does not. A gate denial is counted in
+		// gateDenied only, never as a tool error (M-G1).
 		var toolErr error
-		if strings.HasPrefix(p.result.Text, "Error") {
+		if p.failed || p.gateDenied {
 			toolErr = errors.New(p.result.Text)
-			// M-G1: a gate denial also returns "Error: ..." text
-			// but is counted in gateDenied; only calls that ran
-			// and failed are tool errors.
-			if !p.gateDenied {
+			if p.failed && !p.gateDenied {
 				stats.toolErrors++
 			}
 		}
