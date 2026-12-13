@@ -691,12 +691,7 @@ func (p *freePoolProvider) eligible(m freePoolModel, needVision bool, estTokens 
 // plus an output reserve. Conservative is fine — it only skips
 // models that cannot hold the turn.
 func estimateRequestTokens(req ChatRequest) int {
-	n := CountTokens(joinContents(req.Messages))
-	if len(req.Tools) > 0 {
-		if raw, err := json.Marshal(req.Tools); err == nil {
-			n += CountTokens(string(raw))
-		}
-	}
+	n := CountTokens(joinContents(req.Messages)) + estimateToolDefinitionTokens(req.Tools)
 	for _, m := range req.Messages {
 		n += len(m.Images) * EstimatedTokensPerImage
 	}

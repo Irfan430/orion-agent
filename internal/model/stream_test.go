@@ -303,7 +303,14 @@ func TestOpenAIUsageFallbackKeepsReportedFields(t *testing.T) {
 	}
 }
 
-func TestOpenAIUsageKeepsReportedTotal(t *testing.T) {
+// Completion-only report (prompt 0, total == completion): the
+// total cannot already include a prompt, so once the heuristic
+// fills the prompt the total is recomputed — otherwise
+// budget/footer, charging TotalTokens, never charge the filled
+// prompt. (Reverses the old keep-reported-total pin; night-2
+// estimator review P2. A reported total above the completion
+// still stays verbatim — see usage_estimator_tools_test.go.)
+func TestOpenAIUsageCompletionOnlyRecomputesTotal(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":5,"total_tokens":5}}`)
@@ -314,11 +321,9 @@ func TestOpenAIUsageKeepsReportedTotal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Chat: %v", err)
 	}
-	if resp.Usage.CompletionTokens != 5 || resp.Usage.TotalTokens != 5 {
-		t.Fatalf("Usage = %+v, want completion/total kept at 5", resp.Usage)
-	}
-	if resp.Usage.PromptTokens <= 0 {
-		t.Fatalf("PromptTokens = %d, want estimated > 0", resp.Usage.PromptTokens)
+	// sampleRequest estimate: 10 messages + 44 tool definition.
+	if resp.Usage.PromptTokens != 54 || resp.Usage.CompletionTokens != 5 || resp.Usage.TotalTokens != 59 {
+		t.Fatalf("Usage = %+v, want prompt 54 estimated / completion 5 reported / total 59 recomputed", resp.Usage)
 	}
 }
 

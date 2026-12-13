@@ -130,12 +130,14 @@ func TestOpenAIStreamNoFinalUsageFallsBackToEstimate(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Stream: %v", err)
 			}
-			// sampleRequest estimate: 10 prompt, "Hello" = 1 completion.
+			// sampleRequest estimate: 10 message + 44 tool-definition
+			// prompt tokens (hand-derived in
+			// usage_estimator_tools_test.go), "Hello" = 1 completion.
 			if resp.Usage.Source != UsageSourceEstimated {
 				t.Fatalf("Source = %q, want %q", resp.Usage.Source, UsageSourceEstimated)
 			}
-			if resp.Usage.PromptTokens != 10 || resp.Usage.CompletionTokens != 1 || resp.Usage.TotalTokens != 11 {
-				t.Fatalf("Usage = %+v, want estimate 10/1/11", resp.Usage)
+			if resp.Usage.PromptTokens != 54 || resp.Usage.CompletionTokens != 1 || resp.Usage.TotalTokens != 55 {
+				t.Fatalf("Usage = %+v, want estimate 54/1/55", resp.Usage)
 			}
 			if resp.Usage.CacheReported {
 				t.Fatal("CacheReported must be false when no final usage was accepted")

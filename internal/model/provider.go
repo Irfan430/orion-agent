@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -758,13 +759,35 @@ func doStreamRequestPool(ctx context.Context, client *http.Client, method, url s
 	return nil, fmt.Errorf("request to %s failed after %d attempts", url, attempts)
 }
 
+// estimateToolDefinitionTokens estimates the prompt cost of the
+// tool definitions sent on a call: CountTokens over their JSON,
+// the same basis the free-pool request-fit filter uses
+// (estimateRequestTokens). Provider-neutral on purpose — each
+// provider wraps definitions differently on the wire, and the
+// wrapper framing is small next to the schemas themselves.
+// Empty set costs 0, so no-tools estimates are unchanged. A
+// marshal failure (unserialisable schema) degrades to 0 rather
+// than failing the call: this is an estimate, never a gate.
+func estimateToolDefinitionTokens(tools []ToolDefinition) int {
+	if len(tools) == 0 {
+		return 0
+	}
+	raw, err := json.Marshal(tools)
+	if err != nil {
+		return 0
+	}
+	return CountTokens(string(raw))
+}
+
 // estimateUsage fills in only the usage fields the provider left at
 // zero, from a rough token estimate, and derives the total from the
 // (possibly estimated) components. It stamps Usage.Source and
 // Usage.EstimatedTokens (M-F10): provider-reported counts are the
-// charged numbers, the heuristic is the documented fallback only. A reported non-zero field is never
-// overwritten: a provider that reports prompt tokens but no total
-// keeps its prompt count. Cache fields are normalised, never
+// charged numbers, the heuristic is the documented fallback only. A reported non-zero split field is
+// never overwritten: a provider that reports prompt tokens but no
+// total keeps its prompt count. The one exception is a total that
+// cannot include the prompt the heuristic just filled (see the
+// recompute below). Cache fields are normalised, never
 // invented: a reported hit above the prompt is clamped to the
 // prompt, and a missing miss is derived as prompt − hit — but only
 // when the provider actually reported a cache split (CacheReported);
@@ -777,7 +800,14 @@ func estimateUsage(req ChatRequest, msg Message, reported Usage) Usage {
 	// numbers are charged verbatim, and Source says which
 	// happened so budgets, the footer and the turn log never
 	// present an estimate as a measurement.
-	estPrompt := CountTokens(joinContents(req.Messages))
+	// The prompt the provider actually received includes the
+	// tool definitions sent on this call (req.Tools — the
+	// deferred set as sent, not the full catalogue). Counting
+	// message contents only understated estimated turns by the
+	// whole tool block (~3,874 tok/call for the core set,
+	// docs/prompt-cache-discipline.md), so budget/footer/turn-log
+	// numbers on estimated turns understated the wire cost.
+	estPrompt := CountTokens(joinContents(req.Messages)) + estimateToolDefinitionTokens(req.Tools)
 	estCompletion := CountTokens(msg.Content)
 	reported.EstimatedTokens = estPrompt + estCompletion
 	// Source classification (P3): `mixed` only when heuristic
@@ -812,15 +842,28 @@ func estimateUsage(req ChatRequest, msg Message, reported Usage) Usage {
 			reported.Source = UsageSourceProvider
 		}
 	}
+	promptFilled := false
+	reportedCompletion := reported.CompletionTokens
 	if !reportedSplit {
 		if reported.PromptTokens == 0 {
 			reported.PromptTokens = estPrompt
+			promptFilled = true
 		}
 		if reported.CompletionTokens == 0 {
 			reported.CompletionTokens = estCompletion
 		}
 	}
-	if reported.TotalTokens == 0 {
+	// Derive the total when none was reported — and recompute it
+	// when the heuristic filled the prompt but the reported total
+	// cannot already include one (total <= reported completion:
+	// Anthropic/Ollama construct total = prompt + completion, so
+	// a completion-only report arrives with total == completion).
+	// Without the recompute, prompt+completion != total and
+	// budget/footer, charging TotalTokens, never charge the
+	// filled prompt (tool definitions included). A reported total
+	// above the completion can include the prompt and stays
+	// verbatim.
+	if reported.TotalTokens == 0 || (promptFilled && reported.TotalTokens <= reportedCompletion) {
 		reported.TotalTokens = reported.PromptTokens + reported.CompletionTokens
 	}
 	if reported.CacheReported {
