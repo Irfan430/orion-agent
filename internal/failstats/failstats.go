@@ -111,9 +111,11 @@ type TurnRecord struct {
 	HasCacheReported bool
 	// Corrupt marks a usage line whose numeric fields were
 	// present but unparsable or negative — not the writer's
-	// shape. The record still counts for failure judging (its
-	// outcome may be readable); cost aggregation excludes and
-	// counts it instead of averaging in a fabricated zero.
+	// shape. Cost aggregation excludes and counts it instead
+	// of averaging in a fabricated zero. Failure judging
+	// never passes it: a corrupt tool_errors=/gate_denied=
+	// parses to 0, so an outcome=ok claim on such a line is
+	// unverifiable exactly where it matters (slice 7).
 	Corrupt bool
 }
 
@@ -273,8 +275,13 @@ func ParseTurnLine(line string) (TurnRecord, bool) {
 			// judged by what happened, not by the claim
 			// the old writer made. validCategory applies
 			// the same rule to a non-none first_error
-			// claim with zero counters.
-			if o == OutcomeOK && (rec.ToolErrors > 0 || rec.GateDenied > 0) {
+			// claim with zero counters. Corrupt hardening
+			// (slice 7) extends it to unreadable evidence:
+			// a corrupt tool_errors=/gate_denied= parses
+			// to 0, so ok on a corrupt line cannot prove
+			// the counters were really zero — downgrade
+			// rather than pass what cannot be verified.
+			if o == OutcomeOK && (rec.ToolErrors > 0 || rec.GateDenied > 0 || rec.Corrupt) {
 				o = OutcomeError
 			}
 			rec.HasOutcome = true
@@ -534,16 +541,18 @@ func Aggregate(turns []TurnRecord, errs []errlog.Entry) Report {
 		switch {
 		case cat == CategoryCancelled:
 			rep.Cancelled++
-		case t.Outcome == OutcomeOK && cat == CategoryNone && t.ToolErrors == 0 && t.GateDenied == 0:
+		case t.Outcome == OutcomeOK && cat == CategoryNone && t.ToolErrors == 0 && t.GateDenied == 0 && !t.Corrupt:
 			rep.Passed++
 		default:
 			// Judged by the evidence, not only the claim:
-			// an ok outcome carrying a non-none category
-			// or a positive tool_errors/gate_denied
-			// counter is a recovered failure (D + gate
-			// parity), counted Failed even if the record
-			// did not come through ParseTurnLine's
-			// downgrade.
+			// an ok outcome carrying a non-none category,
+			// a positive tool_errors/gate_denied counter,
+			// or corrupt (unreadable) fields is a failure
+			// (D + gate parity + corrupt hardening),
+			// counted Failed even if the record did not
+			// come through ParseTurnLine's downgrade. A
+			// corrupt record stays in the denominator as
+			// Failed rather than vanishing from it.
 			rep.Failed++
 		}
 		counts[cat]++

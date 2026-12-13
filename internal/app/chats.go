@@ -881,14 +881,24 @@ func (a *App) runChatTurnWithImages(ctx context.Context, chatID int64, input str
 
 // logTurnUsage writes the M-A1 structured per-turn usage line:
 // one "turn usage" line per finished turn, unconditionally, from
-// the turn's own usage record (no re-counting). A nil logger or
-// nil stats logs nothing. chatID 0 is the global (non-chat) path
-// (`orion run`, `orion chat`, HandleStream); per-chat turns pass
-// their Telegram chat ID. The line carries total tokens, prompt
-// tokens, cached tokens, steps, latency, model and provider, so a
-// reply footer's numbers are verifiable in the daemon log.
+// the turn's own usage record (no re-counting). A nil logger logs
+// nothing. Nil stats with a turn error is a turn that never ran
+// (core early return: empty input, agent shut down, cancelled
+// before start — no TurnFinished was emitted): it writes the
+// "turn refused" record instead, so the turn stays in the
+// failure baseline's denominator instead of vanishing (slice 7).
+// Nil stats with no error writes nothing. chatID 0 is the global
+// (non-chat) path (`orion run`, `orion chat`, HandleStream);
+// per-chat turns pass their Telegram chat ID. The line carries
+// total tokens, prompt tokens, cached tokens, steps, latency,
+// model and provider, so a reply footer's numbers are verifiable
+// in the daemon log.
 func (a *App) logTurnUsage(chatID int64, stats *core.TurnStats, turnErr error) {
-	if a == nil || a.Logger == nil || stats == nil {
+	if a == nil || a.Logger == nil {
+		return
+	}
+	if stats == nil {
+		a.logTurnRefused(chatID, turnErr)
 		return
 	}
 	// M-F10: source + reconciliation ride the same line, so the
@@ -966,12 +976,14 @@ func (a *App) logTurnUsage(chatID int64, stats *core.TurnStats, turnErr error) {
 
 // logTurnRefused writes the M-G1 record for a turn that never ran
 // (budget pre-flight refusal, chat-agent build failure, provider
-// override failure). Before this, refused turns left no per-turn
-// record at all, so a failure baseline built from turn lines
-// silently excluded exactly the turns the user saw fail fastest.
-// Category only — never the error text, which can carry chat or
-// config detail; `orion stats failures` counts these as failed
-// turns in the same denominator as finished ones.
+// override failure, core early return, global-path nil-agent
+// refusal). Before this, refused turns left no per-turn record
+// at all, so a failure baseline built from turn lines silently
+// excluded exactly the turns the user saw fail fastest. Category
+// only — never the error text, which can carry chat or config
+// detail; `orion stats failures` counts these in the same
+// denominator as finished turns (failed, or cancelled when the
+// category is cancelled). A nil error writes nothing.
 func (a *App) logTurnRefused(chatID int64, err error) {
 	if a == nil || a.Logger == nil || err == nil {
 		return

@@ -74,10 +74,16 @@ func (a *App) activeModel() string {
 // B P1-2 — the old SetEventHandler swap let a second chat steal the
 // first chat's TurnFinished). The turn is audited exactly like Handle.
 func (a *App) HandleStream(ctx context.Context, input string, emit func(core.ProgressEvent)) (string, *core.TurnStats, error) {
-	agent := a.agent()
-	if a == nil || agent == nil {
-		return "", nil, errors.New("app: HandleStream called on uninitialised App (nil Agent)")
+	if a == nil || a.agent() == nil {
+		err := errors.New("app: HandleStream called on uninitialised App (nil Agent)")
+		// Global streaming refusal (slice 7): the turn never
+		// ran, so it writes the refused record on chat 0
+		// instead of vanishing from the failure baseline.
+		// Nil-safe; the nil check must precede a.agent().
+		a.logTurnRefused(0, err)
+		return "", nil, err
 	}
+	agent := a.agent()
 	providerName := ""
 	if p := a.provider(); p != nil {
 		providerName = p.Name()

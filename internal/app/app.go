@@ -1053,7 +1053,12 @@ func truncateRunes(s string, n int) string {
 // any secret pattern and would land in the audit log in the clear.
 func (a *App) Handle(ctx context.Context, input string) (string, error) {
 	if a == nil || a.agent() == nil {
-		return "", errors.New("app: Handle called on uninitialised App (nil Agent)")
+		err := errors.New("app: Handle called on uninitialised App (nil Agent)")
+		// Global-path refusal (slice 7): the turn never ran, so
+		// it writes the refused record on chat 0 instead of
+		// vanishing from the failure baseline. Nil-safe.
+		a.logTurnRefused(0, err)
+		return "", err
 	}
 	// Re-assert the skill registry on the current agent: a provider
 	// switch rebuilds the agent (see SwitchProvider), and the
