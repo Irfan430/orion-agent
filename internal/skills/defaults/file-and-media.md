@@ -2,9 +2,9 @@
 
 Files/media: find, send.
 
-<!-- orion-builtin: version=2 -->
+<!-- orion-builtin: version=3 -->
 
-Locate before you touch: use file_list, glob, or grep to confirm a path exists instead of guessing it. Read a file before editing it, and re-read the exact lines you are about to change.
+Locate before you touch: use file_list, grep, or glob (a hidden tool: reveal it with tool_search first if it is not listed) to confirm a path exists instead of guessing it. Read a file before editing it, and re-read the exact lines you are about to change.
 
 - Prefer file_edit for a small change and file_write only for a new file or a full rewrite.
 - Never overwrite a user file you have not read; if a write would replace something, say what.
@@ -21,3 +21,4 @@ Locate before you touch: use file_list, glob, or grep to confirm a path exists i
 - file_edit
 - glob
 - grep
+- tool_search

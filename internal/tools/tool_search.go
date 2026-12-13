@@ -58,25 +58,26 @@ const maxToolSearchResults = 5
 
 // coreToolNames is the set of tools sent on every provider call:
 // the everyday path (current info, files, shell, math, time,
-// skills, questions, code search) plus tool_search itself — the
-// discovery path must be visible, or the deferred tools could
-// never be reached.
+// skills, code search) plus tool_search itself — the discovery
+// path must be visible, or the deferred tools could never be
+// reached. ask_user_question, glob and process_list moved to the
+// deferred set in token-cut slice A (measured net ~-779
+// CountTokens/call: their definitions left every call, three
+// catalogue purpose lines came back); reveals persist for the
+// session, so the one tool_search step is paid once per session.
 var coreToolNames = map[string]bool{
-	"ask_user_question": true,
-	"calculator":        true,
-	"datetime":          true,
-	"file_edit":         true,
-	"file_list":         true,
-	"file_read":         true,
-	"file_write":        true,
-	"glob":              true,
-	"grep":              true,
-	"process_list":      true,
-	"shell_exec":        true,
-	"skill":             true,
-	"tool_search":       true,
-	"web_fetch":         true,
-	"web_search":        true,
+	"calculator":  true,
+	"datetime":    true,
+	"file_edit":   true,
+	"file_list":   true,
+	"file_read":   true,
+	"file_write":  true,
+	"grep":        true,
+	"shell_exec":  true,
+	"skill":       true,
+	"tool_search": true,
+	"web_fetch":   true,
+	"web_search":  true,
 }
 
 // IsCoreTool reports whether name is in the core set (sent on every
@@ -249,29 +250,32 @@ func (t *toolSearchTool) RiskClass() permissions.Class { return permissions.Clas
 // Tools with no entry (late-registered MCP tools) fall back to a
 // purpose derived from their description at catalog time.
 var deferredCatalogPurpose = map[string]string{
-	"cron_cancel":     "cancel a scheduled cron job by id",
-	"cron_enable":     "re-enable a disabled cron job by id",
-	"cron_list":       "list this chat's scheduled cron jobs",
-	"cron_once":       "schedule a one-shot prompt at a future time",
-	"cron_schedule":   "schedule a recurring prompt on a cron expression",
-	"enter_plan_mode": "present a plan and wait for user approval",
-	"exit_plan_mode":  "abandon the pending plan, unblocking destructive tools",
-	"ground":          "map screen elements with numbers for precise clicking",
-	"image_generate":  "generate an image from a text prompt (needs image provider config)",
-	"input":           "move, click, scroll, drag, type, or press keys on the desktop",
-	"screenshot":      "take a desktop screenshot the model can see",
-	"subagent_list":   "list subagent tasks and their status",
-	"subagent_result": "fetch a subagent task's result by id",
-	"subagent_spawn":  "delegate independent work to a background subagent",
-	"subagent_stop":   "cancel a running subagent task by id",
-	"task_create":     "create a durable planning task for this session",
-	"text_to_speech":  "convert text to spoken Bengali audio WAV (needs text_to_speech enabled)",
-	"browser":         "open a page in headless browser, return text (needs browser config)",
-	"code_exec":       "run a python/javascript snippet in the sandbox, return output",
-	"task_get":        "fetch one planning task by id",
-	"task_list":       "list this session's planning tasks",
-	"task_update":     "update a planning task's fields or status",
-	"todo_write":      "set or read the session plan checklist",
+	"ask_user_question": "ask the user a question and wait for the answer",
+	"glob":              "find files by glob pattern",
+	"process_list":      "list running processes",
+	"cron_cancel":       "cancel a scheduled cron job by id",
+	"cron_enable":       "re-enable a disabled cron job by id",
+	"cron_list":         "list this chat's scheduled cron jobs",
+	"cron_once":         "schedule a one-shot prompt at a future time",
+	"cron_schedule":     "schedule a recurring prompt on a cron expression",
+	"enter_plan_mode":   "present a plan and wait for user approval",
+	"exit_plan_mode":    "abandon the pending plan, unblocking destructive tools",
+	"ground":            "map screen elements with numbers for precise clicking",
+	"image_generate":    "generate an image from a text prompt (needs image provider config)",
+	"input":             "move, click, scroll, drag, type, or press keys on the desktop",
+	"screenshot":        "take a desktop screenshot the model can see",
+	"subagent_list":     "list subagent tasks and their status",
+	"subagent_result":   "fetch a subagent task's result by id",
+	"subagent_spawn":    "delegate independent work to a background subagent",
+	"subagent_stop":     "cancel a running subagent task by id",
+	"task_create":       "create a durable planning task for this session",
+	"text_to_speech":    "convert text to spoken Bengali audio WAV (needs text_to_speech enabled)",
+	"browser":           "open a page in headless browser, return text (needs browser config)",
+	"code_exec":         "run a python/javascript snippet in the sandbox, return output",
+	"task_get":          "fetch one planning task by id",
+	"task_list":         "list this session's planning tasks",
+	"task_update":       "update a planning task's fields or status",
+	"todo_write":        "set or read the session plan checklist",
 }
 
 // catalogPurpose returns the one-line purpose for a deferred tool:
