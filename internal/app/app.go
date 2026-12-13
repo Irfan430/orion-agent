@@ -338,6 +338,7 @@ func Build(path string) (built *App, buildErr error) {
 		ImageGen:              imageGenDeps(cfg),
 		TTS:                   ttsDeps(cfg),
 		Browser:               browserDeps(cfg),
+		Media:                 mediaDeps(cfg),
 	})
 	if err != nil {
 		return nil, err
@@ -654,6 +655,20 @@ func browserDeps(cfg *config.Config) tools.BrowserDeps {
 	}
 }
 
+// mediaDeps converts the config's media section to the
+// tools-side MEDIA policy (M-J1 fix round 1): screenshot's
+// send_to_user staging validates sendability against it
+// before promising a media_tag the gateway would refuse.
+func mediaDeps(cfg *config.Config) tools.MediaDeps {
+	mc := cfg.Media.Resolve()
+	return tools.MediaDeps{
+		Configured: true,
+		Enabled:    mc.Enabled,
+		AllowDirs:  mc.AllowDirs,
+		MaxBytes:   mc.MaxBytes,
+	}
+}
+
 // BuildLocal loads config (default path when path == "") and wires the
 // provider-free modules, mirroring Build's config/tools/memory/skills
 // steps (including its skills error handling: a partially broken
@@ -686,6 +701,7 @@ func BuildLocal(path string) (built *Local, buildErr error) {
 		ImageGen:              imageGenDeps(cfg),
 		TTS:                   ttsDeps(cfg),
 		Browser:               browserDeps(cfg),
+		Media:                 mediaDeps(cfg),
 	})
 	if err != nil {
 		return nil, err

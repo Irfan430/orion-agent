@@ -96,14 +96,58 @@ sensitive-window and approval gates, with bounded frame size/format.
 
 ## Known limits that remain
 
-- **Sensitive-window check on pure Wayland.** Window titles come from
-  `xdotool`, which sees XWayland windows only. On a session where no
-  title can be read at all, the tool fails closed and refuses to
-  capture blind — unless `ground` already verified the screen on
-  better sources (AT-SPI tree + KWin list) and marked the context, in
-  which case the verified capture proceeds. A native Wayland window
-  can therefore be invisible to the standalone check; the fail-closed
-  refusal is the safe side of that gap.
+- **Sensitive-window check on Wayland (M-J1).** The standalone check
+  unions `xdotool` titles (XWayland windows only) with the KWin
+  window list on Plasma — captions are matched inside KWin and only
+  the matched pattern leaves it, so native Wayland password-manager /
+  bank / OTP windows refuse the capture. Plasma fails closed when
+  KWin enumeration fails, and so does an unclassifiable desktop
+  (empty/unrecognised `XDG_CURRENT_DESKTOP` — possibly Plasma with a
+  stripped environment): KWin must verify, or the capture refuses.
+  Malformed KWin output (no `kwin_windows` array) counts as an
+  enumeration failure, never as an empty window list. Only a known
+  non-Plasma Wayland desktop (GNOME, wlroots, …), which has no
+  window-enumeration source, proceeds with
+  `sensitive_check: "partial"` — honestly labelled, never a false
+  `"ok"`. `ground` enforces the same matrix (fix rounds 2–4): on
+  Plasma/unknown Wayland a KWin failure refuses the grounding even
+  with a clean AT-SPI tree (native Qt windows are invisible to the
+  tree), known non-Plasma proceeds partial, and whenever `DISPLAY`
+  is set and KWin has not verified, ground unions the `xdotool`
+  titles (every window on X11, XWayland windows on Wayland) into
+  its check before capture — a sensitive window the tree cannot
+  see refuses the grounding, an `xdotool` failure falls back to
+  the active window like the standalone check, and on Wayland the
+  union is refusal-only: a clean `xdotool` list never upgrades
+  partial to `"ok"` and never rescues a tree-less grounding. The
+  `input` guard unions the same sources (fix round 4): every KWin
+  sens flag and the `xdotool` titles, with a sensitive window seen
+  only through those sources refusing click/scroll/drag outright
+  (no precise box — that exception is only for tree windows).
+  `input` also enforces the same fail-closed matrix (fix round 5):
+  on Plasma/unknown Wayland a KWin helper failure, malformed
+  output, or missing window list refuses type/key/click/scroll/
+  drag/move even with a clean AT-SPI tree and clean XWayland
+  titles — neither sees a native Qt sensitive window — and losing
+  KWin verification between the check and the keystrokes/press
+  refuses too. Known non-Plasma Wayland keeps the partial/tree
+  policy and X11 is unaffected.
+  Both the ground summary and its embedded capture carry the
+  honest label — `"ok"` only when an every-window source (KWin
+  on Wayland, `xdotool` on X11) and the tree both verified. Live
+  native-Wayland refusal proof is parked until the owner +
+  laptop are available.
+- **Sending a screenshot to the user (F-A24-4, M-J1).** Finished
+  screenshots live in `~/.orion/screenshots`, which the MEDIA
+  denylist refuses absolutely — by design, no exception. With
+  `send_to_user: true` the already-checked capture is staged to
+  `~/Pictures/orion-screenshots` (0700/0600, size-capped, 24 h TTL)
+  and the summary returns `media_tag` (`MEDIA:<path>`) to relay.
+  Sendability is validated first (MEDIA enabled, explicit
+  `media_allow_dirs`, size cap): if staging or sendability fails,
+  the capture still returns with `media_error` noted and no tag
+  promised. A symlinked staging dir is refused outright, so the
+  TTL prune can never delete files outside it.
 - **Cursor not rendered.** Screenshots on the probed laptop do not
   render the pointer (spectacle and PipeWire frames alike, M1 W3), so
   the summary reports the cursor position numerically and marks

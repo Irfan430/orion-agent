@@ -59,8 +59,24 @@
 //   - sensitive-window refusal BEFORE grounding, using the AT-SPI
 //     window titles (which see native Wayland windows xdotool
 //     cannot) plus the KWin sensitive flag (which sees the Qt
-//     windows the tree cannot); with neither source available
-//     the grounding is refused, never captured blind (F-M2R-4/5);
+//     windows the tree cannot) on Wayland, and the xdotool
+//     window titles (which see every X11 window, Qt included)
+//     on X11; with no source available the grounding is
+//     refused, never captured blind (F-M2R-4/5). On Wayland
+//     where the desktop is Plasma or unclassifiable (stripped
+//     env may be Plasma) KWin enumeration is REQUIRED and its
+//     failure refuses — the same matrix screenshot enforces
+//     (M-J1 fix round 2, P2-3); only a known non-Plasma desktop
+//     proceeds without KWin, labelled sensitive_check
+//     "partial", never "ok" — and even there (fix round 4) the
+//     xdotool XWayland titles are unioned for refusal whenever
+//     DISPLAY is set and KWin has not verified, because
+//     screenshot refuses on them: a sensitive XWayland window
+//     the tree cannot see refuses the grounding, while a clean
+//     xdotool list is refusal-only and never upgrades the
+//     partial label. On X11 (fix round 3) "ok" needs
+//     xdotool AND the tree; an xdotool failure with a clean
+//     tree proceeds partial, with no tree it refuses;
 //   - empty name -> the role is the name, never a guessed name.
 //   - read-only, RiskClass Network (the image leaves the machine
 //     to the model provider — F-M2R-6); refused in unattended turns.
@@ -296,6 +312,16 @@ type groundSummary struct {
 	// text says why, so the provider never mistakes a partial
 	// grounding for a complete one.
 	ScreenshotError string `json:"screenshot_error,omitempty"`
+	// SensitiveCheck is the honest sensitive-window label
+	// (M-J1 fix rounds 2-3, P2-3): "ok" only when an
+	// every-window source (KWin on Wayland, xdotool on X11)
+	// AND the AT-SPI tree both verified no sensitive window;
+	// "partial" when that source was skipped/failed where not
+	// required (known non-Plasma, xdotool failure) or the tree
+	// is missing. Where verification is required and fails the
+	// grounding is refused outright, so no summary ever
+	// carries "unavailable" — the refusal is the label.
+	SensitiveCheck string `json:"sensitive_check"`
 }
 
 // groundWindowSummary is one window's share of a grounding
@@ -482,6 +508,28 @@ type kwinWindow struct {
 
 type kwinOutput struct {
 	Windows []kwinWindow `json:"kwin_windows"`
+}
+
+// parseKWinWindows parses the KWin helper's output document.
+// A genuine empty desktop is {"kwin_windows":[]} — a non-nil
+// empty list. Anything without that array ({}, a null value, a
+// wrong key, garbage) is an ERROR, never an empty list: the
+// zero-value unmarshal used to report Windows=nil, err=nil, so
+// screenshot's sensitive check claimed "ok" on a screen nothing
+// had verified (M-J1 fix round 1, P2-1). Shared by ground and
+// screenshot so the contract cannot drift.
+func parseKWinWindows(raw []byte) ([]kwinWindow, error) {
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("KWin helper produced no output")
+	}
+	var out kwinOutput
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("KWin helper output does not parse: %v", err)
+	}
+	if out.Windows == nil {
+		return nil, fmt.Errorf("KWin helper output has no kwin_windows list")
+	}
+	return out.Windows, nil
 }
 
 // matchKWinWindows matches KWin's true geometries to the AT-SPI
@@ -1090,6 +1138,7 @@ func (t *groundTool) ExecuteResult(ctx context.Context, args json.RawMessage) (T
 	// the sequential per-step timeouts allowed. Every subcall
 	// below takes this ctx, so a hung helper or a slow capture
 	// is cut off at the deadline instead of stacking timeouts.
+	parentCtx := ctx
 	ctx, cancel := context.WithTimeout(ctx, groundTimeBudget)
 	defer cancel()
 
@@ -1166,26 +1215,105 @@ func (t *groundTool) ExecuteResult(ctx context.Context, args json.RawMessage) (T
 	// list is a cheap sensitive source, and the sensitive-window
 	// check runs on it BEFORE the AT-SPI walk. The old order walked
 	// the whole tree (and queried KWin) before refusing, so a
-	// refusal still enumerated every window. The KWin list sees
-	// the same windows the walk would; when KWin is unavailable
-	// the walk still happens and the AT-SPI title check below
-	// refuses instead — the KWin pre-check is an early refusal,
-	// never the only check. The check reads only the Sens flag:
+	// refusal still enumerated every window. The KWin check is
+	// an early refusal, never the only check: the AT-SPI title
+	// check below still runs (a title KWin missed must refuse).
+	// The check reads only the Sens flag:
 	// the KWin script matches titles itself and reports only the
 	// matched pattern, never the title (F-M2R-15) — no KWin
 	// caption ever reaches Go. The raw KWin output is kept for
 	// the correction step after the walk, so the helper still
 	// runs once. Skipped outright where KWin cannot succeed
-	// (F-M2R-26): X11 sessions and non-Plasma desktops never
-	// spawn the helper.
+	// (F-M2R-26): X11 sessions and KNOWN non-Plasma desktops
+	// never spawn the helper — but an unclassifiable desktop is
+	// queried, never skipped (M-J1 fix round 2, P2-3): it may
+	// be Plasma with a stripped env, exactly the case
+	// screenshot's desktopKind matrix fails closed on.
+	//
+	// Fail closed (P2-3): on Wayland where the desktop is
+	// Plasma or unknown, KWin is the only source that sees
+	// native Qt windows with no AT-SPI bridge, so its failure
+	// (helper error, malformed output, or a pre-check skip the
+	// session env forced) refuses the grounding — a clean tree
+	// alone must not capture a screen screenshot would refuse.
+	// Only a known non-Plasma desktop (documented partial
+	// policy) or X11 proceeds without KWin. Neither is
+	// tree-only (fix rounds 3–4): xdotool titles are unioned
+	// below whenever DISPLAY is set and KWin has not verified
+	// — every window on X11, the XWayland windows on Wayland.
+	kwinRequired := kwinVerificationRequired()
+	// X11 session by sessionKind's rule (WAYLAND_DISPLAY unset,
+	// DISPLAY set) — never XDG_SESSION_TYPE, which can disagree
+	// with the displays actually present.
+	x11Session := os.Getenv("WAYLAND_DISPLAY") == "" && os.Getenv("DISPLAY") != ""
 	var kwin []kwinWindow
 	if kwinPrecheck() {
+		// A nil list is the failure signal (helper error or
+		// malformed output — parseKWinWindows never returns a
+		// partial list); the error text itself is helper
+		// internals the refusal must not carry.
 		kwin, _ = t.kwinWindows(ctx)
 	}
 	if kwin != nil {
 		for _, w := range kwin {
 			if w.Sens != "" {
 				return denied("this screen shows a %s: I will not capture, ground or describe it", SensitiveTitleCategory(w.Sens))
+			}
+		}
+	}
+	if kwinRequired && kwin == nil {
+		// A parent interruption is not a sensitive denial
+		// (P3): surface the cancellation/deadline as itself.
+		if perr := parentCtx.Err(); perr != nil {
+			return ToolResult{}, &ToolError{Tool: t.Name(), Kind: "timeout", Err: fmt.Errorf("ground interrupted during the KWin window query: %w", perr)}
+		}
+		if ctx.Err() == context.DeadlineExceeded {
+			return failed("ground time budget of %v exceeded during the KWin window query", groundTimeBudget)
+		}
+		return denied("cannot verify no sensitive window is visible (KWin window list unavailable on this Wayland desktop): I will not capture blind")
+	}
+
+	// xdotool union (M-J1 fix rounds 3–4): whenever DISPLAY is
+	// set and KWin has not verified, the tree alone is blind to
+	// a sensitive Qt window with no AT-SPI bridge, while
+	// xdotool enumerates the windows behind that DISPLAY —
+	// every window on X11, the XWayland windows on Wayland —
+	// and standalone screenshot refuses on exactly those
+	// titles. Union them before the walk (cheap source first,
+	// like KWin above) and refuse on a hit naming only the
+	// category. KWin-verified screens skip the union: KWin
+	// already saw every window, XWayland included.
+	//
+	// On Wayland the union is REFUSAL-ONLY: xdotool cannot see
+	// native Wayland windows, so a clean list verifies nothing
+	// about them — xdotoolChecked (the label/gate credit below)
+	// is set only on X11, where xdotool sees every window. A
+	// clean list on non-Plasma Wayland therefore stays
+	// "partial" and never rescues a tree-less grounding. An
+	// xdotool failure falls back to the active window alone,
+	// like screenshot: a sensitive active title refuses; with
+	// a clean tree the grounding otherwise proceeds labelled
+	// partial, and with no tree either the fail-closed gate
+	// below refuses — no source verified anything.
+	xdotoolChecked := false
+	if os.Getenv("DISPLAY") != "" && kwin == nil {
+		titles, terr := t.shot.windowTitles(ctx)
+		if terr != nil {
+			if perr := parentCtx.Err(); perr != nil {
+				return ToolResult{}, &ToolError{Tool: t.Name(), Kind: "timeout", Err: fmt.Errorf("ground interrupted during the xdotool window query: %w", perr)}
+			}
+			if ctx.Err() == context.DeadlineExceeded {
+				return failed("ground time budget of %v exceeded during the xdotool window query", groundTimeBudget)
+			}
+			if active, aerr := t.shot.activeWindow(ctx); aerr == nil && TitleLooksSensitive(active) {
+				return denied("this screen shows a %s: I will not capture, ground or describe it", SensitiveTitleCategory(active))
+			}
+		} else {
+			if x11Session {
+				xdotoolChecked = true
+			}
+			if hit := FindSensitiveTitle(titles); hit != "" {
+				return denied("this screen shows a %s: I will not capture, ground or describe it", SensitiveTitleCategory(hit))
 			}
 		}
 	}
@@ -1280,14 +1408,34 @@ func (t *groundTool) ExecuteResult(ctx context.Context, args json.RawMessage) (T
 			}
 		}
 	}
-	// Fail closed (F-M2R-5): with no AT-SPI tree AND no KWin
-	// list, no source can say whether a sensitive window is
-	// visible — a Qt window, a native Wayland window, any window
-	// at all could be on screen unseen. The capture does NOT
-	// proceed on an unverified screen; the caller must fix the
-	// backend (AT-SPI or KWin) and ground again.
-	if tree == nil && kwin == nil {
+	// Fail closed (F-M2R-5): with no AT-SPI tree, no KWin list
+	// and (on X11) no xdotool list, no source can say whether a
+	// sensitive window is visible — a Qt window, a native
+	// Wayland window, any window at all could be on screen
+	// unseen. The capture does NOT proceed on an unverified
+	// screen; the caller must fix a backend and ground again.
+	if tree == nil && kwin == nil && !xdotoolChecked {
+		if x11Session {
+			return denied("cannot verify no sensitive window is visible (no accessibility tree, no KWin window list and no xdotool window list): I will not capture blind")
+		}
 		return denied("cannot verify no sensitive window is visible (no accessibility tree and no KWin window list): I will not capture blind")
+	}
+
+	// The honest sensitive_check label (P2-3, rounds 3–4): "ok"
+	// only when a source that sees every window verified AND
+	// the AT-SPI tree was checked — KWin on Wayland, xdotool
+	// on X11 (xdotoolChecked is X11-only credit; the Wayland
+	// xdotool union is refusal-only). A skipped/failed
+	// enumerator where it is not required (known non-Plasma,
+	// xdotool failure on X11), or a missing tree, is
+	// "partial": the capture proceeds under
+	// the documented partial policy but never claims a
+	// verification that did not happen. The label rides the
+	// verified mark into the embedded capture and the ground
+	// summary alike.
+	sensitiveCheck := "partial"
+	if tree != nil && (kwin != nil || xdotoolChecked) {
+		sensitiveCheck = "ok"
 	}
 
 	// Capture with the M1 screenshot tool at full resolution
@@ -1297,9 +1445,11 @@ func (t *groundTool) ExecuteResult(ctx context.Context, args json.RawMessage) (T
 	// top — but the capture is NOT charged to the shared budget
 	// again: this grounding already charged it once above, and
 	// one grounding is one capture (F-A23W2-14). The sensitive
-	// check is already done above, on strictly better sources
-	// (AT-SPI + KWin) than the screenshot tool's xdotool list —
-	// so the run context carries the verified mark and the
+	// check is already done above, on sources at least as
+	// strong as the screenshot tool's own (AT-SPI + KWin, or
+	// AT-SPI + the same xdotool titles screenshot refuses on,
+	// whenever DISPLAY is set and KWin has not verified) — so the
+	// run context carries the verified mark and the
 	// screenshot tool skips its own check instead of refusing
 	// on a pure-Wayland session where xdotool sees nothing (its
 	// fail-closed "unavailable" refusal is for standalone
@@ -1310,7 +1460,7 @@ func (t *groundTool) ExecuteResult(ctx context.Context, args json.RawMessage) (T
 		"max_width": 1920,
 		"region":    a.Region,
 	})
-	shotRes, err := t.shot.executeResult(WithSensitiveVerified(ctx), shotArgs, false)
+	shotRes, err := t.shot.executeResult(WithSensitiveVerified(ctx, sensitiveCheck), shotArgs, false)
 	var shotErr error
 	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
@@ -1348,9 +1498,18 @@ func (t *groundTool) ExecuteResult(ctx context.Context, args json.RawMessage) (T
 	if kwin != nil {
 		if kwinPath2, werr := t.writeKWinHelper(); werr == nil {
 			if raw2, rerr := t.runKWinHelper(ctx, kwinPath2); rerr == nil {
-				var kout2 kwinOutput
-				if jerr := json.Unmarshal(raw2, &kout2); jerr == nil {
-					if sameKWinGeometry(kwin, kout2.Windows) {
+				if wins2, jerr := parseKWinWindows(raw2); jerr == nil {
+					// A sensitive window that appeared between
+					// the pre-capture check and the capture is
+					// in the image: refuse and discard it —
+					// the pixels never leave this process
+					// (fix round 4 TOCTOU sweep).
+					for _, w := range wins2 {
+						if w.Sens != "" {
+							return denied("this screen shows a %s: I will not capture, ground or describe it", SensitiveTitleCategory(w.Sens))
+						}
+					}
+					if sameKWinGeometry(kwin, wins2) {
 						geometryVerified = true
 					} else {
 						return failed("the screen moved during grounding (a window changed geometry between the tree walk and the capture): ground again for fresh markers")
@@ -1409,6 +1568,7 @@ func (t *groundTool) ExecuteResult(ctx context.Context, args json.RawMessage) (T
 
 	now := t.now()
 	summary := buildGroundSummary(tree, elements, walked, totalMatched, listTruncated, correction, a.Region, originX, originY, viewW, viewH, imgW, imgH, scale, now, walkTime, treeAge, geometryVerified)
+	summary.SensitiveCheck = sensitiveCheck
 	// Focused window: the AT-SPI tree's focused window first
 	// (it sees native Wayland windows); then the KWin active
 	// window (F-M2R-37 — AT-SPI never sets FOCUSED live, so every
@@ -1644,8 +1804,9 @@ func sameKWinGeometry(a, b []kwinWindow) bool {
 
 // kwinWindows runs the KWin helper once and returns the parsed
 // window list. (nil, err) on any failure (write, run, parse) —
-// the caller grounds uncorrected, and a nil list skips the
-// title-only pre-check (F-M2R-30) without failing the grounding.
+// where KWin is required (Wayland, Plasma or unknown desktop)
+// the caller refuses the grounding on a nil list (P2-3); where
+// it is not, the caller grounds uncorrected and partial.
 func (t *groundTool) kwinWindows(ctx context.Context) ([]kwinWindow, error) {
 	kwinPath, err := t.writeKWinHelper()
 	if err != nil {
@@ -1655,11 +1816,7 @@ func (t *groundTool) kwinWindows(ctx context.Context) ([]kwinWindow, error) {
 	if err != nil {
 		return nil, err
 	}
-	var out kwinOutput
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, fmt.Errorf("KWin helper output does not parse: %v", err)
-	}
-	return out.Windows, nil
+	return parseKWinWindows(raw)
 }
 
 // kwinPrecheckCache memoises kwinPrecheckUncached per process,
@@ -1676,13 +1833,13 @@ var (
 // kwinPrecheck reports whether a KWin query can possibly
 // succeed on this session. KWin is the KDE Plasma compositor:
 // on an X11 session AT-SPI coordinates are already absolute (no
-// correction exists to measure), and on a non-Plasma desktop
-// org.kde.KWin never answers — both cases used to pay for a
-// helper spawn plus a D-Bus round trip on every grounding. The
-// check reads only environment (no spawn, no D-Bus), and an
-// unknown session attempts the query: a failed helper is still
-// the fail-safe path, so the pre-check never blocks a session it
-// cannot classify.
+// correction exists to measure), and on a KNOWN non-Plasma
+// desktop org.kde.KWin never answers — both cases used to pay
+// for a helper spawn plus a D-Bus round trip on every
+// grounding. The check reads only environment (no spawn, no
+// D-Bus), and an unknown session or desktop attempts the query:
+// a failed helper is still the fail-safe path, so the pre-check
+// never blocks a session it cannot classify.
 func kwinPrecheck() bool {
 	key := strings.Join([]string{
 		os.Getenv("XDG_SESSION_TYPE"),
@@ -1702,19 +1859,17 @@ func kwinPrecheck() bool {
 }
 
 // kwinPrecheckUncached is the uncached pre-check (see
-// kwinPrecheck): false on X11 sessions and on desktops that are
-// not KDE/Plasma, true otherwise (including unknown sessions).
+// kwinPrecheck): false on X11 sessions and on KNOWN non-Plasma
+// desktops (desktopKind — the same classification screenshot
+// uses), true otherwise. An unclassifiable desktop (empty or
+// unrecognised XDG_CURRENT_DESKTOP) is queried, never skipped
+// (M-J1 fix round 2, P2-3): it may be Plasma with a stripped
+// env, and skipping was the leak.
 func kwinPrecheckUncached() bool {
 	if strings.EqualFold(strings.TrimSpace(os.Getenv("XDG_SESSION_TYPE")), "x11") {
 		return false
 	}
-	if desktop := strings.TrimSpace(os.Getenv("XDG_CURRENT_DESKTOP")); desktop != "" {
-		lower := strings.ToLower(desktop)
-		if !strings.Contains(lower, "kde") && !strings.Contains(lower, "plasma") {
-			return false
-		}
-	}
-	return true
+	return desktopKind(os.Getenv("XDG_CURRENT_DESKTOP")) != "non-plasma"
 }
 
 // defaultRunHelper runs the helper with the depth/node caps and

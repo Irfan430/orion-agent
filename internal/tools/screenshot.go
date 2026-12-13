@@ -59,7 +59,14 @@
 // Safety (plan §5.3, enforced in code, not prompt text):
 //   - a password-manager / bank / payment / OTP window focused or
 //     visible refuses the capture before anything is taken, and
-//     the refusal never names or stores the sensitive content;
+//     the refusal never names or stores the sensitive content.
+//     On Wayland the check unions xdotool (XWayland) with the
+//     KWin window list (native Wayland, M-J1); Plasma and any
+//     unclassifiable Wayland desktop fail closed when KWin
+//     enumeration fails (a stripped env may be Plasma), only a
+//     known non-Plasma Wayland desktop reports sensitive_check
+//     "partial" honestly; malformed KWin output is an
+//     enumeration failure, never an empty window list;
 //   - screenshots stay local: finished files are 0600 in the
 //     0700 ~/.orion/screenshots/ dir (the backend-created raw
 //     file is umask inside that dir, removed after the call),
@@ -106,7 +113,9 @@ import (
 
 func init() {
 	RegisterFactory("screenshot", func(deps ToolDeps) (Tool, error) {
-		return newScreenshotToolWithBudget(deps.CaptureBudget, deps.CaptureBudgetOwner), nil
+		t := newScreenshotToolWithBudget(deps.CaptureBudget, deps.CaptureBudgetOwner)
+		t.media = deps.Media
+		return t, nil
 	})
 }
 
@@ -173,6 +182,10 @@ type screenshotArgs struct {
 	Scale    *float64 `json:"scale"`     // 0.25–1.0, default 1.0
 	Format   string   `json:"format"`    // jpeg (default) | png
 	MaxWidth *int     `json:"max_width"` // default 1280, range 640–1920
+	// SendToUser stages the capture in a MEDIA-sendable dir and
+	// returns media_file + media_tag (F-A24-4, M-J1). Default
+	// false: no screen copy ever leaves ~/.orion unless asked.
+	SendToUser bool `json:"send_to_user"`
 }
 
 // region is a pixel crop rectangle.
@@ -197,6 +210,16 @@ type screenshotSummary struct {
 	Cursor               *cursorPos `json:"cursor,omitempty"`
 	CursorVisibleInImage bool       `json:"cursor_visible_in_image"`
 	SensitiveCheck       string     `json:"sensitive_check"` // ok | unavailable | partial
+	// MediaFile/MediaTag are set only with send_to_user:true
+	// (F-A24-4): the staged MEDIA-sendable copy and the exact
+	// MEDIA:<path> line to relay to the user.
+	MediaFile string `json:"media_file,omitempty"`
+	MediaTag  string `json:"media_tag,omitempty"`
+	// MediaError is set instead of MediaFile/MediaTag when
+	// send_to_user was asked but staging/sendability failed:
+	// the capture still returns, honestly noting why no tag
+	// is promised (M-J1 fix round 1).
+	MediaError string `json:"media_error,omitempty"`
 }
 
 // cursorPos is a numeric cursor position: screenshots on this laptop
@@ -219,6 +242,10 @@ type screenshotTool struct {
 	budget      *CaptureBudget
 	budgetOwner bool
 
+	// media is the MEDIA delivery policy send_to_user staging
+	// validates against before promising a media_tag.
+	media MediaDeps
+
 	// Per-exec timeouts (M-F6 review P2-1); fields so tests can
 	// shrink them. Defaults are the screenshot*Timeout consts.
 	probeTimeout   time.Duration
@@ -231,6 +258,11 @@ type screenshotTool struct {
 	homeDir      func() (string, error)
 	now          func() time.Time
 	windowTitles func(ctx context.Context) ([]string, error)
+	// kwinWindows enumerates the compositor's windows with their
+	// sensitive flags (M-J1): the native-Wayland leg of the
+	// sensitive check, reusing ground's KWin helper (captions
+	// matched inside KWin, only the pattern leaves).
+	kwinWindows  func(ctx context.Context) ([]kwinWindow, error)
 	activeWindow func(ctx context.Context) (string, error)
 	cursor       func(ctx context.Context) (cursorPos, bool)
 	screenLocked func(ctx context.Context) (locked bool, checked bool)
@@ -261,6 +293,7 @@ func newScreenshotToolWithBudget(budget *CaptureBudget, owner bool) *screenshotT
 	}
 	t.execCmd = defaultExecCmd
 	t.windowTitles = t.defaultWindowTitles
+	t.kwinWindows = t.defaultKWinWindows
 	t.activeWindow = t.defaultActiveWindow
 	t.cursor = t.defaultCursor
 	t.screenLocked = t.defaultScreenLocked
@@ -335,7 +368,7 @@ func truncateForError(s string) string {
 func (t *screenshotTool) Name() string { return "screenshot" }
 
 func (t *screenshotTool) Description() string {
-	return "Take a screenshot of the desktop and return it as an image the model can see, with a JSON summary (focused window, numeric cursor position, file). Read-only on the desktop: it takes no input and changes nothing on screen. DISCLOSURE: the captured image is sent to the model provider (data leaves this machine) — this call is gated and needs approval. The pointer is NOT visible in the screenshot image on this machine — use the numeric cursor position in the JSON, never look for the pointer in the picture. Refuses when a password manager, bank/payment app or one-time-code dialog is focused or visible, and never runs in unattended (cron) turns. Backends: the desktop's own capture tool, detected per call — spectacle (KDE), grim (wlroots Wayland), gnome-screenshot (GNOME), scrot (X11) — with fall-through when one cannot capture on this compositor; portal ScreenCast/PipeWire is not supported yet (it needs a portal dialog click per session)."
+	return "Take a screenshot of the desktop and return it as an image the model can see, with a JSON summary (focused window, numeric cursor position, file). Read-only on the desktop: it takes no input and changes nothing on screen. DISCLOSURE: the captured image is sent to the model provider (data leaves this machine) — this call is gated and needs approval. The pointer is NOT visible in the screenshot image on this machine — use the numeric cursor position in the JSON, never look for the pointer in the picture. Refuses when a password manager, bank/payment app or one-time-code dialog is focused or visible (native Wayland windows included via KWin on Plasma and on unclassifiable Wayland desktops, which fail closed if KWin cannot verify), and never runs in unattended (cron) turns. With send_to_user:true the capture is also staged to ~/Pictures/orion-screenshots and the summary carries media_tag — put that MEDIA: line in your reply to send the screenshot to the user; if staging or MEDIA sendability fails the summary carries media_error instead and no tag is promised. Backends: the desktop's own capture tool, detected per call — spectacle (KDE), grim (wlroots Wayland), gnome-screenshot (GNOME), scrot (X11) — with fall-through when one cannot capture on this compositor; portal ScreenCast/PipeWire is not supported yet (it needs a portal dialog click per session)."
 }
 
 func (t *screenshotTool) Definition() model.ToolDefinition {
@@ -357,9 +390,10 @@ func (t *screenshotTool) Definition() model.ToolDefinition {
 					},
 					"required": []string{"x", "y", "width", "height"},
 				},
-				"scale":     map[string]any{"type": "number", "minimum": 0.25, "maximum": 1.0, "description": "Scale factor applied to the capture (0.25–1.0, default 1.0)."},
-				"format":    map[string]any{"type": "string", "enum": []string{"jpeg", "png"}, "description": "Image format: \"jpeg\" (default, smaller) or \"png\"."},
-				"max_width": map[string]any{"type": "integer", "minimum": 640, "maximum": 1920, "description": "Longest side of the returned image in pixels (default 1280, range 640–1920). The capture is scaled down to fit."},
+				"scale":        map[string]any{"type": "number", "minimum": 0.25, "maximum": 1.0, "description": "Scale factor applied to the capture (0.25–1.0, default 1.0)."},
+				"format":       map[string]any{"type": "string", "enum": []string{"jpeg", "png"}, "description": "Image format: \"jpeg\" (default, smaller) or \"png\"."},
+				"max_width":    map[string]any{"type": "integer", "minimum": 640, "maximum": 1920, "description": "Longest side of the returned image in pixels (default 1280, range 640–1920). The capture is scaled down to fit."},
+				"send_to_user": map[string]any{"type": "boolean", "description": "Stage the capture in a MEDIA-sendable directory (~/Pictures/orion-screenshots) and return media_file + media_tag, so the screenshot itself can be sent to the user with that MEDIA: line. Default false — without it the file stays in ~/.orion/screenshots, which MEDIA can never send from."},
 			},
 		},
 	}
@@ -507,17 +541,21 @@ func (t *screenshotTool) executeResult(ctx context.Context, args json.RawMessage
 	// (F-M2R-5): when no window title can be read at all
 	// ("unavailable" — xdotool missing, no XWayland), the capture
 	// does NOT proceed on an unverified screen. The one exception
-	// is a capture ground already verified on better sources
-	// (AT-SPI tree + KWin list): ground marks that context, and
-	// the check is skipped — verifying twice would refuse a
-	// verified capture on a pure-Wayland session where xdotool
+	// is a capture ground already verified on sources at least
+	// as strong (AT-SPI tree + KWin list on Wayland, AT-SPI
+	// tree + this xdotool list on X11): ground marks that
+	// context, and the check is skipped — verifying twice
+	// would refuse a verified capture on a pure-Wayland
+	// session where xdotool
 	// sees nothing.
 	var sensitiveCheck string
-	if SensitiveVerifiedFromContext(ctx) {
-		sensitiveCheck = "ok"
+	if label, verified := SensitiveVerifiedFromContext(ctx); verified {
+		// Ground's own label, carried on the mark — never a
+		// hardcoded "ok" (M-J1 fix round 2, P2-3).
+		sensitiveCheck = label
 	} else {
 		var sensitiveErr string
-		sensitiveCheck, sensitiveErr = t.checkSensitive(ctx)
+		sensitiveCheck, sensitiveErr = t.checkSensitive(ctx, session)
 		if sensitiveCheck == "unavailable" {
 			return denied("cannot determine the visible windows (no window list available): I will not capture blind")
 		}
@@ -624,8 +662,8 @@ func (t *screenshotTool) executeResult(ctx context.Context, args json.RawMessage
 	if format == "png" {
 		ext = ".png"
 	}
-	finalPath := filepath.Join(dir, fmt.Sprintf("screenshot-%s-%d%s", stamp, rand.Intn(100000), ext))
-	if err := os.WriteFile(finalPath, encoded, 0600); err != nil {
+	finalPath, err := writeScreenshotFile(dir, stamp, ext, encoded)
+	if err != nil {
 		return failed("cannot write the screenshot file: %v", err)
 	}
 
@@ -642,6 +680,18 @@ func (t *screenshotTool) executeResult(ctx context.Context, args json.RawMessage
 		Display:              display,
 		CursorVisibleInImage: false,
 		SensitiveCheck:       sensitiveCheck,
+	}
+	if a.SendToUser {
+		// A staging/sendability failure never discards a good
+		// capture (M-J1 fix round 1): the summary returns with
+		// media_error noted and no media_tag promised.
+		mediaPath, err := t.stageForUser(encoded, ext, stamp)
+		if err != nil {
+			summary.MediaError = err.Error()
+		} else {
+			summary.MediaFile = mediaPath
+			summary.MediaTag = "MEDIA:" + mediaPath
+		}
 	}
 	if w, err := t.activeWindow(ctx); err == nil && w != "" {
 		summary.FocusedWindow = w
@@ -967,20 +1017,84 @@ func (t *screenshotTool) checkRateLimit(charge bool) error {
 	return nil
 }
 
-// checkSensitive inspects the visible window titles before capture.
+// knownNonPlasmaDesktops are XDG_CURRENT_DESKTOP tokens for
+// desktops that are definitely not KWin/Plasma: there the KWin
+// helper can never answer, so Wayland captures keep the
+// documented "partial" policy. Anything else — empty (stripped
+// env) or unrecognised — might be Plasma and must verify via
+// KWin or fail closed (M-J1 fix round 1, P2-2).
+var knownNonPlasmaDesktops = []string{
+	"gnome", "ubuntu", "sway", "hyprland", "wlroots", "xfce",
+	"cinnamon", "mate", "lxqt", "lxde", "pantheon", "unity",
+	"budgie", "cosmic", "enlightenment", "deepin", "dde", "ukui",
+	"labwc", "river", "wayfire", "niri", "miracle-wm",
+	"gamescope", "weston", "qtile", "dwl",
+}
+
+// desktopKind classifies XDG_CURRENT_DESKTOP (a colon-separated
+// list, matched case-insensitively by substring): "plasma",
+// "non-plasma" (known other desktop), or "unknown".
+func desktopKind(desktop string) string {
+	desktop = strings.ToLower(desktop)
+	if strings.Contains(desktop, "kde") || strings.Contains(desktop, "plasma") {
+		return "plasma"
+	}
+	for _, known := range knownNonPlasmaDesktops {
+		if strings.Contains(desktop, known) {
+			return "non-plasma"
+		}
+	}
+	return "unknown"
+}
+
+// checkSensitive inspects the visible windows before capture.
 // It returns ("ok"|"partial"|"unavailable", "") on pass, or
-// ("", category) when a sensitive window is present. "partial"
-// means the full window list could not be enumerated and only the
-// active window was checked; "unavailable" means no title could be
-// read at all (xdotool missing — e.g. a session with no XWayland),
-// in which case the CALLER must refuse the capture (F-M2R-5: an
-// unverified screen is never captured) — the summary field alone
-// is not a substitute for refusing. An enumeration that succeeds
-// but finds no titled windows is "ok", not "unavailable" — empty
-// titles are a result, not a failure.
-func (t *screenshotTool) checkSensitive(ctx context.Context) (string, string) {
+// ("", category) when a sensitive window is present.
+//
+// Sources, unioned (M-J1 — closing the XWayland-only gap):
+//   - xdotool titles: every window on X11, XWayland windows only
+//     on Wayland. A native Wayland window is invisible to it.
+//   - KWin sens flags (Wayland, Plasma or unknown desktop): the
+//     compositor sees every window, native Wayland included;
+//     captions are matched inside KWin and only the pattern
+//     leaves (F-M2R-15), via ground's helper.
+//
+// "ok" means a source that sees ALL windows verified none is
+// sensitive (xdotool on X11, KWin on Wayland). "partial" means
+// only XWayland/active windows could be checked — a known
+// non-Plasma Wayland desktop has no enumeration source, so the
+// capture proceeds honestly labelled instead of falsely "ok".
+// "unavailable" means nothing could be verified and the CALLER
+// must refuse (F-M2R-5) — including Plasma Wayland when the
+// KWin helper fails or returns malformed output: there the
+// source exists, so its failure is fail-closed, never a silent
+// downgrade to the XWayland-only check. The same applies to an
+// unclassifiable desktop (empty/unrecognised
+// XDG_CURRENT_DESKTOP — possibly Plasma with a stripped env):
+// KWin must verify, or the capture refuses (P2-2). An
+// enumeration that succeeds but finds no windows is a result,
+// not a failure.
+func (t *screenshotTool) checkSensitive(ctx context.Context, session string) (string, string) {
+	kwinChecked := false
+	if session == "wayland" && kwinVerificationRequiredEnv(t.getenv) {
+		wins, err := t.kwinWindows(ctx)
+		if err != nil {
+			return "unavailable", ""
+		}
+		kwinChecked = true
+		for _, w := range wins {
+			if w.Sens != "" {
+				return "", SensitiveTitleCategory(w.Sens)
+			}
+		}
+	}
 	titles, err := t.windowTitles(ctx)
 	if err != nil {
+		if kwinChecked {
+			// KWin already verified every window, XWayland
+			// included; xdotool adds nothing.
+			return "ok", ""
+		}
 		// No list: fall back to the active window alone.
 		active, aerr := t.activeWindow(ctx)
 		if aerr != nil || active == "" {
@@ -994,7 +1108,28 @@ func (t *screenshotTool) checkSensitive(ctx context.Context) (string, string) {
 	if hit := FindSensitiveTitle(titles); hit != "" {
 		return "", SensitiveTitleCategory(hit)
 	}
+	if session == "wayland" && !kwinChecked {
+		return "partial", ""
+	}
 	return "ok", ""
+}
+
+// defaultKWinWindows runs ground's embedded KWin helper once
+// (same installer, same argv sensitive patterns, same timeout)
+// and returns the parsed window list. Any failure — including
+// malformed output with no kwin_windows array — is an error;
+// the caller fails closed. A partial or faked list is never
+// returned.
+func (t *screenshotTool) defaultKWinWindows(ctx context.Context) ([]kwinWindow, error) {
+	helperPath, err := installEmbeddedHelper(t.homeDir, groundKWinHelperFile, kwinHelperSource)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := runHelperProcess(ctx, "python3", append([]string{helperPath}, sensitiveWindowTitles...), groundKWinTimeout())
+	if err != nil {
+		return nil, fmt.Errorf("KWin helper failed: %v", err)
+	}
+	return parseKWinWindows(raw)
 }
 
 // screenshotDir is ~/.orion/screenshots.
@@ -1004,6 +1139,189 @@ func (t *screenshotTool) screenshotDir() (string, error) {
 		return "", fmt.Errorf("cannot determine the home directory: %v", err)
 	}
 	return filepath.Join(home, ".orion", "screenshots"), nil
+}
+
+// writeFileExclusive writes data to a NEW file at path
+// (O_CREATE|O_EXCL, perm): a pre-planted symlink or file at
+// that name is refused, never followed or truncated (M-J1 fix
+// round 1, P3 — os.WriteFile follows symlinks).
+func writeFileExclusive(path string, data []byte, perm os.FileMode) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		_ = os.Remove(path)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		return err
+	}
+	return nil
+}
+
+// writeScreenshotFile writes encoded under dir with a fresh
+// screenshot-<stamp>-<rand><ext> name, exclusively: a name
+// collision (or a pre-planted symlink at that name) retries
+// with a new random suffix instead of following anything.
+func writeScreenshotFile(dir, stamp, ext string, encoded []byte) (string, error) {
+	var lastErr error
+	for attempt := 0; attempt < 10; attempt++ {
+		path := filepath.Join(dir, fmt.Sprintf("screenshot-%s-%d%s", stamp, rand.Intn(100000), ext))
+		err := writeFileExclusive(path, encoded, 0600)
+		if err == nil {
+			return path, nil
+		}
+		if !os.IsExist(err) {
+			return "", err
+		}
+		lastErr = err
+	}
+	return "", fmt.Errorf("cannot find a free screenshot file name in %s: %v", dir, lastErr)
+}
+
+// mediaSendable validates that a staged file at dir (already
+// denylist-checked) would actually be delivered by MEDIA,
+// mirroring internal/messaging validateMediaPath's policy
+// steps that can refuse it: delivery enabled, the explicit
+// media_allow_dirs restriction, and the per-file size cap.
+// Without this, media_tag promised a delivery the gateway
+// would refuse (M-J1 fix round 1, P3). Unwired policy
+// (Configured false) keeps the previous behaviour.
+func (t *screenshotTool) mediaSendable(home, dir string, size int) error {
+	if !t.media.Configured {
+		return nil
+	}
+	if !t.media.Enabled {
+		return fmt.Errorf("MEDIA delivery is disabled in config, so the screenshot cannot be sent to the user (enable media delivery to allow it)")
+	}
+	if t.media.MaxBytes > 0 && int64(size) > t.media.MaxBytes {
+		return fmt.Errorf("staged screenshot is %d bytes, over the configured MEDIA size cap of %d bytes, so it cannot be sent to the user", size, t.media.MaxBytes)
+	}
+	var allow []string
+	for _, d := range t.media.AllowDirs {
+		if strings.TrimSpace(d) == "" {
+			continue
+		}
+		allow = append(allow, resolveMediaAllowDir(home, d))
+	}
+	if len(allow) == 0 {
+		return nil // denylist-only: already checked by the caller
+	}
+	resolved, err := resolveSymlinks(dir)
+	if err != nil {
+		return err
+	}
+	for _, d := range allow {
+		if within(resolved, d) {
+			return nil
+		}
+	}
+	return fmt.Errorf("staging dir %s is outside media_allow_dirs (%s), so MEDIA would refuse the screenshot: add %s to media_allow_dirs in ~/.orion/config.json to send screenshots to the user",
+		dir, strings.Join(t.media.AllowDirs, ", "), dir)
+}
+
+// resolveMediaAllowDir resolves one configured allowlist dir
+// the way messaging does: ~ expansion, absolute, symlinks
+// resolved where it exists.
+func resolveMediaAllowDir(home, dir string) string {
+	dir = strings.TrimSpace(dir)
+	if dir == "~" {
+		dir = home
+	} else if strings.HasPrefix(dir, "~/") {
+		dir = filepath.Join(home, dir[2:])
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return filepath.Clean(dir)
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved
+	}
+	return abs
+}
+
+// stageForUser writes the encoded capture to the MEDIA-sendable
+// staging dir ~/Pictures/orion-screenshots and returns its path
+// (F-A24-4 design, M-J1).
+//
+// Why a staging copy, not a denylist exception: the MEDIA
+// denylist (~/.orion, ~/.ssh, ~/.gnupg, /etc, /proc, /sys,
+// /dev) is absolute and non-overridable — opening it for
+// screenshots would open it for config/credentials by the same
+// path logic. Instead, only a capture that already passed the
+// sensitive-window check, and only when the caller explicitly
+// asked (send_to_user), is copied out — the same shape
+// image_generate/text_to_speech use (resolveMediaOutputDir).
+// Bounds: 0700 dir, 0600 file, size already capped at
+// MaxImageBytes by the encode pipeline (re-checked here),
+// staged files pruned after the 24 h screenshot retention on
+// every staging. A staging dir symlinked into a denylisted tree
+// is refused on the symlink-resolved path, before any write;
+// a staging dir that is itself a symlink anywhere is refused
+// too, so the TTL prune can never delete the user's own
+// screenshot-* files outside the staging dir (fix round 1).
+// Sendability (MEDIA enabled / media_allow_dirs / size cap) is
+// validated before anything is written, so a returned path is
+// one MEDIA will actually deliver.
+func (t *screenshotTool) stageForUser(encoded []byte, ext, stamp string) (string, error) {
+	if len(encoded) > MaxImageBytes {
+		return "", fmt.Errorf("staged image is %d bytes, over the %d-byte cap", len(encoded), MaxImageBytes)
+	}
+	home, err := t.homeDir()
+	if err != nil || home == "" {
+		return "", fmt.Errorf("cannot determine the home directory: %v", err)
+	}
+	dir := filepath.Join(home, "Pictures", "orion-screenshots")
+	resolved, err := resolveSymlinks(dir)
+	if err != nil {
+		return "", err
+	}
+	denied := []string{
+		filepath.Join(home, ".orion"),
+		filepath.Join(home, ".ssh"),
+		filepath.Join(home, ".gnupg"),
+		"/etc", "/proc", "/sys", "/dev",
+	}
+	for _, d := range denied {
+		if within(resolved, d) {
+			return "", fmt.Errorf("staging dir %s resolves under %s, which MEDIA can never send from (that path is never sendable)", dir, d)
+		}
+	}
+	if info, err := os.Lstat(dir); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("staging dir %s is a symlink: refusing to stage or prune through it (remove the symlink and ask again)", dir)
+	}
+	if err := t.mediaSendable(home, dir, len(encoded)); err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return "", fmt.Errorf("cannot create the staging directory: %v", err)
+	}
+	// MkdirAll does not chmod a pre-existing dir: tighten a
+	// 0755 staging dir to 0700 before a screen copy lands.
+	if err := os.Chmod(dir, 0700); err != nil {
+		return "", fmt.Errorf("cannot tighten the staging directory to 0700: %v", err)
+	}
+	// TTL prune: staged screen copies never outlive the 24 h
+	// screenshot retention.
+	if entries, err := os.ReadDir(dir); err == nil {
+		cutoff := t.now().Add(-screenshotRetention)
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasPrefix(e.Name(), "screenshot-") {
+				continue
+			}
+			if info, err := e.Info(); err == nil && info.ModTime().Before(cutoff) {
+				_ = os.Remove(filepath.Join(dir, e.Name()))
+			}
+		}
+	}
+	path, err := writeScreenshotFile(dir, stamp, ext, encoded)
+	if err != nil {
+		return "", fmt.Errorf("cannot write the staged screenshot: %v", err)
+	}
+	return path, nil
 }
 
 // pruneOld deletes screenshots older than the retention window.

@@ -26,22 +26,53 @@
 //     or similar is focused or visible, the tool refuses to
 //     describe the screen at all — it never mentions, stores or
 //     returns the sensitive content. The check is title matching
-//     over the windows the platform can enumerate (XWayland via
-//     xdotool today); native Wayland windows are invisible to that
-//     path, which is a known gap the M2 safety layer must close
-//     with the KWin window list — the tool reports whether the
-//     check ran, so the gap is visible, never silent.
+//     over the windows the platform can enumerate, unioned the
+//     same way on every capture/action path (M-J1 fix rounds
+//     1–5): AT-SPI tree titles, every KWin sens flag, and the
+//     xdotool titles whenever DISPLAY is set and KWin has not
+//     verified (every window on X11, XWayland windows on
+//     Wayland — refusal-only there, since native Wayland
+//     windows stay unseen). Non-Plasma Wayland therefore still
+//     reports "partial", never a false "ok"; Plasma/unknown
+//     Wayland fails closed when KWin enumeration fails — on
+//     the input action paths too, not only capture (round 5).
 package tools
 
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"unicode"
 
 	"github.com/irfan/orion/internal/model"
 	"github.com/irfan/orion/internal/permissions"
 )
+
+// kwinVerificationRequired reports whether this session is
+// Wayland on a Plasma or unclassifiable desktop — the matrix
+// cell where KWin is the only source that sees native Qt
+// windows with no AT-SPI bridge, so every capture/action path
+// must verify through KWin or fail closed (M-J1 fix rounds
+// 1–2 for ground/screenshot, round 5 for input). A known
+// non-Plasma Wayland desktop keeps the documented partial
+// policy (KWin can never answer there), and X11 is verified
+// by xdotool instead. WAYLAND_DISPLAY decides the session,
+// never XDG_SESSION_TYPE, which can disagree with the
+// displays actually present (a forced "x11" session type must
+// not skip KWin on a Wayland display). This is the single
+// definition every computer-use tool reads, so the matrix
+// cannot drift between paths again.
+func kwinVerificationRequired() bool {
+	return kwinVerificationRequiredEnv(os.Getenv)
+}
+
+// kwinVerificationRequiredEnv is kwinVerificationRequired over
+// an explicit environment reader (screenshot's getenv seam).
+func kwinVerificationRequiredEnv(getenv func(string) string) bool {
+	return getenv("WAYLAND_DISPLAY") != "" &&
+		desktopKind(getenv("XDG_CURRENT_DESKTOP")) != "non-plasma"
+}
 
 type unattendedContextKey struct{}
 
@@ -162,34 +193,47 @@ func visionGateError(ctx context.Context, tool string) error {
 
 // --- sensitive-verified marker (F-M2R-5) ---
 //
-// Ground verifies the screen itself, on strictly better sources
-// than the screenshot tool's xdotool list (AT-SPI tree + KWin
-// list), before it asks the screenshot tool to capture. It marks
-// the context it passes down, so the screenshot tool skips its
-// own check instead of refusing a verified capture on a
-// pure-Wayland session where xdotool sees nothing. The mark is
-// set ONLY by ground, after its own check passed — never by a
-// caller that did not verify anything.
+// Ground verifies the screen itself, on sources at least as
+// strong as the screenshot tool's own (AT-SPI tree + KWin list,
+// or AT-SPI tree + the xdotool titles screenshot refuses on
+// whenever DISPLAY is set and KWin has not verified, M-J1 fix
+// rounds 3–4), before it asks the screenshot tool to
+// capture. It marks the context it passes down, so the
+// screenshot tool skips its own check instead of refusing a
+// verified capture on a pure-Wayland session where xdotool
+// sees nothing. The mark is set ONLY by ground, after its own
+// check passed — never by a caller that did not verify
+// anything — and it carries ground's honest sensitive_check
+// label ("ok" only when an every-window source AND the AT-SPI
+// tree both verified; "partial" when one source was skipped
+// or missing): the embedded capture must never hardcode "ok"
+// for a check ground only partially ran.
 
 type sensitiveVerifiedContextKey struct{}
 
 // WithSensitiveVerified returns ctx marked as sensitive-verified
-// by ground's AT-SPI + KWin check.
-func WithSensitiveVerified(ctx context.Context) context.Context {
+// by ground's AT-SPI + KWin/xdotool check, carrying ground's
+// sensitive_check label for the embedded capture's summary. A
+// label other than "ok"/"partial" is recorded as "partial" —
+// the mark can never manufacture an "ok" ground did not earn.
+func WithSensitiveVerified(ctx context.Context, label string) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return context.WithValue(ctx, sensitiveVerifiedContextKey{}, true)
+	if label != "ok" {
+		label = "partial"
+	}
+	return context.WithValue(ctx, sensitiveVerifiedContextKey{}, label)
 }
 
-// SensitiveVerifiedFromContext reports whether ctx carries
-// ground's sensitive-verified mark.
-func SensitiveVerifiedFromContext(ctx context.Context) bool {
+// SensitiveVerifiedFromContext reports ground's
+// sensitive_check label and whether ctx carries the mark.
+func SensitiveVerifiedFromContext(ctx context.Context) (string, bool) {
 	if ctx == nil {
-		return false
+		return "", false
 	}
-	v, _ := ctx.Value(sensitiveVerifiedContextKey{}).(bool)
-	return v
+	v, ok := ctx.Value(sensitiveVerifiedContextKey{}).(string)
+	return v, ok
 }
 
 type visionSupportContextKey struct{}

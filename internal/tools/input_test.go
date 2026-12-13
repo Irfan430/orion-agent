@@ -174,6 +174,7 @@ func contentAndTitleTreeJSON() string {
 func newFakeInputEnv(t *testing.T) *fakeInputEnv {
 	t.Helper()
 	t.Setenv("DISPLAY", ":1")
+	t.Setenv("WAYLAND_DISPLAY", "")
 	home := t.TempDir()
 	env := &fakeInputEnv{
 		tool:            newInputTool(),
@@ -295,6 +296,9 @@ func newFakeInputEnv(t *testing.T) *fakeInputEnv {
 			return nil, errors.New("fake xdotool failure")
 		}
 		return env.xdotoolTitles, nil
+	}
+	s.activeWindow = func(ctx context.Context) (string, error) {
+		return "", errors.New("fake xdotool active-window failure")
 	}
 	s.screenLocked = func(ctx context.Context) (bool, bool) { return env.locked, true }
 	return env

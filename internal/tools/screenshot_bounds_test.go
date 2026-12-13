@@ -95,6 +95,12 @@ func TestScreenshotHangingCaptureTimesOutAndFallsThrough(t *testing.T) {
 func TestScreenshotLazyProbeSkipsNonPreferredBackend(t *testing.T) {
 	env := map[string]string{"WAYLAND_DISPLAY": "wayland-1", "XDG_CURRENT_DESKTOP": "KDE"}
 	fe := newFakeBackendEnv(t, []string{"spectacle", "gnome-screenshot"}, env, nil, nil)
+	// KDE Wayland (M-J1): KWin enumeration succeeds and is clean,
+	// as on a real Plasma session — this test's subject is the
+	// lazy backend probe, not the sensitive check.
+	fe.tool.kwinWindows = func(ctx context.Context) ([]kwinWindow, error) {
+		return []kwinWindow{{Class: "firefox", Active: true}}, nil
+	}
 	gnomeExecs := 0
 	orig := fe.tool.execCmd
 	fe.tool.execCmd = func(ctx context.Context, name string, args ...string) (string, error) {

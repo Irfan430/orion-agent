@@ -185,7 +185,12 @@ func diffChannelDelta(a, b uint32) int {
 // click unless every sensitive box is precisely known and the
 // target lies outside all of them). A crop may include edge
 // pixels of an adjacent sensitive window; those pixels are
-// compared in memory and dropped with the image.
+// compared in memory and dropped with the image. (Re-checked
+// in the M-J1 fix round 2 sweep, P2-3: this is input's only
+// capture path — it embeds neither screenshot's ExecuteResult
+// nor ground, carries no sensitive_check label, and sends no
+// pixels anywhere, so ground's fail-closed matrix does not
+// apply to it.)
 //
 // It charges NO budget itself: its only caller (input's
 // tryDiffCapture) charges the shared capture budget per

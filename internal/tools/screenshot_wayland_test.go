@@ -33,6 +33,15 @@ func newFakeBackendEnv(t *testing.T, installed []string, env map[string]string, 
 		present[name] = true
 	}
 	base.tool.getenv = func(key string) string { return env[key] }
+	// These tests' subject is the backend chain, not the
+	// sensitive check: KWin enumeration succeeds clean, as on a
+	// real Plasma/unknown-desktop session (fix round 1: an
+	// unknown desktop with a failing KWin now fails closed, so
+	// the old no-KWin stub would refuse every capture here).
+	// Sensitive-check tests install their own kwinWindows.
+	base.tool.kwinWindows = func(ctx context.Context) ([]kwinWindow, error) {
+		return []kwinWindow{{Class: "firefox", Active: true}}, nil
+	}
 	base.tool.lookPath = func(name string) (string, error) {
 		if present[name] {
 			return "/usr/bin/" + name, nil

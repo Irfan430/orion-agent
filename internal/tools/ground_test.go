@@ -63,6 +63,13 @@ func groundTreeJSON() string {
 func newFakeGroundEnv(t *testing.T) *fakeGroundEnv {
 	t.Helper()
 	t.Setenv("DISPLAY", ":1")
+	// Hermetic session env (M-J1 fix round 2): no Wayland
+	// display and no desktop classification, so ground's
+	// KWin-required matrix never depends on the test process's
+	// inherited environment. Wayland cases set these explicitly.
+	t.Setenv("WAYLAND_DISPLAY", "")
+	t.Setenv("XDG_SESSION_TYPE", "")
+	t.Setenv("XDG_CURRENT_DESKTOP", "")
 	home := t.TempDir()
 	env := &fakeGroundEnv{
 		tool:     newGroundTool(),
@@ -1523,8 +1530,8 @@ func TestKWinPrecheck(t *testing.T) {
 // correction status saying unavailable.
 func TestGroundKWinSkippedOnX11(t *testing.T) {
 	resetGroundSnapshots()
-	t.Setenv("XDG_SESSION_TYPE", "x11")
 	env := newFakeGroundEnv(t)
+	t.Setenv("XDG_SESSION_TYPE", "x11")
 	env.helper = groundTreeWithWinJSON()
 	env.kwinOK = true
 	env.kwin = kwinFirefoxJSON()
@@ -1880,15 +1887,20 @@ func TestApplyWindowOffsets(t *testing.T) {
 
 // --- F-M2R-4/5: sensitive-window guard fail-open ---
 
-// TestGroundNoTreeNoKWinRefuses pins F-M2R-5 (fail closed): with
-// no AT-SPI tree AND no KWin list, no source can say whether a
-// sensitive window is visible, so the capture must NOT proceed
-// on an unverified screen — not even as vision_only.
-func TestGroundNoTreeNoKWinRefuses(t *testing.T) {
+// TestGroundNoTreeNoKWinNoXdotoolRefuses pins F-M2R-5 (fail
+// closed): with no AT-SPI tree, no KWin list and (on this X11
+// session, M-J1 fix round 3) no xdotool window list, no source
+// can say whether a sensitive window is visible, so the capture
+// must NOT proceed on an unverified screen — not even as
+// vision_only.
+func TestGroundNoTreeNoKWinNoXdotoolRefuses(t *testing.T) {
 	resetGroundSnapshots()
 	env := newFakeGroundEnv(t)
 	env.helperOK = false // no tree
 	// kwinOK stays false: no KWin list either.
+	env.tool.shot.windowTitles = func(ctx context.Context) ([]string, error) {
+		return nil, errors.New("xdotool not installed")
+	}
 	_, err := env.tool.ExecuteResult(context.Background(), json.RawMessage(`{}`))
 	if err == nil {
 		t.Fatal("ground with no tree and no KWin = nil, want a denial")

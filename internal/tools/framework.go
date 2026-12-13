@@ -99,6 +99,26 @@ type ToolDeps struct {
 	// and catalogued, but every call returns "not configured"
 	// and no browser process is ever launched.
 	Browser BrowserDeps
+	// Media is the resolved MEDIA-delivery policy (M-J1 fix
+	// round 1), converted from config by the app. Screenshot's
+	// send_to_user staging validates sendability against it
+	// before promising a media_tag. The zero value
+	// (Configured false) means the app did not wire it: no
+	// allowlist knowledge, staging behaves as before.
+	Media MediaDeps
+}
+
+// MediaDeps is the tools-side view of the MEDIA delivery
+// policy (config.MediaDeliveryConfig): whether MEDIA: tags are
+// delivered at all, the explicit media_allow_dirs restriction
+// (empty = denylist-only, any non-denied path sendable), and
+// the per-file size cap. Configured distinguishes "app wired
+// the policy" from the zero value.
+type MediaDeps struct {
+	Configured bool
+	Enabled    bool
+	AllowDirs  []string
+	MaxBytes   int64
 }
 
 // Factory builds one tool from deps. It returns an error when the

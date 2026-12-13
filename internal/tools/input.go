@@ -111,10 +111,21 @@
 //     or visible, and refuse when the window titles cannot be
 //     enumerated at all (fail closed — typing blind is the
 //     highest-risk op: text typed into the wrong field lands in
-//     history, a log, or a submitted form). The titles come from
-//     ground's AT-SPI tree — the M2 safety layer that sees native
-//     Wayland windows xdotool cannot — with the screenshot
-//     tool's xdotool titles as fallback when there is no tree;
+//     history, a log, or a submitted form). The enumeration
+//     unions every source ground/screenshot refuse on (fix
+//     round 4): ground's AT-SPI tree — the M2 safety layer that
+//     sees native Wayland windows xdotool cannot — every KWin
+//     sens flag (not only the active window's), and the
+//     screenshot tool's xdotool titles whenever DISPLAY is set
+//     and KWin has not verified (X11 and XWayland windows the
+//     tree cannot see). On Wayland where the desktop is Plasma
+//     or unknown, KWin verification is REQUIRED (fix round 5,
+//     the ground/screenshot matrix): a KWin helper failure,
+//     malformed output, or a missing window list refuses every
+//     op — a clean tree plus clean XWayland titles cannot see
+//     a native Qt sensitive window, so they never substitute.
+//     Known non-Plasma Wayland keeps the partial/tree policy
+//     and X11 is unaffected;
 //   - scroll/drag refuse like click (same precise-box rule at
 //     the target / both endpoints); a drag additionally
 //     refuses when the straight path crosses a precisely-known
@@ -125,7 +136,10 @@
 //     correction) and the target point lies outside all of them
 //     — then the click is elsewhere on screen and safe. An
 //     uncorrected sensitive window, a titles-only enumeration,
-//     or no enumeration at all refuses the click;
+//     a sensitive window seen only via xdotool or an unmatched
+//     KWin sens flag (no precise box — the exception is only
+//     for tree windows), or no enumeration at all refuses the
+//     click;
 //   - move is allowed under a sensitive window: moving the cursor
 //     cannot activate, type, close or submit anything — position
 //     is not an effect. The click/type/key guards are what carry
@@ -381,6 +395,23 @@ type inputWindowInfo struct {
 	contentHit     string
 	contentWindows map[int]bool
 	contentPrecise bool
+	// extraHit is the refusal category of a sensitive window
+	// seen ONLY through the xdotool titles / active-window
+	// fallback or a KWin sens flag that does not uniquely
+	// match a corrected tree window (M-J1 fix round 4): such
+	// a window has no precise box, so type/key refuse and
+	// point ops refuse outright — the precise-box exception
+	// is only for tree windows. "" when no such window.
+	extraHit string
+	// kwinUnverified is true on Wayland Plasma/unknown when
+	// KWin verification was required but did not happen —
+	// helper failure, malformed output, or no window list
+	// (M-J1 fix round 5): the enumeration may still be
+	// "available" from the tree/xdotool, but neither sees a
+	// native Qt window, so every guarded op refuses instead
+	// of acting on the partial picture ground/screenshot
+	// refuse to capture.
+	kwinUnverified bool
 }
 
 type inputTool struct {
@@ -488,7 +519,7 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 func (t *inputTool) Name() string { return "input" }
 
 func (t *inputTool) Description() string {
-	return "Act on the desktop: move the cursor, click, scroll, drag, type text or press a single key (ydotool). move takes absolute {x, y} and corrects itself against the compositor's cursor position until it lands within a few pixels or gives up honestly; click takes {button, clicks} plus either {x, y} or {snapshot_id, element_id} from a ground call (the snapshot form is preferred — it clicks a grounded element, never a guessed coordinate; a coordinate click needs a grounding from the last 60 s, or it is refused — ground first); type takes printable {text} (no control characters — Tab/Return only via key); scroll takes {delta_x, delta_y} wheel notches (positive delta_y = down, at most 20 per axis) plus a target like click ({x, y} with a fresh grounding, or {snapshot_id, element_id}); drag takes a from and a to (each {from_x, from_y}/{to_x, to_y} with a fresh grounding, or snapshot element ids), optional {button, steps (1–50), duration_ms (0–5000)}; a failed drag is cancelled (return + Escape) before release; key takes one allowlisted key (Return, Escape, Tab, BackSpace, Delete, Home, End, PageUp, PageDown, arrows, Space, F1–F12) or one chord of up to 3 modifiers (ctrl/alt/shift/super) plus such a key, a letter, or a digit (e.g. ctrl+c, ctrl+shift+t, alt+tab); session/lock/close/terminal/launcher/move-resize chords (ctrl+alt+delete, super+l, alt+f4, alt+f2, super+digit) are denied. Gated (destructive): click/scroll/drag/type/key can activate, close or submit things. Refuses on sensitive windows (password manager / bank / payment / one-time-code) and in unattended (cron) turns, and when the ydotool daemon is not running."
+	return "Act on the desktop: move the cursor, click, scroll, drag, type text or press a single key (ydotool). move takes absolute {x, y} and corrects itself against the compositor's cursor position until it lands within a few pixels or gives up honestly; click takes {button, clicks} plus either {x, y} or {snapshot_id, element_id} from a ground call (the snapshot form is preferred — it clicks a grounded element, never a guessed coordinate; a coordinate click needs a grounding from the last 60 s, or it is refused — ground first); type takes printable {text} (no control characters — Tab/Return only via key); scroll takes {delta_x, delta_y} wheel notches (positive delta_y = down, at most 20 per axis) plus a target like click ({x, y} with a fresh grounding, or {snapshot_id, element_id}); drag takes a from and a to (each {from_x, from_y}/{to_x, to_y} with a fresh grounding, or snapshot element ids), optional {button, steps (1–50), duration_ms (0–5000)}; a failed drag is cancelled (return + Escape) before release; key takes one allowlisted key (Return, Escape, Tab, BackSpace, Delete, Home, End, PageUp, PageDown, arrows, Space, F1–F12) or one chord of up to 3 modifiers (ctrl/alt/shift/super) plus such a key, a letter, or a digit (e.g. ctrl+c, ctrl+shift+t, alt+tab); session/lock/close/terminal/launcher/move-resize chords (ctrl+alt+delete, super+l, alt+f4, alt+f2, super+digit) are denied. Gated (destructive): click/scroll/drag/type/key can activate, close or submit things. Refuses on sensitive windows (password manager / bank / payment / one-time-code), in unattended (cron) turns, when the ydotool daemon is not running, and on Plasma/unknown Wayland when the KWin window list cannot verify the screen."
 }
 
 func (t *inputTool) Definition() model.ToolDefinition {
@@ -807,6 +838,15 @@ func (t *inputTool) ExecuteResult(ctx context.Context, args json.RawMessage) (re
 	summary.Op = op
 	switch op {
 	case "move":
+		// Fix round 5: on Wayland Plasma/unknown a move with
+		// KWin down refuses explicitly (denied, slot refunded)
+		// instead of failing inside the cursor oracle — the
+		// same fail-closed cell as every other op. Move beside
+		// a VERIFIED sensitive window stays allowed: position
+		// is not an effect.
+		if err := t.verifyKWinBeforeAct(ctx, "move"); err != nil {
+			return denied("%v", err)
+		}
 		final, iters, err := t.doMove(ctx, target.X, target.Y)
 		if err != nil {
 			return failed("%v", err)
@@ -1363,6 +1403,13 @@ func (t *inputTool) doClick(ctx context.Context, button string, clicks int, snap
 	// before the after-capture.
 	beforeAt := t.now()
 	beforeImg := t.tryDiffCapture(ctx)
+	// Fix round 5 TOCTOU: KWin verified at the sensitive
+	// check but dead now (the focus read above tolerates its
+	// failure) must not let the press fire blind on Wayland
+	// Plasma/unknown.
+	if err := t.verifyKWinBeforeAct(ctx, "click"); err != nil {
+		return clickOutcome{}, err
+	}
 	code := inputClickCodes[button]
 	if _, err := t.ydotool(ctx, "", "click", "--repeat", strconv.Itoa(clicks), fmt.Sprintf("0x%02X", code)); err != nil {
 		// The click command timed out (or the step was
@@ -1589,6 +1636,11 @@ func (t *inputTool) doScroll(ctx context.Context, snapshotID string, elementID *
 	} else if err := requireFreshGroundingFor("scroll"); err != nil {
 		return cursorPos{}, iters, err
 	}
+	// Fix round 5 TOCTOU: required KWin verification lost
+	// since the sensitive check refuses the wheel event.
+	if err := t.verifyKWinBeforeAct(ctx, "scroll"); err != nil {
+		return cursorPos{}, iters, err
+	}
 	if _, err := t.ydotool(ctx, "", "mousemove", "--wheel", "-x", strconv.Itoa(deltaX), "-y", strconv.Itoa(deltaY)); err != nil {
 		return cursorPos{}, iters, fmt.Errorf("ydotool wheel scroll failed: %v", err)
 	}
@@ -1635,6 +1687,13 @@ func (t *inputTool) doDrag(ctx context.Context, a inputArgs, button string, step
 		if err := requireFreshGroundingFor("drag"); err != nil {
 			return cursorPos{}, iters, err
 		}
+	}
+	// Fix round 5 TOCTOU: required KWin verification lost
+	// since the sensitive check refuses the press. (Once the
+	// button is held the cancel/release path is never gated:
+	// stranding a held button would be worse.)
+	if err := t.verifyKWinBeforeAct(ctx, "drag"); err != nil {
+		return cursorPos{}, iters, err
 	}
 	down := fmt.Sprintf("0x%02X", 0x40|(inputClickCodes[button]&0x0F))
 	up := fmt.Sprintf("0x%02X", 0x80|(inputClickCodes[button]&0x0F))
@@ -2282,12 +2341,28 @@ func boxContains(outer, inner atspiElement) bool {
 }
 
 // windowInfo enumerates the visible windows for the sensitive
-// checks: AT-SPI titles + boxes first (the M2 safety layer —
-// it sees native Wayland windows xdotool cannot), KWin
-// geometries to correct those boxes (the M2 F2 correction),
-// xdotool titles as fallback when there is no AT-SPI tree.
+// checks, unioning every source ground/screenshot refuse on
+// (M-J1 fix round 4 — the input guard must not be weaker):
+// AT-SPI titles + boxes (the M2 safety layer — it sees native
+// Wayland windows xdotool cannot), KWin geometries to correct
+// those boxes (the M2 F2 correction) plus EVERY KWin sens flag
+// (not only the active window's — a non-active sensitive window
+// ground/screenshot refuse on must refuse input too), and the
+// xdotool titles whenever DISPLAY is set and KWin has not
+// verified (every window on X11, the XWayland windows on
+// non-Plasma Wayland; a sensitive Qt window with no AT-SPI
+// bridge is invisible to the tree but not to xdotool). An
+// xdotool-list failure falls back to the active window alone,
+// like screenshot. A sensitive window seen only through
+// xdotool or an unmatched KWin sens flag lands in extraHit: it
+// has no precise box, so point ops refuse outright.
 // available is false only when nothing could enumerate the
 // windows at all — the type/key/click checks fail closed then.
+// On Wayland Plasma/unknown, KWin verification is required
+// (fix round 5): kwinUnverified records a helper failure,
+// malformed output, or missing window list, and the checks
+// refuse on it even when the tree/xdotool enumeration is
+// available and clean — neither sees a native Qt window.
 //
 // Cost, stated plainly: the AT-SPI walk is D-Bus round-trip
 // bound (~5 s on a heavy page), so a guarded type/key/click
@@ -2299,24 +2374,43 @@ func boxContains(outer, inner atspiElement) bool {
 // type/key re-check, so that re-check costs no second walk.
 func (t *inputTool) windowInfo(ctx context.Context) inputWindowInfo {
 	tree, _, _ := t.ground.atspiTree(ctx)
+	// The KWin list, read once: verified only when the helper
+	// answered WITH a window list (nil Windows is no list at
+	// all, never an empty desktop). KWin-verified screens skip
+	// the xdotool union — KWin saw every window, XWayland
+	// included — exactly as ground does.
+	cur, curErr := t.readCursor(ctx)
+	kwinVerified := curErr == nil && cur.Windows != nil
+	kwinUnverified := kwinVerificationRequired() && !kwinVerified
 	if tree == nil {
-		titles, err := t.shot.windowTitles(ctx)
-		if err != nil {
-			return inputWindowInfo{available: false}
+		info := inputWindowInfo{kwinUnverified: kwinUnverified}
+		if kwinVerified {
+			// KWin alone enumerated every window: its sens
+			// flags are the sensitive check (no tree boxes,
+			// so any hit is unplaced and refuses outright).
+			info.available = true
+			info.extraHit = kwinSensCategory(cur.Windows)
+		} else if os.Getenv("DISPLAY") != "" {
+			if titles, err := t.shot.windowTitles(ctx); err == nil {
+				info.available = true
+				info.titles = titles
+			} else if active, aerr := t.shot.activeWindow(ctx); aerr == nil && TitleLooksSensitive(active) {
+				info.available = true
+				info.extraHit = SensitiveTitleCategory(active)
+			}
 		}
-		info := inputWindowInfo{available: true, titles: titles}
 		// Best effort: the KWin active window is the focus the
 		// type/key re-check compares against. Unavailable here
 		// leaves focus unknown — the re-check then only
 		// verifies the current focus is known and non-sensitive.
-		if cur, err := t.readCursor(ctx); err == nil {
+		if curErr == nil {
 			if w := kwinActiveWindow(cur.Windows); w != nil {
 				info.focus = kwinFocusIdentity(*w)
 			}
 		}
 		return info
 	}
-	info := inputWindowInfo{available: true}
+	info := inputWindowInfo{available: true, kwinUnverified: kwinUnverified}
 	for _, w := range tree.Windows {
 		info.titles = append(info.titles, w.Title)
 	}
@@ -2350,8 +2444,12 @@ func (t *inputTool) windowInfo(ctx context.Context) inputWindowInfo {
 	// leaves the boxes uncorrected and sensitivePrecise false:
 	// the click check then denies on any sensitive title
 	// instead of trusting an uncorrected box.
-	if cur, err := t.readCursor(ctx); err == nil && len(cur.Windows) > 0 {
+	if curErr == nil && len(cur.Windows) > 0 {
 		offsets := matchKWinWindows(tree, cur.Windows)
+		// Every KWin sens flag, not only the active window's:
+		// one that does not uniquely match a corrected tree
+		// window is a sensitive window with no precise box.
+		info.extraHit = unplacedKWinSensCategory(tree, cur.Windows, offsets)
 		if len(offsets) > 0 {
 			applyWindowOffsets(tree, offsets)
 			info.windows = tree.Windows
@@ -2391,7 +2489,106 @@ func (t *inputTool) windowInfo(ctx context.Context) inputWindowInfo {
 			info.contentPrecise = contentPrecise
 		}
 	}
+	// xdotool union (fix round 4): DISPLAY set and KWin not
+	// verified — the tree alone is blind to a sensitive
+	// XWayland/X11 Qt window with no AT-SPI bridge. A hit is
+	// unplaced (no box), never precise. Failure falls back to
+	// the active window, like screenshot; a clean/failed
+	// fallback adds nothing and the tree check stands.
+	if os.Getenv("DISPLAY") != "" && !kwinVerified {
+		if titles, err := t.shot.windowTitles(ctx); err == nil {
+			if hit := FindSensitiveTitle(titles); hit != "" && info.extraHit == "" {
+				info.extraHit = SensitiveTitleCategory(hit)
+			}
+		} else if active, aerr := t.shot.activeWindow(ctx); aerr == nil && TitleLooksSensitive(active) && info.extraHit == "" {
+			info.extraHit = SensitiveTitleCategory(active)
+		}
+	}
 	return info
+}
+
+// kwinUnverifiedError is the fix-round-5 refusal: on Wayland
+// Plasma/unknown the KWin window list is the only enumeration
+// that sees native Qt windows, so when it is unavailable the
+// op refuses instead of acting on the tree/xdotool picture
+// alone — the same fail-closed cell ground/screenshot refuse
+// to capture. The verb names the op ("type or press keys",
+// "click", …).
+func kwinUnverifiedError(verb string) error {
+	return fmt.Errorf("cannot verify no sensitive window is visible (KWin window list unavailable on this Wayland desktop): I will not %s blind", verb)
+}
+
+// verifyKWinBeforeAct re-reads the KWin list immediately
+// before an irreversible act (click press, wheel, drag press,
+// move) and refuses when verification is required but the
+// helper now fails or returns no window list (fix round 5
+// TOCTOU sweep: KWin verified at the sensitive check, then
+// died before the press — the tolerated oracle failure in the
+// pre-click focus read must not let the press fire blind).
+// Where verification is not required (known non-Plasma, X11)
+// it is a no-op: the partial/tree policy is preserved and no
+// extra oracle read is paid. Sens flags are NOT judged here —
+// a precisely-placed sensitive tree window legitimately
+// carries one while a click outside its box proceeds; that
+// judgement stays with checkPointSensitive.
+func (t *inputTool) verifyKWinBeforeAct(ctx context.Context, verb string) error {
+	if !kwinVerificationRequired() {
+		return nil
+	}
+	cur, err := t.readCursor(ctx)
+	if err != nil || cur.Windows == nil {
+		return kwinUnverifiedError(verb)
+	}
+	return nil
+}
+
+// kwinSensCategory returns the refusal category of the first
+// KWin window carrying a sens flag, or "" when none does.
+func kwinSensCategory(wins []kwinWindow) string {
+	for _, w := range wins {
+		if w.Sens != "" {
+			return SensitiveTitleCategory(w.Sens)
+		}
+	}
+	return ""
+}
+
+// unplacedKWinSensCategory returns the refusal category of a
+// KWin sens-flagged window that is NOT represented by a
+// corrected tree window, or "" when every sens flag is. A sens
+// window is represented only when it is the unique visible
+// KWin candidate for a title-sensitive tree window whose box
+// KWin corrected (offset present) — that tree window's precise
+// box then carries the click exception. Anything else (no tree
+// match, ambiguous match, uncorrected box, a second sens window
+// beyond the tree's) has no trustworthy box: fail closed.
+// Each tree window represents at most one sens window.
+func unplacedKWinSensCategory(tree *atspiOutput, wins []kwinWindow, offsets map[int][2]int) string {
+	used := map[int]bool{}
+	for _, kw := range wins {
+		if kw.Sens == "" {
+			continue
+		}
+		represented := false
+		for i, w := range tree.Windows {
+			if used[i] || !TitleLooksSensitive(w.Title) {
+				continue
+			}
+			if _, ok := offsets[i]; !ok {
+				continue
+			}
+			visible := matchKWinVisible(w, wins)
+			if len(visible) == 1 && visible[0].kw == kw {
+				used[i] = true
+				represented = true
+				break
+			}
+		}
+		if !represented {
+			return SensitiveTitleCategory(kw.Sens)
+		}
+	}
+	return ""
 }
 
 // focusIdentity identifies the focused window for the type/key
@@ -2445,21 +2642,33 @@ func kwinActiveWindow(wins []kwinWindow) *kwinWindow {
 	return nil
 }
 
-// focusIdentity returns the currently focused window's identity:
-// the KWin active window first (compositor truth, one cheap
-// query), the AT-SPI focused window as fallback. An error means
-// neither could identify the focused window.
-func (t *inputTool) focusIdentity(ctx context.Context) (focusIdentity, error) {
-	if cur, err := t.readCursor(ctx); err == nil {
+// focusIdentity returns the currently focused window's identity
+// plus the refusal category of any KWin sens-flagged window in
+// the same list ("" when none — fix round 4: the re-check must
+// refuse on a newly visible sensitive window, not only a
+// sensitive focused one): the KWin active window first
+// (compositor truth, one cheap query), the AT-SPI focused
+// window as fallback. An error means neither could identify
+// the focused window. kwinUnverified reports required-but-
+// missing KWin verification (fix round 5): the AT-SPI
+// fallback identity may still match, but on Wayland
+// Plasma/unknown it cannot prove no native Qt sensitive
+// window appeared, so the re-check refuses on it.
+func (t *inputTool) focusIdentity(ctx context.Context) (id focusIdentity, sensCat string, kwinUnverified bool, err error) {
+	cur, curErr := t.readCursor(ctx)
+	kwinVerified := curErr == nil && cur.Windows != nil
+	kwinUnverified = kwinVerificationRequired() && !kwinVerified
+	if curErr == nil {
+		sensCat = kwinSensCategory(cur.Windows)
 		if w := kwinActiveWindow(cur.Windows); w != nil {
-			return kwinFocusIdentity(*w), nil
+			return kwinFocusIdentity(*w), sensCat, kwinUnverified, nil
 		}
 	}
-	tree, _, err := t.ground.atspiTree(ctx)
-	if err != nil || tree == nil || tree.FocusedWindow == nil || tree.FocusedWindow.Title == "" {
-		return focusIdentity{}, fmt.Errorf("KWin oracle unavailable and no accessibility tree names a focused window")
+	tree, _, terr := t.ground.atspiTree(ctx)
+	if terr != nil || tree == nil || tree.FocusedWindow == nil || tree.FocusedWindow.Title == "" {
+		return focusIdentity{}, sensCat, kwinUnverified, fmt.Errorf("KWin oracle unavailable and no accessibility tree names a focused window")
 	}
-	return focusIdentity{known: true, title: tree.FocusedWindow.Title}, nil
+	return focusIdentity{known: true, title: tree.FocusedWindow.Title}, sensCat, kwinUnverified, nil
 }
 
 // recheckFocus is the F-A23W2-10 TOCTOU guard: right before
@@ -2470,12 +2679,22 @@ func (t *inputTool) focusIdentity(ctx context.Context) (focusIdentity, error) {
 // a notification, the user Alt-Tabbing — sending the text into
 // the wrong field. The re-read is a cheap KWin query, with the
 // AT-SPI focused window as fallback. A changed focus, a newly
-// sensitive focused window, or an undeterminable focus all
+// sensitive focused or visible window (any KWin sens flag in
+// the re-read list, fix round 4), required KWin verification
+// lost since the check (fix round 5 — the AT-SPI fallback
+// matching the checked focus does not prove no native Qt
+// sensitive window appeared), or an undeterminable focus all
 // refuse: typing blind is the highest-risk op. No refusal ever
 // names a window title — a sensitive takeover names the
 // category only.
 func (t *inputTool) recheckFocus(ctx context.Context, before focusIdentity) error {
-	after, err := t.focusIdentity(ctx)
+	after, sensCat, kwinUnverified, err := t.focusIdentity(ctx)
+	if sensCat != "" {
+		return fmt.Errorf("this screen now shows a %s: I will not type or press keys into it", sensCat)
+	}
+	if kwinUnverified {
+		return kwinUnverifiedError("type or press keys")
+	}
 	if err != nil {
 		return fmt.Errorf("cannot confirm which window is focused (%v): I will not type or press keys blind", err)
 	}
@@ -2508,6 +2727,12 @@ func (t *inputTool) checkTypeSensitive(ctx context.Context) (inputWindowInfo, er
 	if hit := FindSensitiveTitle(info.titles); hit != "" {
 		return info, fmt.Errorf("this screen shows a %s: I will not type or press keys into it", SensitiveTitleCategory(hit))
 	}
+	// A sensitive window seen only via xdotool or an unmatched
+	// KWin sens flag (fix round 4) refuses the same way: the
+	// policy is focused OR visible, whichever source saw it.
+	if info.extraHit != "" {
+		return info, fmt.Errorf("this screen shows a %s: I will not type or press keys into it", info.extraHit)
+	}
 	// The KWin active window's own sensitive flag catches a
 	// focused sensitive window the AT-SPI enumeration cannot
 	// see (the same signal the focus re-check uses): the
@@ -2525,6 +2750,15 @@ func (t *inputTool) checkTypeSensitive(ctx context.Context) (inputWindowInfo, er
 	// name or title.
 	if info.contentHit != "" {
 		return info, fmt.Errorf("this screen shows a %s: I will not type or press keys into it", info.contentHit)
+	}
+	// Fix round 5: on Wayland Plasma/unknown a clean tree and
+	// clean XWayland titles do not verify the screen — a
+	// native Qt sensitive window is invisible to both, and
+	// ground/screenshot refuse this exact cell. Known
+	// sensitive hits above already refused with their
+	// category; a clean-but-unverified screen refuses here.
+	if info.kwinUnverified {
+		return info, kwinUnverifiedError("type or press keys")
 	}
 	return info, nil
 }
@@ -2562,19 +2796,36 @@ func (t *inputTool) checkPointSensitive(ctx context.Context, x, y int, snapshotI
 		return info, fmt.Errorf("cannot determine the visible windows (no accessibility tree and no window list): I will not %s blind", verb)
 	}
 	hit := FindSensitiveTitle(info.titles)
-	if hit == "" && info.contentHit == "" {
-		return info, t.checkSnapshotGeometry(ctx, snapshotID, elementID, info)
+	// A sensitive window seen only via xdotool or an unmatched
+	// KWin sens flag has no precise box (fix round 4): the
+	// point op refuses outright — the precise-box exception
+	// below is only for tree windows.
+	if info.extraHit != "" {
+		return info, fmt.Errorf("this screen shows a %s: I will not %s while it is visible", info.extraHit, verb)
 	}
 	// Precise path: every sensitive window — title-sensitive,
 	// content-sensitive, or both — has a KWin-corrected box, so
 	// a click outside all of them is allowed. An uncorrected
 	// box on either signal refuses the click outright, naming
-	// the category of the signal that cannot be placed.
+	// the category of the signal that cannot be placed. (When
+	// KWin is unverified no box is corrected, so a sensitive
+	// hit always refuses here with its category.)
 	if hit != "" && !info.sensitivePrecise {
 		return info, fmt.Errorf("this screen shows a %s: I will not %s while it is visible", SensitiveTitleCategory(hit), verb)
 	}
 	if info.contentHit != "" && !info.contentPrecise {
 		return info, fmt.Errorf("this screen shows a %s: I will not %s while it is visible", info.contentHit, verb)
+	}
+	// Fix round 5: a clean-but-unverified screen on Wayland
+	// Plasma/unknown refuses explicitly, instead of passing
+	// this check and failing later in the cursor oracle — a
+	// native Qt sensitive window could sit at the target,
+	// invisible to the tree and xdotool alike.
+	if info.kwinUnverified {
+		return info, kwinUnverifiedError(verb)
+	}
+	if hit == "" && info.contentHit == "" {
+		return info, t.checkSnapshotGeometry(ctx, snapshotID, elementID, info)
 	}
 	for _, w := range info.windows {
 		if !TitleLooksSensitive(w.Title) {

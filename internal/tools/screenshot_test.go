@@ -96,6 +96,11 @@ func newFakeScreenshotEnv(t *testing.T) *fakeScreenshotEnv {
 		return cursorPos{X: 960, Y: 540}, true
 	}
 	tool.screenLocked = func(ctx context.Context) (bool, bool) { return false, true }
+	// No KWin on the fake desktop unless a test installs one
+	// (M-J1): the default must never spawn the real helper.
+	tool.kwinWindows = func(ctx context.Context) ([]kwinWindow, error) {
+		return nil, errors.New("no KWin on fake desktop")
+	}
 	return env
 }
 
@@ -115,7 +120,7 @@ func (e *fakeScreenshotEnv) call(t *testing.T, args string) ToolResult {
 // the context (the hand-off ground uses after its own check).
 func (e *fakeScreenshotEnv) callVerified(t *testing.T, args string) ToolResult {
 	t.Helper()
-	res, err := e.tool.ExecuteResult(WithSensitiveVerified(context.Background()), json.RawMessage(args))
+	res, err := e.tool.ExecuteResult(WithSensitiveVerified(context.Background(), "ok"), json.RawMessage(args))
 	if err != nil {
 		t.Fatalf("ExecuteResult(verified, %s) = %v, want nil", args, err)
 	}
