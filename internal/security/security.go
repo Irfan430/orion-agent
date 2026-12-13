@@ -3938,15 +3938,14 @@ func blockedInterpreterPayload(code, kind string, ctx *checkCtx) bool {
 //
 // The file tool already refuses $HOME/.orion, $HOME/.ssh and
 // $HOME/.gnupg (internal/tools/files.go), but shell_exec relied on
-// the sandbox plus env scrubbing alone: with the sandbox on
-// (the default) a read of ~/.orion/config.json fails inside the
-// chroot, yet an operator who explicitly opts out of the sandbox
-// (sandbox.enabled=false, ORION_SANDBOX=off, or
-// allow_unsandboxed_fallback=true plus a sandbox failure) would
+// the sandbox plus env scrubbing alone: with the sandbox opted
+// in, a read of ~/.orion/config.json fails inside the chroot,
+// yet with the sandbox off (the default since 2026-12-14, or
+// allow_unsandboxed_fallback=true plus a sandbox failure)
 // let `cat ~/.orion/config.json` succeed and up to 64KB of config
 // — Telegram token, API keys — reach the model. This rule is the
 // second layer: any shell operand naming a sensitive path is
-// refused, whatever the binary, so the opt-out cannot re-open
+// refused, whatever the binary, so sandbox-off cannot re-open
 // P0-O1.
 //
 // The rule mirrors the file tool's set exactly (the three home

@@ -6,6 +6,23 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Sandbox default OFF, opt-in (2026-12-14)
+
+- **The `shell_exec` sandbox is now OFF by default** (owner order,
+  superseding the 2026-11-14 on-by-default): a fresh install and
+  a config omitting the `sandbox` section run `shell_exec`
+  unconfined, protected by the denylist and the owner permission
+  gate (unchanged). Opt in with `sandbox.enabled=true` or
+  `ORION_SANDBOX=on`; an existing config explicitly setting
+  `sandbox.enabled=true` keeps the sandbox on, and the installer
+  never overwrites an existing config. The first-install config
+  now writes `"enabled": false` with the root recorded. Startup
+  still prints the LOUD sandbox-off warning and every unconfined
+  run is logged. `code_exec` and MCP-server confinement are
+  unchanged (always confined / per-server opt-out) and do not
+  follow this default.
+
+
 ### D+E+footer: soft-budget escalation, cache proof, tokens-only footer (2026-12-13)
 
 - **Tool-heavy turns escalate the soft step budget** in tiers

@@ -203,7 +203,7 @@
   "timeout_seconds": 120,
   "max_tool_result_bytes": 262144,
   "max_history_tokens": 0,
-  "sandbox": { "enabled": true, "root": "~/.orion/sandbox", "allow_network": false, "allow_without_seccomp": false }
+  "sandbox": { "enabled": false, "root": "~/.orion/sandbox", "allow_network": false, "allow_without_seccomp": false }
 }
 ```
 

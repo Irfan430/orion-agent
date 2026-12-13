@@ -8,15 +8,17 @@ import (
 	"testing"
 )
 
-// TestDefaultConfig proves the sandbox is ON by default (P0-O1):
-// the default configuration confines shell_exec, rooted at
-// <dataDir>/sandbox, and a data-dir-less default still enables it
-// (Resolve fills the root in from the home directory later).
+// TestDefaultConfig proves the sandbox is OFF by default (owner
+// order 2026-12-14, superseding the 2026-11-14 ON-by-default):
+// the default configuration does not confine shell_exec (the
+// permission gate remains the control), but still roots the
+// opt-in sandbox at <dataDir>/sandbox, and a data-dir-less
+// default is likewise off (Resolve fills the root in later).
 func TestDefaultConfig(t *testing.T) {
 	dir := t.TempDir()
 	cfg := DefaultConfig(dir)
-	if !cfg.Enabled {
-		t.Error("DefaultConfig must enable the sandbox")
+	if cfg.Enabled {
+		t.Error("DefaultConfig must NOT enable the sandbox (default OFF, opt-in)")
 	}
 	if cfg.Root != filepath.Join(dir, "sandbox") {
 		t.Errorf("DefaultConfig root = %q, want %q", cfg.Root, filepath.Join(dir, "sandbox"))
@@ -26,27 +28,29 @@ func TestDefaultConfig(t *testing.T) {
 	}
 
 	bare := DefaultConfig("")
-	if !bare.Enabled {
-		t.Error("DefaultConfig(\"\") must still enable the sandbox")
+	if bare.Enabled {
+		t.Error("DefaultConfig(\"\") must still leave the sandbox off")
 	}
 	if bare.Root != "" {
 		t.Errorf("DefaultConfig(\"\") root = %q, want empty (Resolve fills it in)", bare.Root)
 	}
 	resolved := bare.Resolve(dir)
-	if !resolved.Enabled || resolved.Root != filepath.Join(dir, "sandbox") {
-		t.Errorf("DefaultConfig(\"\").Resolve(%q) = %+v, want enabled with root under the data dir", dir, resolved)
+	if resolved.Enabled || resolved.Root != filepath.Join(dir, "sandbox") {
+		t.Errorf("DefaultConfig(\"\").Resolve(%q) = %+v, want disabled with root under the data dir", dir, resolved)
 	}
 }
 
-// TestDefaultConfigRefusesWithoutLauncher proves the new default
-// composes with the F-A3-1 fail-closed rule: a default-constructed
-// config (no opt-ins, no launcher discoverable anywhere) REFUSES
-// in Prepare with ErrSeccompUnavailable — the default-on flip
-// never silently becomes an unfiltered run.
-func TestDefaultConfigRefusesWithoutLauncher(t *testing.T) {
+// TestOptInConfigRefusesWithoutLauncher proves the opt-in
+// composes with the F-A3-1 fail-closed rule: an explicitly
+// enabled config (no degradation opt-ins, no launcher
+// discoverable anywhere) REFUSES in Prepare with
+// ErrSeccompUnavailable — opting in never silently becomes an
+// unfiltered run.
+func TestOptInConfigRefusesWithoutLauncher(t *testing.T) {
 	requireSandbox(t)
 	hermeticLauncherEnv(t)
 	cfg := DefaultConfig(t.TempDir())
+	cfg.Enabled = true // explicit opt-in
 	if got := cfg.findSeccompLauncher(); got != "" {
 		t.Fatalf("findSeccompLauncher() = %q, want empty (no launcher discoverable)", got)
 	}
@@ -54,7 +58,7 @@ func TestDefaultConfigRefusesWithoutLauncher(t *testing.T) {
 	cmd.Env = []string{"PATH=/usr/bin:/bin"}
 	err := cfg.Prepare(cmd, "true")
 	if err == nil {
-		t.Fatal("Prepare with the default config and no launcher: want refusal, got nil error")
+		t.Fatal("Prepare with an opted-in config and no launcher: want refusal, got nil error")
 	}
 	if !errors.Is(err, ErrSeccompUnavailable) {
 		t.Fatalf("Prepare error %v: want it to wrap ErrSeccompUnavailable", err)

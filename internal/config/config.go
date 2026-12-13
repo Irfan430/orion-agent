@@ -386,17 +386,19 @@ type Config struct {
 	PriceRefresh *bool `json:"price_refresh,omitempty"`
 
 	// Sandbox configures sandbox mode for shell_exec (user+mount
-	// namespace chroot; see internal/sandbox). Enabled by default:
-	// shell_exec runs confined to Sandbox.Root/work, and a command
-	// whose sandbox cannot be established is REFUSED (fail-closed)
-	// unless sandbox.allow_unsandboxed_fallback is explicitly true,
-	// and a command whose seccomp filter cannot be applied is
+	// namespace chroot; see internal/sandbox). Disabled by
+	// default (owner order 2026-12-14): shell_exec runs
+	// unconfined, protected by the denylist and permission gate,
+	// unless the operator opts in with sandbox.enabled=true (or
+	// ORION_SANDBOX=on). When enabled, shell_exec runs confined
+	// to Sandbox.Root/work, and a command whose sandbox cannot
+	// be established is REFUSED (fail-closed) unless
+	// sandbox.allow_unsandboxed_fallback is explicitly true, and
+	// a command whose seccomp filter cannot be applied is
 	// REFUSED unless sandbox.allow_without_seccomp is explicitly
-	// true. Turning the sandbox off is an explicit operator
-	// opt-out: set sandbox.enabled=false (or ORION_SANDBOX=off).
-	// An omitted "enabled" key in the config file never turns it
-	// off — Load unmarshals over the enabled-by-default value, so
-	// only an explicit false opts out.
+	// true. An omitted "enabled" key in the config file never
+	// turns it on — Load unmarshals over the disabled-by-default
+	// value, so only an explicit true opts in.
 	Sandbox sandbox.Config `json:"sandbox"`
 
 	// Media configures Telegram file delivery: when the agent's reply
@@ -1294,9 +1296,10 @@ func defaultConfig(dataDir string) *Config {
 		AllowAllTelegramChatsWindowMinutes: DefaultAllowAllTelegramWindowMinutes,
 		PerChatDailyTokenBudget:            DefaultPerChatDailyTokenBudget,
 	}
-	// Sandbox defaults ON (sandbox.DefaultConfig): a fresh install
-	// confines shell_exec, and only an explicit opt-out
-	// (sandbox.enabled=false, or ORION_SANDBOX=off) turns it off.
+	// Sandbox defaults OFF (sandbox.DefaultConfig, owner order
+	// 2026-12-14): a fresh install does not confine shell_exec,
+	// and only an explicit opt-in (sandbox.enabled=true, or
+	// ORION_SANDBOX=on) turns it on.
 	cfg.Sandbox = sandbox.DefaultConfig(dataDir)
 	// Media delivery defaults ON (enabled, 5 files, 50 MiB): the
 	// agent may send files with MEDIA: tags. Only an explicit
@@ -1363,23 +1366,23 @@ func (c *Config) AllowAllTelegramWarning() string {
 		c.AllowAllWindow())
 }
 
-// SandboxDisabledWarning returns the LOUD startup warning for the
-// sandbox opt-out (F-A23W2-16): with the sandbox off, the shell
+// SandboxDisabledWarning returns the LOUD startup warning for
+// the sandbox-off state (F-A23W2-16; off is the default since
+// 2026-12-14): with the sandbox off, the shell
 // denylist's documented bypass classes are uncontained — the
 // denylist cannot see them, and nothing else contains them. It
 // returns "" when the sandbox is enabled, so callers can print it
 // unconditionally. The daemon startup paths print this to stderr
-// whenever it is non-empty — an operator who opts out of the
-// sandbox must not be able to miss that shell_exec can now read
+// whenever it is non-empty — an operator running without the
+// sandbox must not be able to miss that shell_exec can read
 // the agent's own config and keys. The warning is a warning, not
-// a Validate error: the opt-out is a deliberate operator choice
-// (the live deployment itself runs sandbox-off), so startup must
+// a Validate error: sandbox-off is the default, so startup must
 // stay possible while the loss of containment stays loud.
 func (c *Config) SandboxDisabledWarning() string {
 	if c.Sandbox.Enabled {
 		return ""
 	}
-	return "WARNING: sandbox is OFF (sandbox.enabled=false, or ORION_SANDBOX=off) — shell_exec runs unconfined, and the shell denylist's documented bypass classes are now UNCONTAINED: (1) an operand whose variable cannot be resolved statically (cat $X/.orion/config.json with $X unassigned, including a relative operand after cd $X/popd); (2) a path built by string concatenation inside an interpreter; (3) a file read through an already-open file descriptor (cat <&3). Symlink aliases are resolved by the denylist (M-F3, including glued input redirection, glob/brace components, cd-relative and $PWD/$OLDPWD targets, parameter-expansion operator forms (${PWD:-/tmp}/..., checked on both branches), statically-known assignment capture (for-loop list values, set --/shift/function-call positional parameters, conditional/subshell and if/else/case branch reassignment unioned, getopts OPTARG, function-call and special-builtin assignment prefixes, word-splitting at the use site and into positional parameters (empty fields from non-whitespace IFS delimiters and explicit tab/newline IFS, eval-assigned included), \"$*\"/\"$@\" join capture with empty fields preserved, statically-known eval assignments (including eval code held in a variable, positional parameter or array element with quoted whitespace preserved through every capture channel, eval -- included), function bodies re-checked at call time (including definitions inside if/elif/for/while/until bodies and bash time f() definitions unioned with any prior definition, conditional unset -f, and unset carrying both -f and -v keeping the function), trap/background/coproc deferred code, bash nameref (declare -n) aliasing including deep chains, heredoc read capture, printf -v format suffixes, array assignment including explicit indices, static echo/printf/pwd/eval command-substitution producer output with whitespace preserved in append/concat assignments (glued backtick/quoted producer concatenation, multi-argument printf -v including its -- terminator, the glued printf -vx and array-element printf -v x[1] targets and multi-argument eval-code building, and other arguments after a producer, single unquoted backtick array element split, whole-array copy (b=(\"${a[@]}\")) preserving elements and indices, whole-array slice/substitution (${a[@]:1}, ${a[@]/tmp/etc}) preserving the element sequence, scalar whole-array join (b=\"${a[*]}\") captured at assignment time, eval code copied through another variable, array element, positional parameter or for-loop variable, whole-array join through read/mapfile/a producer (read b <<< \"${a[*]}\", b=$(echo \"${a[*]}\")), an IFS=/ join separator preserved through trim/substring and ##* trim uses, eval code through an operator-word/indirect/substring-length copy (e=\"${u:-$c}\", n=c; e=\"${!n}\", positional/special left-hand side and indirect-through-element/positional forms included: e=\"${1:-$c}\", e=\"${@:-$c}\", d=(c); e=\"${!d[0]}\", f(){ echo \"${!1}\"; }; e=$(f c), subscript-expression element d=(x c); i=1; e=\"${!d[i]}\", indirect assign n=u; e=\"${!n:=$c}\" assigns through the indirect name, substring-length tail ${!d[0]:0:${#c}}, empty-array keys default d=(); e=\"${!d[@]:-$c}\", nameref-to-array/element declare -n r=d; e=\"${r[0]}\", prefix/postfix subscript inc/dec and compound-assign (+=, &=, |=, ...) side effects recorded in a subscript, slice, $((...)), ((...)) or let (d=(x c); i=0; e=\"${!d[++i]}\", ((i+=1)); f=\"${!d[i]}\", trap-action copy trap 'f=\"${!d[++i]}\"' DEBUG; eval \"$f\", a parenthesized compound assign if (( (i-=1)<9 )), a plain-element copy with a side-effect subscript e=\"${d[++i]}\"; eval \"${!e}\", a slice side effect in an array element a=(\"${v:i++:1}\"), a trap action held in a variable, array element, printf -v/read/mapfile value or positional, or copying in two steps, old-style $[i&=1], a newline (or CRLF/line continuation) inside ((...))/$((...))/$[...] treated as whitespace, an empty-init for-header for ((; i<2; i+=1)) with empty clauses in any position, space/tab before ] in old-style $[i+=1 ], and trap code-string shapes beyond the quoted assignment (unquoted f=${!d[++i]}, leading-space, :; f=..., declare/export f=..., eval \"${!d[++i]}\", printf format-built printf -v t 'f=\"%s\"' '${!d[++i]}' and explicit-index element a=([0]='f=...')) through those channels), nameref assign side effect through a subscript too (declare -n r=u; e=\"${r:=$c}\"; eval \"$u\", e=\"${r[0]:=$c}\") and non-EXIT trap assignment/eval propagation (trap 'x=$HOME' DEBUG; cat $x/..., EXIT traps do not propagate) included), an IFS=-prefixed read and a function producer (f(){ echo \"$c\"; }; e=$(f)), leading-whitespace glued code, direct-eval quoted-first glued code and backtick-append eval-code building with the quote split across appends, herestring read and array-append forms included), $(pwd); commands past 64 KiB or with substitution nesting past 16 levels refused fail-closed) and in-command ln -s), except a symlink swapped between check and exec (TOCTOU). The denylist cannot see the three classes above, and with the sandbox off nothing else stops them — a shell command can read ~/.orion/config.json (Telegram token, API keys), ~/.ssh, and ~/.gnupg. Re-enable the sandbox (sandbox.enabled=true, remove ORION_SANDBOX=off) to confine shell_exec again. See \"Sandbox (shell_exec)\" in README.md and SECURITY.md."
+	return "WARNING: sandbox is OFF (off by default; opt in with sandbox.enabled=true or ORION_SANDBOX=on) — shell_exec runs unconfined, and the shell denylist's documented bypass classes are now UNCONTAINED: (1) an operand whose variable cannot be resolved statically (cat $X/.orion/config.json with $X unassigned, including a relative operand after cd $X/popd); (2) a path built by string concatenation inside an interpreter; (3) a file read through an already-open file descriptor (cat <&3). Symlink aliases are resolved by the denylist (M-F3, including glued input redirection, glob/brace components, cd-relative and $PWD/$OLDPWD targets, parameter-expansion operator forms (${PWD:-/tmp}/..., checked on both branches), statically-known assignment capture (for-loop list values, set --/shift/function-call positional parameters, conditional/subshell and if/else/case branch reassignment unioned, getopts OPTARG, function-call and special-builtin assignment prefixes, word-splitting at the use site and into positional parameters (empty fields from non-whitespace IFS delimiters and explicit tab/newline IFS, eval-assigned included), \"$*\"/\"$@\" join capture with empty fields preserved, statically-known eval assignments (including eval code held in a variable, positional parameter or array element with quoted whitespace preserved through every capture channel, eval -- included), function bodies re-checked at call time (including definitions inside if/elif/for/while/until bodies and bash time f() definitions unioned with any prior definition, conditional unset -f, and unset carrying both -f and -v keeping the function), trap/background/coproc deferred code, bash nameref (declare -n) aliasing including deep chains, heredoc read capture, printf -v format suffixes, array assignment including explicit indices, static echo/printf/pwd/eval command-substitution producer output with whitespace preserved in append/concat assignments (glued backtick/quoted producer concatenation, multi-argument printf -v including its -- terminator, the glued printf -vx and array-element printf -v x[1] targets and multi-argument eval-code building, and other arguments after a producer, single unquoted backtick array element split, whole-array copy (b=(\"${a[@]}\")) preserving elements and indices, whole-array slice/substitution (${a[@]:1}, ${a[@]/tmp/etc}) preserving the element sequence, scalar whole-array join (b=\"${a[*]}\") captured at assignment time, eval code copied through another variable, array element, positional parameter or for-loop variable, whole-array join through read/mapfile/a producer (read b <<< \"${a[*]}\", b=$(echo \"${a[*]}\")), an IFS=/ join separator preserved through trim/substring and ##* trim uses, eval code through an operator-word/indirect/substring-length copy (e=\"${u:-$c}\", n=c; e=\"${!n}\", positional/special left-hand side and indirect-through-element/positional forms included: e=\"${1:-$c}\", e=\"${@:-$c}\", d=(c); e=\"${!d[0]}\", f(){ echo \"${!1}\"; }; e=$(f c), subscript-expression element d=(x c); i=1; e=\"${!d[i]}\", indirect assign n=u; e=\"${!n:=$c}\" assigns through the indirect name, substring-length tail ${!d[0]:0:${#c}}, empty-array keys default d=(); e=\"${!d[@]:-$c}\", nameref-to-array/element declare -n r=d; e=\"${r[0]}\", prefix/postfix subscript inc/dec and compound-assign (+=, &=, |=, ...) side effects recorded in a subscript, slice, $((...)), ((...)) or let (d=(x c); i=0; e=\"${!d[++i]}\", ((i+=1)); f=\"${!d[i]}\", trap-action copy trap 'f=\"${!d[++i]}\"' DEBUG; eval \"$f\", a parenthesized compound assign if (( (i-=1)<9 )), a plain-element copy with a side-effect subscript e=\"${d[++i]}\"; eval \"${!e}\", a slice side effect in an array element a=(\"${v:i++:1}\"), a trap action held in a variable, array element, printf -v/read/mapfile value or positional, or copying in two steps, old-style $[i&=1], a newline (or CRLF/line continuation) inside ((...))/$((...))/$[...] treated as whitespace, an empty-init for-header for ((; i<2; i+=1)) with empty clauses in any position, space/tab before ] in old-style $[i+=1 ], and trap code-string shapes beyond the quoted assignment (unquoted f=${!d[++i]}, leading-space, :; f=..., declare/export f=..., eval \"${!d[++i]}\", printf format-built printf -v t 'f=\"%s\"' '${!d[++i]}' and explicit-index element a=([0]='f=...')) through those channels), nameref assign side effect through a subscript too (declare -n r=u; e=\"${r:=$c}\"; eval \"$u\", e=\"${r[0]:=$c}\") and non-EXIT trap assignment/eval propagation (trap 'x=$HOME' DEBUG; cat $x/..., EXIT traps do not propagate) included), an IFS=-prefixed read and a function producer (f(){ echo \"$c\"; }; e=$(f)), leading-whitespace glued code, direct-eval quoted-first glued code and backtick-append eval-code building with the quote split across appends, herestring read and array-append forms included), $(pwd); commands past 64 KiB or with substitution nesting past 16 levels refused fail-closed) and in-command ln -s), except a symlink swapped between check and exec (TOCTOU). The denylist cannot see the three classes above, and with the sandbox off nothing else stops them — a shell command can read ~/.orion/config.json (Telegram token, API keys), ~/.ssh, and ~/.gnupg. Enable the sandbox (sandbox.enabled=true or ORION_SANDBOX=on) to confine shell_exec. See \"Sandbox (shell_exec)\" in README.md and SECURITY.md."
 }
 
 // DebugPprofPort returns the effective pprof port (F-A3-2): the

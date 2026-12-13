@@ -15,12 +15,12 @@ func timeoutSecondsToDuration(seconds int) time.Duration {
 // DefaultRegistry constructs a registry with all built-in tools registered.
 // It returns an error if any registration fails.
 //
-// The sandbox is OFF in the registry this returns: it is a
-// test/unconfigured constructor only. Production must use
-// DefaultRegistryWithSandbox(cfg.Sandbox) with the config-loaded
-// sandbox (default ON since rc8, see internal/config) — calling
-// this from production code would silently run shell_exec
-// unsandboxed.
+// The sandbox is OFF in the registry this returns, matching the
+// production default (OFF since 2026-12-14, opt-in). Production
+// must still use DefaultRegistryWithSandbox(cfg.Sandbox) with
+// the config-loaded sandbox so an operator opt-in
+// (sandbox.enabled=true) is honoured — calling this from
+// production code would silently ignore that opt-in.
 func DefaultRegistry() (*Registry, error) {
 	return DefaultRegistryWithSandbox(sandbox.Config{})
 }

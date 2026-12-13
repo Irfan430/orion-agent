@@ -8,9 +8,9 @@
 //   - The operator's sandbox config supplies only the root and
 //     the seccomp settings. Enabled is forced true,
 //     AllowNetwork forced false, and AllowUnsandboxedFallback
-//     forced false, whatever config says: an operator who
-//     opted shell_exec out of the sandbox (or into network, or
-//     into the fallback) does not thereby weaken code_exec.
+//     forced false, whatever config says: the shell_exec
+//     sandbox being off by default (or opted into network /
+//     the fallback) does not thereby weaken code_exec.
 //     The seccomp opt-ins (disable_seccomp /
 //     allow_without_seccomp) are honoured as configured —
 //     they govern syscall filtering inside an established

@@ -190,24 +190,23 @@ import (
 	"time"
 )
 
-// Config controls sandbox mode for shell_exec. It is opt-out, not
-// opt-in: the Orion default is ON (see DefaultConfig and
-// config.Default — a fresh install confines shell_exec), and
-// sandboxing stays on unless the operator explicitly turns it off
-// with sandbox.enabled=false in config (or ORION_SANDBOX=off).
-// A bare Config{} literal still has Enabled=false (Go zero value):
-// that is a deliberately unconfigured value for tests and for code
-// that has not opted into the default, never the production
-// default — do not construct a bare Config{} for production use;
-// use DefaultConfig or load it from config.
+// Config controls sandbox mode for shell_exec. It is opt-in, not
+// opt-out: the Orion default is OFF (owner order 2026-12-14,
+// superseding the 2026-11-14 ON-by-default; see DefaultConfig and
+// config.Default — a fresh install does not confine shell_exec,
+// the permission gate and denylist remain the controls), and
+// sandboxing turns on only when the operator explicitly enables
+// it with sandbox.enabled=true in config (or ORION_SANDBOX=on).
+// A bare Config{} literal has Enabled=false (Go zero value),
+// matching the production default.
 //
 // Three distinct degradations, three distinct opt-ins — neither
 // implies another:
 //
-//   - enabled=false: no sandbox at all; the command runs
-//     unsandboxed, protected only by the denylist. This is the
-//     only way to turn sandboxing off, and shell_exec logs every
-//     such run so the opt-out is visible.
+//   - enabled=false (the default): no sandbox at all; the
+//     command runs unsandboxed, protected by the denylist and
+//     the permission gate. shell_exec logs every such run so
+//     the unconfined state is visible.
 //   - allow_without_seccomp=true: sandboxed, but WITHOUT syscall
 //     filtering when no usable orion-seccomp launcher can be
 //     found. The command is still confined by the namespaces and
@@ -218,8 +217,9 @@ import (
 //     filter absence: a missing filter is refused even with this
 //     opt-in (see ErrSeccompUnavailable).
 type Config struct {
-	// Enabled turns sandbox mode on for shell_exec. Default true
-	// (see DefaultConfig); false is an explicit operator opt-out.
+	// Enabled turns sandbox mode on for shell_exec. Default
+	// false (see DefaultConfig); true is an explicit operator
+	// opt-in.
 	Enabled bool `json:"enabled"`
 	// Root is the sandbox root on the host. <root>/work is the
 	// command's working directory inside the sandbox (visible as
@@ -280,17 +280,20 @@ func DefaultRoot(dataDir string) string {
 }
 
 // DefaultConfig returns the sandbox configuration Orion uses when
-// the operator configured nothing: sandboxing ON, rooted at
+// the operator configured nothing: sandboxing OFF, rooted at
 // <dataDir>/sandbox (empty when dataDir is empty; Resolve fills it
-// in from the home directory later). This is the single place the
-// default-on decision lives — config.defaultConfig builds on it,
+// in from the home directory later) so an opt-in needs no root
+// setup. This is the single place the default-off decision lives
+// (owner order 2026-12-14) — config.defaultConfig builds on it,
 // so a fresh install and a config file that omits the sandbox
-// section both confine shell_exec. Turning the sandbox off is an
-// explicit act (Enabled=false in the file, or ORION_SANDBOX=off);
-// an omitted "enabled" key never turns it off, because Load
-// unmarshals over these defaults instead of over a zero Config.
+// section both leave shell_exec unconfined. Turning the sandbox
+// on is an explicit act (Enabled=true in the file, or
+// ORION_SANDBOX=on); an omitted "enabled" key never turns it on,
+// because Load unmarshals over these defaults. Callers that
+// confine by their own policy (MCP servers, code_exec) set
+// Enabled=true explicitly instead of relying on this default.
 func DefaultConfig(dataDir string) Config {
-	cfg := Config{Enabled: true}
+	cfg := Config{Enabled: false}
 	if strings.TrimSpace(dataDir) != "" {
 		cfg.Root = DefaultRoot(dataDir)
 	}

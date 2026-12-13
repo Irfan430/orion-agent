@@ -60,10 +60,9 @@ func repoRoot(t *testing.T) string {
 // builds from source with the exact flags `make build` uses
 // (CGO_ENABLED=0, -trimpath) and that the built binary works: no
 // arguments is a usage error, and /bin/true runs under the
-// installed filter. This is the build half of the default-on
-// guarantee — a fresh `make build` must produce a working
-// launcher, because with the sandbox on by default a missing or
-// broken launcher makes every shell_exec fail closed.
+// installed filter. A fresh `make build` must produce a working
+// launcher, because code_exec/MCP confinement is always on and
+// an opted-in shell_exec sandbox fails closed without it.
 func TestLauncherBuildsFromSource(t *testing.T) {
 	goBin := findGo(t)
 	root := repoRoot(t)

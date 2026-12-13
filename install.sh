@@ -197,25 +197,27 @@ fi
 
 # Seccomp launcher: the sandbox's orion-seccomp helper is discovered
 # next to the orion binary, so install it alongside when present in
-# the tree. The sandbox is ON by default, and a missing launcher
-# makes every shell_exec FAIL CLOSED (refused, F-A3-1) unless the
-# operator explicitly opted into unfiltered runs with
-# sandbox.allow_without_seccomp=true — so a fresh install without
-# the launcher ships a broken agent, not a degraded one. The
-# launcher is therefore a REQUIRED install, not an optional extra:
-# die if its source is absent instead of silently skipping it.
+# the tree. The shell_exec sandbox is OFF by default (opt-in,
+# 2026-12-14), but code_exec and MCP servers are always confined
+# and an opted-in shell_exec FAILS CLOSED (refused, F-A3-1)
+# without the launcher unless the operator explicitly opted into
+# unfiltered runs with sandbox.allow_without_seccomp=true — so a
+# fresh install without the launcher ships broken confinement,
+# not a degraded one. The launcher is therefore a REQUIRED
+# install, not an optional extra: die if its source is absent
+# instead of silently skipping it.
 # CGO_ENABLED=0 keeps it static so it runs inside the chroot.
 if [ -d internal/sandbox/cmd/launcher ]; then
 	CGO_ENABLED=0 build_one ./internal/sandbox/cmd/launcher orion-seccomp
 	echo "installed seccomp launcher: $BIN_DIR/orion-seccomp"
 else
-	die "internal/sandbox/cmd/launcher not present — the sandbox is on by default and needs its launcher; refusing a launcher-less install"
+	die "internal/sandbox/cmd/launcher not present — the sandbox (opt-in shell_exec, always-on code_exec/MCP confinement) needs its launcher; refusing a launcher-less install"
 fi
 
 # Default config, first install only. Never overwrite an existing
 # config: it may hold API keys and a Telegram token. This matches
 # config.Default() (default provider ollama, local-first, sandbox
-# ON by default) and is written 0600. Secrets are added afterwards
+# OFF by default) and is written 0600. Secrets are added afterwards
 # by the user, never here.
 CONFIG_DIR="$HOME/.orion"
 CONFIG_PATH="$CONFIG_DIR/config.json"
@@ -224,7 +226,7 @@ CONFIG_PATH="$CONFIG_DIR/config.json"
 # $CONFIG_PATH via temp file + rename (see the atomic-install note
 # above). It never overwrites an existing file — callers check first.
 # This matches config.Default() (default provider ollama,
-# local-first, sandbox ON by default) and is written 0600. Secrets
+# local-first, sandbox OFF by default) and is written 0600. Secrets
 # are added afterwards by the user, never here.
 write_default_config() {
 	mkdir -p "$CONFIG_DIR"
@@ -237,10 +239,12 @@ write_default_config() {
 	# while Orion cannot start. mktemp is 0600 already; chmod
 	# explicitly so the mode never depends on that.
 	# The sandbox block is explicit even though config.Default()
-	# enables it anyway: a fresh install must confine shell_exec,
-	# and the file should say so instead of relying on the
-	# reader knowing the code default. Only an explicit
-	# "enabled": false (or ORION_SANDBOX=off) opts out.
+	# disables it anyway: a fresh install does not confine
+	# shell_exec (off by default, opt-in), and the file should
+	# say so instead of relying on the reader knowing the code
+	# default. Only an explicit "enabled": true (or
+	# ORION_SANDBOX=on) opts in; the root is recorded so opting
+	# in needs no further setup.
 	CONFIG_TMP="$(mktemp "$CONFIG_DIR/.install-config.XXXXXX")" || die "cannot create temp config in $CONFIG_DIR"
 	STAGE_TMP="$STAGE_TMP $CONFIG_TMP"
 	cat >"$CONFIG_TMP" <<EOF
@@ -279,7 +283,7 @@ write_default_config() {
   "max_steps": 20,
   "timeout_seconds": 120,
   "sandbox": {
-    "enabled": true,
+    "enabled": false,
     "root": "$HOME/.orion/sandbox"
   }
 }
@@ -324,18 +328,18 @@ if ! "$BIN_DIR/orion" config show >/dev/null 2>&1; then
 	fi
 fi
 
-# Sandbox probe (F-A21-11): `orion config show` now prints the live
-# probe result (sandbox_probe: available/unavailable), not just the
-# config flag. Warn when the probe reports unavailable — shell_exec
-# will refuse every command on this host until the host allows user
+# Sandbox probe (F-A21-11): `orion config show` prints the live
+# probe result (sandbox_probe: available/unavailable), not just
+# the config flag. Warn when the probe reports unavailable AND
+# the sandbox is enabled — an opted-in shell_exec will refuse
+# every command on this host until the host allows user
 # namespaces (or the agent runs as root); see README.md "Sandbox
-# (shell_exec)". Warn, never fail the install: the agent still
-# installs and runs, and the operator may fix the host afterwards
-# (a daemon restart re-probes). When config show itself fails the
-# probe is skipped here — the config failure is already warned
-# about above, and a sandbox warning on top of it would mislead.
+# (shell_exec)". With the sandbox off (the default) shell_exec
+# still runs, so no warning. Warn, never fail the install. When
+# config show itself fails the probe is skipped here — the
+# config failure is already warned about above.
 if SANDBOX_SHOW="$("$BIN_DIR/orion" config show 2>/dev/null)"; then
-	if printf '%s\n' "$SANDBOX_SHOW" | grep -q "sandbox_probe:.*unavailable"; then
+	if printf '%s\n' "$SANDBOX_SHOW" | grep -q "sandbox_enabled: true" && printf '%s\n' "$SANDBOX_SHOW" | grep -q "sandbox_probe:.*unavailable"; then
 		PROBE_LINE="$(printf '%s\n' "$SANDBOX_SHOW" | grep "sandbox_probe:" | head -n 1)"
 		echo "warning: $PROBE_LINE — shell_exec will refuse commands on this host (see README.md \"Sandbox (shell_exec)\"); fix the host's user-namespace support or run as root, then restart oriond to re-probe" >&2
 	fi
@@ -409,7 +413,7 @@ echo "  $BIN_DIR/orion"
 [ "$HAS_ORIOND" -eq 1 ] && echo "  $BIN_DIR/oriond"
 [ -x "$BIN_DIR/orion-seccomp" ] && echo "  $BIN_DIR/orion-seccomp"
 echo "config: $CONFIG_PATH"
-echo "sandbox: on by default — needs root or a host that allows unprivileged user namespaces (see README.md \"Sandbox (shell_exec)\")"
+echo "sandbox: off by default (opt in with sandbox.enabled=true; needs root or a host that allows unprivileged user namespaces — see README.md \"Sandbox (shell_exec)\")"
 case ":$PATH:" in
 *":$BIN_DIR:"*) ;;
 *)

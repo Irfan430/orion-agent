@@ -1,6 +1,6 @@
 // F-A16-9 (rc22): the denylist must block plain reads of
 // sensitive paths (~/.orion, ~/.ssh, ~/.gnupg) in shell_exec,
-// so an explicit sandbox opt-out cannot re-open P0-O1.
+// so running with the sandbox off cannot re-open P0-O1.
 // Tests call IsBlockedCommand directly with strings only —
 // never run a live command.
 package security

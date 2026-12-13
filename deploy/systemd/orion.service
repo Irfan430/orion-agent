@@ -61,7 +61,9 @@
 #   inside such a namespace cannot create a nested unprivileged
 #   user namespace — the bwrap sandbox probe then fails ("No
 #   permissions to create a new namespace") and oriond reports
-#   "sandbox unavailable", so shell_exec refuses every command.
+#   "sandbox unavailable", so code_exec/MCP confinement and an
+#   opted-in shell_exec sandbox refuse (shell_exec itself is
+#   off by default).
 #   Isolated with systemd-run --user on 2026-12-11: bwrap probe
 #   passes plain and under NoNewPrivileges=true alone, fails under
 #   PrivateTmp=true alone and under ProtectSystem=true alone. The

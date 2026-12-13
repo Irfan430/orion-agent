@@ -47,22 +47,25 @@ non-negotiable.
 
 ## Sandbox mode (shell_exec)
 
-Confinement for `shell_exec`, on by default, on top of the denylist — it
-exists because the denylist cannot see what aliased/dynamic
-interpreter code, a bare interpreter, a script file, or stdin will
-do. The sandbox can; the denylist still runs first, so a blocked
-command is refused before anything is spawned. The sandbox is
-**on by default**: a fresh install confines `shell_exec`, and a
-config file that omits the `sandbox` section still confines it.
-Turning it off is an explicit operator opt-out
-(`sandbox.enabled=false` in config, or `ORION_SANDBOX=off`); an
-opted-out run is logged every time, so the loss of confinement is
-visible per command.
+Confinement for `shell_exec`, off by default (owner order
+2026-12-14, superseding the 2026-11-14 on-by-default), on top of
+the denylist and permission gate — it exists because the denylist
+cannot see what aliased/dynamic interpreter code, a bare
+interpreter, a script file, or stdin will do. The sandbox can;
+the denylist still runs first, so a blocked command is refused
+before anything is spawned. The sandbox is **opt-in**: a fresh
+install does not confine `shell_exec`, and a config file that
+omits the `sandbox` section does not either. Turning it on is an
+explicit operator opt-in (`sandbox.enabled=true` in config, or
+`ORION_SANDBOX=on`); an unconfined run is logged every time, so
+the loss of confinement is visible per command, and startup
+prints a LOUD warning while it is off. The permission gate for
+sensitive actions is unaffected by this default.
 
 The `code_exec` tool (P2-8d, python/javascript snippets) uses the
 same sandbox with a forced posture: sandbox always on, network
-always off, unsandboxed fallback never — operator opt-outs that
-weaken `shell_exec` do not weaken it, and if the sandbox cannot be
+always off, unsandboxed fallback never — the `shell_exec`
+default-off (or an operator opt-out) does not weaken it, and if the sandbox cannot be
 established the snippet is refused, not run. Only the sandbox
 root and the seccomp settings come from config. The snippet is
 denylist-screened first (gate and tool), approval-gated as
@@ -241,12 +244,13 @@ script belongs in a file written with the file tools.
 With the sandbox on, the chroot contains all three: the sensitive
 paths are simply not inside it. With the sandbox off, a shell
 command can read `~/.orion/config.json` (Telegram token, API keys),
-`~/.ssh`, and `~/.gnupg` through any of them. The opt-out therefore
-prints a LOUD startup warning naming all three classes
+`~/.ssh`, and `~/.gnupg` through any of them. Running with the
+sandbox off (the default) therefore prints a LOUD startup
+warning naming all three classes
 (`Config.SandboxDisabledWarning`, printed by oriond and by `orion
 daemon`, `orion telegram poll`, `orion run`, and `orion chat`) — the
-warning is deliberate and the limits stay as documented; re-enable
-the sandbox to close the classes.
+warning is deliberate and the limits stay as documented; opt in
+to the sandbox to close the classes.
 
 ### Mechanism (surveyed on this VM, 2026-11-13)
 
@@ -378,8 +382,9 @@ none of them degrades silently:
 3. Availability is probed up front: `sandbox.Available()` runs a
    trivial command through the full wrapper, including the PID
    namespace and the `/proc` mount. If the host cannot do it, the
-   sandbox reports unavailable and `shell_exec` REFUSES the command
-   rather than running it unsandboxed — fail-closed by default (see
+   sandbox reports unavailable and an opted-in `shell_exec`
+   REFUSES the command rather than running it unsandboxed —
+   fail-closed when enabled (see
    "Limits" below). Only an explicit opt-in
    (`sandbox.allow_unsandboxed_fallback=true`) restores the old
    warn-and-run behaviour. The probe is a once-per-process
@@ -393,14 +398,17 @@ sandbox unavailable.
 ### Config
 
 ```json
-{ "sandbox": { "enabled": true, "root": "~/.orion/sandbox", "allow_network": false, "allow_without_seccomp": false } }
+{ "sandbox": { "enabled": false, "root": "~/.orion/sandbox", "allow_network": false, "allow_without_seccomp": false } }
 ```
 
-Env overrides: `ORION_SANDBOX=on`, `ORION_SANDBOX_ROOT=<path>`.
-Default root is `<data_dir>/sandbox`; the sandbox is **on by
-default** — when it is explicitly turned off (`sandbox.enabled=false`
-in config, or `ORION_SANDBOX=off`), `shell_exec` runs unsandboxed,
-protected only by the denylist, and every such run is logged.
+Env overrides: `ORION_SANDBOX=on`/`off`, `ORION_SANDBOX_ROOT=<path>`.
+Default root is `<data_dir>/sandbox`; the sandbox is **off by
+default** — until it is explicitly turned on
+(`sandbox.enabled=true` in config, or `ORION_SANDBOX=on`),
+`shell_exec` runs unsandboxed, protected by the denylist and
+the permission gate, and every such run is logged. An existing
+config that explicitly sets `sandbox.enabled=true` keeps the
+sandbox on; the installer never overwrites an existing config.
 `root` must be an absolute path, never `/` or inside a system tree (`/etc`, `/usr`,
 `/proc`, …). Commands run with cwd `/work` (the root's `work/`
 subdir on the host), so files the agent writes persist there
@@ -786,7 +794,9 @@ are rc12 scope.
 ## MCP confinement (`internal/mcp`)
 
 MCP servers configured in `<data_dir>/mcp.json` run **confined by
-default** under the same sandbox `shell_exec` uses: new mount/PID/IPC/
+default** under the same sandbox mechanism `shell_exec` can opt
+into (MCP confinement does not follow the `shell_exec`
+default-off): new mount/PID/IPC/
 UTS namespaces, a pivot_root into a chroot holding only `/usr`
 (read-only) and the sandbox work dir, and the `orion-seccomp` filter.
 A sandboxed server cannot read `~/.orion/config.json` (the DeepSeek

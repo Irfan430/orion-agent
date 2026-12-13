@@ -380,7 +380,7 @@ after the flags are joined with spaces into a single prompt.
 		return err
 	}
 	defer a.Close()
-	// F-A23W2-16: LOUD warning when the sandbox opt-out is set —
+	// F-A23W2-16: LOUD warning when the sandbox is off (the default) —
 	// with the sandbox off, the denylist's documented bypass
 	// classes are uncontained.
 	if w := a.Config.SandboxDisabledWarning(); w != "" {
@@ -411,7 +411,7 @@ Type /quit to exit. Takes no arguments.
 		return err
 	}
 	defer a.Close()
-	// F-A23W2-16: LOUD warning when the sandbox opt-out is set —
+	// F-A23W2-16: LOUD warning when the sandbox is off (the default) —
 	// with the sandbox off, the denylist's documented bypass
 	// classes are uncontained.
 	if w := a.Config.SandboxDisabledWarning(); w != "" {
@@ -1179,7 +1179,7 @@ func cmdTelegram(ctx context.Context, args []string) error {
 	if w := a.Config.AllowAllTelegramWarning(); w != "" {
 		fmt.Fprintf(os.Stderr, "orion: %s\n", w)
 	}
-	// F-A23W2-16: LOUD warning when the sandbox opt-out is set —
+	// F-A23W2-16: LOUD warning when the sandbox is off (the default) —
 	// with the sandbox off, the denylist's documented bypass
 	// classes are uncontained.
 	if w := a.Config.SandboxDisabledWarning(); w != "" {
@@ -1271,7 +1271,7 @@ Run Telegram polling until interrupted. Takes no arguments.
 	if w := a.Config.AllowAllTelegramWarning(); w != "" {
 		fmt.Fprintf(os.Stderr, "orion: %s\n", w)
 	}
-	// F-A23W2-16: LOUD warning when the sandbox opt-out is set —
+	// F-A23W2-16: LOUD warning when the sandbox is off (the default) —
 	// with the sandbox off, the denylist's documented bypass
 	// classes are uncontained.
 	if w := a.Config.SandboxDisabledWarning(); w != "" {

@@ -232,14 +232,12 @@ func (w *cappedWriter) snapshot() (output string, exceeded bool, total int) {
 // shellExecTool implements "shell_exec". sandboxCfg, when enabled,
 // confines the command to the sandbox (see internal/sandbox); the
 // denylist check below still runs first, so the sandbox is an
-// additional layer, never a replacement for it. Sandboxing is ON
-// by default in production: the registry gets cfg.Sandbox from
-// config.Load, whose default enables it, and only an explicit
-// operator opt-out (sandbox.enabled=false, or ORION_SANDBOX=off)
-// turns it off. A zero config means sandboxing is off — that is
-// the unconfigured value used by tests and by direct registry
-// construction, never a production default; do not rely on it to
-// run unsandboxed in production.
+// additional layer, never a replacement for it. Sandboxing is
+// OFF by default in production (owner order 2026-12-14): the
+// registry gets cfg.Sandbox from config.Load, whose default
+// disables it, and only an explicit operator opt-in
+// (sandbox.enabled=true, or ORION_SANDBOX=on) turns it on. The
+// permission gate and denylist remain the controls when off.
 // sandboxRefusalMessage formats the fail-closed refusal when the
 // sandbox is enabled but cannot be established (F-A21-4). It names
 // the cause and points at the docs — and never presents the
@@ -357,7 +355,7 @@ func (t *shellExecTool) Execute(ctx context.Context, args json.RawMessage) (stri
 	// Without this, cmd.Run can block until a grandchild holding the
 	// stdout pipe exits, even after the shell itself is dead.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	// Sandbox mode (ON by default via config; see
+	// Sandbox mode (opt-in via config; see
 	// sandbox.DefaultConfig): confine the command to the namespace
 	// chroot. The denylist above has already run, so this is a
 	// second layer, not a substitute. Fail-closed by default:
@@ -414,12 +412,9 @@ func (t *shellExecTool) Execute(ctx context.Context, args json.RawMessage) (stri
 			}
 		}
 	} else {
-		// Sandbox disabled: with the default now ON, a disabled
-		// sandbox in production means the operator explicitly
-		// opted out (sandbox.enabled=false, or
-		// ORION_SANDBOX=off). Log every unsandboxed run, so the
-		// opt-out — or a config that silently lost its sandbox
-		// setting — is visible in the log, not just in the file.
+		// Sandbox disabled: this is the default state (opt-in
+		// only). Log every unsandboxed run, so the unconfined
+		// state is visible in the log, not just in the file.
 		// (A zero sandbox.Config in tests hits this branch too;
 		// the log line is the same fact: no isolation.)
 		log.Printf("orion: shell_exec: sandbox disabled; running command without sandbox isolation (set sandbox.enabled=true to confine shell_exec)")

@@ -35,7 +35,8 @@
 ## Tools (all wired into the agent)
 
 `shell_exec` (denylist + timeout + 64KB cap; namespace/chroot
-sandbox with seccomp filter by default — see [SECURITY.md](../SECURITY.md)), `file_read`,
+sandbox with seccomp filter when opted in — off by default,
+see [SECURITY.md](../SECURITY.md)), `file_read`,
 `file_write`, `file_edit`, `file_list`, `grep` (confined content
 search — use instead of shell grep, which bypasses confinement),
 `glob` (recursive glob patterns), `web_fetch`, `web_search`

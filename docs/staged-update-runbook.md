@@ -66,7 +66,8 @@ them before running.
    the user unit: both create a mount namespace in which the bwrap sandbox
    probe fails on this host (Ubuntu 26.04,
    `kernel.apparmor_restrict_unprivileged_userns=1`), leaving
-   `sandbox unavailable` and `shell_exec` refusing every command. Only
+   `sandbox unavailable`, refusing code_exec/MCP confinement and
+   an opted-in `shell_exec` sandbox (off by default). Only
    `NoNewPrivileges=true` is kept; it was verified harmless to the probe.
    (Full evidence: header of `deploy/systemd/orion.service`.)
 6. **Config changes need a restart.** Editing `config.json` alone changes

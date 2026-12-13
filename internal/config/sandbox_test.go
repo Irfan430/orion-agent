@@ -9,8 +9,8 @@ import (
 
 func TestSandboxDefaults(t *testing.T) {
 	cfg := Default()
-	if !cfg.Sandbox.Enabled {
-		t.Error("sandbox must be ON by default (P0-O1: default-off let shell_exec read the agent's own config and exfiltrate it)")
+	if cfg.Sandbox.Enabled {
+		t.Error("sandbox must be OFF by default (owner order 2026-12-14; opt-in via sandbox.enabled=true)")
 	}
 	want := filepath.Join(cfg.DataDir, "sandbox")
 	if cfg.Sandbox.Root != want {
@@ -18,24 +18,24 @@ func TestSandboxDefaults(t *testing.T) {
 	}
 }
 
-// TestSandboxExplicitOptOutPreserved proves the opt-out is explicit
-// and only explicit: a config file that sets sandbox.enabled=false
-// loads disabled, while a file whose sandbox block omits "enabled"
-// entirely loads ENABLED — omission is not an opt-out, because Load
-// unmarshals over the enabled-by-default value.
-func TestSandboxExplicitOptOutPreserved(t *testing.T) {
+// TestSandboxExplicitOptInPreserved proves the opt-in is explicit
+// and only explicit: a config file that sets sandbox.enabled=true
+// loads enabled, while a file whose sandbox block omits "enabled"
+// entirely loads DISABLED — omission is not an opt-in, because Load
+// unmarshals over the disabled-by-default value.
+func TestSandboxExplicitOptInPreserved(t *testing.T) {
 	dir := t.TempDir()
 
-	off := filepath.Join(dir, "off.json")
-	if err := os.WriteFile(off, []byte(`{"sandbox": {"enabled": false}}`), 0o600); err != nil {
+	on := filepath.Join(dir, "on.json")
+	if err := os.WriteFile(on, []byte(`{"sandbox": {"enabled": true}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := Load(off)
+	cfg, err := Load(on)
 	if err != nil {
-		t.Fatalf("Load explicit-off config: %v", err)
+		t.Fatalf("Load explicit-on config: %v", err)
 	}
-	if cfg.Sandbox.Enabled {
-		t.Error("sandbox.enabled=false in the file must load disabled (explicit opt-out)")
+	if !cfg.Sandbox.Enabled {
+		t.Error("sandbox.enabled=true in the file must load enabled (explicit opt-in)")
 	}
 
 	omitted := filepath.Join(dir, "omitted.json")
@@ -47,21 +47,21 @@ func TestSandboxExplicitOptOutPreserved(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load omitted-enabled config: %v", err)
 	}
-	if !cfg.Sandbox.Enabled {
-		t.Error("a sandbox block that omits \"enabled\" must load ENABLED (omission is not an opt-out)")
+	if cfg.Sandbox.Enabled {
+		t.Error("a sandbox block that omits \"enabled\" must load DISABLED (omission is not an opt-in)")
 	}
 	if cfg.Sandbox.Root != root {
 		t.Errorf("sandbox root = %q, want %q", cfg.Sandbox.Root, root)
 	}
 }
 
-// TestSandboxOptOutRoundTrip proves an explicit opt-out survives
-// Save + Load: disabling the sandbox is a durable operator choice,
-// not something a re-save silently re-enables.
-func TestSandboxOptOutRoundTrip(t *testing.T) {
+// TestSandboxOptInRoundTrip proves an explicit opt-in survives
+// Save + Load: enabling the sandbox is a durable operator choice,
+// not something a re-save silently disables.
+func TestSandboxOptInRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	cfg := Default()
-	cfg.Sandbox.Enabled = false
+	cfg.Sandbox.Enabled = true
 	path := filepath.Join(dir, "config.json")
 	if err := cfg.Save(path); err != nil {
 		t.Fatalf("Save: %v", err)
@@ -70,8 +70,8 @@ func TestSandboxOptOutRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if loaded.Sandbox.Enabled {
-		t.Error("explicit sandbox opt-out did not survive the Save/Load round trip")
+	if !loaded.Sandbox.Enabled {
+		t.Error("explicit sandbox opt-in did not survive the Save/Load round trip")
 	}
 }
 
@@ -101,23 +101,29 @@ func TestSandboxEnvOff(t *testing.T) {
 	}
 }
 
-// TestSandboxDisabledWarning (F-A23W2-16): the warning is empty
-// when the sandbox is on and LOUD when it is off — naming all three
+// TestSandboxDisabledWarning (F-A23W2-16): the warning is LOUD
+// when the sandbox is off (including by default) and empty when
+// it is on — naming all three
 // documented denylist bypass classes that are uncontained without
 // the sandbox, the sensitive paths they expose, and the fix. The
-// warning is a warning, not a Validate error: the opt-out is a
-// deliberate operator choice, so Validate must still pass it.
+// warning is a warning, not a Validate error: running with the
+// sandbox off is the default, so Validate must still pass it.
 func TestSandboxDisabledWarning(t *testing.T) {
 	cfg := Default()
+	w := cfg.SandboxDisabledWarning()
+	if w == "" {
+		t.Error("SandboxDisabledWarning with the default (sandbox off) = empty, want the LOUD warning")
+	}
+	cfg.Sandbox.Enabled = true
 	if w := cfg.SandboxDisabledWarning(); w != "" {
 		t.Errorf("SandboxDisabledWarning with sandbox on = %q, want empty", w)
 	}
 	cfg.Sandbox.Enabled = false
-	w := cfg.SandboxDisabledWarning()
+	w = cfg.SandboxDisabledWarning()
 	for _, want := range []string{
 		"WARNING",
-		"sandbox.enabled=false",
-		"ORION_SANDBOX=off",
+		"off by default",
+		"ORION_SANDBOX=on",
 		// The three bypass classes (security.go "Deliberate limits").
 		"variable cannot be resolved",
 		"symlink",
@@ -136,13 +142,12 @@ func TestSandboxDisabledWarning(t *testing.T) {
 		}
 	}
 	if err := cfg.Validate(); err != nil {
-		t.Errorf("Validate with sandbox off = %v, want nil (opt-out warns, it does not fail startup)", err)
+		t.Errorf("Validate with sandbox off = %v, want nil (off warns, it does not fail startup)", err)
 	}
 }
 
 // TestSandboxDisabledWarningFromEnvOff: an ORION_SANDBOX=off load
-// produces the warning — the env opt-out is the same opt-out as
-// the file one, so it must warn the same way.
+// produces the warning — explicit off warns the same as default off.
 func TestSandboxDisabledWarningFromEnvOff(t *testing.T) {
 	t.Setenv("ORION_SANDBOX", "off")
 	cfg, err := Load(filepath.Join(t.TempDir(), "missing.json"))
@@ -150,7 +155,7 @@ func TestSandboxDisabledWarningFromEnvOff(t *testing.T) {
 		t.Fatalf("Load: %v", err)
 	}
 	if w := cfg.SandboxDisabledWarning(); w == "" {
-		t.Error("SandboxDisabledWarning with ORION_SANDBOX=off = empty, want the LOUD opt-out warning")
+		t.Error("SandboxDisabledWarning with ORION_SANDBOX=off = empty, want the LOUD sandbox-off warning")
 	}
 }
 

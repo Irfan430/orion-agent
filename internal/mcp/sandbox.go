@@ -120,13 +120,17 @@ func (c *Client) sandboxWorkDir() string {
 }
 
 // sandboxConfig returns the sandbox configuration for an MCP
-// server: the default (sandbox ON) rooted at this server's own
-// per-server root — NOT the shared <dataDir>/sandbox root
-// shell_exec uses (Audit 6, F-A6-P2-14) — with the host network
-// namespace kept, because MCP servers are network-class and
-// API-backed servers need egress to function.
+// server: confinement ON, rooted at this server's own per-server
+// root — NOT the shared <dataDir>/sandbox root shell_exec uses
+// (Audit 6, F-A6-P2-14) — with the host network namespace kept,
+// because MCP servers are network-class and API-backed servers
+// need egress to function. Enabled is set explicitly here: MCP
+// confinement is per-server opt-out ("sandbox": false) and does
+// NOT follow the shell_exec sandbox default, which is OFF since
+// 2026-12-14 (sandbox.DefaultConfig).
 func (c *Client) sandboxConfig() sandbox.Config {
 	cfg := sandbox.DefaultConfig(c.dataDir)
+	cfg.Enabled = true
 	cfg.AllowNetwork = true
 	if root := c.sandboxRoot(); root != "" {
 		cfg.Root = root
