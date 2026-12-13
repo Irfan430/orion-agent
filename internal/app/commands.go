@@ -126,19 +126,25 @@ func (a *App) HandleStream(ctx context.Context, input string, emit func(core.Pro
 				// MemoriesUsed comes from the TurnFinished event
 				// (the agent counts typed memories injected this
 				// turn); the footer renders it when non-zero.
-				MemoriesUsed:    ev.MemoriesUsed,
-				ToolCalls:       ev.ToolCalls,
-				GateDeniedCalls: ev.GateDeniedCalls,
-				ToolErrors:      ev.ToolErrors,
-				FallbackHops:    ev.FallbackHops,
-				ProviderUsage:   ev.ProviderUsage,
-				ServingUsage:    ev.ServingUsage,
-				ServingModels:   ev.ServingModels,
-				UsageSource:     ev.UsageSource,
-				EstimatedTokens: ev.EstimatedTokens,
-				UsageDelta:      ev.UsageDelta,
-				EstPromptTokens: ev.EstPromptTokens,
-				SoftStepBudget:  ev.SoftStepBudget,
+				MemoriesUsed:       ev.MemoriesUsed,
+				ToolCalls:          ev.ToolCalls,
+				GateDeniedCalls:    ev.GateDeniedCalls,
+				ToolErrors:         ev.ToolErrors,
+				FallbackHops:       ev.FallbackHops,
+				ProviderUsage:      ev.ProviderUsage,
+				ServingUsage:       ev.ServingUsage,
+				ServingModels:      ev.ServingModels,
+				UsageSource:        ev.UsageSource,
+				EstimatedTokens:    ev.EstimatedTokens,
+				UsageDelta:         ev.UsageDelta,
+				EstPromptTokens:    ev.EstPromptTokens,
+				SoftStepBudget:     ev.SoftStepBudget,
+				HistoryTokens:      ev.HistoryTokens,
+				RecallItems:        ev.RecallItems,
+				RevealedTools:      ev.RevealedTools,
+				ToolResultBytes:    ev.ToolResultBytes,
+				ToolResultMaxBytes: ev.ToolResultMaxBytes,
+				ToolCapHits:        ev.ToolCapHits,
 			}
 		}
 		if emit != nil {

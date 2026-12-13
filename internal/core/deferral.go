@@ -156,8 +156,9 @@ func parseRevealedNames(result string) ([]string, bool) {
 // with their schemas, and this method owns the reveal state — the
 // matches join the session's offered definitions (see
 // toolDefinitions), so the model can call one on its next step.
-// The registry call goes through the text-only Execute (the tool
-// returns no images), mirroring executeSkillTool.
+// The registry call goes through ExecuteResult (the tool returns
+// no images) so the typed cap-hit flag survives for turn-log
+// instrumentation, mirroring executeSkillTool.
 //
 // The second return value is the typed failure signal for turn
 // outcome counting. The skill restriction still applies to the
@@ -166,15 +167,16 @@ func parseRevealedNames(result string) ([]string, bool) {
 // that it cannot call.
 // The tool itself is stateless and cannot know the skill state;
 // the filter lives here, in exactly one place.
-func (a *Agent) executeToolSearchTool(ctx context.Context, tc model.ToolCall, args json.RawMessage) (string, bool) {
-	result, err := a.tools.Execute(ctx, tc.Name, args)
+func (a *Agent) executeToolSearchTool(ctx context.Context, tc model.ToolCall, args json.RawMessage) (tools.ToolResult, bool) {
+	res, err := a.tools.ExecuteResult(ctx, tc.Name, args)
+	result := res.Text
 	if err != nil {
 		a.logf("tool %q failed: %v", tc.Name, err)
-		return fmt.Sprintf("Error executing tool %q: %v", tools.BoundEchoedName(tc.Name), err), true
+		return tools.TextOnly(fmt.Sprintf("Error executing tool %q: %v", tools.BoundEchoedName(tc.Name), err)), true
 	}
 	revealed, ok := parseRevealedNames(result)
 	if !ok || len(revealed) == 0 {
-		return result, false
+		return res, false
 	}
 	var kept, withheld []string
 	for _, name := range revealed {
@@ -207,8 +209,10 @@ func (a *Agent) executeToolSearchTool(ctx context.Context, tc model.ToolCall, ar
 				budget = 1
 			}
 			result = tools.TruncateToolResult(result, budget)
+			res.Truncated = true
 		}
 		result += note
 	}
-	return result, false
+	res.Text = result
+	return res, false
 }

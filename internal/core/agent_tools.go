@@ -321,10 +321,15 @@ func (a *Agent) executePreparedToolCall(ctx context.Context, p *preparedToolCall
 	var result string
 	var images []model.ImageContent
 	toolFailed := false
+	capHit := false
 	if tc.Name == "skill" {
-		result, toolFailed = a.executeSkillTool(ctx, tc, args)
+		var res tools.ToolResult
+		res, toolFailed = a.executeSkillTool(ctx, tc, args)
+		result, capHit = res.Text, res.Truncated
 	} else if tc.Name == "tool_search" {
-		result, toolFailed = a.executeToolSearchTool(ctx, tc, args)
+		var res tools.ToolResult
+		res, toolFailed = a.executeToolSearchTool(ctx, tc, args)
+		result, capHit = res.Text, res.Truncated
 	} else if res, err := a.tools.ExecuteResult(ctx, tc.Name, args); err != nil {
 		toolFailed = true
 		// The registry enforces the security denylist for shell tools; log
@@ -365,6 +370,7 @@ func (a *Agent) executePreparedToolCall(ctx context.Context, p *preparedToolCall
 	} else {
 		result = res.Text
 		images = res.Images
+		capHit = res.Truncated
 		// In-band failure (a failed subagent child, a screenshot
 		// the model never saw): the
 		// payload is the result, but the turn counts a tool
@@ -391,7 +397,7 @@ func (a *Agent) executePreparedToolCall(ctx context.Context, p *preparedToolCall
 	p.executed = true
 	p.done = true
 	p.failed = toolFailed
-	p.result = tools.ToolResult{Text: result, Images: images, Failed: toolFailed}
+	p.result = tools.ToolResult{Text: result, Images: images, Failed: toolFailed, Truncated: capHit}
 	// Record the executed call durably (F-A9-1) before the result
 	// is returned to the loop: the record is on disk before the
 	// model sees the result, so a kill after this point replays

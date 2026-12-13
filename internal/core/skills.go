@@ -353,7 +353,7 @@ func (a *Agent) clearActiveSkill() {
 // still returned to the model, but no state changes — a skill the
 // agent cannot name cannot be activated safely. The second return
 // value is the typed failure signal for turn outcome counting.
-func (a *Agent) executeSkillTool(ctx context.Context, tc model.ToolCall, args json.RawMessage) (string, bool) {
+func (a *Agent) executeSkillTool(ctx context.Context, tc model.ToolCall, args json.RawMessage) (tools.ToolResult, bool) {
 	var parsed struct {
 		Name   string `json:"name"`
 		Action string `json:"action"`
@@ -369,13 +369,13 @@ func (a *Agent) executeSkillTool(ctx context.Context, tc model.ToolCall, args js
 		// and would confirm any name, which would lie to the
 		// model about the restriction lifting.
 		if active, ok := a.activeSkillState(); !ok {
-			return "Error: no skill is active, nothing to end", true
+			return tools.TextOnly("Error: no skill is active, nothing to end"), true
 		} else if active.name != strings.TrimSpace(parsed.Name) {
 			// Bounded echoes: parsed.Name is model-supplied text.
-			return fmt.Sprintf("Error: skill %q is active, not %q — end the active skill, or keep working within it", tools.BoundEchoedName(active.name), tools.BoundEchoedName(strings.TrimSpace(parsed.Name))), true
+			return tools.TextOnly(fmt.Sprintf("Error: skill %q is active, not %q — end the active skill, or keep working within it", tools.BoundEchoedName(active.name), tools.BoundEchoedName(strings.TrimSpace(parsed.Name)))), true
 		}
 	}
-	result, err := a.tools.Execute(ctx, tc.Name, args)
+	result, err := a.tools.ExecuteResult(ctx, tc.Name, args)
 	if err != nil {
 		a.logf("tool %q failed: %v", tc.Name, err)
 		// M-I4: a failed invoke (unknown name) is a real
@@ -387,7 +387,7 @@ func (a *Agent) executeSkillTool(ctx context.Context, tc model.ToolCall, args js
 				a.recordSkillStat("invoke-failed", store.RecordInvoke(strings.TrimSpace(parsed.Name), false))
 			}
 		}
-		return fmt.Sprintf("Error executing tool %q: %v", tools.BoundEchoedName(tc.Name), err), true
+		return tools.TextOnly(fmt.Sprintf("Error executing tool %q: %v", tools.BoundEchoedName(tc.Name), err)), true
 	}
 	if !parsable {
 		return result, false

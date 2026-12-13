@@ -587,6 +587,11 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 	// so a scheduled turn whose every tool call was denied can
 	// count toward the job's failure accounting (F-C8).
 	var turnToolCalls, turnGateDeniedCalls, turnToolErrors int
+	// Turn-log instrumentation accumulators (see ProgressEvent):
+	// assigned at the history/recall sites below and folded from
+	// each tool batch; carried on TurnFinished only.
+	var historyTokens, recallItems int
+	var turnToolResultBytes, turnToolResultMaxBytes, turnToolCapHits int
 	// plan is the M-H7 pre-turn cost plan, computed once the
 	// first request's messages exist (below) and carried on
 	// TurnFinished. A turn that fails before then reports the
@@ -680,6 +685,14 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 			SideTokens:      sideUsage.TotalTokens,
 			EstPromptTokens: plan.EstPromptTokens,
 			SoftStepBudget:  plan.SoftStepBudget,
+			HistoryTokens:   historyTokens,
+			RecallItems:     recallItems,
+			// Session set at turn end: reveals made this turn
+			// are offered on later steps and every later turn.
+			RevealedTools:      len(a.RevealedTools()),
+			ToolResultBytes:    turnToolResultBytes,
+			ToolResultMaxBytes: turnToolResultMaxBytes,
+			ToolCapHits:        turnToolCapHits,
 		})
 		// Stop hooks (rc9, audit P0 #6): fire once per turn, after
 		// the outcome is known. They observe only — a Stop hook
@@ -753,6 +766,9 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 		if repaired > 0 {
 			a.logf("repaired recent history: %d dangling message(s) dropped or stripped", repaired)
 		}
+		for _, m := range history {
+			historyTokens += messageTokens(m)
+		}
 		messages = append(messages, history...)
 	}
 	// Fact-aware recall: facts and statements from older turns that
@@ -777,6 +793,7 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 	// sections are appended only when non-empty, so the request is
 	// byte-identical when nothing is relevant.
 	if items := a.recallFor(input, recent); len(items) > 0 {
+		recallItems += len(items)
 		messages = append(messages, model.Message{Role: "system", Content: formatRecallSection(items)})
 	}
 	// Recall v2: typed memories are injected alongside the v1
@@ -785,6 +802,7 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 	// MemoriesUsed, carried on TurnFinished for TurnStats.
 	if typed := a.recallTypedFor(ctx, input, recent); len(typed) > 0 {
 		memoriesUsed = len(typed)
+		recallItems += len(typed)
 		messages = append(messages, model.Message{Role: "system", Content: formatTypedMemorySection(typed)})
 	}
 	userMsg := model.Message{Role: "user", Content: input, Images: images}
@@ -1168,6 +1186,11 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 		turnToolCalls += batchStats.calls
 		turnGateDeniedCalls += batchStats.gateDenied
 		turnToolErrors += batchStats.toolErrors
+		turnToolResultBytes += batchStats.resultBytes
+		if batchStats.resultMaxBytes > turnToolResultMaxBytes {
+			turnToolResultMaxBytes = batchStats.resultMaxBytes
+		}
+		turnToolCapHits += batchStats.capHits
 		if batchErr != nil {
 			finishTurn(batchErr)
 			return "", batchErr

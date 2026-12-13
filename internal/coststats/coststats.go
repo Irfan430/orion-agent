@@ -162,11 +162,26 @@ type Report struct {
 	Steps            Distribution   `json:"steps"`
 	LatencyMs        Distribution   `json:"latency_ms"`
 	Providers        []ProviderStat `json:"providers"`
-	Side             ShareStat      `json:"side"`
-	Subagent         ShareStat      `json:"subagent"`
-	Sources          []SourceStat   `json:"sources"`
-	TopShapes        []ShapeStat    `json:"top_shapes"`
-	Notes            []string       `json:"notes,omitempty"`
+	// Turn-log instrumentation distributions (hist_tok/recall/
+	// revealed/tool_bytes/tool_max/cap_hits tags), computed only
+	// over turns carrying each tag: a legacy turn is unknown,
+	// never a measured zero. InstrumentedTurns counts turns
+	// carrying the full tag set the writer emits;
+	// UninstrumentedTurns is the disclosed remainder.
+	InstrumentedTurns   int          `json:"instrumented_turns"`
+	UninstrumentedTurns int          `json:"uninstrumented_turns"`
+	HistoryTokens       Distribution `json:"hist_tok"`
+	RecallItems         Distribution `json:"recall_items"`
+	RevealedTools       Distribution `json:"revealed_tools"`
+	ToolResultBytes     Distribution `json:"tool_result_bytes"`
+	ToolResultMaxBytes  Distribution `json:"tool_result_max_bytes"`
+	ToolCapHits         int          `json:"tool_cap_hits"`
+	ToolCapHitTurns     int          `json:"tool_cap_hit_turns"`
+	Side                ShareStat    `json:"side"`
+	Subagent            ShareStat    `json:"subagent"`
+	Sources             []SourceStat `json:"sources"`
+	TopShapes           []ShapeStat  `json:"top_shapes"`
+	Notes               []string     `json:"notes,omitempty"`
 }
 
 // validName bounds a provider/model value read from log input:
@@ -224,6 +239,7 @@ func Aggregate(turns []failstats.TurnRecord) Report {
 		TopShapes: []ShapeStat{},
 	}
 	var tokenVals, stepVals, latencyVals []float64
+	var histVals, recallVals, revealedVals, toolByteVals, toolMaxVals []float64
 	providers := map[string]*providerAgg{}
 	sources := map[string]*SourceStat{}
 	shapes := map[shapeKey]*ShapeStat{}
@@ -237,7 +253,11 @@ func Aggregate(turns []failstats.TurnRecord) Report {
 		case t.Corrupt || corruptField(t.Tokens) || corruptField(t.Prompt) ||
 			corruptField(t.Completion) || corruptField(t.Cached) ||
 			corruptField(t.Steps) || corruptField(t.ToolCalls) ||
-			corruptField(t.SideTokens) || corruptField(t.SubagentTokens):
+			corruptField(t.SideTokens) || corruptField(t.SubagentTokens) ||
+			corruptField(t.HistoryTokens) || corruptField(t.RecallItems) ||
+			corruptField(t.RevealedTools) || corruptField(t.ToolResultBytes) ||
+			corruptField(t.ToolResultMaxBytes) || corruptField(t.ToolCapHits) ||
+			(t.HasToolResultBytes && t.HasToolResultMaxBytes && t.ToolResultMaxBytes > t.ToolResultBytes):
 			rep.Corrupt++
 			continue
 		}
@@ -265,6 +285,35 @@ func Aggregate(turns []failstats.TurnRecord) Report {
 		stepVals = append(stepVals, float64(t.Steps))
 		if t.HasLatency { // absent latency is unknown, not 0ms (P3-4)
 			latencyVals = append(latencyVals, float64(t.Latency.Milliseconds()))
+		}
+		// Instrumentation: each distribution takes only turns
+		// carrying its tag (legacy absence is unknown).
+		if t.HasHistoryTokens && t.HasRecallItems && t.HasRevealedTools &&
+			t.HasToolResultBytes && t.HasToolResultMaxBytes && t.HasToolCapHits {
+			rep.InstrumentedTurns++
+		} else {
+			rep.UninstrumentedTurns++
+		}
+		if t.HasHistoryTokens {
+			histVals = append(histVals, float64(t.HistoryTokens))
+		}
+		if t.HasRecallItems {
+			recallVals = append(recallVals, float64(t.RecallItems))
+		}
+		if t.HasRevealedTools {
+			revealedVals = append(revealedVals, float64(t.RevealedTools))
+		}
+		if t.HasToolResultBytes {
+			toolByteVals = append(toolByteVals, float64(t.ToolResultBytes))
+		}
+		if t.HasToolResultMaxBytes {
+			toolMaxVals = append(toolMaxVals, float64(t.ToolResultMaxBytes))
+		}
+		if t.HasToolCapHits {
+			rep.ToolCapHits += t.ToolCapHits
+			if t.ToolCapHits > 0 {
+				rep.ToolCapHitTurns++
+			}
 		}
 
 		provider := validName(t.Provider)
@@ -348,6 +397,11 @@ func Aggregate(turns []failstats.TurnRecord) Report {
 	rep.Tokens = distribution(tokenVals)
 	rep.Steps = distribution(stepVals)
 	rep.LatencyMs = distribution(latencyVals)
+	rep.HistoryTokens = distribution(histVals)
+	rep.RecallItems = distribution(recallVals)
+	rep.RevealedTools = distribution(revealedVals)
+	rep.ToolResultBytes = distribution(toolByteVals)
+	rep.ToolResultMaxBytes = distribution(toolMaxVals)
 	if sideTurnTokens > 0 {
 		share := float64(rep.Side.Tokens) / float64(sideTurnTokens)
 		rep.Side.Share = &share
@@ -479,6 +533,25 @@ func Format(w io.Writer, rep Report) {
 	}
 
 	fmt.Fprintf(w, "\n")
+	if rep.InstrumentedTurns == 0 {
+		fmt.Fprintf(w, "instrumentation unknown: %d turns predate the hist_tok/recall/revealed/tool_bytes/tool_max/cap_hits tags — not assumed zero\n",
+			rep.UninstrumentedTurns)
+	} else {
+		fmt.Fprintf(w, "instrumentation (%d tagged turns, %d uninstrumented legacy turns excluded):\n",
+			rep.InstrumentedTurns, rep.UninstrumentedTurns)
+		fmt.Fprintf(w, "  hist_tok/turn: median %.0f, p90 %.0f, max %.0f (history-window fill at turn start)\n",
+			rep.HistoryTokens.Median, rep.HistoryTokens.P90, rep.HistoryTokens.Max)
+		fmt.Fprintf(w, "  recall items/turn: median %.1f, p90 %.0f, max %.0f\n",
+			rep.RecallItems.Median, rep.RecallItems.P90, rep.RecallItems.Max)
+		fmt.Fprintf(w, "  revealed tools: median %.1f, p90 %.0f, max %.0f (session set at turn end)\n",
+			rep.RevealedTools.Median, rep.RevealedTools.P90, rep.RevealedTools.Max)
+		fmt.Fprintf(w, "  tool_bytes/turn: median %.0f, p90 %.0f, max %.0f; tool_max median %.0f, p90 %.0f, max %.0f\n",
+			rep.ToolResultBytes.Median, rep.ToolResultBytes.P90, rep.ToolResultBytes.Max,
+			rep.ToolResultMaxBytes.Median, rep.ToolResultMaxBytes.P90, rep.ToolResultMaxBytes.Max)
+		fmt.Fprintf(w, "  cap_hits: %d truncated results over %d turns (registry cap only)\n",
+			rep.ToolCapHits, rep.ToolCapHitTurns)
+	}
+
 	writeShare(w, "side-call", rep.Side)
 	writeShare(w, "subagent", rep.Subagent)
 

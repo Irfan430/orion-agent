@@ -546,6 +546,17 @@ type ToolResult struct {
 	// text for an "Error" prefix instead (success content can
 	// start with "Error", and in-band failures do not).
 	Failed bool
+	// Truncated is the typed cap-hit signal: the registry's
+	// model-visible cap actually cut this success result's text
+	// (set only by Registry.ExecuteResult, after redaction/
+	// neutralisation, against the effective per-tool cap).
+	// Turn-log instrumentation counts it (cap_hits); it must
+	// never be sniffed from result text — content can
+	// legitimately contain the truncation-notice wording, and a
+	// tool that self-caps below the registry cap (file_read's
+	// read budget) does not set it. Error-path truncation is
+	// not flagged: errors return as errors, not results.
+	Truncated bool
 }
 
 // TextOnly builds a text-only result (the legacy shape, for tools
@@ -746,11 +757,17 @@ func (r *Registry) ExecuteResult(ctx context.Context, name string, args json.Raw
 	// NeutraliseUntrustedMarkers runs first so a marker of the
 	// OTHER family cannot survive clean inside the region (M-G2).
 	if dt, ok := t.(DelimitedResultTool); ok {
-		res.Text = dt.ResultDelimiter().WrapWithinCap(NeutraliseUntrustedMarkers(security.RedactSecrets(res.Text)), r.CapForTool(name))
+		inner := NeutraliseUntrustedMarkers(security.RedactSecrets(res.Text))
+		res.Truncated = len(inner) > r.CapForTool(name)-dt.ResultDelimiter().Overhead()
+		res.Text = dt.ResultDelimiter().WrapWithinCap(inner, r.CapForTool(name))
 	} else if externalContentTools[name] {
-		res.Text = externalDelimiter(name).WrapWithinCap(NeutraliseUntrustedMarkers(security.RedactSecrets(res.Text)), r.CapForTool(name))
+		inner := NeutraliseUntrustedMarkers(security.RedactSecrets(res.Text))
+		res.Truncated = len(inner) > r.CapForTool(name)-externalDelimiter(name).Overhead()
+		res.Text = externalDelimiter(name).WrapWithinCap(inner, r.CapForTool(name))
 	} else {
-		res.Text = TruncateToolResult(security.RedactSecrets(res.Text), r.CapForTool(name))
+		redacted := security.RedactSecrets(res.Text)
+		res.Truncated = len(redacted) > r.CapForTool(name)
+		res.Text = TruncateToolResult(redacted, r.CapForTool(name))
 	}
 	return res, nil
 }

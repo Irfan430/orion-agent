@@ -109,6 +109,28 @@ type TurnRecord struct {
 	HasSubagent      bool
 	CacheReported    bool
 	HasCacheReported bool
+	// Turn-log instrumentation (token-cut sizing): history-window
+	// fill at turn start (hist_tok, CountTokens estimate of the
+	// repaired recent window actually sent), recall items
+	// injected (recall, v1 + typed v2), revealed deferred tools
+	// in the session set at turn end (revealed), model-visible
+	// tool-result bytes this turn (tool_bytes sum, tool_max
+	// largest single result), and results the registry cap
+	// truncated (cap_hits). Tagged only from this writer on, so
+	// each carries a Has* presence flag — a legacy line without
+	// the tag is "unknown", never a measured zero.
+	HistoryTokens         int
+	HasHistoryTokens      bool
+	RecallItems           int
+	HasRecallItems        bool
+	RevealedTools         int
+	HasRevealedTools      bool
+	ToolResultBytes       int
+	HasToolResultBytes    bool
+	ToolResultMaxBytes    int
+	HasToolResultMaxBytes bool
+	ToolCapHits           int
+	HasToolCapHits        bool
 	// Corrupt marks a usage line whose numeric fields were
 	// present but unparsable or negative — not the writer's
 	// shape. Cost aggregation excludes and counts it instead
@@ -244,6 +266,30 @@ func ParseTurnLine(line string) (TurnRecord, bool) {
 	if _, ok := kv["subagent"]; ok {
 		rec.HasSubagent = true
 		rec.SubagentTokens = num("subagent")
+	}
+	if _, ok := kv["hist_tok"]; ok {
+		rec.HasHistoryTokens = true
+		rec.HistoryTokens = num("hist_tok")
+	}
+	if _, ok := kv["recall"]; ok {
+		rec.HasRecallItems = true
+		rec.RecallItems = num("recall")
+	}
+	if _, ok := kv["revealed"]; ok {
+		rec.HasRevealedTools = true
+		rec.RevealedTools = num("revealed")
+	}
+	if _, ok := kv["tool_bytes"]; ok {
+		rec.HasToolResultBytes = true
+		rec.ToolResultBytes = num("tool_bytes")
+	}
+	if _, ok := kv["tool_max"]; ok {
+		rec.HasToolResultMaxBytes = true
+		rec.ToolResultMaxBytes = num("tool_max")
+	}
+	if _, ok := kv["cap_hits"]; ok {
+		rec.HasToolCapHits = true
+		rec.ToolCapHits = num("cap_hits")
 	}
 	if raw, ok := kv["cache_reported"]; ok {
 		rec.HasCacheReported = true

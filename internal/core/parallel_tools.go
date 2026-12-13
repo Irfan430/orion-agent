@@ -95,6 +95,24 @@ type toolBatchStats struct {
 	calls      int
 	gateDenied int
 	toolErrors int
+	// Turn-log instrumentation: model-visible result text bytes
+	// appended by this batch (sum + largest single), and how
+	// many success results the registry cap truncated.
+	resultBytes    int
+	resultMaxBytes int
+	capHits        int
+}
+
+// noteResult folds one appended tool result into the batch's
+// instrumentation counters.
+func (s *toolBatchStats) noteResult(text string, capHit bool) {
+	s.resultBytes += len(text)
+	if len(text) > s.resultMaxBytes {
+		s.resultMaxBytes = len(text)
+	}
+	if capHit {
+		s.capHits++
+	}
 }
 
 // executeToolBatch executes one step's tool calls (already capped
@@ -110,9 +128,11 @@ func (a *Agent) executeToolBatch(ctx context.Context, step int, toolCalls []mode
 	appended := 0
 	cancelRemaining := func(err error) error {
 		for _, tc := range toolCalls[appended:] {
+			content := fmt.Sprintf("Error: tool call %q was not executed: the turn was cancelled", tools.BoundEchoedName(permissions.NormalizeToolName(tc.Name)))
+			stats.noteResult(content, false)
 			appendResult(model.Message{
 				Role:       "tool",
-				Content:    fmt.Sprintf("Error: tool call %q was not executed: the turn was cancelled", tools.BoundEchoedName(permissions.NormalizeToolName(tc.Name))),
+				Content:    content,
 				ToolCallID: tc.ID,
 			})
 			stats.calls++
@@ -322,6 +342,7 @@ func (a *Agent) executeToolWave(ctx context.Context, step int, wave []model.Tool
 			}
 		}
 		a.emit(ProgressEvent{Kind: EventToolCallFinished, Step: step, ToolName: p.eventName, Arguments: p.tc.Arguments, Duration: time.Since(started[i]), Err: toolErr, Usage: usage})
+		stats.noteResult(p.result.Text, p.result.Truncated)
 		appendResult(model.Message{Role: "tool", Content: p.result.Text, ToolCallID: p.tc.ID, Images: p.result.Images})
 	}
 	return cancelErr

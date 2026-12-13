@@ -172,6 +172,27 @@ type ProgressEvent struct {
 	// present-but-zero (fix round 1, F7).
 	EstPromptTokens int
 	SoftStepBudget  int
+	// Turn-log instrumentation (set on TurnFinished only, pure
+	// observability for token-cut sizing): HistoryTokens is the
+	// CountTokens estimate of the repaired recent-history window
+	// sent at turn start (hist_tok — fill against the window
+	// budget); RecallItems counts recall items injected (v1 +
+	// typed v2; MemoriesUsed remains the typed-only count);
+	// RevealedTools is the session revealed-set size at turn end;
+	// ToolResultBytes/ToolResultMaxBytes sum/max the
+	// model-visible text bytes of every tool result appended
+	// this turn (refusals and cancellations included — they are
+	// re-sent too); ToolCapHits counts success results the
+	// registry cap truncated (typed tools.ToolResult.Truncated,
+	// never text-sniffed; a tool self-capping below the registry
+	// cap does not count). Callers copy them into TurnStats for
+	// the log tags `orion stats cost` aggregates.
+	HistoryTokens      int
+	RecallItems        int
+	RevealedTools      int
+	ToolResultBytes    int
+	ToolResultMaxBytes int
+	ToolCapHits        int
 }
 
 // EventHandler receives ProgressEvents from an Agent run.
@@ -267,8 +288,19 @@ type TurnStats struct {
 	// the EFFECTIVE budget (tool-heavy escalation applied, D).
 	EstPromptTokens int
 	SoftStepBudget  int
-	TrustState      bool
-	SandboxOn       bool
+	// Turn-log instrumentation copied from TurnFinished (see
+	// ProgressEvent): logged as hist_tok=/recall=/revealed=/
+	// tool_bytes=/tool_max=/cap_hits=, always present on new
+	// lines so a measured zero is distinct from a legacy line
+	// without the tags.
+	HistoryTokens      int
+	RecallItems        int
+	RevealedTools      int
+	ToolResultBytes    int
+	ToolResultMaxBytes int
+	ToolCapHits        int
+	TrustState         bool
+	SandboxOn          bool
 	// SandboxUnavailable: sandbox enabled in config but the host
 	// probe failed (M-G5 fix round 1, P3) — the turn log must say
 	// sandbox=unavailable, not claim "on" for a mechanism that
