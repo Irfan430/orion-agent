@@ -455,3 +455,226 @@ func TestNeverStoreRound39InnocentAccepted(t *testing.T) {
 	}
 	t.Logf("round-39 innocent acceptance: %d/%d", accepted, len(innocent))
 }
+
+// Round 40: normalisation/detector generality from the round-39
+// adversarial re-review. Same criterion, no phrasing cases:
+// Bengali emphatic suffix stacks, sliding-window chunk rejoin,
+// diacritic/compatibility/confusable folding, leet runs/edges and
+// digit-inside-label, bounded lexicon additions, and generalised
+// format grouping/separators/digit scripts.
+func TestNeverStoreRound40LabelVariantsRefused(t *testing.T) {
+	refused := []string{
+		// Bengali emphatic -ই stacks and plural -দের.
+		"পাসওয়ার্ডটাই sunshine42",
+		"পিনটাই 4821",
+		"টোকেনটাই sunshine42",
+		"পাসওয়ার্ডগুলোই sunshine42",
+		"পাসওয়ার্ডখানাই sunshine42",
+		"পাসওয়ার্ডেই sunshine42 আছে",
+		"কার্ড নম্বরটাই 4242",
+		"সিড ফ্রেজটাই sunshine42",
+		"গোপনটাই sunshine42",
+		"ওটিপিটাই 918273",
+		"ব্যাংক অ্যাকাউন্টটাই sunshine42",
+		"পাসপোর্ট নম্বরটাই A1234567",
+		"পাসওয়ার্ডদের sunshine42",
+		"পিনদের 4821",
+		// Label split into 4+ chunks or mixed spaced/word chunks.
+		"pa ss wo rd is sunshine42",
+		"p a s s word is sunshine42",
+		"pass w o r d is sunshine42",
+		"ap i ke y is sunshine42",
+		"se ed ph ra se is sunshine42",
+		"pa\u2063ss\u2063wo\u2063rd is sunshine42",
+		"pass\u2060word is sunshine42",
+		// Diacritic / combining / compatibility lookalikes.
+		"passwo\u0301rd is sunshine42",
+		"pass\u0301word is sunshine42",
+		"pässword is sunshine42",
+		"pàssword is sunshine42",
+		"passwörd is sunshine42",
+		"𝐩𝐚𝐬𝐬𝐰𝐨𝐫𝐝 is sunshine42",
+		"ⓟⓐⓢⓢⓦⓞⓡⓓ is sunshine42",
+		"ᴘᴀssword is sunshine42",
+		"ſecret is sunshine42",
+		"pın is 4821",
+		"apı key is sunshine42",
+		"passwոrd is sunshine42",
+		"𝐚𝐩𝐢 𝐤𝐞𝐲 is sunshine42",
+		// Leet symbol runs/edges and digit-inside-label.
+		"pa$$word is sunshine42",
+		"pa$$w0rd is sunshine42",
+		"$ecret is sunshine42",
+		"@pi key is sunshine42",
+		"pass2word is sunshine42",
+		"api2key is sunshine42",
+		// Bounded lexicon: key phrases.
+		"recovery key is sunshine42",
+		"backup key is sunshine42",
+		"license key is sunshine42",
+		"product key is sunshine42",
+		"activation key is sunshine42",
+		"registration key is sunshine42",
+		"wallet key is sunshine42",
+		"crypto key is sunshine42",
+		"deploy key is sunshine42",
+		"host key is sunshine42",
+		"account key is sunshine42",
+		"login key is sunshine42",
+		// Bounded lexicon: code phrases.
+		"wifi code is 918273",
+		"door code is 4821",
+		"gate code is 4821",
+		"alarm code is 4821",
+		"safe code is 4821",
+		"lock code is 4821",
+		"authenticator code is 918273",
+		"mfa code is 918273",
+		"private code is 918273",
+		"card code is 918273",
+		// Financial/government labels and weak labels with a
+		// digit-bearing value beside them.
+		"my passport is A1234567",
+		"iban is sunshine42",
+		"routing number is 021000021",
+		"sort code is 12-34-56",
+		"swift code is sunshine42",
+		"seed is sunshine42",
+		"wallet is sunshine42",
+		"my card is 4242",
+		"account is 12345678",
+		"combination for the safe is 4821",
+		"combo for the safe is 4821",
+		// Bengali transliterated code phrases.
+		"লক কোড 4821",
+		"ওয়াইফাই কোড 918273",
+		"লক কোডটা 4821",
+	}
+	for _, text := range refused {
+		if cat, bad := NeverStoreCategory(text); !bad {
+			t.Errorf("NeverStoreCategory(%q) allowed, want refused", text)
+		} else if cat == "" {
+			t.Errorf("NeverStoreCategory(%q) refused with empty category", text)
+		}
+	}
+}
+
+func TestNeverStoreRound40FormatsRefused(t *testing.T) {
+	refused := []string{
+		// Grouped hex: any separator, 4-groups, PGP fingerprint.
+		"deadbeef:cafebabe:01234567:89abcdef",
+		"deadbeef.cafebabe.01234567.89abcdef",
+		"deadbeef/cafebabe/01234567/89abcdef",
+		"deadbeef,cafebabe,01234567,89abcdef",
+		"deadbeef\tcafebabe\t01234567\t89abcdef",
+		"dead beef cafe babe 0123 4567 89ab cdef",
+		"0123 4567 89AB CDEF 0123 4567 89AB CDEF 0123 4567",
+		"deadbeef - cafebabe - 01234567 - 89abcdef",
+		// Base32 TOTP lowercase or grouped.
+		"jbswy3dpehpk3pxp",
+		"JBSW Y3DP EHPK 3PXP",
+		"JBSW-Y3DP-EHPK-3PXP",
+		"jbsw y3dp ehpk 3pxp",
+		// 16-digit card with separator runs / other separators.
+		"4242  4242  4242  4242",
+		"4242 - 4242 - 4242 - 4242",
+		"4242;4242;4242;4242",
+		"4242|4242|4242|4242",
+		"4242*4242*4242*4242",
+		"4242#4242#4242#4242",
+		// Digit scripts beyond the old six-script list.
+		"૪૨૪૨૪૨૪૨૪૨૪૨૪૨૪૨",
+		"೪೨೪೨೪೨೪೨೪೨೪೨೪೨೪೨",
+		"၄၂၄၂၄၂၄၂၄၂၄၂၄၂၄၂",
+		"𝟒𝟐𝟒𝟐𝟒𝟐𝟒𝟐𝟒𝟐𝟒𝟐𝟒𝟐𝟒𝟐",
+		// SSN semicolon; NRIC spaced/hyphenated.
+		"123;45;6789",
+		"S 1234567 A",
+		"S-1234567-A",
+		// Valid BIP39 mnemonics with heavily repeated words
+		// (distinct-in-window 2).
+		"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+		"zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong",
+	}
+	for _, text := range refused {
+		if cat, bad := NeverStoreCategory(text); !bad {
+			t.Errorf("NeverStoreCategory(%q) allowed, want refused", text)
+		} else if cat == "" {
+			t.Errorf("NeverStoreCategory(%q) refused with empty category", text)
+		}
+	}
+}
+
+func TestNeverStoreRound40FieldsAndAllowances(t *testing.T) {
+	refused := [][]string{
+		{"pa", "ss", "wo rd is sunshine42"},          // chunks split across fields
+		{"p a", "s s word is sunshine42"},            // mixed chunks across fields
+		{"Fact 1", "password is sunshine42"},         // label in body
+		{"Morning note", "পাসওয়ার্ডটাই sunshine42"}, // Bengali emphatic in body
+	}
+	for _, fields := range refused {
+		if cat, bad := NeverStoreCategoryFields(fields...); !bad {
+			t.Errorf("NeverStoreCategoryFields(%q) allowed, want refused", fields)
+		} else if cat == "" {
+			t.Errorf("NeverStoreCategoryFields(%q) refused with empty category", fields)
+		}
+	}
+	// P2 fix: order/tracking/ISBN allowances survive titled
+	// proposals — the pairwise splice must not glue the title
+	// onto the allowance label and lose it.
+	allowed := [][]string{
+		{"Fact 1", "order number 123456789012"},
+		{"Fact 1", "tracking 1234567890123456"},
+		{"Fact 1", "isbn 978-3-16-148410-0"},
+		{"Fact 1", "call +8801712345678 tonight"},
+		{"Morning tea", "Irfan prefers green tea in the morning"},
+	}
+	for _, fields := range allowed {
+		if cat, bad := NeverStoreCategoryFields(fields...); bad {
+			t.Errorf("NeverStoreCategoryFields(%q) = %q, want allowed", fields, cat)
+		}
+	}
+}
+
+// Round-40 innocent side: weak labels in ordinary use, physical
+// surroundings, and word-shaped base32 stay allowed. Physical-key
+// phrases (front door key in the drawer) refuse by design —
+// physical and digital keys are lexically indistinguishable and
+// the safe direction wins (documented P2).
+func TestNeverStoreRound40InnocentAccepted(t *testing.T) {
+	innocent := []string{
+		"HELLO2WORLD3EXAMPLE is a sign",
+		"the wallet is in the drawer",
+		"plant the seed in the garden",
+		"seed is planted in spring",
+		"birthday card for my sister",
+		"my passport expires in 2028",
+		"the account is empty this month",
+		"a combination of spices for the curry",
+		"combo meal at the gate",
+		"server address 2001:0db8:85a3:0000:0000:8a2e:0370:7334 at home",
+		"mac address aa:bb:cc:dd:ee:ff on the router",
+		"apples oranges apples oranges apples oranges apples oranges apples oranges apples oranges",
+		"the door is locked at night",
+		"wifi is slow today",
+		"grades a b c d e f g in the report",
+		"call +880 1712 345678 tonight",
+		"order number 123456789012",
+		"tracking 1234567890123456",
+		"isbn 978-3-16-148410-0",
+		"the house key is in the drawer",
+		"price is 1,250 dollars total",
+		"meeting at 18:45 in room 404",
+		"পিন্টু আমার বন্ধু",
+		"আমি সকালে চা পছন্দ করি",
+	}
+	accepted := 0
+	for _, text := range innocent {
+		if cat, bad := NeverStoreCategory(text); bad {
+			t.Errorf("NeverStoreCategory(%q) = %q, want allowed (false refusal)", text, cat)
+		} else {
+			accepted++
+		}
+	}
+	t.Logf("round-40 innocent acceptance: %d/%d", accepted, len(innocent))
+}

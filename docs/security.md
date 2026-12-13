@@ -227,18 +227,26 @@ syntax never rescues anything:
    hard to remember") refuses too; that is the accepted cost of
    a gate that cannot be talked around. Matching is
    word-boundary aware, so shipping/tokenize/secretary pass,
-   and normalisation runs first: zero-width characters are
-   stripped, fullwidth/digit-script/homoglyph forms fold to
-   ASCII/Latin, case folds before camelCase splitting, and
-   every token matches under its canonical forms (plural,
-   trailing digits, leet, Bengali suffix trimming) — for
-   phrase tokens too, so "api keys", "apikey", "pass-word",
-   "PaSsWoRd" and "কার্ড নম্বরগুলো" refuse exactly like
-   "api key". Bare "key"/"চাবি" and bare "combination"/"combo"
-   are ordinary words and only refuse in secret
-   phrases/contexts; bare "cookie" and "client id" (a public
-   identifier) stay allowed, "session id"/"session cookie"
-   refuse as bearer-equivalent.
+   and normalisation runs first: format characters (zero-width,
+   invisible operators) and Latin combining marks are stripped;
+   fullwidth/math/circled/small-cap/diacritic forms, every
+   Unicode decimal-digit script and Cyrillic/Greek/Armenian
+   homoglyphs fold to ASCII/Latin; case folds before camelCase
+   splitting; and every token matches under its canonical forms
+   (plural, leading/trailing/interior digits, leet digit and
+   @/$ symbol runs, Bengali suffix trimming including emphatic
+   -ই and plural -দের) — for phrase tokens too, and labels
+   split into chunks rejoin over a sliding token window, so
+   "api keys", "apikey", "pa ss wo rd", "PaSsWoRd", "pässword"
+   and "কার্ড নম্বরটাই" refuse exactly like "api key". Bare
+   "key"/"চাবি" and bare "combination"/"combo" are ordinary
+   words and only refuse in secret phrases/contexts (physical-
+   key mentions refuse too — physical and digital keys are
+   lexically indistinguishable, the safe direction); weak
+   labels seed/wallet/card/account/passport only refuse with a
+   digit-bearing value beside them; bare "cookie" and "client
+   id" (a public identifier) stay allowed, "session id"/
+   "session cookie" refuse as bearer-equivalent.
 2. **Format/entropy detectors** for unlabeled secrets: known
    key/token formats (sk-…, ghp_/github_pat_, AKIA…, xox[baprs]-,
    Bearer …, JWT, PEM blocks, Discord-token shape, base32
@@ -252,9 +260,11 @@ syntax never rescues anything:
    high-entropy token heuristic (20+ chars, mixed classes,
    Shannon entropy ≥ 4.3 bits/char). Threshold edges just
    below the detectors (31-char hex, bare 9-digit runs,
-   sub-20-char tokens, lowercase base32) stay allowed by
-   design; a 12-short-noun list refuses like a mnemonic,
-   the safe direction without embedding the BIP39 wordlist.
+   sub-20-char tokens) stay allowed by design; a 12-short-noun
+   list refuses like a mnemonic, the safe direction without
+   embedding the BIP39 wordlist (repeated-word mnemonics refuse
+   via the dominant-word shape; a checksum-valid phrase with
+   moderate repetition is the bounded residual).
 
 **Documented residual:** a bare unlabeled low-entropy value
 with no label lexeme and no secret format is out of scanner
