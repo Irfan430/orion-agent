@@ -314,10 +314,13 @@ type openAIStreamChunk struct {
 		FinishReason string `json:"finish_reason,omitempty"`
 	} `json:"choices"`
 	// Usage arrives on the final chunk when the request set
-	// stream_options.include_usage: an empty-choices chunk
-	// carrying the turn's real usage, including the cache split.
-	// A provider that ignores stream_options sends no such
-	// chunk, and the caller falls back to the estimator.
+	// stream_options.include_usage: canonically an empty-choices
+	// chunk carrying the turn's real usage, including the cache
+	// split — but aggregators/proxies commonly attach it to the
+	// finish-reason chunk instead, so the reader accepts both
+	// completion shapes (see Stream). A provider that ignores
+	// stream_options sends no usage, and the caller falls back
+	// to the estimator.
 	Usage *openAIUsage `json:"usage,omitempty"`
 	// Error is set on SSE error events (data: {"error": {...}}): a
 	// provider-side failure delivered inside a 200 stream. It must
@@ -721,33 +724,32 @@ func (p *openAIProvider) Stream(ctx context.Context, req ChatRequest, fn func(ch
 				servingModel = m
 			}
 			if chunk.Usage != nil {
-				// The usage chunk is accepted ONLY when it rides
-				// on a chunk carrying no usable content — the
-				// dedicated final chunk (empty choices) that
-				// stream_options.include_usage produces. A usage
-				// object attached to a content/tool/finish chunk
-				// is a cumulative per-chunk snapshot: taking it
-				// (or summing several) would report the running
-				// total as the turn's usage — the 59,635-token
-				// footer on a one-step turn (see
-				// TestStreamChunkUsageIsNeverSummed). Such a chunk
-				// is ignored and the turn falls back to the
-				// estimator, which is the safe direction: the
-				// footer then shows no cache split rather than a
-				// bogus one.
-				usable := false
+				// Usage is accepted on any chunk that signals
+				// completion: the dedicated final chunk (empty
+				// choices / empty delta) that
+				// stream_options.include_usage produces, OR a
+				// finish-reason chunk — aggregators/proxies
+				// commonly attach the final usage object there
+				// instead, and dropping that shape left every
+				// streamed turn estimated with cached=0
+				// (night-2 root cause). Usage riding only on a
+				// mid-stream content/tool chunk (delta, no
+				// finish_reason) is a cumulative snapshot and
+				// stays ignored. Accepted usage is assigned,
+				// never summed: when both shapes arrive the
+				// last one wins (see
+				// TestStreamChunkUsageIsNeverSummed).
+				finished := false
+				hasDelta := false
 				for _, choice := range chunk.Choices {
-					if choice.Delta.Content != "" || len(choice.Delta.ToolCalls) > 0 || choice.FinishReason != "" {
-						usable = true
-						break
+					if choice.FinishReason != "" {
+						finished = true
+					}
+					if choice.Delta.Content != "" || len(choice.Delta.ToolCalls) > 0 {
+						hasDelta = true
 					}
 				}
-				if !usable {
-					// The final usage chunk (sent because the
-					// request set stream_options.include_usage):
-					// the turn's real usage, including the cache
-					// split. Keep the last one seen — a provider
-					// sends at most one, on the final chunk.
+				if finished || !hasDelta {
 					streamUsage = chunk.Usage
 				}
 			}

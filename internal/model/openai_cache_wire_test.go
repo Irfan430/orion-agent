@@ -113,12 +113,14 @@ func TestOpenAIStreamSendsIncludeUsageAndReportsSplit(t *testing.T) {
 	}
 }
 
-// TestOpenAIStreamIgnoresUsageOnFinishChunk: a usage object
-// attached to the finish chunk (empty delta + finish_reason) is a
-// cumulative snapshot, not the turn's usage — it must be ignored
-// like per-content-chunk usage, or the 59,635-token footer bug
-// returns through the finish chunk instead of a content chunk.
-func TestOpenAIStreamIgnoresUsageOnFinishChunk(t *testing.T) {
+// TestOpenAIStreamFinishChunkUsageWithoutCacheFields: a usage
+// object attached to the finish chunk (empty delta +
+// finish_reason) IS the turn's provider-reported usage —
+// aggregators attach it there instead of sending an empty-choices
+// chunk, and dropping it left streamed turns estimated (night-2).
+// With no cache fields on it, the split stays unreported, never a
+// fabricated 0.
+func TestOpenAIStreamFinishChunkUsageWithoutCacheFields(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n")
@@ -132,10 +134,10 @@ func TestOpenAIStreamIgnoresUsageOnFinishChunk(t *testing.T) {
 		t.Fatalf("openai Stream: %v", err)
 	}
 	if resp.Usage.CacheReported {
-		t.Fatal("CacheReported must be false when usage rode on the finish chunk")
+		t.Fatal("CacheReported must be false when finish-chunk usage carried no cache fields")
 	}
-	if resp.Usage.PromptTokens == 59635 {
-		t.Fatal("PromptTokens must not take the finish chunk's cumulative usage (59635)")
+	if resp.Usage.Source != UsageSourceProvider || resp.Usage.PromptTokens != 59635 || resp.Usage.TotalTokens != 59638 {
+		t.Fatalf("Usage = %+v, want provider-reported finish-chunk usage 59635/59638", resp.Usage)
 	}
 }
 func TestOpenAIStreamWithoutUsageChunkFallsBack(t *testing.T) {

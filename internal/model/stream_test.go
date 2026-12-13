@@ -229,32 +229,27 @@ func TestOllamaChatNullContent(t *testing.T) {
 // --- Footer token accounting: streaming usage is never summed ------
 //
 // A streaming provider that reports usage per chunk reports the
-// CUMULATIVE request usage on every chunk (OpenAI's
-// stream_options.include_usage does this on the final chunk; a
-// server that attaches usage to every chunk repeats the same growing
-// total). Summing those per-chunk values would multiply the real
-// count by the number of chunks — the 59,635-token footer on a
-// one-step turn was investigated for exactly this failure and ruled
-// out: Stream ignores usage riding on a content/tool/finish chunk
-// and estimates from the request/response (see
-// TestStreamChunkUsageIsNeverSummed). The real cause was the prompt
-// itself (see CountTokens calibration), but this test pins the
-// no-summing invariant so a future chunk-usage reader cannot
-// reintroduce it. The one usage Stream DOES accept is the dedicated
-// final chunk (empty choices) that include_usage produces — a chunk
-// carrying no usable content — because that chunk is the turn's
-// real usage, not a running snapshot (see
-// TestOpenAIStreamSendsIncludeUsageAndReportsSplit).
+// CUMULATIVE request usage on every chunk. Summing those per-chunk
+// values would multiply the real count by the number of chunks.
+// Stream therefore ignores usage riding on mid-stream content/tool
+// chunks (no finish_reason) and accepts only completion-signalling
+// usage: the dedicated final chunk (empty choices) that
+// include_usage produces, or the finish-reason chunk aggregators
+// attach it to instead (night-2: dropping the finish shape left
+// every streamed turn estimated with cached=0). Accepted usage is
+// assigned, never summed — the last accepted object wins. This
+// test pins the no-summing invariant; acceptance shapes are pinned
+// in stream_usage_acceptance_test.go.
 
 func TestStreamChunkUsageIsNeverSummed(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
-		// Three content chunks, each carrying a GROWING cumulative
-		// usage object — the shape a provider sends when it
-		// reports usage per chunk. Summing them would give
-		// 1,000 + 50,000 + 59,635 = 110,635 prompt tokens; taking
-		// the last would give 59,635. Both are wrong for this
-		// tiny request: the honest number is the estimate below.
+		// Two mid-stream content chunks carrying GROWING cumulative
+		// usage snapshots, then the finish chunk carrying the final
+		// usage. Summing all three would give
+		// 1,000 + 50,000 + 59,635 = 110,635 prompt tokens; the
+		// snapshots must be ignored and the finish usage taken
+		// once, verbatim.
 		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":1,\"total_tokens\":1001}}\n\n")
 		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}],\"usage\":{\"prompt_tokens\":50000,\"completion_tokens\":2,\"total_tokens\":50002}}\n\n")
 		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":59635,\"completion_tokens\":3,\"total_tokens\":59638}}\n\n")
@@ -268,16 +263,17 @@ func TestStreamChunkUsageIsNeverSummed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Stream: %v", err)
 	}
-	// sampleRequest: system "You are helpful." + user "What is 2+2?"
-	// = 10 estimated prompt tokens; reply "Hello" = 1 completion.
-	if resp.Usage.PromptTokens != 10 {
-		t.Fatalf("PromptTokens = %d, want 10 (estimate, not the chunk usage 59635 or the sum 110635)", resp.Usage.PromptTokens)
+	if resp.Usage.Source != UsageSourceProvider {
+		t.Fatalf("Source = %q, want %q", resp.Usage.Source, UsageSourceProvider)
 	}
-	if resp.Usage.CompletionTokens != 1 {
-		t.Fatalf("CompletionTokens = %d, want 1 (estimate for \"Hello\")", resp.Usage.CompletionTokens)
+	if resp.Usage.PromptTokens != 59635 {
+		t.Fatalf("PromptTokens = %d, want 59635 (finish usage once, not the sum 110635)", resp.Usage.PromptTokens)
 	}
-	if resp.Usage.TotalTokens != 11 {
-		t.Fatalf("TotalTokens = %d, want 11", resp.Usage.TotalTokens)
+	if resp.Usage.CompletionTokens != 3 {
+		t.Fatalf("CompletionTokens = %d, want 3 (finish usage, not summed snapshots)", resp.Usage.CompletionTokens)
+	}
+	if resp.Usage.TotalTokens != 59638 {
+		t.Fatalf("TotalTokens = %d, want 59638", resp.Usage.TotalTokens)
 	}
 }
 
