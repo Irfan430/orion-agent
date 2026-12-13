@@ -122,7 +122,7 @@ func TestAggregateRatesAndThinData(t *testing.T) {
 	turns := []TurnRecord{
 		mk(0, OutcomeOK, CategoryNone),
 		mk(1, OutcomeOK, CategoryNone),
-		mk(2, OutcomeOK, CategoryTool), // recovered
+		mk(2, OutcomeOK, CategoryTool), // recovered failure: claimed ok, judged Failed (D)
 		mk(3, OutcomeError, CategoryProvider),
 		mk(4, OutcomeRefused, CategoryBudget),
 		{Time: base.Add(5 * time.Minute), Category: CategoryUnknown}, // legacy
@@ -135,8 +135,8 @@ func TestAggregateRatesAndThinData(t *testing.T) {
 	if rep.Turns != 6 || rep.Judged != 5 || rep.Legacy != 1 {
 		t.Errorf("turns/judged/legacy = %d/%d/%d, want 6/5/1", rep.Turns, rep.Judged, rep.Legacy)
 	}
-	if rep.Passed != 3 || rep.Failed != 2 {
-		t.Errorf("passed/failed = %d/%d, want 3/2", rep.Passed, rep.Failed)
+	if rep.Passed != 2 || rep.Failed != 3 {
+		t.Errorf("passed/failed = %d/%d, want 2/3 (recovered tool failure is Failed, not Passed)", rep.Passed, rep.Failed)
 	}
 	if !rep.Thin {
 		t.Error("6 turns must be flagged thin (<100)")

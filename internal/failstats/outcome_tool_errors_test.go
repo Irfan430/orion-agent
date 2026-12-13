@@ -11,14 +11,14 @@ import (
 // tool error still produced an answer, but judging it "ok" hid
 // exactly the failures the baseline exists to count.
 func TestOutcomeForToolErrorsNeverOK(t *testing.T) {
-	if got := OutcomeFor(nil, 0); got != OutcomeOK {
-		t.Errorf("OutcomeFor(nil, 0) = %q, want ok", got)
+	if got := OutcomeFor(nil, 0, 0); got != OutcomeOK {
+		t.Errorf("OutcomeFor(nil, 0, 0) = %q, want ok", got)
 	}
-	if got := OutcomeFor(nil, 1); got != OutcomeError {
-		t.Errorf("OutcomeFor(nil, 1) = %q, want error (tool_errors>0 is never ok)", got)
+	if got := OutcomeFor(nil, 1, 0); got != OutcomeError {
+		t.Errorf("OutcomeFor(nil, 1, 0) = %q, want error (tool_errors>0 is never ok)", got)
 	}
-	if got := OutcomeFor(errors.New("boom"), 0); got != OutcomeError {
-		t.Errorf("OutcomeFor(err, 0) = %q, want error", got)
+	if got := OutcomeFor(errors.New("boom"), 0, 0); got != OutcomeError {
+		t.Errorf("OutcomeFor(err, 0, 0) = %q, want error", got)
 	}
 }
 

@@ -913,9 +913,10 @@ func (a *App) logTurnUsage(chatID int64, stats *core.TurnStats, turnErr error) {
 	// these a turn record cannot be judged pass/fail at all —
 	// usage alone says what a turn cost, not whether it worked.
 	// `orion stats failures` aggregates exactly these fields.
-	// D: tool_errors>0 is never outcome=ok, even when the turn
-	// recovered and answered (turnErr == nil).
-	outcome := failstats.OutcomeFor(turnErr, stats.ToolErrors)
+	// D + gate-denial parity: tool_errors>0 or gate_denied>0 is
+	// never outcome=ok, even when the turn recovered and
+	// answered (turnErr == nil).
+	outcome := failstats.OutcomeFor(turnErr, stats.ToolErrors, stats.GateDeniedCalls)
 	firstError := failstats.FirstErrorCategory(turnErr, stats.ToolErrors, stats.GateDeniedCalls)
 	// M-H1 cost tags, appended after every pre-existing field:
 	// side-call and subagent spend were folded into tokens=

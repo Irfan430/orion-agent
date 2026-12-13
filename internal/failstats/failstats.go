@@ -149,19 +149,31 @@ var knownCategories = map[Category]bool{
 	CategoryCancelled: true, CategoryOther: true,
 }
 
-// validCategory validates a category read from a judged turn line.
-// CategoryUnknown is legacy-only: a judged turn claiming it (or
-// none on a failed/refused turn) is inconsistent input and counts
-// as other, so every judged category is rated and rates sum.
-func validCategory(raw string, outcome Outcome) Category {
+// validCategory validates a category read from a judged turn line
+// and reconciles it with the claimed outcome. CategoryUnknown is
+// legacy-only: a judged turn claiming it (or none on a
+// failed/refused turn) is inconsistent input and counts as other,
+// so every judged category is rated and rates sum. The mirror
+// inconsistency — a non-none first_error on an outcome=ok turn —
+// downgrades the outcome to error and keeps the category: the
+// line records that something went wrong, so the judge believes
+// the category over the ok claim rather than relabelling the
+// failure away (gate-denial parity with D's tool-error rule).
+func validCategory(raw string, outcome Outcome) (Category, Outcome) {
 	c := Category(raw)
 	if !knownCategories[c] {
-		return CategoryOther
+		c = CategoryOther
 	}
-	if c == CategoryNone && outcome != OutcomeOK {
-		return CategoryOther
+	if c == CategoryNone {
+		if outcome != OutcomeOK {
+			return CategoryOther, outcome
+		}
+		return c, outcome
 	}
-	return c
+	if outcome == OutcomeOK {
+		outcome = OutcomeError
+	}
+	return c, outcome
 }
 
 // ParseTurnLine parses one daemon-log line. ok is false for any
@@ -248,28 +260,43 @@ func ParseTurnLine(line string) (TurnRecord, bool) {
 		}
 		rec.HasOutcome = true
 		rec.Outcome = OutcomeRefused
-		rec.Category = validCategory(kv["category"], OutcomeRefused)
+		rec.Category, _ = validCategory(kv["category"], OutcomeRefused)
 	case "usage":
 		if _, ok := kv["tokens"]; !ok {
 			return TurnRecord{}, false // not the writer's shape
 		}
 		if o := Outcome(kv["outcome"]); o == OutcomeOK || o == OutcomeError {
-			// D: tool_errors>0 is never ok, including on
-			// historical lines written before OutcomeFor —
-			// the record is judged by what happened, not by
-			// the claim the old writer made.
-			if o == OutcomeOK && rec.ToolErrors > 0 {
+			// D + gate-denial parity: tool_errors>0 or
+			// gate_denied>0 is never ok, including on
+			// historical lines written before OutcomeFor
+			// consulted both counters — the record is
+			// judged by what happened, not by the claim
+			// the old writer made. validCategory applies
+			// the same rule to a non-none first_error
+			// claim with zero counters.
+			if o == OutcomeOK && (rec.ToolErrors > 0 || rec.GateDenied > 0) {
 				o = OutcomeError
 			}
 			rec.HasOutcome = true
-			rec.Outcome = o
-			if _, ok := kv["first_error"]; ok {
-				rec.Category = validCategory(kv["first_error"], o)
+			if raw, ok := kv["first_error"]; ok {
+				rec.Category, o = validCategory(raw, o)
+				if rec.Category == CategoryOther && Category(raw) == CategoryNone {
+					// first_error=none contradicted by a
+					// positive counter: the counter names
+					// the failure (tool / gate_denied)
+					// instead of a bare other.
+					if cat := FirstErrorCategory(nil, rec.ToolErrors, rec.GateDenied); cat != CategoryNone {
+						rec.Category = cat
+					}
+				}
 			} else if o == OutcomeOK {
 				rec.Category = CategoryNone
+			} else if cat := FirstErrorCategory(nil, rec.ToolErrors, rec.GateDenied); cat != CategoryNone {
+				rec.Category = cat
 			} else {
 				rec.Category = CategoryOther
 			}
+			rec.Outcome = o
 		}
 	}
 	return rec, true
@@ -413,15 +440,19 @@ func isGateDenial(s string) bool {
 	return false
 }
 
-// OutcomeFor judges a finished turn's outcome (D): a turn-level
-// error is OutcomeError, and so is a turn that recovered and
-// answered after tool errors — tool_errors>0 is NEVER outcome=ok.
-// Judging a recovered tool failure "ok" (the old writer rule:
-// ok whenever turnErr was nil) hid exactly the failures the
-// baseline exists to count; first_error=tool already named them,
-// so outcome and category now agree.
-func OutcomeFor(turnErr error, toolErrors int) Outcome {
-	if turnErr != nil || toolErrors > 0 {
+// OutcomeFor judges a finished turn's outcome (D, extended to
+// gate denials): a turn-level error is OutcomeError, and so is a
+// turn that recovered and answered after tool errors or gate
+// denials — tool_errors>0 or gate_denied>0 is NEVER outcome=ok.
+// Judging a recovered failure "ok" (the old writer rule: ok
+// whenever turnErr was nil) hid exactly the failures the
+// baseline exists to count; first_error already named them
+// (tool / gate_denied), so outcome and category now agree.
+// Denials are deliberately excluded from the tool-error count,
+// so gateDenied must be threaded in separately or a turn whose
+// every call was denied still records ok.
+func OutcomeFor(turnErr error, toolErrors, gateDenied int) Outcome {
+	if turnErr != nil || toolErrors > 0 || gateDenied > 0 {
 		return OutcomeError
 	}
 	return OutcomeOK
@@ -456,7 +487,7 @@ type Report struct {
 	Turns     int // every per-turn record found
 	Judged    int // records carrying an outcome (pass/fail known)
 	Legacy    int // pre-M-G1 records: usage only, unjudgeable
-	Passed    int // judged ok (tool_errors>0 is never ok, D)
+	Passed    int // judged ok with no failure evidence (see Aggregate)
 	Failed    int // judged error + refused, excluding cancelled
 	Cancelled int // judged turns the user cancelled: not failures
 	Thin      bool
@@ -503,9 +534,16 @@ func Aggregate(turns []TurnRecord, errs []errlog.Entry) Report {
 		switch {
 		case cat == CategoryCancelled:
 			rep.Cancelled++
-		case t.Outcome == OutcomeOK:
+		case t.Outcome == OutcomeOK && cat == CategoryNone && t.ToolErrors == 0 && t.GateDenied == 0:
 			rep.Passed++
 		default:
+			// Judged by the evidence, not only the claim:
+			// an ok outcome carrying a non-none category
+			// or a positive tool_errors/gate_denied
+			// counter is a recovered failure (D + gate
+			// parity), counted Failed even if the record
+			// did not come through ParseTurnLine's
+			// downgrade.
 			rep.Failed++
 		}
 		counts[cat]++
