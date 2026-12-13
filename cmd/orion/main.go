@@ -1454,6 +1454,12 @@ func daemonTurnHandler(a *app.App) messaging.TurnFunc {
 		}
 		defer cancel()
 		senderID, _ := messaging.SenderIDFromContext(c)
+		if name, _, ok := messaging.Parse(text); ok && name == "watch" {
+			// /watch honesty (M-J3 fix1 P3): watchers need the
+			// daemon scheduler; answer unavailable instead of an
+			// agent turn claiming one was enabled — oriond owns it.
+			return "👀 Watchers are unavailable in this entrypoint (not wired — use oriond). Nothing is enabled.", nil, nil
+		}
 		if name, _, ok := messaging.Parse(text); ok && name == "voice" {
 			// /voice honesty (M-J2 fix round 1, P3): this
 			// entrypoint has no session store or synthesizer

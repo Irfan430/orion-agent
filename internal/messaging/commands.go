@@ -35,6 +35,7 @@ import (
 	"github.com/irfan/orion/internal/core"
 	"github.com/irfan/orion/internal/memory"
 	"github.com/irfan/orion/internal/permissions"
+	"github.com/irfan/orion/internal/tools"
 )
 
 // Command is one slash command.
@@ -169,6 +170,15 @@ type CommandEnv struct {
 	// /voice reports unavailability instead of pretending.
 	VoiceReply    func(chatID int64) bool
 	SetVoiceReply func(chatID int64, on bool) error
+	// WatcherList/Enable/Disable are the proactive watcher
+	// presets (/watch, M-J3): owner-only, default OFF, riding
+	// the cron scheduler. The daemon wires them to the planning
+	// store (+ audit log) in cmd/oriond; nil in hand-built envs
+	// and cmd/orion, where /watch reports unavailability and
+	// enables nothing.
+	WatcherList    func(chatID int64) ([]tools.CronJob, error)
+	WatcherEnable  func(ctx context.Context, chatID, senderID int64, spec tools.WatcherSpec) (tools.CronJob, error)
+	WatcherDisable func(ctx context.Context, chatID int64, preset string) (bool, error)
 	// VoiceTTSStatus reports the config text_to_speech toggle
 	// and resolved backend/voice for /voice: the per-chat
 	// toggle can only turn on while synthesis is enabled in
@@ -838,7 +848,7 @@ func autoRouteNote(route string) string {
 	return "\nAuto: the model is picked server-side per call (or-free aggregator cascade when or-free is the default/fallback, else openrouter/auto) — the reply footer names the model that actually served each turn."
 }
 
-// DefaultRegistry returns a registry with the 25 core commands. env
+// DefaultRegistry returns a registry with the 26 core commands. env
 // is captured by the handlers; /help closes over the registry itself
 // so its list can never go stale.
 func DefaultRegistry(env *CommandEnv) *Registry {
@@ -1172,6 +1182,15 @@ func DefaultRegistry(env *CommandEnv) *Registry {
 		Name:        "voice",
 		Description: "Show or set voice replies to voice notes (owner-only; needs text_to_speech in config)",
 		Handler:     voiceHandler,
+	})
+
+	// /watch is the proactive watcher presets (M-J3, owner-only,
+	// default OFF): morning briefing / news / price, quiet hours,
+	// change-only messages. See watch.go.
+	r.Register(Command{
+		Name:        "watch",
+		Description: "Proactive watchers (owner-only, off by default): /watch list, /watch morning|news|price on ..., /watch <preset> off",
+		Handler:     watchHandler,
 	})
 
 	r.Register(Command{

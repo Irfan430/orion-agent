@@ -156,6 +156,17 @@ func (a *Agent) prepareToolCall(ctx context.Context, tc model.ToolCall) *prepare
 	// it can never approve a denylisted command (the gate checks
 	// the denylist itself, and the registry enforces it again
 	// underneath).
+	// Tool-less turn (M-J3 fix1 P1): enforced here, independent of
+	// whether a gate is installed, so a watcher turn can never run
+	// a tool — safe class included — on poisoned search content.
+	if permissions.ToolLessFrom(ctx) {
+		prefix := fmt.Sprintf("Error: permission denied for tool %q: ", boundedName)
+		reason := "denied: tool-less watcher turn — no tool can run; reply with text only"
+		p.result = tools.ToolResult{Text: prefix + sanitiseReason("permission gate", reason, len(prefix))}
+		p.gateDenied = true
+		p.done = true
+		return p
+	}
 	if g := a.permissionGate(); g != nil {
 		if allowed, reason := g.Check(ctx, tc.Name, tc.Arguments); !allowed {
 			a.logf("tool %q denied by permission gate: %s", tc.Name, reason)

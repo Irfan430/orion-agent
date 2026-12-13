@@ -86,9 +86,9 @@ to (×N). Displayed commands are redacted, so secrets never leak
 into the chat. The final reply is a structured message in your
 language, with a runtime footer (model, tokens, steps, duration,
 plus `sandbox on/off · redaction on` trust state — hide that segment
-with `"footer_trust_state": false`) you can toggle with `/footer`. On `oriond`, the `/` menu offers 24 commands
+with `"footer_trust_state": false`) you can toggle with `/footer`. On `oriond`, the `/` menu offers 25 commands
 (`/help`, `/new`, `/sessions`, `/resume`, `/stop`, `/status`, `/model`,
-`/usage`, `/budget`, `/busy`, `/voice`, `/undo`, `/retry`, `/pause`, `/agents`, `/title`, `/compress`,
+`/usage`, `/budget`, `/busy`, `/voice`, `/watch`, `/undo`, `/retry`, `/pause`, `/agents`, `/title`, `/compress`,
 `/save`, `/restart`, `/rules`, `/whoami`, `/footer`, `/memory`, `/skills`); per-chat
 command state (title, footer preference, pause flag, usage totals, busy-input mode, voice-reply toggle)
 persists in `~/.orion/sessions.json`, while conversation transcripts
@@ -117,6 +117,20 @@ it to the new message, **queue** runs the new message after the current
 task finishes, **steer** joins the new message into the running turn at
 the next step boundary. Change the mode with `/busy queue`, `/busy
 steer`, or `/busy interrupt` (`/busy` alone shows the current mode).
+Proactive watchers: `/watch morning|news|price on ...` (owner-only,
+off by default, oriond + Telegram only) enables a preset that messages
+you on a schedule — a daily morning briefing, or news/price updates
+only when something changed (`below=<amount>` for a price ceiling;
+dedupe is best-effort — a reworded repeat may occasionally slip
+through). Quiet hours (default 23:00-07:00 in the watcher's timezone;
+times are UTC unless `tz=` is set) never message, each watcher has a
+daily token allowance (`budget=`, pre-checked before each run with
+spend measured after it), and `/watch list` / `/watch <preset> off`
+show and stop them (off also stops a run in flight). Watcher turns
+are unattended and tool-less: the daemon fetches the preset's fixed
+query and every tool call in the turn is denied, so untrusted search
+content can never act; no watcher exists until the owner enables one.
+
 Queued messages run in arrival order. Commands (`/stop`, `/busy`, …)
 never trigger busy handling. If the running turn is waiting on a plan
 decision, interrupt degrades to queue so the plan card is not orphaned;
@@ -147,7 +161,7 @@ fresh binaries in `bin/`.
 
 ## Tests
 
-31/31 packages, 3,080 tests total (3,076 passing, 0 failing, 4 skipped)
+31/31 packages, 3,118 tests total (3,114 passing, 0 failing, 4 skipped)
 (recount in the working tree after the Audit 22 fix batch, the
 provider-auto context-window change, the cron tool, the behavior fix, the busy-input acknowledgement, the computer-use M3 input tool, 2026-11-15, and the Audit 23 fix batch, 2026-11-16, and the Audit 23 fix follow-up batch, 2026-11-17, and the Audit 23 F-A23W2-9 element re-check, 2026-11-17, and the provider-switching fallback chain, 2026-11-19, and the M-A1 per-turn usage logging fix, 2026-12-11, and the M-B1b config-show fallback_providers line, 2026-12-11, and the M-B3b config-show budget lines, 2026-12-11, the M-B4b config-show debug_pprof line, 2026-12-11, and the M-C1 generic custom provider, 2026-12-11, and the M-C2 live context-window detection, 2026-12-11, and the M-C3 credential pool / rotation, 2026-12-11, and the M-C4 Telegram reply streaming, 2026-12-11, and the M-C6 session-persistent tool reveals, 2026-12-11, and the M-C7 head+tail tool-result truncation, 2026-12-11, and the M-C8 answer-from-search fetch budget, 2026-12-11, and the M-C9a image generation tool, 2026-12-11, and the TTS explicit toggle + Indic Bengali backend, 2026-12-11, and the M-C9d sandboxed code_exec tool, 2026-12-11, and the STT Groq Whisper voice input, 2026-12-11, and the /budget off form + download-log token redaction, 2026-12-11, and the unlimited-by-default daily budget + download build-path redaction pin, 2026-12-11, and the M-D2 curated default skills, 2026-12-12, and the M-D1 background-review loop, 2026-12-12, and the M-D3 typed-memory backfill, 2026-12-12, and the M-D4 repeated-mistake feedback loop, 2026-12-12, and the M-E2 input scroll+drag ops, 2026-12-12, and the M-E3 input key chords, 2026-12-12, and the M-E2/E3 review fix round 1, 2026-12-12, and the M-E3 review fix round 2, 2026-12-12, and the M-E7 multi-agent rooms, 2026-12-12, and the M-E7 review fix round 1, 2026-12-12, and the M-E1 Discord channel adapter, 2026-12-12, and the M-F4 cron_once one-shot jobs, 2026-12-12, and the M-F7 per-job cron timezone, 2026-12-12, and the M-F8 dedicated error log, 2026-12-12, and the M-F8 review fix round 1, 2026-12-12, and the M-F6 screenshot Wayland backend chain, 2026-12-12, and the M-F6 review fix rounds 1-2, 2026-12-12, and the M-F3 symlink denylist + M-F9 persistent approval cards, 2026-12-12, and the P0 #9 Telegram auth fail-closed + explicit owner, 2026-12-12, and the P0 #2/#6 file_edit truncation + CAS/lock data-loss fixes, 2026-12-12, and the P0 #3 calculator unary-minus/power precedence fix, 2026-12-12, and the P0 #5 MCP-delimiter follow-up, 2026-12-12, and the M-G1 failure-trace baseline + golden set, 2026-12-12, and the M-I2 hybrid retrieval + fix round 1, 2026-12-12, and the M-I1 memory write pipeline + M-I4 skill lifecycle merge reconcile, 2026-12-13; rc25 clean-clone baseline was 1,389 total / 1,385 passing).
 Run the suite with

@@ -369,6 +369,33 @@ func UnattendedFrom(ctx context.Context) bool {
 	return v
 }
 
+// toolLessContextKey marks a turn that may call NO tools at all
+// (M-J3 fix1 P1): a proactive watcher turn, whose prompt carries
+// untrusted search content. Unattended alone only denies GATED
+// tools — safe-class tools (cron_cancel, cron_enable, file_read,
+// grep, planning writes, ask_user_question) would still run, so a
+// poisoned snippet could cancel jobs or read files. Tool-less
+// denies every tool, safe included, at the gate; the agent loop
+// enforces it too, so a nil gate cannot bypass it.
+type toolLessContextKey struct{}
+
+// WithToolLessContext returns ctx marked tool-less (watcher turns).
+func WithToolLessContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, toolLessContextKey{}, true)
+}
+
+// ToolLessFrom reports whether ctx marks a tool-less turn.
+func ToolLessFrom(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(toolLessContextKey{}).(bool)
+	return v
+}
+
 // ApprovalRequest is one gated tool call waiting on the user.
 type ApprovalRequest struct {
 	// ID is the opaque pending-request ID the callback data carries
@@ -993,6 +1020,12 @@ func (g *Gate) Check(ctx context.Context, tool, args string) (bool, string) {
 // approval decision happened (safe tool).
 func (g *Gate) check(ctx context.Context, tool, args string) (bool, string, string) {
 	tool = NormalizeToolName(tool)
+	// Tool-less turn (M-J3 fix1 P1): deny EVERY tool first, before
+	// rules/safe class — the prompt carries untrusted content and
+	// no tool call in it can be the owner's instruction.
+	if ToolLessFrom(ctx) {
+		return false, fmt.Sprintf("denied: tool-less watcher turn — tool %q cannot run; this turn may only reply with text from the provided results", tool), "tool-less"
+	}
 	// The denylist is absolute and is checked FIRST — before any
 	// persisted rule, so an "always allow" rule for shell_exec can
 	// never rescue a denylisted command. The tool layer enforces

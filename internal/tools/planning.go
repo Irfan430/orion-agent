@@ -229,6 +229,11 @@ type PlanningStore struct {
 	// markCronSchedulerPresent in cron.go). It is an atomic so
 	// the schedule tool can read it without taking mu.
 	schedulerPresent atomic.Bool
+	// watcherStopJob stops a watcher job's in-flight turn
+	// (scheduler StopJob, wired by oriond): /watch off and a
+	// subject change must not let a stale run finish/send.
+	// atomic.Value of func(string) bool; unset = no scheduler.
+	watcherStopJob atomic.Value
 }
 
 // NewPlanningStore builds a store. dataDir "" means "no persistence

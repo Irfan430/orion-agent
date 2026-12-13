@@ -718,10 +718,25 @@ func run(args []string) int {
 	cronSched.SetRunner(func(ctx context.Context, job tools.CronJob) (string, error) {
 		return runScheduledTurn(a, store, gw, ctx, job)
 	})
+	// M-J3: watcher quiet-hours skips are decided by the
+	// scheduler; audit them into the same HMAC log as every
+	// other watcher event (watcher.go).
+	cronSched.SetWatcherAuditHook(func(action, detail string) {
+		if a.Audit != nil {
+			if _, err := a.Audit.Append("system", action, security.RedactSecrets(detail)); err != nil {
+				fmt.Fprintf(os.Stderr, "oriond: audit: record %s failed: %v\n", action, err)
+			}
+		}
+	})
 	// F-C5: cron_cancel stops a running turn as well as future
 	// runs — the scheduler's StopJob cancels exactly the running
 	// job's turn context, never a user turn in the same chat.
 	tools.SetCronCancelStopJob(a.Tools, cronSched.StopJob)
+	// M-J3 fix1: /watch off (and a subject change) stops the
+	// in-flight watcher run too, via the same StopJob.
+	if ps := a.PlanningStore(); ps != nil {
+		ps.SetWatcherStopJob(cronSched.StopJob)
+	}
 	go cronSched.Run(ctx)
 	fmt.Fprintln(os.Stderr, "oriond: cron scheduler started (jobs in <dataDir>/chats/<id>/cron.json, times UTC)")
 	// M-F9: pending approval/question cards persist across a
@@ -1345,6 +1360,13 @@ func runScheduledTurn(a *app.App, store *messaging.SessionStore, gw *messaging.T
 	if a == nil {
 		return "", errors.New("oriond: app is nil")
 	}
+	// M-J3: an owner-opt-in watcher preset runs through
+	// runWatcherTurn (daemon-side fetch, change-only send,
+	// per-watcher budget, audit) under the same outcome
+	// contract as an ordinary scheduled job.
+	if job.Watcher != nil {
+		return runWatcherTurn(a, store, gw, ctx, job)
+	}
 	// runAgentTurn builds the run context (approval context,
 	// unattended marker F-C3, RegisterRun for /stop), then runs
 	// HandleStreamForChatWithImages — the same pipeline as a user
@@ -1719,6 +1741,43 @@ func buildCommandEnv(a *app.App, store *messaging.SessionStore, botUsername stri
 		// status never claims synthesis the config disables.
 		VoiceReply:    store.VoiceReply,
 		SetVoiceReply: store.SetVoiceReply,
+		// Proactive watchers (/watch, M-J3): owner-only presets
+		// on the planning store, enable/disable audit-logged.
+		// Nothing is enabled by wiring this — a watcher exists
+		// only after the owner's /watch <preset> on.
+		WatcherList: func(chatID int64) ([]tools.CronJob, error) {
+			ps := a.PlanningStore()
+			if ps == nil {
+				return nil, errors.New("watchers unavailable (no planning store)")
+			}
+			return ps.ListWatchers(context.Background(), chatID)
+		},
+		WatcherEnable: func(ctx context.Context, chatID, senderID int64, spec tools.WatcherSpec) (tools.CronJob, error) {
+			ps := a.PlanningStore()
+			if ps == nil {
+				return tools.CronJob{}, errors.New("watchers unavailable (no planning store)")
+			}
+			job, err := ps.EnableWatcher(ctx, chatID, senderID, spec)
+			if err == nil {
+				auditWatcher(a, "watcher_enabled", job,
+					fmt.Sprintf("topic=%q schedule=%q timezone=%q quiet=%s-%s daily_budget=%d",
+						job.Watcher.Topic, job.Expression, job.Timezone,
+						job.Watcher.QuietStart, job.Watcher.QuietEnd, job.Watcher.MaxTokensPerDay))
+			}
+			return job, err
+		},
+		WatcherDisable: func(ctx context.Context, chatID int64, preset string) (bool, error) {
+			ps := a.PlanningStore()
+			if ps == nil {
+				return false, errors.New("watchers unavailable (no planning store)")
+			}
+			removed, err := ps.DisableWatcher(ctx, chatID, preset)
+			if err == nil && removed {
+				auditWatcher(a, "watcher_disabled",
+					tools.CronJob{ChatID: chatID, Watcher: &tools.WatcherState{Preset: preset}}, "")
+			}
+			return removed, err
+		},
 		VoiceTTSStatus: func() (bool, string, string) {
 			if a.Config == nil {
 				return false, "indic", "female"

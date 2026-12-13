@@ -779,6 +779,13 @@ type CronJob struct {
 	// UTC, the legacy behaviour; omitempty keeps pre-timezone
 	// jobs byte-identical on disk.
 	Timezone string `json:"timezone,omitempty"`
+	// Watcher marks an owner-opt-in proactive watcher preset
+	// (M-J3, watcher.go): morning/news/price with quiet hours,
+	// dedupe state, and a daily token allowance. Nil for an
+	// ordinary cron job; omitempty keeps pre-watcher jobs
+	// byte-identical on disk. Only the owner-only /watch command
+	// creates one — no model tool can.
+	Watcher *WatcherState `json:"watcher,omitempty"`
 }
 
 // CronOverrideValidator validates a requested per-job
@@ -1067,6 +1074,7 @@ func (q cronQuarantinedJob) id() string {
 func validateCronJobs(raw []*CronJob, chatID int64) *cronJobsDoc {
 	doc := &cronJobsDoc{entries: make([]cronJobEntry, 0, len(raw))}
 	seen := make(map[string]bool, len(raw))
+	seenWatcherPreset := make(map[string]bool)
 	for _, j := range raw {
 		var reason string
 		switch {
@@ -1092,6 +1100,31 @@ func validateCronJobs(raw []*CronJob, chatID int64) *cronJobsDoc {
 			if reason == "" && j.Timezone != "" {
 				if _, _, err := parseCronTimezone(j.Timezone); err != nil {
 					reason = "invalid timezone: " + err.Error()
+				}
+			}
+			if reason == "" && j.Watcher != nil {
+				// M-J3: a watcher is a recurring preset, never a
+				// one-shot, and its state must pass the same shape
+				// rules /watch enforces — a hand-edited watcher
+				// with a bogus preset/budget/quiet window is
+				// quarantined, never fired proactively.
+				if j.OneShot {
+					reason = "watcher job must not be a one-shot"
+				} else if seenWatcherPreset[j.Watcher.Preset] {
+					// One watcher per preset per chat: a hand-edited
+					// second copy would double-send/double-spend.
+					reason = fmt.Sprintf("duplicate watcher preset %q", j.Watcher.Preset)
+				} else if j.Provider != "" || j.Model != "" {
+					// /watch never pins a provider: a hand-edited pin
+					// could route proactive turns to a paid provider.
+					reason = "watcher job must not pin a provider/model"
+				} else if werr := watcherStateError(j.Watcher); werr != "" {
+					reason = werr
+				} else if werr := watcherExpressionError(j.Watcher.Preset, j.Expression); werr != "" {
+					reason = werr
+				}
+				if reason == "" {
+					seenWatcherPreset[j.Watcher.Preset] = true
 				}
 			}
 			if reason != "" {
@@ -1294,6 +1327,10 @@ type cronJobSummary struct {
 	Disabled            bool   `json:"disabled"`
 	Provider            string `json:"provider,omitempty"`
 	Model               string `json:"model,omitempty"`
+	// Watcher is the preset name for an M-J3 watcher job
+	// (morning/news/price), so cron_list shows it is proactive
+	// owner-opt-in work, not an ordinary scheduled prompt.
+	Watcher string `json:"watcher,omitempty"`
 }
 
 func summarizeCronJob(j *CronJob) cronJobSummary {
@@ -1302,6 +1339,9 @@ func summarizeCronJob(j *CronJob) cronJobSummary {
 		NextRun: j.NextRun, LastRun: j.LastRun, LastResult: j.LastResult,
 		ConsecutiveFailures: j.ConsecutiveFailures, Disabled: j.Disabled,
 		Provider: j.Provider, Model: j.Model, Timezone: j.Timezone,
+	}
+	if j.Watcher != nil {
+		sum.Watcher = j.Watcher.Preset
 	}
 	// M-F7: a zoned job also shows its next run as local wall
 	// time (with offset), so the owner reads the time they
@@ -2388,6 +2428,13 @@ func (t *cronEnableTool) Execute(ctx context.Context, args json.RawMessage) (str
 		if j.ID != id {
 			continue
 		}
+		if j.Watcher != nil {
+			// M-J3: proactive watchers are owner-opt-in only.
+			// Re-enabling one (e.g. after failure-disable) is an
+			// owner decision via /watch, never a model tool call.
+			// cron_cancel may still stop one (safe direction).
+			return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: fmt.Errorf("job %q is a proactive watcher (%s); re-enable it with /watch %s on — cron_enable cannot restart proactive messages", id, j.Watcher.Preset, j.Watcher.Preset)}
+		}
 		if j.Disabled && j.OneShot {
 			// M-F4: a disabled one-shot expired or was claimed
 			// before a crash — its moment has passed, so there
@@ -2543,8 +2590,12 @@ type CronRunner func(ctx context.Context, job CronJob) (string, error)
 type CronScheduler struct {
 	store *PlanningStore
 
-	mu     sync.Mutex // guards runner, allowlistCheck, tick, log, turnTimeout, maxWorkers, sem
+	mu     sync.Mutex // guards runner, allowlistCheck, watcherAuditHook, tick, log, turnTimeout, maxWorkers, sem
 	runner CronRunner
+	// watcherAuditHook receives M-J3 watcher audit events the
+	// scheduler itself decides (quiet-hours skips); run outcomes
+	// are audited by the daemon runner. Nil = no audit hook.
+	watcherAuditHook func(action, detail string)
 	// allowlistCheck is the fire-time allowlist re-check (M-G6):
 	// see SetAllowlistCheck. Nil means no re-check.
 	allowlistCheck CronAllowlistCheck
@@ -2653,6 +2704,24 @@ func (s *CronScheduler) SetAllowlistCheck(fn CronAllowlistCheck) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.allowlistCheck = fn
+}
+
+// SetWatcherAuditHook installs the M-J3 watcher audit sink
+// (quiet-hours skips decided by the scheduler). The daemon wires
+// it to the HMAC audit log; nil disables it.
+func (s *CronScheduler) SetWatcherAuditHook(fn func(action, detail string)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.watcherAuditHook = fn
+}
+
+func (s *CronScheduler) watcherAudit(action, detail string) {
+	s.mu.Lock()
+	fn := s.watcherAuditHook
+	s.mu.Unlock()
+	if fn != nil {
+		fn(action, detail)
+	}
 }
 
 func (s *CronScheduler) currentAllowlistCheck() CronAllowlistCheck {
@@ -2892,6 +2961,23 @@ type cronOutcome struct {
 	// remove deletes the job instead of updating it (M-F4: a
 	// fired one-shot disappears whatever the outcome).
 	remove bool
+	// watcherGen is the watcher generation the run started
+	// under (nil = not a watcher run): if the subject changed
+	// mid-run, applyOutcomes skips the stale outcome so it
+	// cannot clobber the update's schedule/failure reset.
+	watcherGen *int
+}
+
+// watcherGenOf stamps an outcome with the watcher generation it
+// was decided under (nil for a non-watcher job). Every outcome
+// kind carries it — run, missed, quiet, allowlist (fix2 P2) —
+// so applyOutcomes drops any outcome a watcher update overtook.
+func watcherGenOf(j *CronJob) *int {
+	if j.Watcher == nil {
+		return nil
+	}
+	gen := j.Watcher.Generation
+	return &gen
 }
 
 // ProcessDue fires every job due at `now` (UTC) across all
@@ -3136,6 +3222,7 @@ func (s *CronScheduler) processChat(ctx context.Context, b cronBucket, now time.
 				continue
 			}
 			oc := s.runJob(ctx, j, at, nextAfter, runner, b.chatID)
+			oc.watcherGen = watcherGenOf(j)
 			if j.OneShot {
 				// M-F4: fired once — the job disappears
 				// whatever the outcome; no retry, no backoff.
@@ -3224,20 +3311,22 @@ func (s *CronScheduler) classifyCronJob(j *CronJob, at time.Time, chatID int64) 
 		// late; past it, it expires disabled and listed.
 		if j.ClaimedAt != "" {
 			return cronJobMissed, next, &cronOutcome{
-				jobID:    j.ID,
-				nextRun:  next,
-				lastRes:  fmt.Sprintf("not re-fired: one-shot job was claimed at %s but its outcome was never recorded (daemon crash or shutdown mid-turn); disabled to avoid a duplicate run — schedule a new cron_once if it is still needed", j.ClaimedAt),
-				failures: j.ConsecutiveFailures,
-				disabled: true,
+				jobID:      j.ID,
+				nextRun:    next,
+				lastRes:    fmt.Sprintf("not re-fired: one-shot job was claimed at %s but its outcome was never recorded (daemon crash or shutdown mid-turn); disabled to avoid a duplicate run — schedule a new cron_once if it is still needed", j.ClaimedAt),
+				failures:   j.ConsecutiveFailures,
+				disabled:   true,
+				watcherGen: watcherGenOf(j),
 			}
 		}
 		if at.Sub(next) > cronOnceGrace {
 			return cronJobMissed, next, &cronOutcome{
-				jobID:    j.ID,
-				nextRun:  next,
-				lastRes:  fmt.Sprintf("expired: one-shot job scheduled for %s was missed by %s, past the %s grace window (daemon was down or busy); it did not run", next.Format(time.RFC3339), at.Sub(next).Round(time.Second), cronOnceGrace),
-				failures: j.ConsecutiveFailures,
-				disabled: true,
+				jobID:      j.ID,
+				nextRun:    next,
+				lastRes:    fmt.Sprintf("expired: one-shot job scheduled for %s was missed by %s, past the %s grace window (daemon was down or busy); it did not run", next.Format(time.RFC3339), at.Sub(next).Round(time.Second), cronOnceGrace),
+				failures:   j.ConsecutiveFailures,
+				disabled:   true,
+				watcherGen: watcherGenOf(j),
 			}
 		}
 		if oc := s.allowlistSkip(j, chatID); oc != nil {
@@ -3273,11 +3362,12 @@ func (s *CronScheduler) classifyCronJob(j *CronJob, at time.Time, chatID int64) 
 		// Missed run: skip, do not run late, do not count a
 		// failure (downtime is not the job failing).
 		return cronJobMissed, nextAfter, &cronOutcome{
-			jobID:    j.ID,
-			nextRun:  nextAfter,
-			lastRes:  fmt.Sprintf("skipped: scheduled run at %s was missed by %s (daemon was down or busy); next run %s (UTC)", next.Format(time.RFC3339), at.Sub(next).Round(time.Second), nextAfter.Format(time.RFC3339)),
-			failures: j.ConsecutiveFailures,
-			disabled: false,
+			jobID:      j.ID,
+			nextRun:    nextAfter,
+			lastRes:    fmt.Sprintf("skipped: scheduled run at %s was missed by %s (daemon was down or busy); next run %s (UTC)", next.Format(time.RFC3339), at.Sub(next).Round(time.Second), nextAfter.Format(time.RFC3339)),
+			failures:   j.ConsecutiveFailures,
+			disabled:   false,
+			watcherGen: watcherGenOf(j),
 		}
 	}
 	if oc := s.allowlistSkip(j, chatID); oc != nil {
@@ -3287,6 +3377,23 @@ func (s *CronScheduler) classifyCronJob(j *CronJob, at time.Time, chatID int64) 
 		oc.nextRun = nextAfter
 		oc.lastRes += fmt.Sprintf("; next run %s (UTC)", nextAfter.Format(time.RFC3339))
 		return cronJobMissed, nextAfter, oc
+	}
+	if j.Watcher != nil && WatcherInQuietHours(j.Watcher, loc, at) {
+		// M-J3 quiet hours: skip WITHOUT running a turn (no
+		// tokens, no proactive message at night), consume the
+		// slot, keep the failure count — quiet is the owner's
+		// setting, not a failure. Audit-logged via the watcher
+		// audit hook when the daemon installed one.
+		s.watcherAudit("watcher_quiet_skip", fmt.Sprintf("watcher=%s chat=%d job=%s quiet=%s-%s next_run=%s",
+			j.Watcher.Preset, chatID, j.ID, j.Watcher.QuietStart, j.Watcher.QuietEnd, nextAfter.Format(time.RFC3339)))
+		return cronJobMissed, nextAfter, &cronOutcome{
+			jobID:      j.ID,
+			nextRun:    nextAfter,
+			lastRes:    fmt.Sprintf("quiet hours: watcher skipped its %s run (quiet %s-%s); next run %s (UTC)", next.Format(time.RFC3339), j.Watcher.QuietStart, j.Watcher.QuietEnd, nextAfter.Format(time.RFC3339)),
+			failures:   j.ConsecutiveFailures,
+			disabled:   false,
+			watcherGen: watcherGenOf(j),
+		}
 	}
 	return cronJobDue, nextAfter, nil
 }
@@ -3303,9 +3410,10 @@ func (s *CronScheduler) allowlistSkip(j *CronJob, chatID int64) *cronOutcome {
 	}
 	s.logf("chat %d: skipping job %q: chat/requester %d is no longer allowlisted (fire-time allowlist re-check)", chatID, j.ID, j.Requester)
 	return &cronOutcome{
-		jobID:    j.ID,
-		lastRes:  fmt.Sprintf("skipped: chat %d / requester %d is no longer allowlisted, so the scheduled turn did not run", chatID, j.Requester),
-		failures: j.ConsecutiveFailures,
+		jobID:      j.ID,
+		lastRes:    fmt.Sprintf("skipped: chat %d / requester %d is no longer allowlisted, so the scheduled turn did not run", chatID, j.Requester),
+		failures:   j.ConsecutiveFailures,
+		watcherGen: watcherGenOf(j),
 	}
 }
 
@@ -3348,6 +3456,15 @@ func (s *CronScheduler) claimJob(ctx context.Context, b cronBucket, j *CronJob, 
 	found := false
 	for _, jj := range doc.validJobs() {
 		if jj.ID == j.ID {
+			if (j.Watcher == nil) != (jj.Watcher == nil) ||
+				(j.Watcher != nil && jj.Watcher.Generation != j.Watcher.Generation) {
+				// Watcher updated since the tick snapshot
+				// (fix2 P2): the queued snapshot is stale —
+				// running it would send the old subject and
+				// advance the update's NextRun. Gone, like a
+				// cancel: the update's own schedule stands.
+				return errCronJobGone
+			}
 			if jj.Disabled || (jj.OneShot && jj.ClaimedAt != "") {
 				// Cancelled/disabled or already claimed by
 				// another tick since the load: running it
@@ -3407,12 +3524,13 @@ func (s *CronScheduler) retryOutcomesAsFailures(ctx context.Context, b cronBucke
 			lastRes = fmt.Sprintf("disabled after %d consecutive failures: outcome save failed (%v)", failures, saveErr)
 		}
 		retry = append(retry, cronOutcome{
-			jobID:    oc.jobID,
-			nextRun:  backoffNextRun(oc.nextRun, oc.lastRun, failures),
-			lastRun:  oc.lastRun,
-			lastRes:  lastRes,
-			failures: failures,
-			disabled: disabled,
+			jobID:      oc.jobID,
+			nextRun:    backoffNextRun(oc.nextRun, oc.lastRun, failures),
+			lastRun:    oc.lastRun,
+			lastRes:    lastRes,
+			failures:   failures,
+			disabled:   disabled,
+			watcherGen: oc.watcherGen,
 		})
 	}
 	if err := s.applyOutcomes(ctx, b, retry); err != nil {
@@ -3579,12 +3697,13 @@ func (s *CronScheduler) runJob(ctx context.Context, j *CronJob, at time.Time, ne
 			lastRes = "shutdown: scheduled turn interrupted by daemon shutdown"
 		}
 		return &cronOutcome{
-			jobID:    j.ID,
-			nextRun:  outcomeNextRun,
-			lastRun:  at,
-			lastRes:  lastRes,
-			failures: j.ConsecutiveFailures,
-			disabled: false,
+			jobID:      j.ID,
+			nextRun:    outcomeNextRun,
+			lastRun:    at,
+			lastRes:    lastRes,
+			failures:   j.ConsecutiveFailures,
+			disabled:   false,
+			watcherGen: watcherGenOf(j),
 		}
 	}
 	// A turn that hit its deadline — and produced no result, or
@@ -3761,6 +3880,9 @@ func (s *CronScheduler) applyOutcomes(ctx context.Context, b cronBucket, outcome
 		oc, ok := byID[j.ID]
 		if !ok {
 			continue
+		}
+		if oc.watcherGen != nil && (j.Watcher == nil || j.Watcher.Generation != *oc.watcherGen) {
+			continue // stale watcher run; the update wins
 		}
 		if oc.remove {
 			removeIDs[j.ID] = true
