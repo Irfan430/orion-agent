@@ -11,7 +11,7 @@ import (
 )
 
 // Never-store gate (M-I1, redesigned round 38; normalisation
-// and detector generality completed rounds 39-41).
+// and detector generality completed rounds 39-42).
 //
 // The previous gate tried to decide from English syntax whether a
 // sentence mentioning a secret actually carried one. Thirty-seven
@@ -36,17 +36,21 @@ import (
 //     A/B, Vietnamese, IPA lookalikes) fold to ASCII (NFKD-
 //     style), every Unicode digit form (decimal-digit scripts
 //     and superscript/subscript/enclosed digits) folds to ASCII
-//     digits, and Cyrillic/Greek/Armenian/Cherokee confusables
-//     fold to Latin, so a label the owner preview shows cannot
+//     digits, and confusables (Cyrillic/Greek/Armenian/
+//     Cherokee, letterlike symbols, Greek symbol forms,
+//     Cyrillic Extended, Latin Extended-D) fold to Latin, so a
+//     label the owner preview shows cannot
 //     hide from the gate. Tokens are case-folded (the unsplit token
 //     is matched too, so PaSsWoRd/APIKEY cannot break camelCase
 //     splitting), camelCase-split, and each token is matched
 //     under its canonical forms — plural, leading/trailing/
-//     interior digits, leet folds (digit and @/$/!/€ symbol
-//     runs, edges and spaced chunks included), ligature
-//     collapse and Bengali suffix trimming (one iterative class:
-//     classifier/plural/case endings, emphatic -ই/-ও/-তো stacks,
-//     attached postpositions) — for phrase tokens as well as
+//     interior digits, leet folds (digit readings including
+//     the 6/9 edges, and @/$/!/€/£/+ symbol runs, edges and
+//     spaced chunks included), ligature collapse and Bengali
+//     suffix trimming (one iterative class: classifier/plural/
+//     case endings, emphatic/question particles -ই/-ও/-তো/
+//     -নাকি/-কি/-যে/-ইবা, glued copula -হলো/-আছে/-নেই, attached
+//     postpositions) — for phrase tokens as well as
 //     single lexemes, so "api keys", "api key2", "কার্ড নম্বরটাই"
 //     refuse exactly like their singular forms. Concatenated
 //     labels (apikey, seedphrase, combinationlock) and labels
@@ -60,7 +64,10 @@ import (
 //     gate/lock/recovery/backup/license/product/activation/
 //     registration/wallet/crypto/deploy/host/account/login/
 //     admin/service/server/gpg/pgp/webhook/consumer/shared/
-//     database/public/session key, গোপন চাবি) — physical-key mentions ("the front door key
+//     database/public/session/guest/unlock/ignition key,
+//     গোপন চাবি; Bengali transliteration phrases …কী/…কোড are
+//     derived from the English lexicon, parity by construction)
+//     — physical-key mentions ("the front door key
 //     is in the drawer") refuse too, because physical and
 //     digital keys are lexically indistinguishable and the safe
 //     direction wins (documented P2 cost); bare "cookie" (food)
@@ -72,19 +79,25 @@ import (
 //     in "combination lock"; weak labels seed/wallet/card/
 //     account/passport/routing/swift and Bengali কার্ড/
 //     অ্যাকাউন্ট/পাসপোর্ট/ওয়ালেট/সিড are ordinary words and
-//     only refuse with a digit-bearing value anywhere in the
-//     field, either side ("card is blue 4242", "4242 is my
-//     card", "কার্ড 4242") — a bare year is not a value, so
-//     "birthday card" and "my passport expires in 2028" stay
+//     only refuse with a digit value: a strong (4+ rune,
+//     non-year) digit-bearing token anywhere in the field,
+//     either side ("card is blue 4242", "4242 is my card",
+//     "কার্ড 4242"), or any digit-bearing token of any length
+//     or grouping beside the label ("card 421", "card ending
+//     421", "card 42 42 42 42") — a bare year in prose
+//     position is not a value, so "birthday card", "my card
+//     ends in 2028" and "my passport expires in 2028" stay
 //     allowed. Bengali "গোপন"
 //     is a lexeme by design, so an innocent "গোপন কথা"
 //     mention refuses too — the safe direction.
 //  2. Format/entropy detectors for unlabeled secrets: known
 //     key/token formats (the security scanner's patterns, plus a
 //     few it does not carry), PEM headers, JWTs, hex key
-//     material (grouped or not), UUIDs, long digit sequences
-//     (any common grouping separator), SSN/NRIC/IBAN shapes, a
-//     mnemonic word run, base32 TOTP secrets, Discord-token
+//     material (grouped in groups of any size, single-char
+//     groups and \x-escaped bytes included, or not), UUIDs,
+//     long digit sequences (any grouping separator, '+'
+//     included), SSN/NRIC/IBAN shapes, a mnemonic word run,
+//     base32 TOTP secrets (any group size/separator), Discord-token
 //     shape, and a high-entropy token heuristic with the
 //     thresholds documented at each detector. Two principled
 //     allowances keep ordinary numbers storable: a non-Luhn
@@ -116,18 +129,30 @@ var secretLexemes = map[string]string{
 	"cvc": "credential", "bearer": "credential",
 	"ssn": "government-id", "nid": "government-id",
 	"iban": "financial-account", "bic": "financial-account",
+	"bsb": "financial-account", "ifsc": "financial-account",
 	// Bengali equivalents and transliterations.
 	"পাসওয়ার্ড": "credential", "পাসকোড": "credential",
 	"পিন": "credential", "ওটিপি": "credential",
 	"টোকেন": "credential", "গোপন": "credential",
 	"সিক্রেট": "credential", "পাসফ্রেজ": "credential",
-	"এনআইডি": "government-id",
+	"ক্রেডেনশিয়াল": "credential", "নিমোনিক": "credential",
+	"পাসকী": "credential", "কীকোড": "credential",
+	"সিভিভি": "credential", "বেয়ারার": "credential",
+	"এসএসএন": "government-id", "এনআইডি": "government-id",
+	"আইবান": "financial-account", "বিএসবি": "financial-account",
+	"আইএফএসসি": "financial-account",
 }
 
-// secretPhrases maps an adjacent token pair to its category.
-// Separators between the tokens (space, hyphen, underscore,
-// slash, camelCase) do not matter: tokenisation erases them.
-var secretPhrases = map[[2]string]string{
+// secretPhraseBase maps an adjacent token pair to its category:
+// the English lexicon plus native Bengali phrases. Separators
+// between the tokens (space, hyphen, underscore, slash,
+// camelCase) do not matter: tokenisation erases them. The
+// Bengali transliteration phrases are NOT listed here — they
+// are derived from this lexicon by buildSecretPhrases, so
+// English/Bengali parity holds by construction and a new
+// English code/key phrase can never silently lack its
+// …কোড / …কী counterpart.
+var secretPhraseBase = map[[2]string]string{
 	{"api", "key"}:            "credential",
 	{"private", "key"}:        "credential",
 	{"secret", "key"}:         "credential",
@@ -224,6 +249,35 @@ var secretPhrases = map[[2]string]string{
 	{"tax", "id"}:             "government-id",
 	{"licence", "number"}:     "government-id",
 	{"license", "number"}:     "government-id",
+	{"guest", "code"}:         "credential",
+	{"house", "code"}:         "credential",
+	{"building", "code"}:      "credential",
+	{"office", "code"}:        "credential",
+	{"garage", "code"}:        "credential",
+	{"locker", "code"}:        "credential",
+	{"vault", "code"}:         "credential",
+	{"bank", "code"}:          "credential",
+	{"payment", "code"}:       "credential",
+	{"transfer", "code"}:      "credential",
+	{"transaction", "code"}:   "credential",
+	{"safety", "code"}:        "credential",
+	{"panic", "code"}:         "credential",
+	{"duress", "code"}:        "credential",
+	{"bypass", "code"}:        "credential",
+	{"override", "code"}:      "credential",
+	{"service", "code"}:       "credential",
+	{"dealer", "code"}:        "credential",
+	{"installer", "code"}:     "credential",
+	{"user", "code"}:          "credential",
+	{"guest", "key"}:          "credential",
+	{"unlock", "key"}:         "credential",
+	{"ignition", "key"}:       "credential",
+	{"pass", "key"}:           "credential",
+	{"pass", "code"}:          "credential",
+	{"voter", "id"}:           "government-id",
+	{"aadhaar", "number"}:     "government-id",
+	{"pan", "number"}:         "government-id",
+	{"aba", "number"}:         "financial-account",
 	// Bengali phrases.
 	{"সিড", "ফ্রেজ"}:         "credential",
 	{"রিকভারি", "ফ্রেজ"}:     "credential",
@@ -247,7 +301,102 @@ var secretPhrases = map[[2]string]string{
 	{"অ্যাক্সেস", "কী"}:      "credential",
 	{"সিড", "ওয়ার্ড"}:       "credential",
 	{"রিকভারি", "ওয়ার্ড"}:   "credential",
+	{"জাতীয়", "পরিচয়পত্র"}: "government-id",
 }
+
+// bengaliModifierTranslit is the Bengali transliteration of
+// each English phrase modifier in the lexicon. It is the one
+// place a modifier's Bengali spelling is written; every
+// Bengali phrase below is generated from it.
+var bengaliModifierTranslit = map[string][]string{
+	"api": {"এপিআই"}, "private": {"প্রাইভেট"},
+	"secret": {"সিক্রেট"}, "access": {"অ্যাক্সেস"},
+	"encryption": {"এনক্রিপশন"}, "master": {"মাস্টার"},
+	"wifi": {"ওয়াইফাই"}, "ssh": {"এসএসএইচ"},
+	"signing": {"সাইনিং"}, "door": {"দরজা", "দরজার"},
+	"gate": {"গেট"}, "lock": {"লক"}, "auth": {"অথ"},
+	"session": {"সেশন"}, "refresh": {"রিফ্রেশ"},
+	"bearer": {"বেয়ারার"}, "login": {"লগইন"},
+	"seed": {"সিড"}, "recovery": {"রিকভারি"},
+	"wallet": {"ওয়ালেট"}, "verification": {"ভেরিফিকেশন"},
+	"security": {"সিকিউরিটি"}, "backup": {"ব্যাকআপ"},
+	"card": {"কার্ড"}, "account": {"অ্যাকাউন্ট"},
+	"bank": {"ব্যাংক"}, "passport": {"পাসপোর্ট"},
+	"combination": {"কম্বিনেশন"}, "license": {"লাইসেন্স"},
+	"licence": {"লাইসেন্স"}, "product": {"প্রোডাক্ট"},
+	"activation":   {"অ্যাক্টিভেশন"},
+	"registration": {"রেজিস্ট্রেশন"}, "crypto": {"ক্রিপ্টো"},
+	"deploy": {"ডিপ্লয়"}, "host": {"হোস্ট"},
+	"alarm": {"অ্যালার্ম"}, "safe": {"সেফ"},
+	"authenticator": {"অথেনটিকেটর"}, "mfa": {"এমএফএ"},
+	"routing": {"রাউটিং"}, "sort": {"সর্ট"},
+	"swift": {"সুইফট"}, "admin": {"অ্যাডমিন"},
+	"entry": {"এন্ট্রি"}, "unlock": {"আনলক"},
+	"reset": {"রিসেট"}, "confirmation": {"কনফার্মেশন"},
+	"pairing": {"পেয়ারিং"}, "service": {"সার্ভিস"},
+	"server": {"সার্ভার"}, "gpg": {"জিপিজি"},
+	"pgp": {"পিজিপি"}, "webhook": {"ওয়েবহুক"},
+	"consumer": {"কনজিউমার"}, "shared": {"শেয়ার্ড"},
+	"database": {"ডাটাবেস"}, "public": {"পাবলিক"},
+	"social": {"সোশ্যাল"}, "national": {"ন্যাশনাল"},
+	"tax": {"ট্যাক্স"}, "guest": {"গেস্ট"},
+	"house": {"হাউস"}, "building": {"বিল্ডিং"},
+	"office": {"অফিস"}, "garage": {"গ্যারেজ"},
+	"locker": {"লকার"}, "vault": {"ভল্ট"},
+	"payment": {"পেমেন্ট"}, "transfer": {"ট্রান্সফার"},
+	"transaction": {"ট্রানজ্যাকশন"}, "safety": {"সেফটি"},
+	"panic": {"প্যানিক"}, "duress": {"ডিউরেস"},
+	"bypass": {"বাইপাস"}, "override": {"ওভাররাইড"},
+	"dealer": {"ডিলার"}, "installer": {"ইনস্টলার"},
+	"user": {"ইউজার"}, "ignition": {"ইগনিশন"},
+	"voter": {"ভোটার"}, "aadhaar": {"আধার"},
+	"pan": {"প্যান"}, "aba": {"এবিএ"}, "pass": {"পাস"},
+}
+
+// bengaliHeadTranslit is the Bengali transliteration of each
+// English phrase head noun in the lexicon.
+var bengaliHeadTranslit = map[string][]string{
+	"key": {"কী"}, "code": {"কোড"}, "phrase": {"ফ্রেজ"},
+	"word": {"ওয়ার্ড"}, "number": {"নম্বর"}, "id": {"আইডি"},
+	"token": {"টোকেন"}, "credentials": {"ক্রেডেনশিয়াল"},
+	"account": {"অ্যাকাউন্ট"}, "security": {"সিকিউরিটি"},
+	"seed": {"সিড"}, "lock": {"লক"}, "cookie": {"কুকি"},
+}
+
+// buildSecretPhrases derives the Bengali transliteration
+// phrases from the English lexicon: every English pair whose
+// modifier and head both have a transliteration gains its
+// Bengali counterpart, and a modifier that names a secret
+// with "key" or "code" gains BOTH …কী and …কোড, because
+// Bengali speakers use the two heads interchangeably for the
+// same labels (মাস্টার কী / মাস্টার কোড, লগইন কী / লগইন কোড).
+// Parity is therefore by construction, not list copying.
+func buildSecretPhrases() map[[2]string]string {
+	m := make(map[[2]string]string, len(secretPhraseBase)*2)
+	for pair, cat := range secretPhraseBase {
+		m[pair] = cat
+	}
+	for pair, cat := range secretPhraseBase {
+		mods, okMod := bengaliModifierTranslit[pair[0]]
+		heads, okHead := bengaliHeadTranslit[pair[1]]
+		if !okMod || !okHead {
+			continue
+		}
+		if pair[1] == "key" || pair[1] == "code" {
+			heads = []string{"কী", "কোড"}
+		}
+		for _, mod := range mods {
+			for _, head := range heads {
+				m[[2]string{mod, head}] = cat
+			}
+		}
+	}
+	// Parity of the keycode lexeme itself.
+	m[[2]string{"কী", "কোড"}] = "credential"
+	return m
+}
+
+var secretPhrases = buildSecretPhrases()
 
 // lockContextWords bound the combination/combo lexeme: only
 // beside one of these (either order, adjacent tokens) does it
@@ -277,11 +426,15 @@ var weakLabels = map[string]string{
 
 // bengaliSuffixes may follow a Bengali lexeme inside one token
 // (পাসওয়ার্ডের, পিনটা). One general iterative class: definite/
-// classifier endings (টা/টি/খানা/খান/টুকু), plurals (গুলো/গুলা/
-// গুলান/গুলিন/গুলি/সমূহ/সব/সকল/দের/রা), case endings (এর/কে/
-// তে/য়/রে), emphatic particles (ই/ও/তো — stacks like -টাইতো
-// and -টাওতো trim one layer at a time), and attached
-// postpositions (থেকে/জন্য/মধ্যে/সঙ্গে/দিয়ে/ছাড়া/কাছে/…).
+// classifier endings (টা/টি/খানা/খান/টুকু/খানেক), plurals
+// (গুলো/গুলা/গুলান/গুলিন/গুলি/সমূহ/সব/সকল/দের/রা and their
+// dialect case forms গুলানোর/গুলানের/গুলিনের), case endings
+// (এর/কে/তে/য়/রে), emphatic and question particles (ই/ও/তো/
+// নাকি/কি/যে/ইবা/বা/কিনা — stacks like -টাইতো, -টাইবা and
+// -টাওতো trim one layer at a time), glued copula/existentials
+// (হলো/হবে/হয়/আছে/নেই/নাই/নয়/ছিল/থাকে), the transliterated
+// plural -স, and attached postpositions (থেকে/জন্য/মধ্যে/
+// সঙ্গে/দিয়ে/ছাড়া/কাছে/…).
 // Trimming is iterative and a form refuses only when it exactly
 // equals a lexeme or phrase token, so পিন্টু (a name, no listed
 // suffix) and ordinary words carrying these endings stay
@@ -294,16 +447,24 @@ var bengaliSuffixes = []string{
 	"হতে", "জন্য", "মধ্যে", "সঙ্গে", "সাথে", "দিয়ে", "দ্বারা",
 	"ছাড়া", "আগে", "পরে", "প্রতি", "পর্যন্ত", "অবধি", "মতো",
 	"মতন", "মত",
-	// Plurals.
+	// Plurals, including dialect plural + case stacks
+	// (গুলানোর = গুলান + োর, গুলানের, গুলিনের).
+	"গুলানোর", "গুলানের", "গুলিনের", "গুলানকে", "গুলানতে",
 	"গুলোর", "গুলোকে", "গুলোতে", "গুলোয়", "গুলো", "গুলা",
 	"গুলান", "গুলিন", "গুলি", "সমূহ", "সকল", "সব", "দেরকে",
-	"দের", "রা",
+	"দের", "রা", "োর", "োকে", "োতে",
 	// Definite/classifier endings.
-	"খানা", "খানি", "খান", "টুকু", "টুকুন", "এরটা", "এরটি",
-	"টাকে", "টাতে", "টার", "টা", "টি",
-	// Case endings and emphatic particles.
+	"খানেক", "খানিক", "খানা", "খানি", "খান", "টুকু", "টুকুন",
+	"এরটা", "এরটি", "টাকে", "টাতে", "টার", "টা", "টি",
+	// Question/emphatic particles and glued copula/
+	// existentials (পাসওয়ার্ডনাকি, পাসওয়ার্ডহলো,
+	// পাসওয়ার্ডআছে, পাসওয়ার্ডনেই).
+	"নাকি", "কিনা", "বুঝি", "ইবা", "কি", "কী", "যে", "বা",
+	"হলো", "হল", "হবে", "হচ্ছে", "হয়", "ছিল", "আছে", "আছি",
+	"নেই", "নাই", "নয়", "থাকবে", "থাকে",
+	// Case endings, emphatic particles, transliterated plural.
 	"তে", "কে", "রে", "এর", "য়ে", "য়", "র", "ে", "ও", "ই",
-	"তো",
+	"তো", "স",
 }
 
 // secretConcat maps a concatenated phrase (apikey, seedphrase,
@@ -344,15 +505,54 @@ var maxJoinedLabelRunes = func() int {
 	return max + 16
 }()
 
-// secretTriples are three-token phrases ("one-time code",
-// "two-factor code" tokenise to three tokens).
-var secretTriples = map[[3]string]string{
+// secretTripleBase are three-token phrases ("one-time code",
+// "two-factor code" tokenise to three tokens); their Bengali
+// transliterations are derived by buildSecretTriples from the
+// same modifier/head maps as the pairs.
+var secretTripleBase = map[[3]string]string{
 	{"one", "time", "code"}:          "credential",
 	{"two", "factor", "code"}:        "credential",
 	{"social", "security", "number"}: "government-id",
 	{"driving", "licence", "number"}: "government-id",
 	{"driving", "license", "number"}: "government-id",
 }
+
+func buildSecretTriples() map[[3]string]string {
+	extra := map[string][]string{
+		"one": {"ওয়ান"}, "time": {"টাইম"}, "two": {"টু"},
+		"factor": {"ফ্যাক্টর"}, "driving": {"ড্রাইভিং"},
+	}
+	translit := func(tok string) ([]string, bool) {
+		if v, ok := bengaliModifierTranslit[tok]; ok {
+			return v, true
+		}
+		if v, ok := bengaliHeadTranslit[tok]; ok {
+			return v, true
+		}
+		v, ok := extra[tok]
+		return v, ok
+	}
+	m := make(map[[3]string]string, len(secretTripleBase)*2)
+	for triple, cat := range secretTripleBase {
+		m[triple] = cat
+		a, okA := translit(triple[0])
+		b, okB := translit(triple[1])
+		c, okC := translit(triple[2])
+		if !okA || !okB || !okC {
+			continue
+		}
+		for _, x := range a {
+			for _, y := range b {
+				for _, z := range c {
+					m[[3]string{x, y, z}] = cat
+				}
+			}
+		}
+	}
+	return m
+}
+
+var secretTriples = buildSecretTriples()
 
 // homoglyphs folds Cyrillic/Greek lookalikes to Latin, so a
 // label spelled with a Cyrillic а cannot hide from the gate
@@ -468,7 +668,7 @@ var confusableFold = map[rune]string{
 	'Ɐ': "A", 'Ɒ': "a", 'ⱱ': "v", 'Ⱳ': "W", 'ⱳ': "w",
 	'ⱴ': "v", 'ⱸ': "e", 'ⱺ': "o", 'Ȿ': "s", 'Ɀ': "z",
 	// Letterlike symbols and ligatures.
-	'℘': "P", 'ℓ': "l", '℮': "e", 'ℇ': "e", '℗': "P",
+	'℘': "P", 'ℓ': "l", 'ℇ': "e", '℗': "P",
 	'K': "K", 'Å': "A", '℔': "lb", '№': "No",
 	'ﬀ': "ff", 'ﬁ': "fi", 'ﬂ': "fl", 'ﬃ': "ffi",
 	'ﬄ': "ffl", 'ﬅ': "st", 'ﬆ': "st",
@@ -476,7 +676,58 @@ var confusableFold = map[rune]string{
 	// that read as Latin letters in the preview.
 	'ա': "a", 'ե': "e", 'ի': "i", 'լ': "l", 'հ': "h",
 	'ն': "n", 'ս': "u", 'վ': "v", 'տ': "t", 'ր': "r",
-	'ց': "g", 'ֆ': "f", 'Ꮲ': "P",
+	'ց': "g", 'ֆ': "f",
+	// Cherokee syllabary glyphs that read as Latin letters
+	// (Ꭺ = A, Ꮪ = S, Ꮛ = E, Ꮲ = P, …), capital and small.
+	'Ꭰ': "D", 'Ꭱ': "R", 'Ꭲ': "I", 'Ꭳ': "O", 'Ꭹ': "Y",
+	'Ꭺ': "A", 'Ꭻ': "J", 'Ꭼ': "E", 'Ꭿ': "H", 'Ꮂ': "R",
+	'Ꮃ': "W", 'Ꮄ': "S", 'Ꮆ': "G", 'Ꮇ': "M", 'Ꮛ': "E",
+	'Ꮝ': "S", 'Ꮢ': "R", 'Ꮤ': "T", 'Ꮥ': "S", 'Ꮩ': "V",
+	'Ꮪ': "S", 'Ꮯ': "G", 'Ꮲ': "P", 'Ꮳ': "G",
+	'ꭰ': "d", 'ꭱ': "r", 'ꭲ': "i", 'ꭳ': "o", 'ꭹ': "y",
+	'ꭺ': "a", 'ꭻ': "j", 'ꭼ': "e", 'ꭿ': "h", 'ꮂ': "r",
+	'ꮃ': "w", 'ꮄ': "s", 'ꮆ': "g", 'ꮇ': "m", 'ꮋ': "e",
+	'ꮝ': "s", 'ꮢ': "r", 'ꮤ': "t", 'ꮥ': "s", 'ꮩ': "v",
+	'ꮪ': "s", 'ꮟ': "g",
+	// Letterlike symbols beyond the double-struck/script set
+	// above: ℹ reads as i, ℎ/ℏ as h, turned/double-struck
+	// italic letters as their base letters.
+	'ℹ': "i", 'ℎ': "h", 'ℏ': "h", '℩': "i", '℺': "Q",
+	'ℼ': "n", 'ℽ': "y", 'ℾ': "Y", 'ℿ': "n", 'Ω': "O",
+	'℃': "C", '℉': "F", '℞': "Rx",
+	'℠': "SM", '℡': "TEL", '™': "TM", '℥': "oz",
+	'⅁': "G", '⅂': "L", '⅃': "L", '⅄': "Y", 'ⅅ': "D",
+	'ⅆ': "d", 'ⅇ': "e", 'ⅈ': "i", 'ⅉ': "j", 'ⅎ': "f",
+	// Greek symbol/archaic forms: lunate sigma ϲ/Ϲ reads as
+	// c/C, rho symbol ϱ/ϼ as p, kappa symbol ϰ as k, lunate
+	// epsilon ϵ/϶ as e, yot ϳ as j, digamma Ϝ/ϝ as F/f.
+	'ϐ': "b", 'ϑ': "o", 'ϒ': "Y", 'ϕ': "o", 'ϖ': "n",
+	'Ϝ': "F", 'ϝ': "f", 'ϰ': "k", 'ϱ': "p", 'ϲ': "c",
+	'ϳ': "j", 'ϴ': "O", 'ϵ': "e", '϶': "e", 'Ϲ': "C",
+	'Ϻ': "M", 'ϻ': "m", 'ϼ': "p", 'Ͻ': "C", 'Ͼ': "C",
+	'Ͽ': "C",
+	// Cyrillic Extended lookalikes: Komi de Ԁ/ԁ reads as D/d,
+	// reversed ze, el/pe/en with hooks and descenders, qa/we.
+	'Ԁ': "D", 'ԁ': "d", 'Ԃ': "D", 'ԃ': "d", 'Ԑ': "E",
+	'ԑ': "e", 'Ԓ': "L", 'ԓ': "l", 'Ԛ': "Q", 'ԛ': "q",
+	'Ԝ': "W", 'ԝ': "w", 'Ԥ': "P", 'ԥ': "p", 'Ԩ': "H",
+	'ԩ': "h", 'Ԯ': "L", 'ԯ': "l",
+	'ᲀ': "v", 'ᲁ': "d", 'ᲂ': "o", 'ᲃ': "c", 'ᲄ': "t",
+	'ᲅ': "t", 'ᲇ': "e", 'ᲈ': "a",
+	// Latin Extended-D: insular/bar/stroke/hook letters fold
+	// to their base letter (ꞅ = s, ꞓ = c, Ꞃ = R, …).
+	'Ꞁ': "L", 'ꞁ': "l", 'Ꞃ': "R", 'ꞃ': "r", 'Ꞅ': "S",
+	'ꞅ': "s", 'Ꞇ': "T", 'ꞇ': "t", 'Ɥ': "H", 'ꞎ': "l",
+	'Ꞑ': "N", 'ꞑ': "n", 'Ꞓ': "C", 'ꞓ': "c", 'ꞔ': "c",
+	'ꞕ': "h", 'Ꞗ': "B", 'ꞗ': "b", 'Ꞙ': "F", 'ꞙ': "f",
+	'Ꞛ': "AE", 'ꞛ': "ae", 'Ꞝ': "OE", 'ꞝ': "oe",
+	'Ꞟ': "UE", 'ꞟ': "ue", 'Ꞡ': "G", 'ꞡ': "g", 'Ꞣ': "K",
+	'ꞣ': "k", 'Ꞥ': "N", 'ꞥ': "n", 'Ꞧ': "R", 'ꞧ': "r",
+	'Ꞩ': "S", 'ꞩ': "s", 'Ɦ': "H", 'Ɜ': "e", 'Ɡ': "G",
+	'Ɬ': "L", 'Ɪ': "I", 'Ʞ': "K", 'Ʇ': "T", 'Ʝ': "J",
+	'Ꭓ': "X", 'Ꞵ': "B", 'ꞵ': "b", 'Ꞷ': "O", 'ꞷ': "o",
+	'Ꞹ': "U", 'ꞹ': "u", 'Ꞻ': "A", 'ꞻ': "a", 'Ꞽ': "I",
+	'ꞽ': "i", 'Ꞿ': "U", 'ꞿ': "u",
 }
 
 // foldCompat is the NFKD-style compatibility fold for one rune:
@@ -771,20 +1022,31 @@ func normalizeGateText(text string) string {
 	return b.String()
 }
 
-// leetSymbols maps a symbol used as a letter in leet spelling
-// to that letter (@=a, $=s, !=i, €=e).
-var leetSymbols = map[rune]rune{'@': 'a', '$': 's', '!': 'i', '€': 'e'}
+// leetSymbolFolds map a symbol used as a letter in leet
+// spelling to that letter (@=a, $=s, !=i, €=e, £=e, +=t,
+// ¥=y, ¢=c, §=s, †=t, |=i). Ambiguous symbols get a second
+// fold (£=i in p£n, |=l), and labelScan tries every fold, so
+// s£cret and p£n both read as their label.
+var leetSymbolFolds = []map[rune]rune{
+	{'@': 'a', '$': 's', '!': 'i', '€': 'e', '£': 'e',
+		'+': 't', '¥': 'y', '¢': 'c', '§': 's', '†': 't',
+		'|': 'i', '¡': 'i'},
+	{'@': 'a', '$': 's', '!': 'i', '€': 'e', '£': 'i',
+		'+': 't', '¥': 'y', '¢': 'c', '§': 's', '†': 't',
+		'|': 'l', '¡': 'i'},
+}
 
 // foldLeetSymbols folds leet-symbol runs to letters when they
 // touch a letter, allowing spaces between the chunks (p@ssword,
-// pa$$word, $ecret, @pi key, p!n, and the spaced-chunk forms
-// pa $$ word, $ ecret, @ pi key, p ! n), for label matching
+// pa$$word, $ecret, @pi key, p!n, s£cret, secre+, and the
+// spaced-chunk forms pa $$ word, $ ecret, @ pi key, p ! n),
+// for label matching
 // only — format detectors keep the original punctuation (URL
 // credentials, emails, prices: "$ 100" has no letter neighbour
 // and does not fold). It runs as a second label-scan pass, so
 // the unfolded tokenisation (api@key -> api + key) still
 // matches too.
-func foldLeetSymbols(text string) string {
+func foldLeetSymbols(text string, leetSymbols map[rune]rune) string {
 	runes := []rune(text)
 	out := make([]rune, len(runes))
 	copy(out, runes)
@@ -851,10 +1113,14 @@ func gateTokens(text string, splitCamel bool) []string {
 	return out
 }
 
-// leetFold folds digit-for-letter substitutions (passw0rd,
-// s3cret). Only applied to tokens containing a letter, and only
-// as an extra candidate form — the original token always stays.
-func leetFold(tok string) string {
+// leetFoldVariants folds digit-for-letter substitutions
+// (passw0rd, s3cret, and the digit-letter edges 9ate / 6ate
+// code/key). Ambiguous digits yield every reading (6 = g/b,
+// 9 = g/q, 1 = i/l, 2 = z/s, 7 = t/l), chosen per digit type
+// so a token's variants stay bounded. Only applied to tokens
+// containing a letter, and only as extra candidate forms —
+// the original token always stays.
+func leetFoldVariants(tok string) []string {
 	hasLetter := false
 	for _, r := range tok {
 		if unicode.IsLetter(r) {
@@ -863,27 +1129,74 @@ func leetFold(tok string) string {
 		}
 	}
 	if !hasLetter {
-		return tok
+		return nil
 	}
-	return strings.Map(func(r rune) rune {
-		switch r {
-		case '0':
-			return 'o'
-		case '1':
-			return 'i'
-		case '3':
-			return 'e'
-		case '4':
-			return 'a'
-		case '5':
-			return 's'
-		case '7':
-			return 't'
-		case '8':
-			return 'b'
+	choices := map[rune]string{
+		'0': "o", '1': "il", '2': "zs", '3': "e", '4': "a",
+		'5': "s", '6': "gb", '7': "tl", '8': "b", '9': "gq",
+	}
+	var types []rune
+	seen := map[rune]bool{}
+	for _, r := range tok {
+		if _, ok := choices[r]; ok && !seen[r] {
+			seen[r] = true
+			types = append(types, r)
 		}
-		return r
-	}, tok)
+	}
+	if len(types) == 0 {
+		return nil
+	}
+	apply := func(pick map[rune]rune) string {
+		return strings.Map(func(r rune) rune {
+			if c, ok := pick[r]; ok {
+				return c
+			}
+			return r
+		}, tok)
+	}
+	base := map[rune]rune{}
+	product := 1
+	for _, d := range types {
+		base[d] = rune(choices[d][0])
+		product *= len(choices[d])
+	}
+	if product > 64 {
+		// Bound the fan-out: the base reading plus each
+		// single-type alternative.
+		out := []string{apply(base)}
+		for _, d := range types {
+			for _, c := range choices[d][1:] {
+				pick := map[rune]rune{}
+				for k, v := range base {
+					pick[k] = v
+				}
+				pick[d] = c
+				out = append(out, apply(pick))
+			}
+		}
+		return out
+	}
+	// Cartesian product over digit types, built as pick maps
+	// encoded in strings parallel to types.
+	picks := []string{""}
+	for _, d := range types {
+		var next []string
+		for _, prefix := range picks {
+			for _, c := range choices[d] {
+				next = append(next, prefix+string(c))
+			}
+		}
+		picks = next
+	}
+	var out []string
+	for _, pickStr := range picks {
+		pick := map[rune]rune{}
+		for i, d := range types {
+			pick[d] = []rune(pickStr)[i]
+		}
+		out = append(out, apply(pick))
+	}
+	return out
 }
 
 // tokenForms returns every canonical form of a token: itself,
@@ -948,9 +1261,7 @@ func tokenForms(tok string) []string {
 				}
 			}
 		}
-		if lf := leetFold(cur); lf != cur {
-			variants = append(variants, lf)
-		}
+		variants = append(variants, leetFoldVariants(cur)...)
 		for _, v := range variants {
 			if v != "" && !seen[v] {
 				seen[v] = true
@@ -970,8 +1281,12 @@ func labelScan(text string) (string, bool) {
 	if cat, ok := labelScanOnce(text); ok {
 		return cat, true
 	}
-	if folded := foldLeetSymbols(text); folded != text {
-		return labelScanOnce(folded)
+	for _, fold := range leetSymbolFolds {
+		if folded := foldLeetSymbols(text, fold); folded != text {
+			if cat, ok := labelScanOnce(folded); ok {
+				return cat, true
+			}
+		}
 	}
 	return "", false
 }
@@ -1045,23 +1360,39 @@ func labelScanOnce(text string) (string, bool) {
 				}
 			}
 		}
-		// Weak label + digit-bearing value beside it.
+		// Weak label + digit value beside it, any grouping or
+		// length: a digit-bearing token within three tokens
+		// either side refuses, whether it is a short value
+		// (card 421, card ending 421), the first chunk of a
+		// split value (card 42 42 42 42), or glued to the
+		// label (card421). The one exemption is a bare year
+		// in prose position — not adjacent to the label —
+		// so "my card ends in 2028" and "passport expires
+		// 2028" stay allowed; an adjacent year (card 2028)
+		// still reads as a value and refuses.
 		for _, form := range forms[i] {
 			cat, weak := weakLabels[form]
 			if !weak {
 				continue
 			}
-			if i > 0 && digitBearingValue(toks[i-1]) {
+			if hasDigit(toks[i]) {
 				return cat, true
 			}
-			for k := i + 1; k < len(toks) && k <= i+3; k++ {
-				if copulaWords[toks[k]] {
+			for k := i - 3; k <= i+3; k++ {
+				if k == i || k < 0 || k >= len(toks) {
 					continue
 				}
-				if digitBearingValue(toks[k]) {
-					return cat, true
+				if !hasDigit(toks[k]) {
+					continue
 				}
-				break
+				dist := k - i
+				if dist < 0 {
+					dist = -dist
+				}
+				if dist > 1 && bareYear(toks[k]) {
+					continue
+				}
+				return cat, true
 			}
 		}
 		// combination/combo with a lock-context word within
@@ -1111,10 +1442,19 @@ func labelScanOnce(text string) (string, bool) {
 	return "", false
 }
 
-// copulaWords may sit between a weak label and its value.
-var copulaWords = map[string]bool{
-	"is": true, "are": true, "was": true, "were": true,
-	"be": true, "equals": true,
+// bareYear reports whether a token is exactly a year
+// (1900-2099): ordinary prose beside a weak label, not a
+// value, unless it sits immediately beside the label.
+func bareYear(tok string) bool {
+	if len(tok) != 4 || tok < "1900" || tok > "2099" {
+		return false
+	}
+	for _, r := range tok {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // digitBearingValue reports whether a token looks like a value
@@ -1137,19 +1477,7 @@ func strongDigitValue(tok string) bool {
 	if !digitBearingValue(tok) {
 		return false
 	}
-	if len(tok) == 4 {
-		year := true
-		for _, r := range tok {
-			if r < '0' || r > '9' {
-				year = false
-				break
-			}
-		}
-		if year && tok >= "1900" && tok <= "2099" {
-			return false
-		}
-	}
-	return true
+	return !bareYear(tok)
 }
 
 func hasForm(forms []string, wants ...string) bool {
@@ -1194,37 +1522,46 @@ var (
 			`|ssh-(?:rsa|ed25519) [A-Za-z0-9+/=]{40,}`) // SSH public key blob
 	hexKeyRe = regexp.MustCompile(`\b(?:0x)?[0-9a-fA-F]{32,}\b`)
 	// Grouped hex key material (deadbeef-cafebabe-…, dead beef
-	// cafe babe …, de ad be ef …, a PGP fingerprint, 0x-prefixed
-	// groups): groups of 2+ hex digits, optionally 0x-prefixed,
-	// joined by any separator run, 32+ hex digits in total
-	// (checked in formatScan). A MAC address is 12 hex digits
-	// and stays innocent; the IPv6 shape (eight colon groups
-	// of <=4) is exempted in formatScan.
-	groupedHexRe = regexp.MustCompile(`\b(?:0[xX])?[0-9a-fA-F]{2,}(?:[^0-9A-Za-z]+(?:0[xX])?[0-9a-fA-F]{2,})+\b`)
-	hexGroupRe   = regexp.MustCompile(`(?:0[xX])?([0-9a-fA-F]+)`)
+	// cafe babe …, de ad be ef …, single-char groups
+	// d e a d …, a PGP fingerprint, 0x-prefixed groups):
+	// groups of 1+ hex digits, optionally 0x-prefixed, joined
+	// by any separator run, 32+ hex digits in total (checked
+	// in formatScan). A MAC address is 12 hex digits and stays
+	// innocent; the IPv6 shape (eight colon groups of <=4) is
+	// exempted in formatScan.
+	groupedHexRe = regexp.MustCompile(`\b(?:0[xX])?[0-9a-fA-F]+(?:[^0-9A-Za-z]+(?:0[xX])?[0-9a-fA-F]+)+\b`)
+	// Escaped byte strings: 16+ \xXX / \u00XX / &#xXX; escapes
+	// are 128+ bits of key material in escape clothing.
+	escapedBytesRe = regexp.MustCompile(`(?i)(?:\\x[0-9a-f]{2}|\\u00[0-9a-f]{2}|&#x[0-9a-f]{2};?){16,}`)
+	hexGroupRe     = regexp.MustCompile(`(?:0[xX])?([0-9a-fA-F]+)`)
 	// Base32 TOTP secret: 16+ chars of the base32 alphabet,
-	// either case, single or grouped in 2-8 char groups joined
-	// by space/dash/dot/slash/underscore/colon runs;
+	// either case, single or grouped in groups of any size
+	// (single-char groups J B S W …, groups longer than 8)
+	// joined by any separator run (+ * # ~ = @ … included);
 	// formatScan also requires 2+ digits and a non-English
-	// chunk shape, so a long English word stays innocent.
-	base32Re        = regexp.MustCompile(`\b[A-Za-z2-7]{16,64}\b`)
-	base32GroupedRe = regexp.MustCompile(`\b[A-Za-z2-7]{2,8}(?:[- ./_:,;|\s]+[A-Za-z2-7]{2,8})+\b`)
+	// chunk shape, so ordinary prose stays innocent.
+	base32Re        = regexp.MustCompile(`\b[A-Za-z2-7]{16,}\b`)
+	base32GroupedRe = regexp.MustCompile(`\b[A-Za-z2-7]+(?:[^0-9A-Za-z]+[A-Za-z2-7]+)+\b`)
 	// Discord-token shape: base64 user id (M/N…), 6-char
 	// timestamp segment, 27+ char HMAC segment.
 	discordRe = regexp.MustCompile(`\b[MN][A-Za-z0-9_-]{23,}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}\b`)
 	uuidRe    = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
 	// SSN / NRIC shapes with any separator run (multi-space,
 	// " - ", double hyphen, dot, slash, …).
-	ssnRe  = regexp.MustCompile(`\b\d{3}[^0-9A-Za-z]+\d{2}[^0-9A-Za-z]+\d{4}\b`)
-	nricRe = regexp.MustCompile(`(?i)\b[STFGM][^0-9A-Za-z]*\d{7}[^0-9A-Za-z]*[A-Z]\b`)
+	ssnRe = regexp.MustCompile(`\b\d{3}[^0-9A-Za-z]+\d{2}[^0-9A-Za-z]+\d{4}\b`)
+	// NRIC with the digits grouped any way, single-char
+	// groups included (S 1 2 3 4 5 6 7 A, S+1234567+A).
+	nricRe = regexp.MustCompile(`(?i)\b[STFGM](?:[^0-9A-Za-z]*\d){7}[^0-9A-Za-z]*[A-Z]\b`)
 	ibanRe = regexp.MustCompile(`(?i)\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]{4}){2,7}(?:[ ]?[A-Z0-9]{1,3})?\b`)
 	// Digit runs with any grouping separator run, unbounded
 	// (space, dash, dot, slash, colon, semicolon, pipe, star,
-	// hash, tab, newline, " - - ", five spaces, ".....", …);
-	// letters and '+' break the run, so prose and the E.164
-	// '+' prefix stay outside it. The total digit count
-	// decides (see formatScan).
-	digitRunRe = regexp.MustCompile(`\d[0-9]*(?:[^0-9A-Za-z+]+[0-9]+)*`)
+	// hash, '+', tab, newline, " - - ", five spaces, ".....",
+	// …); letters break the run, so prose stays outside it.
+	// A leading '+' is not part of the run, so the E.164
+	// allowance in formatScan still sees it; an interior '+'
+	// is a grouping separator (4242+4242+4242+4242). The
+	// total digit count decides (see formatScan).
+	digitRunRe = regexp.MustCompile(`\d[0-9]*(?:[^0-9A-Za-z]+[0-9]+)*`)
 	entropyRe  = regexp.MustCompile(`[A-Za-z0-9+/=_-]{20,}`)
 )
 
@@ -1232,6 +1569,7 @@ var (
 func formatScan(text string) (string, bool) {
 	if pemHeaderRe.MatchString(text) || extraFormatRe.MatchString(text) ||
 		hexKeyRe.MatchString(text) || uuidRe.MatchString(text) ||
+		escapedBytesRe.MatchString(text) ||
 		discordRe.MatchString(text) {
 		return "credential", true
 	}
@@ -1263,6 +1601,9 @@ func formatScan(text string) (string, bool) {
 		}
 	}
 	for _, m := range base32GroupedRe.FindAllString(text, -1) {
+		if groupedBase32Prose(m) {
+			continue
+		}
 		stripped := strings.Map(func(r rune) rune {
 			if unicode.IsLetter(r) || unicode.IsDigit(r) {
 				return r
@@ -1319,14 +1660,14 @@ func formatScan(text string) (string, bool) {
 	return "", false
 }
 
-// base32Like reports whether a base32-alphabet string (16-64
+// base32Like reports whether a base32-alphabet string (16+
 // chars, separators already stripped) looks like a TOTP secret:
 // at least two digits, and not English-chunked. A word-shaped
 // token (HELLO2WORLD3EXAMPLE) splits by its digits into chunks
 // that each carry a vowel; a random base32 secret's chunks
 // almost never all do (JBSWY3DPEHPK3PXP: JBSWY has no vowel).
 func base32Like(s string) bool {
-	if len(s) < 16 || len(s) > 64 {
+	if len(s) < 16 {
 		return false
 	}
 	digits, vowels := 0, 0
@@ -1367,6 +1708,48 @@ func base32Like(s string) bool {
 		}
 	}
 	return true
+}
+
+// groupedBase32Prose reports whether a grouped base32-alphabet
+// match is ordinary prose rather than a grouped secret: at
+// least two groups are word-like (3+ letters, vowel ratio at
+// least 0.3, digits only at an edge — "client", "sunshine42").
+// A grouped secret's chunks (JBSW, Y3DP, EHPK, 3PXP, or
+// single letters) are consonant clusters, not words, so
+// "client id is sunshine42" stays allowed while every
+// grouping of a real secret still refuses.
+func groupedBase32Prose(m string) bool {
+	wordLike := 0
+	for _, group := range strings.FieldsFunc(m, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	}) {
+		letters, vowels := 0, 0
+		firstLetter, lastLetter := -1, -1
+		runes := []rune(group)
+		for i, r := range runes {
+			if unicode.IsLetter(r) {
+				if firstLetter < 0 {
+					firstLetter = i
+				}
+				lastLetter = i
+				letters++
+				if strings.ContainsRune("aeiouAEIOU", r) {
+					vowels++
+				}
+			}
+		}
+		edgeDigits := true
+		for i, r := range runes {
+			if unicode.IsDigit(r) && i > firstLetter && i < lastLetter {
+				edgeDigits = false
+			}
+		}
+		if letters >= 3 && edgeDigits &&
+			float64(vowels)/float64(letters) >= 0.3 {
+			wordLike++
+		}
+	}
+	return wordLike >= 2
 }
 
 // highEntropyToken: 20+ chars, at least three character classes

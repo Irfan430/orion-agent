@@ -235,36 +235,46 @@ syntax never rescues anything:
    small-cap/ligature/diacritic forms (Latin Extended A/B,
    Vietnamese, IPA lookalikes), every Unicode digit form
    (decimal-digit scripts and superscript/subscript/enclosed
-   digits) and Cyrillic/Greek/Armenian/Cherokee confusables
-   fold to ASCII/Latin; case folds before camelCase splitting;
+   digits) and confusables (Cyrillic/Greek/Armenian/
+   Cherokee, letterlike symbols, Greek symbol forms,
+   Cyrillic Extended, Latin Extended-D) fold to ASCII/Latin; case folds before camelCase splitting;
    and every token matches under its canonical forms (plural,
-   leading/trailing/interior digits, leet digit and @/$/!/€
-   symbol runs including spaced chunks, ligature collapse,
-   Bengali suffix trimming as one iterative class — classifier/
-   plural/case endings, emphatic -ই/-ও/-তো stacks, attached
-   postpositions) — for phrase tokens too, and labels split
+   leading/trailing/interior digits, leet digit readings
+   (6/9 edges included) and @/$/!/€/£/+ symbol runs
+   including spaced chunks, ligature collapse, Bengali
+   suffix trimming as one iterative class — classifier/
+   plural/case endings, emphatic/question particles
+   -ই/-ও/-তো/-নাকি/-কি/-যে/-ইবা, glued copula
+   -হলো/-আছে/-নেই, attached postpositions) — for phrase tokens too, and labels split
    into chunks rejoin over a sliding window sized by joined
    length, so "api keys", "apikey", "t w o f a c t o r c o d e",
    "PaSsWoRd", "pấssword" and "পাসওয়ার্ডটাইতো" refuse exactly
    like "api key". Bare
    "key"/"চাবি" and bare "combination"/"combo" are ordinary
-   words and only refuse in secret phrases/contexts (physical-
+   words and only refuse in secret phrases/contexts (the
+   Bengali transliteration phrases …কী/…কোড are derived from
+   the English lexicon, so parity holds by construction;
+   physical-
    key mentions refuse too — physical and digital keys are
    lexically indistinguishable, the safe direction); weak
    labels seed/wallet/card/account/passport/routing/swift and
    Bengali কার্ড/অ্যাকাউন্ট/পাসপোর্ট/ওয়ালেট/সিড only refuse
-   with a digit-bearing value anywhere in the field (a bare
-   year is not a value, so "my passport expires in 2028"
-   passes); bare "cookie" and "client
+   with a digit value — a strong non-year digit-bearing
+   token anywhere in the field, or any digit-bearing token
+   of any length/grouping beside the label ("card 421",
+   "card 42 42 42 42"); a bare year in prose position is not
+   a value, so "my passport expires in 2028" passes; bare "cookie" and "client
    id" (a public identifier) stay allowed, "session id"/
    "session cookie" refuse as bearer-equivalent.
 2. **Format/entropy detectors** for unlabeled secrets: known
    key/token formats (sk-…, ghp_/github_pat_, AKIA…, xox[baprs]-,
    Bearer …, JWT, PEM blocks, Discord-token shape, base32
-   TOTP secrets grouped with any common separator, …), hex
-   key material (grouped in 2+ digit groups or 0x-prefixed
-   groups, or not), UUIDs, long digit sequences (12+ digits
-   in any grouping, separator runs unbounded; dates, times
+   TOTP secrets grouped in groups of any size with any
+   separator, …), hex key material (grouped in groups of
+   any size, single-char groups and \x-escaped bytes
+   included, or not), UUIDs, long digit sequences (12+
+   digits in any grouping, '+' included, separator runs
+   unbounded; dates, times
    and phone numbers stay allowed,
    including E.164 "+880…" numbers and non-Luhn
    order/tracking/ISBN numbers in labelled context — a
