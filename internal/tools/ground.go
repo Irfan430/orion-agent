@@ -328,11 +328,16 @@ type groundSummary struct {
 	// means the annotated image was described by the aux vision
 	// model and no image is returned; "none" means text elements
 	// only (no vision route); "main" means the image is returned.
-	VisionRoute      string `json:"vision_route,omitempty"`
-	AuxProvider      string `json:"aux_provider,omitempty"`
-	AuxModel         string `json:"aux_model,omitempty"`
-	Description      string `json:"description,omitempty"`
-	DescriptionError string `json:"description_error,omitempty"`
+	// VisionRouteDetail refines "none" without breaking parsers
+	// of vision_route: "capture-failed-aux-unreached" (a route
+	// exists, named in AuxProvider/AuxModel, but the capture
+	// failed so no image reached it) vs "no-aux-configured".
+	VisionRoute       string `json:"vision_route,omitempty"`
+	VisionRouteDetail string `json:"vision_route_detail,omitempty"`
+	AuxProvider       string `json:"aux_provider,omitempty"`
+	AuxModel          string `json:"aux_model,omitempty"`
+	Description       string `json:"description,omitempty"`
+	DescriptionError  string `json:"description_error,omitempty"`
 }
 
 // groundWindowSummary is one window's share of a grounding
@@ -1635,6 +1640,15 @@ func (t *groundTool) ExecuteResult(ctx context.Context, args json.RawMessage) (T
 		summary.ScreenshotError = shotErr.Error()
 		if mainModelBlind(ctx) {
 			summary.VisionRoute = "none"
+			if t.aux.available() {
+				// The route exists; the capture failure is
+				// the blocker, not missing aux config.
+				summary.VisionRouteDetail = "capture-failed-aux-unreached"
+				summary.AuxProvider = t.aux.Provider
+				summary.AuxModel = t.aux.Model
+			} else {
+				summary.VisionRouteDetail = "no-aux-configured"
+			}
 		} else {
 			summary.VisionRoute = "main"
 		}
@@ -1697,6 +1711,7 @@ func (t *groundTool) ExecuteResult(ctx context.Context, args json.RawMessage) (T
 		// Text elements only: coordinates stay usable, no image
 		// bytes reach the text-only model or history.
 		summary.VisionRoute = "none"
+		summary.VisionRouteDetail = "no-aux-configured"
 		text, err := json.Marshal(summary)
 		if err != nil {
 			return failed("cannot encode the grounding summary: %v", err)

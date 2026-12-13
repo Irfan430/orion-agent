@@ -634,21 +634,26 @@ func imageGenDeps(cfg *config.Config) tools.ImageGenDeps {
 // deps; the tools capture first and deny only the description.
 // A provider that fails to build yields zero deps (explicit
 // misconfig already failed config validation at load).
-func auxVisionDeps(cfg *config.Config) tools.AuxVisionDeps {
+// resolveAuxVision is the single route resolution auxVisionDeps
+// and AuxVisionRoute (config show) share, so the printed route can
+// never drift from the route the tools would use. Source is
+// "explicit" or "auto-discovered"; when ok is false, reason says
+// why no route resolved (never a secret).
+func resolveAuxVision(cfg *config.Config) (entry config.ProviderConfig, providerName, modelName, source, reason string, ok bool) {
 	if cfg == nil {
-		return tools.AuxVisionDeps{}
+		return entry, "", "", "", "no config loaded", false
 	}
 	providerName, modelName, explicit := cfg.AuxVisionSettings()
-	var entry config.ProviderConfig
-	var found bool
 	if explicit {
-		providerName, modelName, err := cfg.ResolveProviderModel(providerName, modelName)
+		var err error
+		providerName, modelName, err = cfg.ResolveProviderModel(providerName, modelName)
 		if err != nil {
-			return tools.AuxVisionDeps{}
+			return entry, "", "", "", "explicit aux_vision does not resolve to a configured provider/model", false
 		}
+		var found bool
 		entry, found = lookupEntry(cfg, providerName)
 		if !found {
-			return tools.AuxVisionDeps{}
+			return entry, "", "", "", "explicit aux_vision does not resolve to a configured provider/model", false
 		}
 		entry.Name = providerName
 		// Pin rule (side_calls precedent): an explicit model
@@ -660,11 +665,37 @@ func auxVisionDeps(cfg *config.Config) tools.AuxVisionDeps {
 			entry.FreePool = &fp
 		}
 		entry.Model = modelName
-	} else {
-		entry, providerName, modelName, found = discoverAuxVision(cfg)
-		if !found {
-			return tools.AuxVisionDeps{}
-		}
+		return entry, providerName, modelName, "explicit", "", true
+	}
+	var found bool
+	entry, providerName, modelName, found = discoverAuxVision(cfg)
+	if !found {
+		return entry, "", "", "", "no keyed vision-capable provider entry to auto-discover (set \"aux_vision\" to pin a route)", false
+	}
+	return entry, providerName, modelName, "auto-discovered", "", true
+}
+
+// AuxVisionRoute reports the resolved aux-vision route for
+// operator surfaces (`orion config show`): provider/model plus
+// source ("explicit"/"auto-discovered"), or ok=false with the
+// reason no route resolved. The provider build is checked too, so
+// a route that would yield zero deps is reported as none, not
+// claimed. No secret is ever returned.
+func AuxVisionRoute(cfg *config.Config) (providerName, modelName, source, reason string, ok bool) {
+	entry, providerName, modelName, source, reason, ok := resolveAuxVision(cfg)
+	if !ok {
+		return "", "", "", reason, false
+	}
+	if _, err := model.NewProvider(ModelProviderConfig(entry)); err != nil {
+		return "", "", "", "resolved aux provider failed to build", false
+	}
+	return providerName, modelName, source, "", true
+}
+
+func auxVisionDeps(cfg *config.Config) tools.AuxVisionDeps {
+	entry, providerName, modelName, _, _, ok := resolveAuxVision(cfg)
+	if !ok {
+		return tools.AuxVisionDeps{}
 	}
 	provider, err := model.NewProvider(ModelProviderConfig(entry))
 	if err != nil {

@@ -604,14 +604,14 @@ func cmdConfig(args []string) error {
 			fmt.Printf("side_calls: %s/%s tasks=%s escalate=%v\n", s.Provider, modelName, strings.Join(s.Tasks, ","), s.Escalate)
 		}
 		// Aux vision route for screenshot/ground on a text-only
-		// main model. Unconfigured means auto-discovery.
-		if p, m, ok := cfg.AuxVisionSettings(); !ok {
-			fmt.Printf("aux_vision: auto-discovery (not configured)\n")
+		// main model: the RESOLVED route (explicit or
+		// auto-discovered), or none with the reason — printing
+		// only "auto-discovery (not configured)" read as no route
+		// even when discovery had resolved one. Never a secret.
+		if p, m, source, reason, ok := app.AuxVisionRoute(cfg); ok {
+			fmt.Printf("aux_vision: %s/%s (%s)\n", p, m, source)
 		} else {
-			if m == "" {
-				m = "(provider's configured model)"
-			}
-			fmt.Printf("aux_vision: %s/%s\n", p, m)
+			fmt.Printf("aux_vision: none (%s)\n", reason)
 		}
 		// M-E7: multi-agent rooms state (opt-in, CLI-only).
 		if cfg.RoomsEnabled() {
