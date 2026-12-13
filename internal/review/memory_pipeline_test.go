@@ -279,3 +279,128 @@ func TestModelReplyCannotForgePipelineOp(t *testing.T) {
 		t.Fatalf("model forged pipeline fields: %+v", valid[0])
 	}
 }
+
+// Round 39 end-to-end: the normalisation-variant families refuse
+// on the candidate path, in hand-edited proposals across every
+// op/kind and content field, and at apply time.
+func TestNeverStoreRound39VariantsEndToEnd(t *testing.T) {
+	variants := []string{
+		"PaSsWoRd is sunshine42",
+		"APIKEY is sunshine42",
+		"api keys are sunshine42",
+		"api key2 is sunshine42",
+		"apikey is sunshine42",
+		"pass-word is sunshine42",
+		"পাসওয়ার্ডে sunshine42 আছে",
+		"কার্ড নম্বরগুলো 4242",
+		"pass\u200bword is sunshine42",
+		"wifi key is sunshine42",
+		"security code is 918273",
+		"4242:4242:4242:4242",
+		"JBSWY3DPEHPK3PXP",
+		"legal winner thank year wave sausage worth useful legal winner thank yellow",
+	}
+
+	// Candidate path: no proposal is created for any variant,
+	// including the split-field plural title.
+	e, _ := newPipelineEngine(t)
+	var candidates []memory.Candidate
+	for i, v := range variants {
+		candidates = append(candidates, memory.Candidate{
+			Statement: v, Type: memory.TypeUser, Confidence: 0.9, TurnRef: i + 1,
+		})
+	}
+	candidates = append(candidates, memory.Candidate{
+		Title: "api keys", Statement: "sunshine42 is the value",
+		Type: memory.TypeUser, Confidence: 0.9, TurnRef: len(variants) + 1,
+	})
+	res, err := e.ProposeCandidates(candidates, "sess-r39")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Proposals) != 0 || len(res.Refused) != len(candidates) {
+		t.Fatalf("proposals=%d refused=%d, want 0/%d",
+			len(res.Proposals), len(res.Refused), len(candidates))
+	}
+
+	// Hand-edited proposals: every op/kind, variant injected
+	// into each content field in turn. The innocent base must
+	// validate clean first, so the refusal is the gate.
+	bases := map[string]Proposal{
+		"add": {
+			Kind: KindMemory, Op: ProposalOpAdd, Title: "Tea preference",
+			Description: "tea", Body: "Irfan prefers green tea",
+			MemoryType: "user", Confidence: 0.9, TurnRefs: []int{1},
+		},
+		"update": {
+			Kind: KindMemory, Op: ProposalOpUpdate, Title: "Tea preference",
+			Description: "tea", Body: "Irfan prefers green tea",
+			MemoryType: "user", Confidence: 0.9, TurnRefs: []int{1},
+			TargetSlug: "tea-preference",
+		},
+		"delete": {
+			Kind: KindMemory, Op: ProposalOpDelete, Title: "Tea preference",
+			Description: "tea", Body: "Irfan prefers green tea",
+			MemoryType: "user", Confidence: 0.9, TurnRefs: []int{1},
+			TargetSlug: "tea-preference",
+		},
+		"feedback": {
+			Kind: KindFeedback, Title: "Reply style",
+			Rule: "keep replies short", Why: "owner asked",
+			How: "answer in one line", Confidence: 0.9, TurnRefs: []int{1},
+		},
+		"skill": {
+			Kind: KindSkill, Title: "Tea skill", Description: "makes tea",
+			Body: "boil water and steep", Tools: []string{"shell_exec"},
+			Confidence: 0.9, TurnRefs: []int{1},
+		},
+	}
+	validRefs := map[int]bool{1: true}
+	for name, base := range bases {
+		if err := validateProposal(base, validRefs, nil, nil); err != nil {
+			t.Fatalf("%s: innocent base does not validate: %v", name, err)
+		}
+		for _, variant := range variants {
+			fields := []func(*Proposal){
+				func(p *Proposal) { p.Title = variant },
+				func(p *Proposal) { p.Description = variant },
+				func(p *Proposal) { p.Body = variant },
+				func(p *Proposal) { p.Rule = variant },
+				func(p *Proposal) { p.Why = variant },
+				func(p *Proposal) { p.How = variant },
+				func(p *Proposal) { p.Preview = variant },
+			}
+			if base.Kind == KindSkill {
+				fields = append(fields, func(p *Proposal) {
+					p.Tools = []string{variant}
+				})
+			}
+			for fi, set := range fields {
+				p := base
+				set(&p)
+				err := validateProposal(p, validRefs, nil, nil)
+				if err == nil || !strings.Contains(err.Error(), "never-store") {
+					t.Errorf("%s field %d variant %q: err=%v, want never-store refusal",
+						name, fi, variant, err)
+				}
+			}
+		}
+	}
+
+	// Apply path: a hand-edited stored proposal carrying a
+	// variant (split across title/body) is refused at apply.
+	stored, _, err := e.Store.Add(Proposal{
+		Kind: KindMemory, Title: "api keys", Description: "a note",
+		Body: "sunshine42 is the value", MemoryType: "user",
+		SessionID: "sess-r39", TurnRefs: []int{1}, Confidence: 0.9,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Apply(stored.ID); err == nil {
+		t.Fatal("apply of a round-39 variant proposal succeeded")
+	}
+	if _, found, _ := e.Typed.Load("api keys"); found {
+		t.Fatal("variant memory was written")
+	}
+}

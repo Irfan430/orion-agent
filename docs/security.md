@@ -226,16 +226,35 @@ syntax never rescues anything:
    whatever the syntax. An innocent mention ("the password is
    hard to remember") refuses too; that is the accepted cost of
    a gate that cannot be talked around. Matching is
-   word-boundary aware, so shipping/tokenize/secretary pass.
-   Bare "key"/"চাবি" and bare "combination"/"combo" are ordinary
-   words and only refuse in secret phrases/contexts.
+   word-boundary aware, so shipping/tokenize/secretary pass,
+   and normalisation runs first: zero-width characters are
+   stripped, fullwidth/digit-script/homoglyph forms fold to
+   ASCII/Latin, case folds before camelCase splitting, and
+   every token matches under its canonical forms (plural,
+   trailing digits, leet, Bengali suffix trimming) — for
+   phrase tokens too, so "api keys", "apikey", "pass-word",
+   "PaSsWoRd" and "কার্ড নম্বরগুলো" refuse exactly like
+   "api key". Bare "key"/"চাবি" and bare "combination"/"combo"
+   are ordinary words and only refuse in secret
+   phrases/contexts; bare "cookie" and "client id" (a public
+   identifier) stay allowed, "session id"/"session cookie"
+   refuse as bearer-equivalent.
 2. **Format/entropy detectors** for unlabeled secrets: known
    key/token formats (sk-…, ghp_/github_pat_, AKIA…, xox[baprs]-,
-   Bearer …, JWT, PEM blocks, …), hex key material, UUIDs,
-   long digit sequences (12+ digits; dates, times and phone
-   numbers stay allowed), SSN/NRIC/IBAN shapes, mnemonic word
-   runs, and a high-entropy token heuristic (20+ chars, mixed
-   classes, Shannon entropy ≥ 4.3 bits/char).
+   Bearer …, JWT, PEM blocks, Discord-token shape, base32
+   TOTP secrets, …), hex key material (grouped or not),
+   UUIDs, long digit sequences (12+ digits in any common
+   grouping; dates, times and phone numbers stay allowed,
+   including E.164 "+880…" numbers and non-Luhn
+   order/tracking/ISBN numbers in labelled context — a
+   Luhn-valid card-length run refuses whatever its label),
+   SSN/NRIC/IBAN shapes, mnemonic word runs, and a
+   high-entropy token heuristic (20+ chars, mixed classes,
+   Shannon entropy ≥ 4.3 bits/char). Threshold edges just
+   below the detectors (31-char hex, bare 9-digit runs,
+   sub-20-char tokens, lowercase base32) stay allowed by
+   design; a 12-short-noun list refuses like a mnemonic,
+   the safe direction without embedding the BIP39 wordlist.
 
 **Documented residual:** a bare unlabeled low-entropy value
 with no label lexeme and no secret format is out of scanner

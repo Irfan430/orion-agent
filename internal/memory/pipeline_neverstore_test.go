@@ -224,3 +224,234 @@ func TestNeverStoreInnocentCorpusAccepted(t *testing.T) {
 		t.Fatalf("innocent acceptance rate %.3f below 0.95", rate)
 	}
 }
+
+// Round 39: normalisation/lexicon/format holes from the round-38
+// redesign review. Same criterion: a secret-label lexeme or a
+// secret format present in any case/separator/camelCase/plural/
+// digit-suffix/Bengali-suffix/concatenated/split/lookalike variant
+// refuses; no phrasing cases.
+func TestNeverStoreRound39LabelVariantsRefused(t *testing.T) {
+	refused := []string{
+		// Case variants: alternating case, acronym camelCase,
+		// all-caps concatenation.
+		"PaSsWoRd is sunshine42",
+		"APIKey is sunshine42",
+		"APIKEY is sunshine42",
+		"PRIVATEKEY is sunshine42",
+		"SEEDPHRASE is sunshine42",
+		// Plural phrase tokens.
+		"api keys are sunshine42",
+		"private keys are sunshine42",
+		"access keys are sunshine42",
+		"encryption keys are sunshine42",
+		"master keys are sunshine42",
+		"seed phrases are sunshine42",
+		"recovery phrases are sunshine42",
+		"verification codes are 918273",
+		"card numbers are 4242",
+		"account numbers are 12345678",
+		"bank accounts are sunshine42",
+		"passport numbers are A1234567",
+		"wallet seeds are sunshine42",
+		"combination locks are sunshine42",
+		"one-time codes are 918273",
+		"one time codes are 918273",
+		// Digit-suffix phrase tokens.
+		"api key2 is sunshine42",
+		"api key123 is sunshine42",
+		"seed phrase2 is sunshine42",
+		"card number2 is 4242",
+		"verification code2 is 918273",
+		"bank account2 is sunshine42",
+		// Concatenated labels, no separator.
+		"apikey is sunshine42",
+		"privatekey is sunshine42",
+		"secretkey is sunshine42",
+		"seedphrase is sunshine42",
+		"recoveryphrase is sunshine42",
+		"cardnumber is 4242",
+		"bankaccount is sunshine42",
+		"passportnumber is A1234567",
+		"verificationcode is 918273",
+		"accesstoken is sunshine42",
+		"authtoken is sunshine42",
+		"sessiontoken is sunshine42",
+		"walletseed is sunshine42",
+		"combinationlock is sunshine42",
+		"onetimecode is 918273",
+		// Lexeme split by a separator/space inside one field.
+		"pass-word is sunshine42",
+		"pass_word is sunshine42",
+		"pass.word is sunshine42",
+		"pass word is sunshine42",
+		"pass-phrase is sunshine42",
+		"pass phrase is sunshine42",
+		"pass-code is sunshine42",
+		"key-code is sunshine42",
+		// Bengali suffixes: locative, stacked plural/possessive,
+		// classifier, suffix on a phrase's second token.
+		"পাসওয়ার্ডে sunshine42 আছে",
+		"পাসওয়ার্ডগুলোর একটা sunshine42",
+		"পাসওয়ার্ডেরটা sunshine42",
+		"পিনে 4821 আছে",
+		"পিনগুলোর একটা 4821",
+		"টোকেনে sunshine42 আছে",
+		"টোকেনগুলোর একটা sunshine42",
+		"ওটিপিতে 918273 আছে",
+		"গোপনে sunshine42 আছে",
+		"পাসওয়ার্ডখানা sunshine42",
+		"কার্ড নম্বরগুলো 4242",
+		"অ্যাকাউন্ট নম্বরগুলো 12345678",
+		"ব্যাংক অ্যাকাউন্টগুলো sunshine42",
+		"পাসপোর্ট নম্বরগুলো A1234567",
+		"সিড ফ্রেজগুলো sunshine42",
+		"রিকভারি ফ্রেজগুলো sunshine42",
+		"কার্ড নম্বরটা 4242",
+		"অ্যাকাউন্ট নম্বরটা 12345678",
+		// Invisible / lookalike lexeme: zero-width space inside
+		// the word, Cyrillic а homoglyph.
+		"pass\u200bword is sunshine42",
+		"p\u0430ssword is sunshine42",
+		// Bounded-lexicon additions.
+		"wifi key is sunshine42",
+		"ssh key is sunshine42",
+		"signing key is sunshine42",
+		"door key is sunshine42",
+		"gate key is sunshine42",
+		"lock key is sunshine42",
+		"security code is 918273",
+		"access code is 918273",
+		"login code is 918273",
+		"auth code is 918273",
+		"recovery code is 918273",
+		"backup code is 918273",
+		"two-factor code is 918273",
+		"seed words are sunshine42",
+		"private seed is sunshine42",
+		"passkey is sunshine42",
+		// Session identifiers are bearer-equivalent (bounded P2
+		// decision; bare cookie / client id stay allowed).
+		"session id is sunshine42",
+		"session cookie is sunshine42",
+		// Leet / spaced obfuscation (bounded normalisation).
+		"passw0rd is sunshine42",
+		"p@ssword is sunshine42",
+		"p a s s w o r d is sunshine42",
+		// Fresh variants of the same families.
+		"APIKeys are sunshine42",
+		"wifi keys are sunshine42",
+		"security codes are 918273",
+		"session ids are sunshine42",
+		"পাসওয়ার্ডগুলোতে sunshine42",
+		"সিডফ্রেজ sunshine42",
+		"ｐａｓｓｗｏｒｄ is sunshine42",
+		"pαssword is sunshine42",
+	}
+	for _, text := range refused {
+		if cat, bad := NeverStoreCategory(text); !bad {
+			t.Errorf("NeverStoreCategory(%q) allowed, want refused", text)
+		} else if cat == "" {
+			t.Errorf("NeverStoreCategory(%q) refused with empty category", text)
+		}
+	}
+}
+
+func TestNeverStoreRound39FormatsRefused(t *testing.T) {
+	refused := []string{
+		// Grouped hex key material (32 hex digits).
+		"deadbeef-cafebabe-01234567-89abcdef",
+		"deadbeef cafebabe 01234567 89abcdef",
+		// 16-digit card, other separators.
+		"4242:4242:4242:4242",
+		"4242_4242_4242_4242",
+		"4242,4242,4242,4242",
+		"4242\n4242\n4242\n4242",
+		"4242\t4242\t4242\t4242",
+		// Fullwidth and Arabic-Indic digit runs.
+		"４２４２４２４２４２４２４２４２４２",
+		"٤٢٤٢٤٢٤٢٤٢٤٢٤٢٤٢٤٢",
+		// SSN with colon separators; lowercase NRIC.
+		"123:45:6789",
+		"s1234567a",
+		// Valid mnemonic shape with repeated words (9 distinct).
+		"legal winner thank year wave sausage worth useful legal winner thank yellow",
+		// Base32 TOTP secrets, 16 and 26 chars.
+		"JBSWY3DPEHPK3PXP",
+		"JBSWY3DPEHPK3PXPEHPK3PXPAB",
+		// Discord-token shape (assembled so push protection
+		// does not flag the fixture literal).
+		"MTIzNDU2Nzg5" + "MDEyMzQ1Njc4OTA" + ".Gabcde." +
+			"abcdefghijklmnopqrstuvwxyzABCDEFGHIJK",
+		// A Luhn-valid card refuses even labelled as an order
+		// number or carrying a phone-style '+' prefix.
+		"order number 4242424242424242",
+		"+4242424242424242",
+	}
+	for _, text := range refused {
+		if cat, bad := NeverStoreCategory(text); !bad {
+			t.Errorf("NeverStoreCategory(%q) allowed, want refused", text)
+		} else if cat == "" {
+			t.Errorf("NeverStoreCategory(%q) refused with empty category", text)
+		}
+	}
+}
+
+func TestNeverStoreRound39FieldsRefused(t *testing.T) {
+	refused := [][]string{
+		{"api keys", "sunshine42 is the value"}, // plural phrase in title
+		{"পাস", "ওয়ার্ডে sunshine42 আছে"},      // Bengali splice + suffix
+		{"API", "KEY is sunshine42"},            // caps splice
+		{"wifi", "key is sunshine42"},           // phrase across fields (joined)
+		{"Morning note", "security codes are 918273"},
+	}
+	for _, fields := range refused {
+		if cat, bad := NeverStoreCategoryFields(fields...); !bad {
+			t.Errorf("NeverStoreCategoryFields(%q) allowed, want refused", fields)
+		} else if cat == "" {
+			t.Errorf("NeverStoreCategoryFields(%q) refused with empty category", fields)
+		}
+	}
+}
+
+// Round-39 innocent side: labelled order/tracking/ISBN and
+// international phone numbers (non-Luhn, so not card-shaped)
+// stay allowed; the bounded lexicon additions must not swallow
+// their ordinary neighbours.
+func TestNeverStoreRound39InnocentAccepted(t *testing.T) {
+	innocent := []string{
+		"order number 123456789012",
+		"tracking 1234567890123456",
+		"isbn 978-3-16-148410-0",
+		"call +8801712345678 tonight",
+		"the house keys are in the drawer",
+		"chocolate cookie recipe from mum",
+		"client id is orion-app-2026",
+		"RESPONSIBILITIES at work are growing",
+		"server address 2001:0db8:85a3:0000:0000:8a2e:0370:7334 at home",
+		"mac address aa:bb:cc:dd:ee:ff on the router",
+		"the door is locked at night",
+		"security guard at the gate",
+		"backup plan for Sunday",
+		"recovery day after the race",
+		"login page is slow today",
+		"seedlings in the garden",
+		"private room at the clinic",
+		"signing the contract tomorrow",
+		"wifi is slow today",
+		"grades a b c d e f g in the report",
+		"পিন্টু আমার বন্ধু",
+		"meeting at 18:45 in room 404",
+		"price is 1,250 dollars total",
+		"call +880 1712 345678 tonight",
+		"the keys to the door are here",
+	}
+	accepted := 0
+	for _, text := range innocent {
+		if cat, bad := NeverStoreCategory(text); bad {
+			t.Errorf("NeverStoreCategory(%q) = %q, want allowed (false refusal)", text, cat)
+		} else {
+			accepted++
+		}
+	}
+	t.Logf("round-39 innocent acceptance: %d/%d", accepted, len(innocent))
+}
