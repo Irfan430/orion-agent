@@ -678,3 +678,319 @@ func TestNeverStoreRound40InnocentAccepted(t *testing.T) {
 	}
 	t.Logf("round-40 innocent acceptance: %d/%d", accepted, len(innocent))
 }
+
+// Round 41: normalisation/detector generality from the round-40
+// adversarial re-review. Same criterion, no phrasing cases:
+// Bengali suffix stacks (emphatic -তো, dialect/formal plurals,
+// classifiers, attached postpositions — one iterative suffix
+// class), chunk rejoin sized by joined length, compatibility/
+// confusable folding (squared/negative-circled, Vietnamese and
+// Latin Extended-B diacritics, IPA lookalikes, letterlike,
+// ligatures, cross-script confusables, foreign combining marks),
+// leet symbol chunks, bounded lexicon additions, weak labels
+// with a digit value anywhere in the field, and generalised
+// format grouping/separators/digit forms. Innocent side:
+// ordinary long Bengali prose must accept (mnemonic tokenisation
+// must not fragment Bengali words on vowel signs/virama).
+func TestNeverStoreRound41LabelVariantsRefused(t *testing.T) {
+	refused := []string{
+		// Bengali suffix stacks: -টাইতো / -টাওতো emphatic stacks.
+		"পাসওয়ার্ডটাইতো sunshine42",
+		"পিনটাইতো 4821",
+		"পাসওয়ার্ডটাওতো sunshine42",
+		"কার্ড নম্বরটাইতো 4242",
+		"সিড ফ্রেজগুলান sunshine42",
+		"লক কোডটাইতো 4821",
+		"গোপনটাইতো sunshine42",
+		// Dialect/formal plurals.
+		"পাসওয়ার্ডগুলান sunshine42",
+		"পাসওয়ার্ডগুলিন sunshine42",
+		"পাসওয়ার্ডসমূহ sunshine42",
+		"পাসওয়ার্ডসব sunshine42",
+		"পিনগুলান 4821",
+		// Classifiers.
+		"পিনটুকু 4821",
+		"পাসওয়ার্ডখান sunshine42",
+		// Attached postpositions.
+		"পাসওয়ার্ডথেকে sunshine42",
+		"পাসওয়ার্ডজন্য sunshine42",
+		"পাসওয়ার্ডমধ্যে sunshine42",
+		"পাসওয়ার্ডসঙ্গে sunshine42",
+		"পাসওয়ার্ডদিয়ে sunshine42",
+		"পাসওয়ার্ডছাড়া sunshine42",
+		"পাসওয়ার্ডকাছে sunshine42",
+		"টোকেনটারজন্য sunshine42",
+		// Chunk splits longer than the old 10-token window:
+		// rejoin is sized by joined length, not token count.
+		"t w o f a c t o r c o d e is 918273",
+		"v e r i f i c a t i o n c o d e is 918273",
+		"a u t h e n t i c a t o r c o d e is 918273",
+		"r e g i s t r a t i o n k e y is sunshine42",
+		"a c t i v a t i o n k e y is sunshine42",
+		"c o m b i n a t i o n l o c k is 4821",
+		"s o c i a l s e c u r i t y is sunshine42",
+		// Leet-symbol chunks separated by spaces.
+		"pa $$ word is sunshine42",
+		"p a $$ w o r d is sunshine42",
+		"$ ecret is sunshine42",
+		"@ pi key is sunshine42",
+		"p ! n is 4821",
+		// Compatibility / diacritic / confusable folds.
+		"🄿🄰🅂🅂🅆🄾🅁🄳 is sunshine42",
+		"🅟🅐🅢🅢🅦🅞🅡🅓 is sunshine42",
+		"🅿🅰🆂🆂🆆🅾🆁🅳 is sunshine42",
+		"pấssword is sunshine42",
+		"pảssword is sunshine42",
+		"passwớrd is sunshine42",
+		"sẹcret is sunshine42",
+		"passwơrd is sunshine42",
+		"secrɇt is sunshine42",
+		"passwoɍd is sunshine42",
+		"tokeƞ is sunshine42",
+		"pɐssword is sunshine42",
+		"pɒssword is sunshine42",
+		"sɛcret is sunshine42",
+		"səcret is sunshine42",
+		"passwɔrd is sunshine42",
+		"passwɵrd is sunshine42",
+		"℘assword is sunshine42",
+		"secreﬅ is sunshine42",
+		"pաssword is sunshine42",
+		"Ꮲassword is sunshine42",
+		// Non-Latin combining marks inside a Latin label.
+		"passwo\u05b0rd is sunshine42",
+		"passwo\u064brd is sunshine42",
+		"passwo\u0487rd is sunshine42",
+		"passwo\u093crd is sunshine42",
+		"passwo\u09bcrd is sunshine42",
+		// Leet.
+		"p!n is 4821",
+		// Bounded lexicon: code phrases.
+		"master code is 918273",
+		"admin code is 918273",
+		"entry code is 4821",
+		"unlock code is 4821",
+		"reset code is 918273",
+		"confirmation code is 918273",
+		"activation code is 918273",
+		"pairing code is 918273",
+		"encryption code is 918273",
+		// Bounded lexicon: key phrases.
+		"admin key is sunshine42",
+		"service key is sunshine42",
+		"server key is sunshine42",
+		"gpg key is sunshine42",
+		"pgp key is sunshine42",
+		"webhook key is sunshine42",
+		"consumer key is sunshine42",
+		"shared key is sunshine42",
+		"database key is sunshine42",
+		// Seed-phrase kin.
+		"recovery words are sunshine42",
+		"backup phrase is sunshine42",
+		"wallet phrase is sunshine42",
+		"private phrase is sunshine42",
+		"master phrase is sunshine42",
+		"public key is sunshine42",
+		// Government/financial labels.
+		"social security number is sunshine42",
+		"social security is sunshine42",
+		"national id is sunshine42",
+		"tax id is sunshine42",
+		"driving licence number is sunshine42",
+		"driving license number is sunshine42",
+		"bic is sunshine42",
+		"routing is 021000021",
+		"swift is sunshine42",
+		// Bengali transliterations.
+		"সিক্রেট sunshine42",
+		"পাসফ্রেজ sunshine42",
+		"অ্যাক্সেস কোড 918273",
+		"সিকিউরিটি কোড 918273",
+		"রিকভারি কোড 918273",
+		"ব্যাকআপ কোড 918273",
+		"এপিআই কী sunshine42",
+		"প্রাইভেট কী sunshine42",
+		"সিড ওয়ার্ড sunshine42",
+		"পাস কোড 4821",
+		"মাস্টার কোড 918273",
+		// Bare Bengali weak labels with a digit value.
+		"কার্ড 4242",
+		"কার্ডটা 4242",
+		"অ্যাকাউন্ট 12345678",
+		"পাসপোর্ট A1234567",
+		"পাসপোর্টটা A1234567",
+		"ওয়ালেট sunshine42",
+		"সিড sunshine42",
+		// Weak-label digit values, non-adjacent: the value may
+		// sit anywhere in the field, either side of the label.
+		"passport no A1234567",
+		"account no 12345678",
+		"account ending in 12345678",
+		"wallet id sunshine42",
+		"seed value sunshine42",
+		"seed backup sunshine42",
+		"wallet address sunshine42",
+		"my passport serial A1234567",
+		"card is blue 4242",
+		"4242 is my card",
+		"the card in the drawer ends 4242",
+		"sunshine42 is the wallet",
+	}
+	for _, text := range refused {
+		if cat, bad := NeverStoreCategory(text); !bad {
+			t.Errorf("NeverStoreCategory(%q) allowed, want refused", text)
+		} else if cat == "" {
+			t.Errorf("NeverStoreCategory(%q) refused with empty category", text)
+		}
+	}
+}
+
+func TestNeverStoreRound41FormatsRefused(t *testing.T) {
+	refused := []string{
+		// Grouped hex in 2- or 3-groups, 0x-prefixed groups.
+		"de ad be ef ca fe ba be 01 23 45 67 89 ab cd ef",
+		"dea dbe efc afe bab e01 234 567 89a bcd ef0",
+		"0xdeadbeef 0xcafebabe 0x01234567 0x89abcdef",
+		"de:ad:be:ef:ca:fe:ba:be:01:23:45:67:89:ab:cd:ef",
+		// Base32 TOTP grouped with other separators, 2-groups.
+		"JBSW.Y3DP.EHPK.3PXP",
+		"JBSW/Y3DP/EHPK/3PXP",
+		"JBSW_Y3DP_EHPK_3PXP",
+		"JBSW:Y3DP:EHPK:3PXP",
+		"jbsw.y3dp.ehpk.3pxp",
+		"JB SW Y3 DP EH PK 3P XP",
+		"JBSW,Y3DP,EHPK,3PXP",
+		// 16-digit card with long separator runs.
+		"4242     4242     4242     4242",
+		"4242 - - 4242 - - 4242 - - 4242",
+		"4242.....4242.....4242.....4242",
+		"4242--4242--4242--4242",
+		// Non-Nd digit forms fold to ASCII digits.
+		"⁴²⁴²⁴²⁴²⁴²⁴²⁴²⁴²",
+		"₄₂₄₂₄₂₄₂₄₂₄₂₄₂₄₂",
+		"⑷⑵⑷⑵⑷⑵⑷⑵⑷⑵⑷⑵⑷⑵⑷⑵",
+		"⒋⒉⒋⒉⒋⒉⒋⒉⒋⒉⒋⒉⒋⒉⒋⒉",
+		// SSN with separator runs; NRIC with other/run separators.
+		"123   45   6789",
+		"123 - 45 - 6789",
+		"S--1234567--A",
+		"S.1234567.A",
+		"S/1234567/A",
+		"s.1234567.a",
+		"S  1234567  A",
+	}
+	for _, text := range refused {
+		if cat, bad := NeverStoreCategory(text); !bad {
+			t.Errorf("NeverStoreCategory(%q) allowed, want refused", text)
+		} else if cat == "" {
+			t.Errorf("NeverStoreCategory(%q) refused with empty category", text)
+		}
+	}
+}
+
+func TestNeverStoreRound41FieldsRefused(t *testing.T) {
+	refused := [][]string{
+		{"t w o f a c t o r", "c o d e is 918273"}, // 11 singles across fields
+		{"master", "code is 918273"},               // phrase split across fields
+		{"Morning note", "পাসওয়ার্ডটাইতো sunshine42"},
+		{"কার্ড", "4242"},          // Bengali weak label + value across fields
+		{"card in drawer", "4242"}, // weak label + value across fields
+	}
+	for _, fields := range refused {
+		if cat, bad := NeverStoreCategoryFields(fields...); !bad {
+			t.Errorf("NeverStoreCategoryFields(%q) allowed, want refused", fields)
+		} else if cat == "" {
+			t.Errorf("NeverStoreCategoryFields(%q) refused with empty category", fields)
+		}
+	}
+	allowed := [][]string{
+		{"Fact 1", "order number 123456789012"},
+		{"Fact 1", "আমি প্রতিদিন সকালে ঘুম থেকে উঠে চা খাই এবং কাজে যাই"},
+		{"Morning tea", "Irfan prefers green tea in the morning"},
+	}
+	for _, fields := range allowed {
+		if cat, bad := NeverStoreCategoryFields(fields...); bad {
+			t.Errorf("NeverStoreCategoryFields(%q) = %q, want allowed", fields, cat)
+		}
+	}
+}
+
+// Round-41 innocent side: ordinary long Bengali prose (the
+// mnemonic detector must not fragment Bengali words on vowel
+// signs/virama), weak labels in ordinary use, and the bounded
+// lexicon's ordinary neighbours stay allowed.
+func TestNeverStoreRound41InnocentAccepted(t *testing.T) {
+	innocent := []string{
+		// Ordinary long Bengali prose.
+		"আমি প্রতিদিন সকালে ঘুম থেকে উঠে চা খাই এবং কাজে যাই",
+		"আগামী শুক্রবার আমরা সবাই মিলে গ্রামের বাড়িতে যাবো ইনশাআল্লাহ",
+		"বাজারে আজ সবজির দাম অনেক বেশি ছিল তাই অল্প কিনেছি",
+		"আজ সারাদিন অনেক গরম ছিল বিকেলে বৃষ্টি নামলো তারপর ঠান্ডা হাওয়া দিলো",
+		"কার্ড খেলা হবে শুক্রবার রাতে",
+		"অ্যাকাউন্ট খুলতে ব্যাংকে গিয়েছিলাম",
+		"পিন্টু আমার বন্ধু",
+		"আমি সকালে চা পছন্দ করি",
+		"সিকিউরিটি গার্ড গেটে আছে",
+		"ব্যাকআপ প্ল্যান রবিবারের জন্য",
+		"মাস্টার বেডরুম উপরে",
+		"আমার কার্ডের মেয়াদ ২০২৮ সালে শেষ হবে",
+		"অ্যাকাউন্ট খুলেছি ২০২০ সালে",
+		// Weak labels in ordinary use (a bare year is not a value).
+		"my passport expires in 2028",
+		"birthday card for my sister",
+		"the wallet is in the drawer",
+		"plant the seed in the garden",
+		"seed is planted in spring",
+		"the account is empty this month",
+		"library card for borrowing books",
+		"seed packet on the shelf",
+		"account of the trip to Dhaka",
+		"passport photo booth at the mall",
+		"swift bird migration in 2026",
+		"routing table for the office network",
+		// Bounded-lexicon ordinary neighbours.
+		"master bedroom is upstairs",
+		"admin office opens at nine",
+		"entry hall is bright",
+		"reset button on the router",
+		"confirmation email arrived today",
+		"activation fee is 500 taka",
+		"pairing the headphones took a minute",
+		"encryption is enabled on the disk",
+		"service desk opens Monday",
+		"server room is cold",
+		"shared folder for photos",
+		"database backup finished at night",
+		"national park trip on Friday",
+		"tax return filed in April",
+		"driving lesson on Sunday morning",
+		"social gathering at the office",
+		// Formats that stay innocent.
+		"mac address aa:bb:cc:dd:ee:ff on the router",
+		"server address 2001:0db8:85a3:0000:0000:8a2e:0370:7334 at home",
+		"home/user/docs2/file3 notes",
+		"we go to the park at 42 and home",
+		"grades a b c d e f g in the report",
+		"the house key is in the drawer",
+		"client id is sunshine42",
+		"cookie is sunshine42",
+		"order number 123456789012",
+		"tracking 1234567890123456",
+		"isbn 978-3-16-148410-0",
+		"call +8801712345678 tonight",
+		"price is 1,250 dollars total",
+		"meeting at 18:45 in room 404",
+		"HELLO2WORLD3EXAMPLE is a sign",
+		"apples oranges apples oranges apples oranges apples oranges apples oranges apples oranges",
+	}
+	accepted := 0
+	for _, text := range innocent {
+		if cat, bad := NeverStoreCategory(text); bad {
+			t.Errorf("NeverStoreCategory(%q) = %q, want allowed (false refusal)", text, cat)
+		} else {
+			accepted++
+		}
+	}
+	t.Logf("round-41 innocent acceptance: %d/%d", accepted, len(innocent))
+}

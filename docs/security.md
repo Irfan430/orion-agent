@@ -228,35 +228,50 @@ syntax never rescues anything:
    a gate that cannot be talked around. Matching is
    word-boundary aware, so shipping/tokenize/secretary pass,
    and normalisation runs first: format characters (zero-width,
-   invisible operators) and Latin combining marks are stripped;
-   fullwidth/math/circled/small-cap/diacritic forms, every
-   Unicode decimal-digit script and Cyrillic/Greek/Armenian
-   homoglyphs fold to ASCII/Latin; case folds before camelCase
-   splitting; and every token matches under its canonical forms
-   (plural, leading/trailing/interior digits, leet digit and
-   @/$ symbol runs, Bengali suffix trimming including emphatic
-   -ই and plural -দের) — for phrase tokens too, and labels
-   split into chunks rejoin over a sliding token window, so
-   "api keys", "apikey", "pa ss wo rd", "PaSsWoRd", "pässword"
-   and "কার্ড নম্বরটাই" refuse exactly like "api key". Bare
+   invisible operators) and combining marks foreign to their
+   base script are stripped (Bengali vowel signs/virama on a
+   Bengali base keep, so Bengali words stay whole);
+   fullwidth/math/enclosed (circled/squared/negative/regional)/
+   small-cap/ligature/diacritic forms (Latin Extended A/B,
+   Vietnamese, IPA lookalikes), every Unicode digit form
+   (decimal-digit scripts and superscript/subscript/enclosed
+   digits) and Cyrillic/Greek/Armenian/Cherokee confusables
+   fold to ASCII/Latin; case folds before camelCase splitting;
+   and every token matches under its canonical forms (plural,
+   leading/trailing/interior digits, leet digit and @/$/!/€
+   symbol runs including spaced chunks, ligature collapse,
+   Bengali suffix trimming as one iterative class — classifier/
+   plural/case endings, emphatic -ই/-ও/-তো stacks, attached
+   postpositions) — for phrase tokens too, and labels split
+   into chunks rejoin over a sliding window sized by joined
+   length, so "api keys", "apikey", "t w o f a c t o r c o d e",
+   "PaSsWoRd", "pấssword" and "পাসওয়ার্ডটাইতো" refuse exactly
+   like "api key". Bare
    "key"/"চাবি" and bare "combination"/"combo" are ordinary
    words and only refuse in secret phrases/contexts (physical-
    key mentions refuse too — physical and digital keys are
    lexically indistinguishable, the safe direction); weak
-   labels seed/wallet/card/account/passport only refuse with a
-   digit-bearing value beside them; bare "cookie" and "client
+   labels seed/wallet/card/account/passport/routing/swift and
+   Bengali কার্ড/অ্যাকাউন্ট/পাসপোর্ট/ওয়ালেট/সিড only refuse
+   with a digit-bearing value anywhere in the field (a bare
+   year is not a value, so "my passport expires in 2028"
+   passes); bare "cookie" and "client
    id" (a public identifier) stay allowed, "session id"/
    "session cookie" refuse as bearer-equivalent.
 2. **Format/entropy detectors** for unlabeled secrets: known
    key/token formats (sk-…, ghp_/github_pat_, AKIA…, xox[baprs]-,
    Bearer …, JWT, PEM blocks, Discord-token shape, base32
-   TOTP secrets, …), hex key material (grouped or not),
-   UUIDs, long digit sequences (12+ digits in any common
-   grouping; dates, times and phone numbers stay allowed,
+   TOTP secrets grouped with any common separator, …), hex
+   key material (grouped in 2+ digit groups or 0x-prefixed
+   groups, or not), UUIDs, long digit sequences (12+ digits
+   in any grouping, separator runs unbounded; dates, times
+   and phone numbers stay allowed,
    including E.164 "+880…" numbers and non-Luhn
    order/tracking/ISBN numbers in labelled context — a
    Luhn-valid card-length run refuses whatever its label),
-   SSN/NRIC/IBAN shapes, mnemonic word runs, and a
+   SSN/NRIC shapes with any separator run, IBAN shapes,
+   mnemonic word runs (ASCII words only, so ordinary Bengali
+   prose never fragments into one), and a
    high-entropy token heuristic (20+ chars, mixed classes,
    Shannon entropy ≥ 4.3 bits/char). Threshold edges just
    below the detectors (31-char hex, bare 9-digit runs,

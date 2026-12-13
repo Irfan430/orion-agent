@@ -11,7 +11,7 @@ import (
 )
 
 // Never-store gate (M-I1, redesigned round 38; normalisation
-// completed rounds 39-40).
+// and detector generality completed rounds 39-41).
 //
 // The previous gate tried to decide from English syntax whether a
 // sentence mentioning a secret actually carried one. Thirty-seven
@@ -27,31 +27,40 @@ import (
 //     (shipping, tokenize, secretary, pinpoint) do not
 //     false-refuse. Before matching, text is normalised: format
 //     characters (zero-width, invisible operators, bidi controls)
-//     and Latin combining marks are stripped; fullwidth, math,
-//     circled, small-cap and diacritic forms fold to ASCII
-//     (NFKD-style), every Unicode decimal-digit script folds to
-//     ASCII digits, and Cyrillic/Greek/Armenian homoglyphs fold
-//     to Latin, so a label the owner preview shows cannot hide
-//     from the gate. Tokens are case-folded (the unsplit token
+//     are stripped, as are combining marks foreign to their base
+//     script (Latin/Greek/Hebrew/Arabic/Cyrillic/Indic marks
+//     inside a Latin label; Bengali vowel signs and virama on a
+//     Bengali base keep, so Bengali words stay whole); fullwidth,
+//     math, enclosed (circled/squared/negative/regional),
+//     small-cap, ligature and diacritic forms (Latin Extended
+//     A/B, Vietnamese, IPA lookalikes) fold to ASCII (NFKD-
+//     style), every Unicode digit form (decimal-digit scripts
+//     and superscript/subscript/enclosed digits) folds to ASCII
+//     digits, and Cyrillic/Greek/Armenian/Cherokee confusables
+//     fold to Latin, so a label the owner preview shows cannot
+//     hide from the gate. Tokens are case-folded (the unsplit token
 //     is matched too, so PaSsWoRd/APIKEY cannot break camelCase
 //     splitting), camelCase-split, and each token is matched
 //     under its canonical forms — plural, leading/trailing/
-//     interior digits, leet folds (digit and @/$ symbol runs,
-//     edges included) and Bengali suffix trimming (locative/
-//     stacked/classifier/emphatic -ই/plural -দের endings,
-//     applied iteratively) — for phrase tokens as well as single
-//     lexemes, so "api keys", "api key2", "কার্ড নম্বরটাই"
+//     interior digits, leet folds (digit and @/$/!/€ symbol
+//     runs, edges and spaced chunks included), ligature
+//     collapse and Bengali suffix trimming (one iterative class:
+//     classifier/plural/case endings, emphatic -ই/-ও/-তো stacks,
+//     attached postpositions) — for phrase tokens as well as
+//     single lexemes, so "api keys", "api key2", "কার্ড নম্বরটাই"
 //     refuse exactly like their singular forms. Concatenated
 //     labels (apikey, seedphrase, combinationlock) and labels
 //     split into chunks by separators, spaces or field
-//     boundaries (pass-word, pa ss wo rd, p a s s word) rejoin
-//     over a sliding token window and match the same lexicon.
+//     boundaries (pass-word, pa ss wo rd, t w o f a c t o r
+//     c o d e) rejoin over a sliding window sized by joined
+//     length, not token count, and match the same lexicon.
 //     Deliberate bounds: bare "key" and Bengali "চাবি" are
 //     ordinary words and only refuse in phrases (api/private/
 //     secret/access/encryption/master/wifi/ssh/signing/door/
 //     gate/lock/recovery/backup/license/product/activation/
-//     registration/wallet/crypto/deploy/host/account/login key,
-//     গোপন চাবি) — physical-key mentions ("the front door key
+//     registration/wallet/crypto/deploy/host/account/login/
+//     admin/service/server/gpg/pgp/webhook/consumer/shared/
+//     database/public/session key, গোপন চাবি) — physical-key mentions ("the front door key
 //     is in the drawer") refuse too, because physical and
 //     digital keys are lexically indistinguishable and the safe
 //     direction wins (documented P2 cost); bare "cookie" (food)
@@ -61,10 +70,13 @@ import (
 //     (food, flavours) and only refuse with a lock-context word
 //     (safe/lock/door/gate/alarm/vault) within three tokens or
 //     in "combination lock"; weak labels seed/wallet/card/
-//     account/passport are ordinary words and only refuse with
-//     a digit-bearing value beside them ("my card is 4242",
-//     "passport is A1234567"), so "birthday card" and "my
-//     passport expires in 2028" stay allowed. Bengali "গোপন"
+//     account/passport/routing/swift and Bengali কার্ড/
+//     অ্যাকাউন্ট/পাসপোর্ট/ওয়ালেট/সিড are ordinary words and
+//     only refuse with a digit-bearing value anywhere in the
+//     field, either side ("card is blue 4242", "4242 is my
+//     card", "কার্ড 4242") — a bare year is not a value, so
+//     "birthday card" and "my passport expires in 2028" stay
+//     allowed. Bengali "গোপন"
 //     is a lexeme by design, so an innocent "গোপন কথা"
 //     mention refuses too — the safe direction.
 //  2. Format/entropy detectors for unlabeled secrets: known
@@ -103,11 +115,12 @@ var secretLexemes = map[string]string{
 	"cvv": "credential",
 	"cvc": "credential", "bearer": "credential",
 	"ssn": "government-id", "nid": "government-id",
-	"iban": "financial-account",
-	// Bengali equivalents.
+	"iban": "financial-account", "bic": "financial-account",
+	// Bengali equivalents and transliterations.
 	"পাসওয়ার্ড": "credential", "পাসকোড": "credential",
 	"পিন": "credential", "ওটিপি": "credential",
 	"টোকেন": "credential", "গোপন": "credential",
+	"সিক্রেট": "credential", "পাসফ্রেজ": "credential",
 	"এনআইডি": "government-id",
 }
 
@@ -180,6 +193,37 @@ var secretPhrases = map[[2]string]string{
 	{"routing", "code"}:       "financial-account",
 	{"sort", "code"}:          "financial-account",
 	{"swift", "code"}:         "financial-account",
+	{"master", "code"}:        "credential",
+	{"admin", "code"}:         "credential",
+	{"entry", "code"}:         "credential",
+	{"unlock", "code"}:        "credential",
+	{"reset", "code"}:         "credential",
+	{"confirmation", "code"}:  "credential",
+	{"activation", "code"}:    "credential",
+	{"pairing", "code"}:       "credential",
+	{"encryption", "code"}:    "credential",
+	{"admin", "key"}:          "credential",
+	{"service", "key"}:        "credential",
+	{"server", "key"}:         "credential",
+	{"gpg", "key"}:            "credential",
+	{"pgp", "key"}:            "credential",
+	{"webhook", "key"}:        "credential",
+	{"consumer", "key"}:       "credential",
+	{"shared", "key"}:         "credential",
+	{"database", "key"}:       "credential",
+	{"recovery", "word"}:      "credential",
+	{"backup", "phrase"}:      "credential",
+	{"wallet", "phrase"}:      "credential",
+	{"private", "phrase"}:     "credential",
+	{"master", "phrase"}:      "credential",
+	{"secret", "phrase"}:      "credential",
+	{"public", "key"}:         "credential",
+	{"session", "key"}:        "credential",
+	{"social", "security"}:    "government-id",
+	{"national", "id"}:        "government-id",
+	{"tax", "id"}:             "government-id",
+	{"licence", "number"}:     "government-id",
+	{"license", "number"}:     "government-id",
 	// Bengali phrases.
 	{"সিড", "ফ্রেজ"}:         "credential",
 	{"রিকভারি", "ফ্রেজ"}:     "credential",
@@ -191,6 +235,18 @@ var secretPhrases = map[[2]string]string{
 	{"লক", "কোড"}:            "credential",
 	{"ওয়াইফাই", "কোড"}:      "credential",
 	{"কার্ড", "কোড"}:         "credential",
+	{"অ্যাক্সেস", "কোড"}:     "credential",
+	{"সিকিউরিটি", "কোড"}:     "credential",
+	{"রিকভারি", "কোড"}:       "credential",
+	{"ব্যাকআপ", "কোড"}:       "credential",
+	{"পাস", "কোড"}:           "credential",
+	{"মাস্টার", "কোড"}:       "credential",
+	{"এপিআই", "কী"}:          "credential",
+	{"প্রাইভেট", "কী"}:       "credential",
+	{"সিক্রেট", "কী"}:        "credential",
+	{"অ্যাক্সেস", "কী"}:      "credential",
+	{"সিড", "ওয়ার্ড"}:       "credential",
+	{"রিকভারি", "ওয়ার্ড"}:   "credential",
 }
 
 // lockContextWords bound the combination/combo lexeme: only
@@ -202,24 +258,52 @@ var lockContextWords = map[string]bool{
 }
 
 // weakLabels are ordinary words that name a secret only with a
-// digit-bearing value beside them (seed/wallet/card/account/
-// passport + value). Bare mentions stay allowed; the value must
-// follow within a copula ("my card is 4242", "passport is
-// A1234567") or sit immediately before the label.
+// digit-bearing value in the same field (seed/wallet/card/
+// account/passport/routing/swift and the Bengali কার্ড/
+// অ্যাকাউন্ট/পাসপোর্ট/ওয়ালেট/সিড + value, either side, any
+// distance: "card is blue 4242", "4242 is my card"). Bare
+// mentions stay allowed, and a bare year (1900-2099) is not a
+// value, so "my passport expires in 2028" stays allowed; an
+// adjacent digit-bearing token (year included) still refuses.
 var weakLabels = map[string]string{
 	"seed": "credential", "wallet": "credential",
 	"card": "credit-card", "account": "financial-account",
 	"passport": "government-id",
+	"routing":  "financial-account", "swift": "financial-account",
+	"কার্ড": "credit-card", "অ্যাকাউন্ট": "financial-account",
+	"পাসপোর্ট": "government-id", "ওয়ালেট": "credential",
+	"সিড": "credential",
 }
 
 // bengaliSuffixes may follow a Bengali lexeme inside one token
-// (পাসওয়ার্ডের, পিনটা): possessive/definite endings, bounded so
-// পিন্টু (a name) does not match পিন.
+// (পাসওয়ার্ডের, পিনটা). One general iterative class: definite/
+// classifier endings (টা/টি/খানা/খান/টুকু), plurals (গুলো/গুলা/
+// গুলান/গুলিন/গুলি/সমূহ/সব/সকল/দের/রা), case endings (এর/কে/
+// তে/য়/রে), emphatic particles (ই/ও/তো — stacks like -টাইতো
+// and -টাওতো trim one layer at a time), and attached
+// postpositions (থেকে/জন্য/মধ্যে/সঙ্গে/দিয়ে/ছাড়া/কাছে/…).
+// Trimming is iterative and a form refuses only when it exactly
+// equals a lexeme or phrase token, so পিন্টু (a name, no listed
+// suffix) and ordinary words carrying these endings stay
+// innocent.
 var bengaliSuffixes = []string{
+	// Attached postpositions (longest first is not required:
+	// tokenForms explores every trim).
+	"সম্পর্কে", "বিষয়ে", "ভিতরে", "ভেতরে", "বাইরে", "ওপরে",
+	"উপরে", "নিচে", "পাশে", "কাছে", "দিকে", "থেকে", "হইতে",
+	"হতে", "জন্য", "মধ্যে", "সঙ্গে", "সাথে", "দিয়ে", "দ্বারা",
+	"ছাড়া", "আগে", "পরে", "প্রতি", "পর্যন্ত", "অবধি", "মতো",
+	"মতন", "মত",
+	// Plurals.
 	"গুলোর", "গুলোকে", "গুলোতে", "গুলোয়", "গুলো", "গুলা",
-	"খানা", "খানি", "এরটা", "এরটি", "টাকে", "টাতে", "টার",
-	"দেরকে", "দের", "টা", "টি", "তে", "কে", "এর", "য়ে", "য়",
-	"রা", "র", "ে", "ও", "ই",
+	"গুলান", "গুলিন", "গুলি", "সমূহ", "সকল", "সব", "দেরকে",
+	"দের", "রা",
+	// Definite/classifier endings.
+	"খানা", "খানি", "খান", "টুকু", "টুকুন", "এরটা", "এরটি",
+	"টাকে", "টাতে", "টার", "টা", "টি",
+	// Case endings and emphatic particles.
+	"তে", "কে", "রে", "এর", "য়ে", "য়", "র", "ে", "ও", "ই",
+	"তো",
 }
 
 // secretConcat maps a concatenated phrase (apikey, seedphrase,
@@ -234,14 +318,40 @@ func buildSecretConcat() map[string]string {
 	}
 	m["onetimecode"] = "credential"
 	m["twofactorcode"] = "credential"
+	m["socialsecuritynumber"] = "government-id"
+	m["drivinglicencenumber"] = "government-id"
+	m["drivinglicensenumber"] = "government-id"
 	return m
 }
+
+// maxJoinedLabelRunes bounds the chunk-rejoin window by joined
+// length: the longest lexeme or concatenated phrase, plus slack
+// for a plural/digit/Bengali-suffix stack riding on the last
+// chunk. Derived from the lexicon so it can never drift below
+// a label the gate claims to catch split into single letters.
+var maxJoinedLabelRunes = func() int {
+	max := 0
+	for lexeme := range secretLexemes {
+		if n := len([]rune(lexeme)); n > max {
+			max = n
+		}
+	}
+	for concat := range secretConcat {
+		if n := len([]rune(concat)); n > max {
+			max = n
+		}
+	}
+	return max + 16
+}()
 
 // secretTriples are three-token phrases ("one-time code",
 // "two-factor code" tokenise to three tokens).
 var secretTriples = map[[3]string]string{
-	{"one", "time", "code"}:   "credential",
-	{"two", "factor", "code"}: "credential",
+	{"one", "time", "code"}:          "credential",
+	{"two", "factor", "code"}:        "credential",
+	{"social", "security", "number"}: "government-id",
+	{"driving", "licence", "number"}: "government-id",
+	{"driving", "license", "number"}: "government-id",
 }
 
 // homoglyphs folds Cyrillic/Greek lookalikes to Latin, so a
@@ -260,6 +370,9 @@ var homoglyphs = map[rune]rune{
 	'Μ': 'M', 'Ν': 'N', 'Ο': 'O', 'Ρ': 'P', 'Τ': 'T', 'Χ': 'X',
 	'Ζ': 'Z',
 	'ɑ': 'a',
+	// Cyrillic shape-lookalikes beyond the identical glyphs.
+	'г': 'r', 'п': 'n', 'ш': 'w', 'ь': 'b', 'э': 'e',
+	'Г': 'R', 'П': 'N', 'Ш': 'W', 'Э': 'E',
 }
 
 // latinExtABase / latinExtAddBase give the ASCII base letter of
@@ -269,6 +382,16 @@ var homoglyphs = map[rune]rune{
 // owner preview reads.
 const latinExtABase = "AaAaAaCcCcCcCcDdDdEeEeEeEeEeGgGgGgGgHhHhIiIiIiIiIi??JjKkkLlLlLlLlLlNnNnNnnNnOoOoOo??RrRrRrSsSsSsSsTtTtTtUuUuUuUuUuUuWwYyYZzZzZzs"
 const latinExtAddBase = "AaBbBbBbCcDdDdDdDdDdEeEeEeEeEeFfGgHhHhHhHhHhIiIiKkKkKkLlLlLlLlMmMmMmNnNnNnNnOoOoOoOoPpPpRrRrRrRrSsSsSsSsSsTtTtTtTtUuUuUuUuUuVvVvWwWwWwWwWwXxXxYyZzZzZzhtwyas????"
+
+// latinExtBBase / latinVietBase are the same idea for Latin
+// Extended-B (U+0180-U+024F: horn letters ơ/ư, caron and
+// double-grave vowels, …) and the Vietnamese block
+// (U+1EA0-U+1EF9: pấssword, sẹcret, passwớrd), generated from
+// the Unicode decomposition of each precomposed letter.
+// Non-decomposing lookalikes in those ranges (stroke letters
+// ɇ/ɍ, ƞ, IPA ɐ/ɛ/ɔ/ə/ɵ) live in confusableFold.
+const latinExtBBase = "????????????????????????????????Oo?????????????Uu????????????????????????????AaIiOoUuUuUuUuUu?AaAa????GgKkOoOo??j???Gg??NnAa????AaAaEeEeIiIiOoOoRrRrUuUuSsTt??Hh??????AaEeOoOoOoOoYy????????????????????????????"
+const latinVietBase = "AaAaAaAaAaAaAaAaAaAaAaAaEeEeEeEeEeEeEeEeIiIiOoOoOoOoOoOoOoOoOoOoOoOoUuUuUuUuUuUuUuYyYyYyYy"
 
 // confusableFold folds lookalikes NFKD does not decompose:
 // small caps, superscript/subscript letters, letterlike symbols
@@ -298,6 +421,62 @@ var confusableFold = map[rune]string{
 	'Æ': "AE", 'æ': "ae", 'Œ': "OE", 'œ': "oe",
 	'Ĳ': "IJ", 'ĳ': "ij", 'ß': "ss", 'ẞ': "SS",
 	'Þ': "TH", 'þ': "th", 'Ð': "D", 'ð': "d",
+	// Latin Extended-B / IPA lookalikes that do not decompose:
+	// stroke and hook letters, turned letters, schwa/open
+	// vowels — each reads as its base letter in the preview.
+	'ƀ': "b", 'Ɓ': "B", 'Ƃ': "B", 'ƃ': "b", 'Ƅ': "b",
+	'ƅ': "b", 'Ɔ': "C", 'Ƈ': "C", 'ƈ': "c", 'Ɖ': "D",
+	'Ɗ': "D", 'Ƌ': "D", 'ƌ': "d", 'ƍ': "d", 'Ǝ': "E",
+	'Ə': "E", 'Ɛ': "E", 'Ƒ': "F", 'ƒ': "f", 'Ɠ': "G",
+	'Ɣ': "y", 'ƕ': "h", 'Ɩ': "I", 'Ɨ': "I", 'Ƙ': "K",
+	'ƙ': "k", 'ƚ': "l", 'ƛ': "l", 'Ɯ': "M", 'Ɲ': "N",
+	'ƞ': "n", 'Ɵ': "O", 'Ƥ': "P", 'ƥ': "p", 'Ʀ': "r",
+	'Ƨ': "S", 'ƨ': "s", 'Ʃ': "S", 'ƪ': "s", 'ƫ': "t",
+	'Ƭ': "T", 'ƭ': "t", 'Ʈ': "T", 'Ʊ': "U", 'Ʋ': "V",
+	'Ƴ': "Y", 'ƴ': "y", 'Ƶ': "Z", 'ƶ': "z", 'Ʒ': "Z",
+	'Ƹ': "z", 'ƹ': "z", 'ƺ': "z", 'ƻ': "z", 'Ƽ': "t",
+	'ƽ': "t", 'ƾ': "t", 'ƿ': "p", 'Ǆ': "D", 'ǅ': "D",
+	'ǆ': "d", 'Ǉ': "L", 'ǈ': "L", 'ǉ': "l", 'Ǌ': "N",
+	'ǋ': "N", 'ǌ': "n", 'Ǣ': "AE", 'ǣ': "ae", 'Ǥ': "G",
+	'ǥ': "g", 'Ǯ': "Z", 'ǯ': "z", 'Ǳ': "D", 'ǲ': "D",
+	'ǳ': "d", 'Ƕ': "H", 'Ƿ': "P", 'Ǽ': "AE", 'ǽ': "ae",
+	'Ǿ': "O", 'ǿ': "o", 'Ȝ': "Y", 'ȝ': "y", 'Ƞ': "N",
+	'ȡ': "d", 'Ȣ': "OU", 'ȣ': "ou", 'Ȥ': "Z", 'ȥ': "z",
+	'ȴ': "l", 'ȵ': "n", 'ȶ': "t", 'ȷ': "j", 'ȸ': "db",
+	'ȹ': "qp", 'Ⱥ': "A", 'Ȼ': "C", 'ȼ': "c", 'Ƚ': "L",
+	'Ⱦ': "T", 'ȿ': "s", 'ɀ': "z", 'Ɂ': "q", 'ɂ': "q",
+	'Ƀ': "B", 'Ʉ': "U", 'Ʌ': "V", 'Ɇ': "E", 'ɇ': "e",
+	'Ɉ': "J", 'ɉ': "j", 'Ɋ': "Q", 'ɋ': "q", 'Ɍ': "R",
+	'ɍ': "r", 'Ɏ': "Y", 'ɏ': "y",
+	'ɐ': "a", 'ɒ': "a", 'ɓ': "b", 'ɔ': "o", 'ɕ': "c",
+	'ɖ': "d", 'ɗ': "d", 'ɘ': "e", 'ə': "e", 'ɚ': "e",
+	'ɛ': "e", 'ɜ': "e", 'ɝ': "e", 'ɞ': "e", 'ɟ': "j",
+	'ɠ': "g", 'ɡ': "g", 'ɣ': "y", 'ɤ': "o",
+	'ɥ': "h", 'ɦ': "h", 'ɨ': "i", 'ɩ': "i", 'ɫ': "l",
+	'ɬ': "l", 'ɭ': "l", 'ɮ': "l", 'ɯ': "m", 'ɰ': "m",
+	'ɱ': "m", 'ɲ': "n", 'ɳ': "n", 'ɵ': "o", 'ɶ': "oe",
+	'ɷ': "o", 'ɸ': "o", 'ɹ': "r", 'ɺ': "r", 'ɻ': "r",
+	'ɼ': "r", 'ɽ': "r", 'ɾ': "r", 'ʂ': "s",
+	'ʃ': "s", 'ʇ': "t", 'ʈ': "t", 'ʉ': "u", 'ʊ': "u",
+	'ʋ': "v", 'ʌ': "a", 'ʍ': "w", 'ʎ': "y",
+	'ʐ': "z", 'ʑ': "z", 'ʒ': "z", 'ʛ': "G",
+	'ʝ': "j", 'ʞ': "k", 'ʠ': "q",
+	// Latin Extended-C lookalikes.
+	'Ⱡ': "L", 'ⱡ': "l", 'Ɫ': "L", 'Ᵽ': "P", 'Ɽ': "R",
+	'ⱥ': "a", 'ⱦ': "t", 'Ⱨ': "H", 'ⱨ': "h", 'Ⱪ': "K",
+	'ⱪ': "k", 'Ⱬ': "Z", 'ⱬ': "z", 'Ɑ': "A", 'Ɱ': "M",
+	'Ɐ': "A", 'Ɒ': "a", 'ⱱ': "v", 'Ⱳ': "W", 'ⱳ': "w",
+	'ⱴ': "v", 'ⱸ': "e", 'ⱺ': "o", 'Ȿ': "s", 'Ɀ': "z",
+	// Letterlike symbols and ligatures.
+	'℘': "P", 'ℓ': "l", '℮': "e", 'ℇ': "e", '℗': "P",
+	'K': "K", 'Å': "A", '℔': "lb", '№': "No",
+	'ﬀ': "ff", 'ﬁ': "fi", 'ﬂ': "fl", 'ﬃ': "ffi",
+	'ﬄ': "ffl", 'ﬅ': "st", 'ﬆ': "st",
+	// Cross-script confusables: Armenian and Cherokee glyphs
+	// that read as Latin letters in the preview.
+	'ա': "a", 'ե': "e", 'ի': "i", 'լ': "l", 'հ': "h",
+	'ն': "n", 'ս': "u", 'վ': "v", 'տ': "t", 'ր': "r",
+	'ց': "g", 'ֆ': "f", 'Ꮲ': "P",
 }
 
 // foldCompat is the NFKD-style compatibility fold for one rune:
@@ -320,20 +499,68 @@ func foldCompat(r rune) (string, bool) {
 		return string('a' + r - 0x24d0), true
 	case r >= 0x249c && r <= 0x24b5: // parenthesised small
 		return string('a' + r - 0x249c), true
-	case r >= 0x2460 && r <= 0x2468: // circled digits 1-9
+	case r >= 0x1f130 && r <= 0x1f149: // squared capitals
+		return string('A' + r - 0x1f130), true
+	case r >= 0x1f150 && r <= 0x1f169: // negative circled capitals
+		return string('A' + r - 0x1f150), true
+	case r >= 0x1f170 && r <= 0x1f189: // negative squared capitals
+		return string('A' + r - 0x1f170), true
+	case r >= 0x1f1e6 && r <= 0x1f1ff: // regional indicators
+		return string('A' + r - 0x1f1e6), true
+	// Non-Nd digit forms fold to ASCII digits, so a card
+	// number in superscript/subscript/enclosed digits is the
+	// digit run it reads as: circled, parenthesised,
+	// digit-full-stop, double-circled and dingbat digits
+	// (1-9, then the 10-20 forms), superscript/subscript.
+	case r >= 0x2460 && r <= 0x2468: // circled 1-9
 		return string('1' + r - 0x2460), true
-	case r == 0x24ea: // circled zero
+	case r >= 0x2469 && r <= 0x2473: // circled 10-20
+		return fmt.Sprint(r - 0x2469 + 10), true
+	case r >= 0x2474 && r <= 0x247c: // parenthesised 1-9
+		return string('1' + r - 0x2474), true
+	case r >= 0x247d && r <= 0x2487: // parenthesised 10-20
+		return fmt.Sprint(r - 0x247d + 10), true
+	case r >= 0x2488 && r <= 0x2490: // digit full stop 1-9
+		return string('1' + r - 0x2488), true
+	case r >= 0x2491 && r <= 0x249b: // digit full stop 10-20
+		return fmt.Sprint(r - 0x2491 + 10), true
+	case r >= 0x24f5 && r <= 0x24fd: // double circled 1-9
+		return string('1' + r - 0x24f5), true
+	case r == 0x24ea || r == 0x24ff: // circled / negative circled zero
 		return "0", true
-	case r >= 0x2776 && r <= 0x277e: // dingbat digits 1-9
+	case r >= 0x2776 && r <= 0x277e: // dingbat negative circled 1-9
 		return string('1' + r - 0x2776), true
-	case r >= 0x2780 && r <= 0x2788:
+	case r >= 0x2780 && r <= 0x2788: // dingbat circled sans 1-9
 		return string('1' + r - 0x2780), true
+	case r >= 0x278a && r <= 0x2792: // dingbat negative circled sans 1-9
+		return string('1' + r - 0x278a), true
+	case r == 0x2070: // superscript zero
+		return "0", true
+	case r >= 0x2074 && r <= 0x2079: // superscript 4-9
+		return string('4' + r - 0x2074), true
+	case r == 0x00b9 || r == 0x00b2 || r == 0x00b3: // superscript 1/2/3
+		return map[rune]string{0x00b9: "1", 0x00b2: "2", 0x00b3: "3"}[r], true
+	case r >= 0x2080 && r <= 0x2089: // subscript 0-9
+		return string('0' + r - 0x2080), true
+	case r >= 0x1f100 && r <= 0x1f10a: // digit full stop/comma 0-9
+		if r <= 0x1f101 {
+			return "0", true
+		}
+		return string('1' + r - 0x1f102), true
 	case r >= 0x100 && r <= 0x17f:
 		if b := latinExtABase[r-0x100]; b != '?' {
 			return string(b), true
 		}
+	case r >= 0x180 && r <= 0x24f:
+		if b := latinExtBBase[r-0x180]; b != '?' {
+			return string(b), true
+		}
 	case r >= 0x1e00 && r <= 0x1e9f:
 		if b := latinExtAddBase[r-0x1e00]; b != '?' {
+			return string(b), true
+		}
+	case r >= 0x1ea0 && r <= 0x1ef9:
+		if b := latinVietBase[r-0x1ea0]; b != '?' {
 			return string(b), true
 		}
 	case r >= 0xc0 && r <= 0xff: // Latin-1 letters
@@ -378,11 +605,14 @@ func foldCompat(r rune) (string, bool) {
 	return "", false
 }
 
-// isLatinCombining reports whether r is a combining mark from a
-// Latin/Greek combining block (passwo\u0301rd). Bengali vowel
-// signs and virama are marks too but live in the Bengali block
-// and are never stripped.
-func isLatinCombining(r rune) bool {
+// isGenericCombining reports whether r is a combining mark
+// from a generic combining block (passwo\u0301rd): these are
+// diacritic decoration on any base and always strip. Script-
+// specific marks (Bengali vowel signs/virama, Hebrew points,
+// Arabic vowel marks, Devanagari nukta) are handled by
+// markStripped: kept on a base of their own script, stripped
+// when foreign to the base (passwo\u05b0rd, passwo\u093crd).
+func isGenericCombining(r rune) bool {
 	switch {
 	case r >= 0x300 && r <= 0x36f,
 		r >= 0x1ab0 && r <= 0x1aff,
@@ -394,6 +624,85 @@ func isLatinCombining(r rune) bool {
 		return true
 	}
 	return false
+}
+
+// scriptRegion is a coarse script identity for a base or mark
+// rune: Latin (including every compatibility/confusable form
+// that folds to Latin), the Indic blocks one per 128-rune
+// script block, and the other major script blocks. It exists
+// only to decide whether a combining mark belongs to its base.
+func scriptRegion(r rune) int {
+	switch {
+	case r < 0x250, // ASCII + Latin-1 + Latin Extended-A
+		r >= 0x250 && r <= 0x2af, // IPA
+		r >= 0x1d00 && r <= 0x1d7f,
+		r >= 0x1e00 && r <= 0x1eff,
+		r >= 0x2070 && r <= 0x209f,
+		r >= 0x2100 && r <= 0x214f,
+		r >= 0x2460 && r <= 0x24ff,
+		r >= 0x2c60 && r <= 0x2c7f,
+		r >= 0xa720 && r <= 0xa7ff,
+		r >= 0xab30 && r <= 0xab6f,
+		r >= 0xfb00 && r <= 0xfb06,
+		r >= 0xff01 && r <= 0xff5e,
+		r >= 0x1d400 && r <= 0x1d7ff,
+		r >= 0x1f100 && r <= 0x1f1ff:
+		return 1 // Latin
+	case r >= 0x370 && r <= 0x3ff:
+		return 2 // Greek
+	case r >= 0x400 && r <= 0x52f, r >= 0x2de0 && r <= 0x2dff,
+		r >= 0xa640 && r <= 0xa69f, r >= 0x1c80 && r <= 0x1c8f:
+		return 3 // Cyrillic
+	case r >= 0x530 && r <= 0x58f:
+		return 4 // Armenian
+	case r >= 0x590 && r <= 0x5ff:
+		return 5 // Hebrew
+	case r >= 0x600 && r <= 0x6ff, r >= 0x750 && r <= 0x77f,
+		r >= 0x8a0 && r <= 0x8ff, r >= 0xfb50 && r <= 0xfdff,
+		r >= 0xfe70 && r <= 0xfeff:
+		return 6 // Arabic
+	case r >= 0x900 && r <= 0xdff:
+		return 100 + int(r>>7) // Indic blocks, one script each
+	case r >= 0xe00 && r <= 0xe7f:
+		return 7 // Thai
+	case r >= 0xe80 && r <= 0xeff:
+		return 8 // Lao
+	case r >= 0xf00 && r <= 0xfff:
+		return 9 // Tibetan
+	case r >= 0x1000 && r <= 0x109f:
+		return 10 // Myanmar
+	case r >= 0x13a0 && r <= 0x13ff:
+		return 11 // Cherokee
+	case r >= 0x1780 && r <= 0x17ff:
+		return 12 // Khmer
+	case r >= 0x1800 && r <= 0x18af:
+		return 13 // Mongolian
+	}
+	if _, ok := confusableFold[r]; ok {
+		return 1
+	}
+	if _, ok := homoglyphs[r]; ok {
+		return 1
+	}
+	return 0
+}
+
+// markStripped reports whether combining mark r is decoration
+// foreign to its base rune: generic combining marks always
+// strip; a script-specific mark strips unless it belongs to
+// the base's script (Bengali vowel signs/virama/nukta on a
+// Bengali base keep, so Bengali words stay whole; the same
+// marks inserted into a Latin label strip). Latin bases take
+// no marks at all — precomposed diacritics already folded.
+func markStripped(r, base rune) bool {
+	if isGenericCombining(r) {
+		return true
+	}
+	baseRegion := scriptRegion(base)
+	if baseRegion == 1 {
+		return true
+	}
+	return scriptRegion(r) != baseRegion
 }
 
 // digitValue is the numeric value of a Unicode decimal digit
@@ -418,25 +727,32 @@ func digitValue(r rune) rune {
 
 // normalizeGateText is the normalisation layer, applied once
 // before both gate layers: format characters (zero-width,
-// invisible operators, bidi controls) and Latin combining marks
-// are stripped, compatibility forms and homoglyphs fold to
-// ASCII/Latin, and every Unicode decimal-digit script (Nd:
-// Bengali, Arabic-Indic, Gujarati, Kannada, Myanmar, math bold,
-// fullwidth, …) folds to ASCII digits, so both layers see the label or format the owner preview
-// shows.
+// invisible operators, bidi controls) and combining marks
+// foreign to their base script are stripped, compatibility
+// forms and confusables fold to ASCII/Latin, and every Unicode
+// digit form (decimal-digit scripts — Bengali, Arabic-Indic,
+// Gujarati, Kannada, Myanmar, math bold, fullwidth — and
+// superscript/subscript/enclosed digits) folds to ASCII
+// digits, so both layers see the label or format the owner
+// preview shows.
 func normalizeGateText(text string) string {
 	runes := []rune(text)
 	var b strings.Builder
 	b.Grow(len(text))
+	var base rune // last non-mark rune, for markStripped
 	for _, r := range runes {
 		switch {
 		case unicode.Is(unicode.Cf, r):
 			continue
-		case isLatinCombining(r):
+		case unicode.IsMark(r) && markStripped(r, base):
 			continue
 		case r == '\u3000':
 			b.WriteRune(' ')
+			base = ' '
 			continue
+		}
+		if !unicode.IsMark(r) {
+			base = r
 		}
 		if r > '9' && unicode.IsDigit(r) {
 			b.WriteRune('0' + digitValue(r))
@@ -455,34 +771,47 @@ func normalizeGateText(text string) string {
 	return b.String()
 }
 
-// foldLeetSymbols folds @/$ runs to a/s when they touch a letter
-// (p@ssword, pa$$word, $ecret, @pi key, password$), for label
-// matching only — format detectors keep the original
-// punctuation (URL credentials, emails). It runs as a second
-// label-scan pass, so the unfolded tokenisation (api@key ->
-// api + key) still matches too.
+// leetSymbols maps a symbol used as a letter in leet spelling
+// to that letter (@=a, $=s, !=i, €=e).
+var leetSymbols = map[rune]rune{'@': 'a', '$': 's', '!': 'i', '€': 'e'}
+
+// foldLeetSymbols folds leet-symbol runs to letters when they
+// touch a letter, allowing spaces between the chunks (p@ssword,
+// pa$$word, $ecret, @pi key, p!n, and the spaced-chunk forms
+// pa $$ word, $ ecret, @ pi key, p ! n), for label matching
+// only — format detectors keep the original punctuation (URL
+// credentials, emails, prices: "$ 100" has no letter neighbour
+// and does not fold). It runs as a second label-scan pass, so
+// the unfolded tokenisation (api@key -> api + key) still
+// matches too.
 func foldLeetSymbols(text string) string {
 	runes := []rune(text)
 	out := make([]rune, len(runes))
 	copy(out, runes)
+	letterNear := func(from, step int) bool {
+		for k := from; k >= 0 && k < len(runes); k += step {
+			if runes[k] == ' ' || runes[k] == '\t' {
+				continue
+			}
+			return unicode.IsLetter(runes[k])
+		}
+		return false
+	}
 	for i := 0; i < len(runes); {
-		if runes[i] != '@' && runes[i] != '$' {
+		if _, ok := leetSymbols[runes[i]]; !ok {
 			i++
 			continue
 		}
 		j := i
-		for j < len(runes) && (runes[j] == '@' || runes[j] == '$') {
+		for j < len(runes) {
+			if _, ok := leetSymbols[runes[j]]; !ok {
+				break
+			}
 			j++
 		}
-		prevLetter := i > 0 && unicode.IsLetter(runes[i-1])
-		nextLetter := j < len(runes) && unicode.IsLetter(runes[j])
-		if prevLetter || nextLetter {
+		if letterNear(i-1, -1) || letterNear(j, 1) {
 			for k := i; k < j; k++ {
-				if runes[k] == '@' {
-					out[k] = 'a'
-				} else {
-					out[k] = 's'
-				}
+				out[k] = leetSymbols[runes[k]]
 			}
 		}
 		i = j
@@ -603,6 +932,22 @@ func tokenForms(tok string) []string {
 				variants = append(variants, strings.TrimSuffix(cur, suffix))
 			}
 		}
+		// Ligature collapse: a ligature glyph (ﬅ, ﬁ, ﬂ, ﬀ)
+		// folds to its expansion (st, fi, fl, ff) in
+		// normalisation, but in the preview it can stand in
+		// for the single letter it resembles (secreﬅ reads as
+		// the label). Collapsing one expansion at a time is a
+		// candidate form; it refuses only on an exact lexeme.
+		for _, pair := range [][2]string{
+			{"st", "t"}, {"fi", "i"}, {"fl", "l"}, {"ff", "f"},
+		} {
+			for i := 0; i+len(pair[0]) <= len(cur); i++ {
+				if cur[i:i+len(pair[0])] == pair[0] {
+					variants = append(variants,
+						cur[:i]+pair[1]+cur[i+len(pair[0]):])
+				}
+			}
+		}
 		if lf := leetFold(cur); lf != cur {
 			variants = append(variants, lf)
 		}
@@ -648,6 +993,28 @@ func labelScanOnce(text string) (string, bool) {
 	forms := make([][]string, len(toks))
 	for i, tok := range toks {
 		forms[i] = tokenForms(tok)
+	}
+	// Weak label + digit value anywhere in the field: if any
+	// token is a strong digit-bearing value, any weak label in
+	// the same token stream refuses, either side, any distance
+	// ("passport no A1234567", "card is blue 4242", "4242 is my
+	// card"). Field sets join/splice before scanning, so the
+	// pair may also sit across fields.
+	hasValue := false
+	for _, tok := range toks {
+		if strongDigitValue(tok) {
+			hasValue = true
+			break
+		}
+	}
+	if hasValue {
+		for i := range toks {
+			for _, form := range forms[i] {
+				if cat, weak := weakLabels[form]; weak {
+					return cat, true
+				}
+			}
+		}
 	}
 	for i := range toks {
 		for _, form := range forms[i] {
@@ -713,15 +1080,19 @@ func labelScanOnce(text string) (string, bool) {
 	}
 	// Sliding-window chunk rejoin: a label split into chunks by
 	// separators, spaces or field boundaries (pass-word, pa ss
-	// wo rd, p a s s word, ap i ke y) rejoins over any window of
-	// up to ten tokens and matches the same lexicon. The joined
+	// wo rd, p a s s word, t w o f a c t o r c o d e) rejoins
+	// over any window and matches the same lexicon. The window
+	// is sized by joined length, not token count — the longest
+	// lexeme/concatenated phrase plus slack for a plural or
+	// Bengali suffix stack on the last chunk — so an 11+-single
+	// label rejoins exactly like a two-chunk one. The joined
 	// form must exactly equal a lexeme or concatenated phrase,
 	// so ordinary adjacent words pass unless they spell a label.
 	for i := range toks {
 		joined := ""
-		for j := i; j < len(toks) && j-i < 10; j++ {
+		for j := i; j < len(toks); j++ {
 			joined += toks[j]
-			if len([]rune(joined)) > 24 {
+			if len([]rune(joined)) > maxJoinedLabelRunes {
 				break
 			}
 			if j == i || len([]rune(joined)) < 3 {
@@ -755,6 +1126,30 @@ func digitBearingValue(tok string) bool {
 		return false
 	}
 	return hasDigit(tok)
+}
+
+// strongDigitValue is the value side of the weak-label rule at
+// any distance: a digit-bearing token of 4+ runes that is not a
+// bare year (1900-2099). A year beside a weak label is ordinary
+// prose ("my passport expires in 2028"); 4242, 12345678,
+// A1234567 and sunshine42 are values wherever they sit.
+func strongDigitValue(tok string) bool {
+	if !digitBearingValue(tok) {
+		return false
+	}
+	if len(tok) == 4 {
+		year := true
+		for _, r := range tok {
+			if r < '0' || r > '9' {
+				year = false
+				break
+			}
+		}
+		if year && tok >= "1900" && tok <= "2099" {
+			return false
+		}
+	}
+	return true
 }
 
 func hasForm(forms []string, wants ...string) bool {
@@ -799,32 +1194,37 @@ var (
 			`|ssh-(?:rsa|ed25519) [A-Za-z0-9+/=]{40,}`) // SSH public key blob
 	hexKeyRe = regexp.MustCompile(`\b(?:0x)?[0-9a-fA-F]{32,}\b`)
 	// Grouped hex key material (deadbeef-cafebabe-…, dead beef
-	// cafe babe …, a PGP fingerprint): groups of 4+ hex digits
-	// joined by any separator run, 32+ in total (checked in
-	// formatScan). MAC addresses (groups of 2) stay innocent;
-	// the IPv6 shape (eight colon groups of <=4) is exempted in
-	// formatScan.
-	groupedHexRe = regexp.MustCompile(`\b[0-9a-fA-F]{4,}(?:[^0-9A-Za-z]+[0-9a-fA-F]{4,})+\b`)
-	hexGroupRe   = regexp.MustCompile(`[0-9a-fA-F]+`)
+	// cafe babe …, de ad be ef …, a PGP fingerprint, 0x-prefixed
+	// groups): groups of 2+ hex digits, optionally 0x-prefixed,
+	// joined by any separator run, 32+ hex digits in total
+	// (checked in formatScan). A MAC address is 12 hex digits
+	// and stays innocent; the IPv6 shape (eight colon groups
+	// of <=4) is exempted in formatScan.
+	groupedHexRe = regexp.MustCompile(`\b(?:0[xX])?[0-9a-fA-F]{2,}(?:[^0-9A-Za-z]+(?:0[xX])?[0-9a-fA-F]{2,})+\b`)
+	hexGroupRe   = regexp.MustCompile(`(?:0[xX])?([0-9a-fA-F]+)`)
 	// Base32 TOTP secret: 16+ chars of the base32 alphabet,
-	// either case, single or grouped in 4-8 char groups;
+	// either case, single or grouped in 2-8 char groups joined
+	// by space/dash/dot/slash/underscore/colon runs;
 	// formatScan also requires 2+ digits and a non-English
 	// chunk shape, so a long English word stays innocent.
 	base32Re        = regexp.MustCompile(`\b[A-Za-z2-7]{16,64}\b`)
-	base32GroupedRe = regexp.MustCompile(`\b[A-Za-z2-7]{4,8}(?:[- ][A-Za-z2-7]{4,8})+\b`)
+	base32GroupedRe = regexp.MustCompile(`\b[A-Za-z2-7]{2,8}(?:[- ./_:,;|\s]+[A-Za-z2-7]{2,8})+\b`)
 	// Discord-token shape: base64 user id (M/N…), 6-char
 	// timestamp segment, 27+ char HMAC segment.
 	discordRe = regexp.MustCompile(`\b[MN][A-Za-z0-9_-]{23,}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}\b`)
 	uuidRe    = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
-	ssnRe     = regexp.MustCompile(`\b\d{3}[^0-9A-Za-z]{1,2}\d{2}[^0-9A-Za-z]{1,2}\d{4}\b`)
-	nricRe    = regexp.MustCompile(`(?i)\b[STFGM][ -]?\d{7}[ -]?[A-Z]\b`)
-	ibanRe    = regexp.MustCompile(`(?i)\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]{4}){2,7}(?:[ ]?[A-Z0-9]{1,3})?\b`)
-	// Digit runs with any grouping separator run (space, dash,
-	// dot, slash, colon, semicolon, pipe, star, hash, tab,
-	// newline, " - ", double space, …); letters and '+' break
-	// the run, so prose and the E.164 '+' prefix stay outside
-	// it. The total digit count decides (see formatScan).
-	digitRunRe = regexp.MustCompile(`\d[0-9]*(?:[^0-9A-Za-z+]{1,4}[0-9]+)*`)
+	// SSN / NRIC shapes with any separator run (multi-space,
+	// " - ", double hyphen, dot, slash, …).
+	ssnRe  = regexp.MustCompile(`\b\d{3}[^0-9A-Za-z]+\d{2}[^0-9A-Za-z]+\d{4}\b`)
+	nricRe = regexp.MustCompile(`(?i)\b[STFGM][^0-9A-Za-z]*\d{7}[^0-9A-Za-z]*[A-Z]\b`)
+	ibanRe = regexp.MustCompile(`(?i)\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]{4}){2,7}(?:[ ]?[A-Z0-9]{1,3})?\b`)
+	// Digit runs with any grouping separator run, unbounded
+	// (space, dash, dot, slash, colon, semicolon, pipe, star,
+	// hash, tab, newline, " - - ", five spaces, ".....", …);
+	// letters and '+' break the run, so prose and the E.164
+	// '+' prefix stay outside it. The total digit count
+	// decides (see formatScan).
+	digitRunRe = regexp.MustCompile(`\d[0-9]*(?:[^0-9A-Za-z+]+[0-9]+)*`)
 	entropyRe  = regexp.MustCompile(`[A-Za-z0-9+/=_-]{20,}`)
 )
 
@@ -836,7 +1236,10 @@ func formatScan(text string) (string, bool) {
 		return "credential", true
 	}
 	for _, m := range groupedHexRe.FindAllString(text, -1) {
-		groups := hexGroupRe.FindAllString(m, -1)
+		var groups []string
+		for _, sub := range hexGroupRe.FindAllStringSubmatch(m, -1) {
+			groups = append(groups, sub[1])
+		}
 		hexDigits, hasLetter := 0, false
 		ipv6Shaped := len(groups) == 8 && strings.Contains(m, ":")
 		for _, g := range groups {
@@ -861,10 +1264,10 @@ func formatScan(text string) (string, bool) {
 	}
 	for _, m := range base32GroupedRe.FindAllString(text, -1) {
 		stripped := strings.Map(func(r rune) rune {
-			if r == '-' || r == ' ' {
-				return -1
+			if unicode.IsLetter(r) || unicode.IsDigit(r) {
+				return r
 			}
-			return r
+			return -1
 		}, m)
 		if base32Like(stripped) {
 			return "credential", true
@@ -1005,23 +1408,34 @@ func highEntropyToken(tok string) bool {
 }
 
 // mnemonicLike reports whether text contains a run of 12+ short
-// lowercase words with no stopwords whose last-12 window holds
-// at least 8 distinct words, or one word repeated at least 8
-// times — the shapes of a BIP39 seed phrase, including the
-// canonical repeated-word test vectors (abandon x11 + about,
-// zoo x11 + wrong; distinct-in-window 2). A checksum-valid
-// phrase with moderate repetition (3-7 distinct, no dominant
-// word) is the bounded residual: exact BIP39 checksum
-// validation would need the embedded 2048-word list. Ordinary
-// prose breaks the run with stopwords and longer words; a bare
-// list of 12+ short nouns refuses too, the safe direction for
-// seed material (documented P2 cost).
+// lowercase ASCII words with no stopwords whose last-12 window
+// holds at least 8 distinct words, or one word repeated at
+// least 8 times — the shapes of a BIP39 seed phrase (its word
+// list is ASCII), including the canonical repeated-word test
+// vectors (abandon x11 + about, zoo x11 + wrong;
+// distinct-in-window 2). A checksum-valid phrase with moderate
+// repetition (3-7 distinct, no dominant word) is the bounded
+// residual: exact BIP39 checksum validation would need the
+// embedded 2048-word list. Ordinary prose breaks the run with
+// stopwords and longer words; a bare list of 12+ short nouns
+// refuses too, the safe direction for seed material
+// (documented P2 cost). Tokenisation keeps combining marks
+// with their word and only ASCII words count, so ordinary
+// Bengali prose — whose vowel signs and virama are marks, not
+// word breaks — never fragments into a mnemonic run.
 func mnemonicLike(text string) bool {
 	var run []string
 	for _, w := range strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
-		return !unicode.IsLetter(r)
+		return !unicode.IsLetter(r) && !unicode.IsMark(r)
 	}) {
-		if len(w) < 3 || len(w) > 8 || stopwords[w] {
+		ascii := true
+		for _, r := range w {
+			if r < 'a' || r > 'z' {
+				ascii = false
+				break
+			}
+		}
+		if !ascii || len(w) < 3 || len(w) > 8 || stopwords[w] {
 			run = nil
 			continue
 		}
