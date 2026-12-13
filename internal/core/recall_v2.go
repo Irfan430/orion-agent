@@ -391,6 +391,35 @@ func (a *Agent) recallTypedFor(ctx context.Context, input string, recent []model
 		a.logf("typed memory selector failed (%v); falling back to keyword scoring", selErr)
 		names = fallbackSelectMemories(manifest, input, recentTools, surfaced)
 	}
+	// M-I2 hybrid retrieval (opt-in, hybrid.go): fuse the
+	// selector leg with the BM25 keyword leg over bodies, so an
+	// exact name/code/Bengali term that only appears in a body
+	// is protected even when the header-only selector misses it.
+	// Fusion happens before the dedupe/cap/surfaced/tool-doc
+	// enforcement below, and the cap is unchanged, so injected
+	// token cost does not grow. Off = pre-M-I2 behaviour exactly.
+	//
+	// Selector-error path: BM25 replaces the keyword fallback
+	// instead of fusing with it. Both are keyword legs over the
+	// same memories and BM25 strictly dominates (body-aware,
+	// IDF-weighted, same filters); the golden set measured
+	// RRF(fallback, BM25) below BM25 alone because the
+	// fallback's common-token matches drag junk up the fused
+	// list. The fallback remains only as a backstop when BM25
+	// matches nothing. Semantic (selector) + keyword (BM25) is
+	// the fusion that earns its keep.
+	if a.HybridRetrievalEnabled() {
+		bm25Names := bm25SelectMemories(manifest, input, recentTools, surfaced)
+		if len(bm25Names) > 0 {
+			if selErr != nil {
+				a.logf("hybrid retrieval: selector unavailable, BM25 leg replaces keyword fallback: %v", bm25Names)
+				names = bm25Names
+			} else {
+				a.logf("hybrid retrieval: selector=%v bm25=%v", names, bm25Names)
+				names = fuseRRF([][]string{names, bm25Names}, []float64{selectorRRFWeight, bm25RRFWeight}, maxTypedRecallItems)
+			}
+		}
+	}
 	if len(names) == 0 && len(feedback) == 0 {
 		return nil
 	}

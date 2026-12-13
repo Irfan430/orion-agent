@@ -231,6 +231,7 @@ Usage:
   orion memory search <query>
   orion skills                list loaded skills
   orion skills search <query>
+  orion skills stats          per-skill lifecycle stats (hit rate, stale flags)
   orion subagent run "brief"  run a brief as a managed child agent
   orion agents                list subagent tasks (same view as /agents)
   orion room create|list|say|transcript   multi-agent rooms (opt-in, CLI-only)
@@ -244,6 +245,7 @@ Usage:
   orion review list [--all]   list review proposals (pending, or all)
   orion review apply <id>     approve a pending proposal
   orion review reject <id>    reject a pending proposal
+  orion review propose-skills propose pruning stale skills from usage stats
   orion backup                snapshot ~/.orion (newest 7 kept)
   orion errors [--tail N] [--level error|warn] [--component NAME] [--grep TEXT]
                               tail the dedicated error log (~/.orion/errors.log)
@@ -971,6 +973,10 @@ func skillsUsage() {
 	fmt.Print(`Usage:
   orion skills                list loaded skills
   orion skills search <query>
+  orion skills stats          per-skill lifecycle stats: hit rate
+                              (invoked/listed turns), tool errors
+                              while active, stale/improve flags.
+                              Prune proposals: orion review propose-skills
 `)
 }
 
@@ -981,17 +987,28 @@ func cmdSkills(args []string) error {
 	}
 	// Validate before building, so unknown input fails instead of
 	// silently listing skills.
-	if len(args) > 0 && args[0] != "search" {
-		return fmt.Errorf("skills: unknown subcommand %q (try: search)", args[0])
+	if len(args) > 0 && args[0] != "search" && args[0] != "stats" {
+		return fmt.Errorf("skills: unknown subcommand %q (try: search, stats)", args[0])
 	}
 	if len(args) > 0 && args[0] == "search" && len(args) < 2 {
 		return fmt.Errorf("skills search: usage: orion skills search <query>")
+	}
+	if len(args) > 1 && args[0] == "stats" {
+		return fmt.Errorf("skills stats: takes no arguments")
 	}
 	l, err := buildLocal()
 	if err != nil {
 		return err
 	}
 	defer l.Close()
+	if len(args) > 0 && args[0] == "stats" {
+		store, err := skills.OpenStatsStore(filepath.Join(l.Config.DataDir, "skill-stats.json"))
+		if err != nil {
+			return err
+		}
+		fmt.Println(skills.FormatStatsReport(l.Skills.List(), store.Snapshot(), time.Now(), skills.DefaultStaleOptions()))
+		return nil
+	}
 	list := l.Skills.List()
 	if len(args) >= 2 && args[0] == "search" {
 		list = l.Skills.Search(strings.Join(args[1:], " "))

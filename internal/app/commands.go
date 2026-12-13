@@ -30,6 +30,7 @@ import (
 	"github.com/irfan/orion/internal/memory"
 	"github.com/irfan/orion/internal/model"
 	"github.com/irfan/orion/internal/security"
+	"github.com/irfan/orion/internal/skills"
 	"github.com/irfan/orion/internal/tools"
 )
 
@@ -486,7 +487,7 @@ func (a *App) SwitchProvider(name string) error {
 	// leaves both unset, and without this a /model switch silently
 	// drops skill discovery and hook enforcement for every
 	// subsequent turn (same class as Audit 4 B P1-1 for Memory v2).
-	agent.SetSkills(a.Skills)
+	a.applySkillWiring(agent)
 	agent.SetHooks(a.Hooks)
 	// The daemon default moved: the chain head follows it (the
 	// cooldown table is kept — a provider that just failed stays
@@ -692,6 +693,28 @@ func (a *App) freePoolUsageLines() []string {
 	return model.FreePoolUsageLines()
 }
 
+// skillStatsBlock renders the M-I4 skill-lifecycle report for
+// /usage (daemon-wide counters, hit rate first). Empty when no
+// stats store is wired or nothing has been recorded yet — an
+// all-zero report on a fresh install is noise, not signal.
+func (a *App) skillStatsBlock() string {
+	if a == nil || a.SkillStats == nil || a.Skills == nil {
+		return ""
+	}
+	snap := a.SkillStats.Snapshot()
+	recorded := false
+	for _, st := range snap {
+		if st.Listed > 0 || st.Invoked > 0 || st.InvokeFailed > 0 {
+			recorded = true
+			break
+		}
+	}
+	if !recorded {
+		return ""
+	}
+	return skills.FormatStatsReport(a.Skills.List(), snap, time.Now(), skills.DefaultStaleOptions())
+}
+
 func (a *App) UsageLineForChat(chatID int64) string {
 	if a == nil {
 		return "Usage today (this chat): unknown (app not initialised)"
@@ -707,6 +730,9 @@ func (a *App) UsageLineForChat(chatID int64) string {
 		out := fmt.Sprintf("Usage today (this chat): not tracked (no budget configured)\nProvider: %s\nModel: %s", providerName, modelName)
 		if pool := a.freePoolUsageLines(); len(pool) > 0 {
 			out += "\n" + strings.Join(pool, "\n")
+		}
+		if block := a.skillStatsBlock(); block != "" {
+			out += "\n" + block
 		}
 		return out
 	}
@@ -769,6 +795,11 @@ func (a *App) UsageLineForChat(chatID int64) string {
 	// has actually run.
 	for _, line := range a.freePoolUsageLines() {
 		b.WriteString("\n" + line)
+	}
+	// Skill lifecycle stats (M-I4): daemon-wide hit rates and
+	// stale/improve flags, once anything is recorded.
+	if block := a.skillStatsBlock(); block != "" {
+		b.WriteString("\n" + block)
 	}
 	return b.String()
 }

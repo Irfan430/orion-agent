@@ -20,6 +20,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,6 +32,7 @@ import (
 	"github.com/irfan/orion/internal/model"
 	"github.com/irfan/orion/internal/review"
 	"github.com/irfan/orion/internal/session"
+	"github.com/irfan/orion/internal/skills"
 )
 
 func reviewUsage() {
@@ -48,6 +50,22 @@ func reviewUsage() {
                             --force explicitly replaces an existing
                             memory (skills stay no-overwrite).
   orion review reject <id>  reject a pending proposal (creates nothing)
+  orion review propose-skills
+                            deterministic, no model call: propose
+                            pruning stale skills (listed often,
+                            never/rarely invoked) from lifecycle
+                            stats. Stores pending proposals only;
+                            applying archives the skill file.
+  orion review propose-improve <skill> --body-file <file>
+                            [--description <text>] [--tools a,b]
+                            [--evidence <text>]
+                            store a pending improve proposal for an
+                            existing skill with a replacement body
+                            YOU drafted in <file> (never invented
+                            here). Description/tools default to the
+                            skill's current ones; evidence defaults
+                            to its lifecycle stats. Applying
+                            archives the previous version.
 `)
 }
 
@@ -80,6 +98,14 @@ func cmdReview(ctx context.Context, args []string) error {
 			}
 		}
 		return cmdReviewList(all)
+	case "propose-skills":
+		if len(args) > 1 {
+			reviewUsage()
+			return fmt.Errorf("review propose-skills: takes no arguments")
+		}
+		return cmdReviewProposeSkills()
+	case "propose-improve":
+		return cmdReviewProposeImprove(args[1:])
 	case "apply", "reject":
 		force := false
 		var positional []string
@@ -97,8 +123,183 @@ func cmdReview(ctx context.Context, args []string) error {
 		return cmdReviewDecide(args[0], positional[0], force)
 	default:
 		reviewUsage()
-		return fmt.Errorf("review: unknown subcommand %q (try: run, list, apply, reject)", args[0])
+		return fmt.Errorf("review: unknown subcommand %q (try: run, list, apply, reject, propose-skills, propose-improve)", args[0])
 	}
+}
+
+// cmdReviewProposeSkills is the M-I4 deterministic proposer:
+// stale skills (from lifecycle stats) become pending prune
+// proposals. No model call, no skill file touched — the owner
+// still decides each proposal with apply/reject.
+func cmdReviewProposeSkills() error {
+	engine, cfg, err := reviewEngine()
+	if err != nil {
+		return err
+	}
+	reg := skills.NewRegistry()
+	if _, err := reg.LoadDir(engine.SkillsDir); err != nil {
+		fmt.Fprintf(os.Stderr, "review propose-skills: some skills failed to load: %v\n", err)
+	}
+	stats, err := skills.OpenStatsStore(filepath.Join(cfg.DataDir, "skill-stats.json"))
+	if err != nil {
+		return err
+	}
+	created, deduped, skipped, err := review.ProposeStaleSkills(engine.Store, reg.List(), stats.Snapshot(), time.Now(), skills.DefaultStaleOptions())
+	for _, sk := range skipped {
+		fmt.Printf("skipped stale skill %q: %s\n", sk.Name, sk.Reason)
+	}
+	if err != nil {
+		if len(created) > 0 {
+			fmt.Printf("%d stale-skill prune proposal(s) were stored before the error.\n", len(created))
+			for _, p := range created {
+				printProposal(engine, p)
+			}
+		}
+		return err
+	}
+	if len(created) == 0 {
+		fmt.Printf("no new stale-skill prune proposals (%d already proposed/decided; see: orion skills stats)\n", deduped)
+		return nil
+	}
+	fmt.Printf("%d stale-skill prune proposal(s) stored (%d already proposed/decided). Nothing was pruned.\n", len(created), deduped)
+	for _, p := range created {
+		printProposal(engine, p)
+	}
+	fmt.Println("Approve with: orion review apply <id>   Reject with: orion review reject <id>")
+	return nil
+}
+
+// cmdReviewProposeImprove is the production caller for
+// review.ProposeSkillImprove (M-I4): the owner supplies the
+// drafted replacement body from a file — the deterministic
+// layer never invents one. Description and tools default to
+// the skill's current ones, evidence to its lifecycle stats
+// (including the improve-candidate reason when flagged).
+// Stores a pending proposal only; the skill file is untouched
+// until the owner applies.
+func cmdReviewProposeImprove(args []string) error {
+	var target, bodyFile, description, evidence string
+	var tools []string
+	toolsSet := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		next := func() (string, error) {
+			if i+1 >= len(args) {
+				return "", fmt.Errorf("review propose-improve: %s needs a value", a)
+			}
+			i++
+			return args[i], nil
+		}
+		var err error
+		switch a {
+		case "--body-file":
+			bodyFile, err = next()
+		case "--description":
+			description, err = next()
+		case "--evidence":
+			evidence, err = next()
+		case "--tools":
+			var v string
+			v, err = next()
+			toolsSet = true
+			tools = nil
+			for _, tool := range strings.Split(v, ",") {
+				if tool = strings.TrimSpace(tool); tool != "" {
+					tools = append(tools, tool)
+				}
+			}
+		default:
+			if strings.HasPrefix(a, "-") || target != "" {
+				reviewUsage()
+				return fmt.Errorf("review propose-improve: unexpected argument %q", a)
+			}
+			target = a
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if target == "" || bodyFile == "" {
+		reviewUsage()
+		return fmt.Errorf("review propose-improve: usage: orion review propose-improve <skill> --body-file <file> (the drafted replacement body comes from your file; it is never invented here)")
+	}
+	// Bounded read: the improve body cap is 8000 runes, so a
+	// much larger file is a mistake, not a draft.
+	bodyBytes, err := readBoundedFile(bodyFile, 64*1024)
+	if err != nil {
+		return fmt.Errorf("review propose-improve: read body file: %w", err)
+	}
+	engine, cfg, err := reviewEngine()
+	if err != nil {
+		return err
+	}
+	reg := skills.NewRegistry()
+	if _, err := reg.LoadDir(engine.SkillsDir); err != nil {
+		fmt.Fprintf(os.Stderr, "review propose-improve: some skills failed to load: %v\n", err)
+	}
+	skill, ok := reg.Get(target)
+	if !ok {
+		return fmt.Errorf("review propose-improve: skill %q not found in %s (orion skills lists them)", target, engine.SkillsDir)
+	}
+	if description == "" {
+		description = skill.Description
+	}
+	if !toolsSet {
+		tools = skill.Tools
+	}
+	if evidence == "" {
+		evidence = improveEvidence(cfg.DataDir, reg.List(), target)
+	}
+	p, deduped, err := review.ProposeSkillImprove(engine.Store, target, description, string(bodyBytes), tools, evidence, nil)
+	if err != nil {
+		return err
+	}
+	if deduped {
+		fmt.Printf("an identical improve proposal for %q already exists (%s, %s); nothing new stored.\n", target, p.ID, p.Status)
+		printProposal(engine, p)
+		return nil
+	}
+	fmt.Printf("improve proposal for %q stored as pending. Nothing was applied; the skill file is unchanged.\n", target)
+	printProposal(engine, p)
+	fmt.Println("Approve with: orion review apply <id>   Reject with: orion review reject <id>")
+	return nil
+}
+
+// improveEvidence builds the default evidence text from the
+// skill's lifecycle counters, naming the improve-candidate
+// reason when the stats flag one.
+func improveEvidence(dataDir string, list []skills.Skill, target string) string {
+	stats, err := skills.OpenStatsStore(filepath.Join(dataDir, "skill-stats.json"))
+	if err != nil {
+		return "Owner-drafted improve proposal via `orion review propose-improve` (lifecycle stats unavailable: " + err.Error() + ")."
+	}
+	snap := stats.Snapshot()
+	st := snap[target]
+	evidence := fmt.Sprintf("Owner-drafted improve proposal via `orion review propose-improve`. Counters: listed %d, invoked %d, ended %d, tool calls %d, tool errors %d, blocked %d. Tool errors while active are a friction proxy; Orion has no task-success signal.",
+		st.Listed, st.Invoked, st.Ended, st.ToolCalls, st.ToolErrors, st.Blocked)
+	for _, c := range skills.ImproveCandidates(list, snap) {
+		if c.Skill.Name == target {
+			evidence += " Improve candidate: " + c.Reason + "."
+		}
+	}
+	return evidence
+}
+
+// readBoundedFile reads at most limit bytes, erroring past it.
+func readBoundedFile(path string, limit int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("%s is over %d bytes; an improve body is at most 8000 runes", path, limit)
+	}
+	return data, nil
 }
 
 // reviewEngine builds the provider-free engine slice (config,
@@ -358,6 +559,14 @@ func renderProposal(engine *review.Engine, p review.Proposal) string {
 			src += ", candidate source: " + safeRenderField(p.CandidateSource)
 		}
 		b.WriteString(src + "\n")
+	case review.ProposalSourceSkillLifecycle:
+		// M-I4: deterministic stats evidence, no model, no
+		// turns. Applying archives the previous file version.
+		fmt.Fprintf(&b, "  source: skill lifecycle (deterministic, no model call), action %s on skill %q\n",
+			safeRenderField(p.LifecycleAction), safeRenderField(p.TargetSkill))
+		if p.Evidence != "" && p.Evidence != p.Body {
+			fmt.Fprintf(&b, "  evidence: %s\n", safeRenderField(p.Evidence))
+		}
 	case review.ProposalSourceMistakeLedger:
 		// M-D4: no model proposed this and there are no turns to
 		// cite — the provenance is the distinct sessions/chats

@@ -402,6 +402,12 @@ func parseProposals(reply string, sess Session, knownTools map[string]bool) (val
 		p.KeepHash = ""
 		p.Preview = ""
 		p.CandidateSource = ""
+		// Skill-lifecycle fields are the deterministic
+		// proposer's alone (M-I4): a model review must not
+		// forge a prune/improve of an existing skill.
+		p.TargetSkill = ""
+		p.LifecycleAction = ""
+		p.Evidence = ""
 		if err := validateProposal(p, validRefs, userRefs, knownTools); err != nil {
 			dropped++
 			continue
@@ -530,6 +536,12 @@ func (e *Engine) apply(idOrPrefix string, force bool) (Proposal, error) {
 		target = "memory-added:" + memory.Slugify(p.Title)
 	case KindSkill:
 		path, err := e.applySkill(p)
+		if err != nil {
+			return Proposal{}, err
+		}
+		target = path
+	case KindSkillLifecycle:
+		path, err := e.applySkillLifecycle(p)
 		if err != nil {
 			return Proposal{}, err
 		}

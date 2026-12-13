@@ -143,6 +143,10 @@ type Agent struct {
 	sessionMem     sessionMemoryAppender
 	driftRoot      string
 	memorySelector memorySelectorFunc
+	// hybridRetrieval enables M-I2 BM25 fusion in typed recall
+	// (see hybrid.go). Default off; wired from the
+	// hybrid_retrieval config key via SetHybridRetrieval.
+	hybridRetrieval bool
 	// mistakeRec is the M-D4 mistake-ledger sink (mistakes.go),
 	// nil unless the app wires it (background_review enabled).
 	// mistakeSourceID is this agent's lazily generated fallback
@@ -275,9 +279,16 @@ type Agent struct {
 	// (ResetRevealedTools: /new, resume to another session).
 	skillsReg *skills.Registry
 	skillsMu  sync.RWMutex
-	active    *activeSkill
-	revealed  []string
-	activeMu  sync.Mutex
+	// skillStats is the M-I4 lifecycle counters store installed
+	// with SetSkillStats (nil: no recording, agent behaves
+	// exactly as before). skillStatsMu guards it. Shared
+	// daemon-wide across per-chat agents; the store itself is
+	// concurrency-safe.
+	skillStats   *skills.StatsStore
+	skillStatsMu sync.RWMutex
+	active       *activeSkill
+	revealed     []string
+	activeMu     sync.Mutex
 }
 
 // MaxStepsError is returned by Run/RunStream when the step budget is

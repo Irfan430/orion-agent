@@ -146,6 +146,19 @@
   //   "side_calls": {"provider": "openrouter", "model": "vendor/cheap:free"},
   //   "side_calls": {"provider": "openrouter"},  // reuse entry + free pool
   //   "side_calls": {"provider": "ollama", "model": "tiny", "tasks": ["selector"], "escalate": true},
+  // Hybrid retrieval (OFF unless true; M-I2): typed-memory recall
+  // fuses the selector leg with a local BM25 keyword leg over
+  // memory bodies (pure Go, no embeddings/vector DB), protecting
+  // exact names, codes and Bengali terms that live only in a
+  // body and are invisible to the header-only selector. Fusion
+  // is Reciprocal Rank Fusion; the injected-item cap is
+  // unchanged, so token cost does not grow. When the selector
+  // provider is unavailable, BM25 replaces the keyword fallback
+  // outright. Golden-question measurement (24 memories, 24
+  // questions, deterministic selector stand-in): recall@5
+  // 0.583 current -> 0.917 hybrid (BM25 alone 0.938; see
+  // internal/core/hybrid_golden_test.go for the honest reading).
+  //   "hybrid_retrieval": true,
   // Multi-agent rooms (OFF unless "enabled": true; CLI-only, no
   // Telegram surface): `orion room create <id> --lead <provider>
   // --peer <name>=<provider>` hosts durable lead/peer/router
