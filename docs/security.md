@@ -304,11 +304,21 @@ syntax never rescues anything:
    via the dominant-word shape; a checksum-valid phrase with
    moderate repetition is the bounded residual).
 
-**Documented residual:** a bare unlabeled low-entropy value
-with no label lexeme and no secret format is out of scanner
-scope by design. The mitigation is the owner gate — the exact
-proposal preview the owner signs, the audit log, and forget.
-Only the refusal category is ever recorded, never the content.
+**Documented residual (freeze line, 2026-12-13):** the gate's
+contract is (1) a secret label recognizable in plain form —
+case/plural/common English+Bengali suffix, joined or split
+across fields — default-denied, and (2) format/entropy
+detectors for unlabeled secret-shaped values. Everything
+beyond that is residual by design, not a defect: adversarial
+obfuscation of the label itself (leet, confusable/lookalike
+scripts, chunk-splitting, stacked particles/copula chains,
+masking, novel dialect spellings), and a bare unlabeled
+low-entropy value with no label lexeme and no secret format.
+Obfuscation families are unbounded in principle; chasing them
+regrows the enumeration this gate replaced. The mitigation is
+the owner gate — the exact proposal preview the owner signs,
+the audit log, and forget. Only the refusal category is ever
+recorded, never the content.
 
 ## Safety
 
