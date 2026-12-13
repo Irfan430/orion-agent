@@ -37,7 +37,8 @@ count-source split, and the top-10 expensive turn shapes.
 --json prints the same report machine-readably.
 
   --log PATH   daemon log to read (default <data_dir>/oriond.log;
-               point it at a journal export if oriond logs there)
+               if that file is absent, the systemd journal of the
+               orion unit is read instead)
   --json       cost only: machine-readable output
 `
 
@@ -121,7 +122,22 @@ func loadTurnRecords(cmd string, args []string, dataDir string, allowJSON bool) 
 	case explicitLog:
 		return nil, nil, false, fmt.Errorf("stats %s: open daemon log: %w", cmd, err)
 	default:
-		notes = append(notes, fmt.Sprintf("no daemon log at %s — turn table empty (use --log PATH for a journal export)", logPath))
+		// No default log file: under systemd oriond logs to
+		// stderr -> journal, so the turn records live there,
+		// not in a file only run-oriond.sh creates. Read them
+		// from the journal before reporting an empty table.
+		jf, source, jerr := openJournalTurnLog()
+		if jerr != nil {
+			notes = append(notes, fmt.Sprintf("no daemon log at %s and journal unavailable (%v) — turn table empty (use --log PATH for a journal export)", logPath, jerr))
+			break
+		}
+		var skipped int
+		turns, skipped = failstats.ParseLog(jf)
+		_ = jf.Close()
+		notes = append(notes, fmt.Sprintf("no daemon log at %s — read %d turn record(s) from systemd journal (%s)", logPath, len(turns), source))
+		if skipped > 0 {
+			notes = append(notes, fmt.Sprintf("skipped %d oversized log line(s) (>1MiB) while parsing journal", skipped))
+		}
 	}
 	return turns, notes, jsonOut, nil
 }

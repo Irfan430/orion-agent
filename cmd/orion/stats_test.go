@@ -1,6 +1,8 @@
 package main
 
 import (
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -44,6 +46,11 @@ func TestStatsFailuresReport(t *testing.T) {
 // instead of failing. An explicit --log that is missing IS an
 // error (the operator named that file).
 func TestStatsFailuresMissingDefaultLog(t *testing.T) {
+	// No journal either: deterministic on a host whose real
+	// journal holds turn records.
+	stubJournal(t, func() (io.ReadCloser, string, error) {
+		return nil, "", errors.New("no journal in test")
+	})
 	dir := t.TempDir()
 	var out strings.Builder
 	if err := runStatsFailures(nil, dir, &out); err != nil {

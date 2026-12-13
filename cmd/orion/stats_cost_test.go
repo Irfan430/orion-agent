@@ -7,6 +7,8 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -81,6 +83,11 @@ func TestStatsCostJSON(t *testing.T) {
 }
 
 func TestStatsCostMissingDefaultLogAndBadArgs(t *testing.T) {
+	// No journal either: on the live laptop the journal fallback
+	// would find real turn records and turns would not be 0.
+	stubJournal(t, func() (io.ReadCloser, string, error) {
+		return nil, "", errors.New("no journal in test")
+	})
 	dir := t.TempDir()
 	var out strings.Builder
 	if err := runStatsCost(nil, dir, &out); err != nil {
