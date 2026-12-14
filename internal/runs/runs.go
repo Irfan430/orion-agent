@@ -150,9 +150,19 @@ func (r *Registry) Update(id string, step int, tool string) {
 	run.LastActivityAt = r.nowFn()
 }
 
-// Touch bumps LastActivityAt only.
+// Touch bumps LastActivityAt only. Unlike Update it leaves Step and
+// Tool exactly as they are — calling Update(id, 0, "") here would
+// silently clear the tool of a run that is still using it (Muse #1
+// S1 review residual P3).
 func (r *Registry) Touch(id string) {
-	r.Update(id, 0, "")
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if run, ok := r.byID[id]; ok {
+		run.LastActivityAt = r.nowFn()
+	}
 }
 
 // SetTokens records the run's accumulated provider usage so far

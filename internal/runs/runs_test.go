@@ -150,3 +150,23 @@ func TestIDCollisionNeverOverwrites(t *testing.T) {
 		t.Fatalf("order rows = %d, want 2", len(r.order))
 	}
 }
+
+// Residual P3 from the S1 review: Touch must not clear the tool the
+// run is using.
+func TestTouchPreservesToolAndStep(t *testing.T) {
+	r := New()
+	base := time.Now()
+	r.nowFn = func() time.Time { return base }
+	run := r.Begin(3, KindMain, "")
+	r.Update(run.ID, 5, "browser")
+	before := r.Active(3)[0]
+	r.nowFn = func() time.Time { return base.Add(30 * time.Second) }
+	r.Touch(run.ID)
+	after := r.Active(3)[0]
+	if after.Tool != "browser" || after.Step != 5 {
+		t.Fatalf("Touch changed step/tool: %+v", after)
+	}
+	if !after.LastActivityAt.After(before.LastActivityAt) {
+		t.Fatalf("Touch did not bump LastActivityAt (%v -> %v)", before.LastActivityAt, after.LastActivityAt)
+	}
+}
