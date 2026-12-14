@@ -475,8 +475,9 @@ func Build(path string) (built *App, buildErr error) {
 	// reason — the agent loop reads definitions fresh on every
 	// step, and the core set gains tool_search the moment it is
 	// registered. Children get their own registry (see
-	// newChildRegistry): a child without tool_search simply never
-	// reveals deferred tools, it does not break.
+	// newChildRegistry), which registers its own tool_search backed
+	// by the child registry, so a child's deferred tools are
+	// revealable exactly like the parent's.
 	if searchTool, err := tools.NewToolSearchTool(registry); err != nil {
 		return nil, fmt.Errorf("app: tool_search tool: %w", err)
 	} else if err := registry.Register(searchTool); err != nil {

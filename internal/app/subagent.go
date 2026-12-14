@@ -231,6 +231,25 @@ func newChildRegistry(cfg *config.Config, captureBudget *tools.CaptureBudget, pa
 			return nil, fmt.Errorf("app: newChildRegistry: default registry has no %q to exclude from the child registry", name)
 		}
 	}
+	// The reveal path: deferred tools in this registry (glob,
+	// process_list, the planning tools, ...) are hidden from every
+	// provider call until tool_search reveals them (see
+	// tools/tool_search.go). app.Build registers tool_search on the
+	// PARENT registry only, so a child built without it could never
+	// reach its own deferred tools. Register it here, AFTER the
+	// exclusions above, backed by the child registry itself: the
+	// catalogue it carries is generated from this registry, so it
+	// advertises exactly the deferred tools the child has — never
+	// an excluded parent-only tool. tool_search is ClassSafe, so
+	// the child gate lets it run; revealing a tool does not bypass
+	// the gate for the revealed tool itself.
+	searchTool, err := tools.NewToolSearchTool(reg)
+	if err != nil {
+		return nil, fmt.Errorf("app: newChildRegistry: tool_search tool: %w", err)
+	}
+	if err := reg.Register(searchTool); err != nil {
+		return nil, fmt.Errorf("app: newChildRegistry: register tool_search tool: %w", err)
+	}
 	return reg, nil
 }
 
