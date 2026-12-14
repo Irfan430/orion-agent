@@ -175,6 +175,11 @@ type Manager struct {
 	sem           chan struct{}
 	wg            sync.WaitGroup
 	shutdown      bool
+	// onFinish, when set via SetOnFinish, is called (synchronously,
+	// so it must be quick and non-blocking) when a task reaches a
+	// terminal status — the S3c idle-handoff trigger.
+	onFinishMu sync.Mutex
+	onFinish   func(taskID string, chatID int64)
 	// storeDir is the persistence directory (F-A17-12): "" means
 	// in-memory-only (NewManager / NewManagerWithExecutor).
 	// persistMu serialises state-file writes; the snapshot is
@@ -392,6 +397,33 @@ func (m *Manager) MarkCharged(id string) bool {
 	// an already-charged task's tokens into the ledger.
 	m.persistSnapshot()
 	return true
+}
+
+// SetOnFinish installs a callback invoked once per task when it
+// reaches a terminal status (done, failed or timeout), with the task
+// id and its owning chat id (0 for unattributed spawns). It runs
+// synchronously inside runTask, so it must return quickly — the
+// daemon's hook spawns a goroutine. Passing nil clears it (S3c).
+func (m *Manager) SetOnFinish(fn func(taskID string, chatID int64)) {
+	if m == nil {
+		return
+	}
+	m.onFinishMu.Lock()
+	m.onFinish = fn
+	m.onFinishMu.Unlock()
+}
+
+// notifyFinish calls the installed onFinish hook (nil-safe).
+func (m *Manager) notifyFinish(taskID string, chatID int64) {
+	if m == nil {
+		return
+	}
+	m.onFinishMu.Lock()
+	fn := m.onFinish
+	m.onFinishMu.Unlock()
+	if fn != nil {
+		fn(taskID, chatID)
+	}
 }
 
 // MarkFetched records that a task's result was delivered to the
@@ -664,6 +696,8 @@ func (m *Manager) runTask(entry *taskEntry, ctx context.Context, cancel context.
 	m.mu.Lock()
 	close(entry.done)
 	m.mu.Unlock()
+	// S3c: a finished task is the idle-handoff trigger.
+	m.notifyFinish(entry.task.ID, entry.task.ChatID)
 	if lateUsage {
 		// Track the late-outcome waiter in m.wg so Shutdown
 		// waits for its persist too: the waiter writes the

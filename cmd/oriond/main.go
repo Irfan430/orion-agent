@@ -867,6 +867,12 @@ func run(args []string) int {
 		return a.SteerTurn(chatID, text, updateID)
 	})
 	gw.SetSteerLeftoversFor(a.DrainSteeredLeftovers)
+	// S3c: idle handoff auto-turn — a subagent that finishes for an idle
+	// chat triggers ONE automatic turn (silent reply) that reads the S3b
+	// handoff digest; a busy chat / queued owner message is skipped.
+	if runner := daemonAutoHandoff(a, gw); runner != nil && a.Subagents != nil {
+		a.Subagents.SetOnFinish(runner.onFinish)
+	}
 
 	// Discord channel (M-E1, P2-13): opt-in, OFF unless
 	// discord.enabled. It serves the SAME turnFn as Telegram, so

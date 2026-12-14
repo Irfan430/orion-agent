@@ -289,16 +289,34 @@ func (a *App) takeHandoffDigest(chatID int64) string {
 	rest := append([]handoffRecord(nil), recs[n:]...)
 	block := formatHandoffDigest(batch)
 	a.saveHandoffsLocked(cs, chatID, rest)
-	cs.handoffSaveMu.Unlock()
 	// The digest delivered these results to the parent — mark them
-	// fetched so the next turn's collect cannot hand the same child
-	// off again (the digest is delivered once).
+	// fetched (still under the handoff lock, S3b P3) so the next
+	// turn's collect cannot hand the same child off again: the digest
+	// is delivered once.
 	if a.Subagents != nil {
 		for _, r := range batch {
 			a.Subagents.MarkFetched(r.TaskID)
 		}
 	}
+	cs.handoffSaveMu.Unlock()
 	return block
+}
+
+// CollectHandoffs records handoffs for this chat's finished, unfetched
+// subagent tasks (exported for cmd/oriond's idle auto-turn, S3c).
+func (a *App) CollectHandoffs(chatID int64) { a.collectHandoffs(chatID) }
+
+// HasPendingHandoffs reports whether this chat has an undelivered
+// handoff digest waiting (S3c).
+func (a *App) HasPendingHandoffs(chatID int64) bool {
+	if a == nil {
+		return false
+	}
+	cs, err := a.chatSessionFor(chatID)
+	if err != nil || cs == nil || cs.dir == "" {
+		return false
+	}
+	return len(loadHandoffs(cs.dir)) > 0
 }
 
 // handoffChatDir is the per-chat directory helper shared with the
