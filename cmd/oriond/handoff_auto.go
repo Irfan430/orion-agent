@@ -121,25 +121,31 @@ func (r *autoHandoffRunner) maybeRun(chatID int64) {
 	}
 	r.buzy[chatID] = true
 	r.mu.Unlock()
-	defer func() {
-		r.mu.Lock()
-		delete(r.buzy, chatID)
-		delete(r.rearm, chatID)
-		r.mu.Unlock()
-	}()
 
 	for attempt := 0; attempt < autoMaxConsecutive; attempt++ {
 		r.runOnce(chatID)
+		// The exit check and the release are ONE critical section
+		// (S3c P3): a trigger arriving after this unlock sees buzy
+		// cleared and starts a fresh chain; a trigger arriving before
+		// it sets rearm and is seen here — no lost wakeup in the gap.
 		r.mu.Lock()
 		more := r.rearm[chatID]
 		r.rearm[chatID] = false
-		r.mu.Unlock()
 		if !more {
+			delete(r.buzy, chatID)
+			r.mu.Unlock()
 			return
 		}
+		r.mu.Unlock()
 		// Re-armed: another trigger arrived during the turn. Loop —
 		// runOnce re-checks pending, so a drained/empty queue stops it.
 	}
+	// Bound hit: release atomically, dropping any pending rearm — the
+	// rest waits for the owner's turn.
+	r.mu.Lock()
+	delete(r.buzy, chatID)
+	delete(r.rearm, chatID)
+	r.mu.Unlock()
 }
 
 // runOnce is one attempt of the chain: wait out a busy chat (bounded),

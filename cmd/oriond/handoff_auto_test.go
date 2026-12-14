@@ -266,3 +266,19 @@ func TestOnFinishFiresOnceWithChatID(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 }
+
+// S3c P3: after a chain exits, a new trigger starts a fresh chain (the
+// exit released buzy in the same lock as the rearm check).
+func TestIdleHandoffTriggerAfterChainEndStartsNewChain(t *testing.T) {
+	f := &autoFake{}
+	f.pending.Store(true)
+	r := newAutoHandoffRunner(f.deps())
+	r.maybeRun(86)
+	if f.turns.Load() != 1 {
+		t.Fatalf("first chain turns = %d, want 1", f.turns.Load())
+	}
+	r.maybeRun(86)
+	if f.turns.Load() != 2 {
+		t.Errorf("after chain exit: turns = %d, want 2 (fresh chain started)", f.turns.Load())
+	}
+}

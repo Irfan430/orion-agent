@@ -14,7 +14,9 @@
 // the model must check the evidence with a tool before reporting it.
 // A digest carries at most handoffDigestMax records and
 // handoffSummaryRunes per summary (~300 tokens); the rest wait for the
-// next turn, so the auto handoff turn stays bounded (~8k tokens).
+// next turn. There is no separate token budget on the auto turn: the
+// bound is structural (≤5 summaries per digest, one bounded turn per
+// chain, and the chat's own per-turn budget check still applies).
 package app
 
 import (

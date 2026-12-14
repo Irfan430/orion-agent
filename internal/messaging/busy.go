@@ -642,8 +642,9 @@ func (g *TelegramGateway) dispatchStampFor(updateID int64) (dispatchStamp, bool)
 }
 
 // Busy reports whether a turn is currently running for chatID (S3c:
-// the daemon's idle-handoff runner skips a chat whose turn is running
-// — that turn or the next one drains the digest itself).
+// the daemon's idle-handoff runner waits out a busy chat — bounded —
+// and then collects; if that turn drained the digest there is nothing
+// left to auto-report).
 func (g *TelegramGateway) Busy(chatID int64) bool {
 	_, live := g.busyFor(chatID)
 	return live
