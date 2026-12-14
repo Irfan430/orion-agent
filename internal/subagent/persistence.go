@@ -77,6 +77,7 @@ type persistedTask struct {
 	Tokens       int           `json:"tokens"`
 	UsageSettled bool          `json:"usage_settled"`
 	Charged      bool          `json:"charged"`
+	Fetched      bool          `json:"fetched,omitempty"`
 	ChatID       int64         `json:"chat_id"`
 	StartedAt    time.Time     `json:"started_at"`
 	FinishedAt   time.Time     `json:"finished_at,omitempty"`
@@ -170,6 +171,7 @@ func (m *Manager) loadPersistedState() {
 			done:      make(chan struct{}),
 			finished:  true,
 			charged:   pt.Charged,
+			fetched:   pt.Fetched,
 		}
 		if pt.Status == StatusRunning || pt.Status == StatusPending {
 			// The executor died with the old process: the
@@ -276,6 +278,7 @@ func (m *Manager) snapshotLocked() persistedState {
 			Tokens:       e.result.Usage.Tokens,
 			UsageSettled: e.result.UsageSettled,
 			Charged:      e.charged,
+			Fetched:      e.fetched,
 			ChatID:       e.task.ChatID,
 			StartedAt:    e.startedAt,
 			FinishedAt:   e.result.FinishedAt,

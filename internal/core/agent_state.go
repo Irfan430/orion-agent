@@ -161,6 +161,34 @@ func (a *Agent) sideChannelUsageSoFar() model.Usage {
 // provider response sees the new check. The per-chat turn path
 // installs a check against the chat's Budget; the CLI path
 // installs none, so local runs are unbudgeted as before.
+// SetHandoffDigest installs the provider of the S3b handoff block
+// (child results that finished unfetched since the last turn). It is
+// called once at the start of each turn; an empty return injects
+// nothing. Passing nil removes the provider.
+func (a *Agent) SetHandoffDigest(fn func() string) {
+	if a == nil {
+		return
+	}
+	a.handoffMu.Lock()
+	a.handoffDigest = fn
+	a.handoffMu.Unlock()
+}
+
+// takeHandoffDigest runs the installed handoff provider (if any) once
+// and returns its block ("" when none / empty).
+func (a *Agent) takeHandoffDigest() string {
+	if a == nil {
+		return ""
+	}
+	a.handoffMu.Lock()
+	fn := a.handoffDigest
+	a.handoffMu.Unlock()
+	if fn == nil {
+		return ""
+	}
+	return fn()
+}
+
 func (a *Agent) SetTurnUsageLimitCheck(fn func(usage model.Usage) error) {
 	a.limitMu.Lock()
 	defer a.limitMu.Unlock()

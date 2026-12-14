@@ -146,7 +146,7 @@ func (t *subagentSpawnTool) Description() string {
 		"Delegate when the work is independent research, parallel work, or a long-running job that does not need the parent's conversation context. " +
 		"Do the work directly instead for quick lookups, work that needs the parent's conversation, or anything needing a user confirmation. " +
 		"The subagent shares the same provider, tools, denylist, and sandbox rules as the parent, but it CANNOT spawn further subagents. " +
-		"Spawn returns immediately with a task id; the task runs in the background — poll it with subagent_result (which never blocks) or check subagent_list."
+		"Spawn returns immediately with a task id; the task runs in the background. Do NOT poll it: end your turn after spawning — if the child finishes without being fetched, its result arrives as a handoff digest on your next turn (verify its evidence with a tool before reporting it). You may fetch it earlier with subagent_result (which never blocks) or check subagent_list."
 }
 
 func (t *subagentSpawnTool) Definition() model.ToolDefinition {
@@ -416,6 +416,9 @@ func (t *subagentResultTool) execute(ctx context.Context, args json.RawMessage) 
 			t.set.mu.Unlock()
 			if !already {
 				t.set.sink.AddSubagentUsage(res.Usage.Tokens)
+				// S3b: the parent consumed this result — it is not a
+				// handoff for the next turn.
+				t.set.mgr.MarkFetched(id)
 				// Mark the usage charged in the Manager too
 				// (F-A9-P2-8): if this task is later evicted, its
 				// tokens must not be folded into the dead-letter

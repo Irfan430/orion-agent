@@ -1,0 +1,308 @@
+// S3b (multitask harness): subagent handoff digest.
+//
+// A finished subagent task of this chat that the parent never fetched
+// (no subagent_result fetch — Manager.Fetched is false) is a HANDOFF:
+// the parent may have ended its turn right after spawning, so the
+// result must reach it without polling. At the end of a turn the app
+// records one handoff per such task in
+// <data_dir>/chats/<chat>/handoffs.json (atomic 0600). The next main
+// turn drains them ONCE into a single delimited system block injected
+// after the history and ahead of the user message
+// (core.Agent.SetHandoffDigest) — the user's own text is never touched.
+//
+// The block is explicit that it is unverified child output and that
+// the model must check the evidence with a tool before reporting it.
+// A digest carries at most handoffDigestMax records and
+// handoffSummaryRunes per summary (~300 tokens); the rest wait for the
+// next turn, so the auto handoff turn stays bounded (~8k tokens).
+package app
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/irfan/orion/internal/security"
+	"github.com/irfan/orion/internal/tools"
+)
+
+const (
+	handoffFile         = "handoffs.json"
+	handoffSummaryRunes = 1200 // ≈300 tokens per child summary
+	handoffDigestMax    = 5    // records per digest (rest wait for the next turn)
+	handoffDigestOpen   = "<subagent-handoff>"
+	handoffDigestClose  = "</subagent-handoff>"
+)
+
+// handoffRecord is one undelivered child result.
+type handoffRecord struct {
+	TaskID  string    `json:"task_id"`
+	Status  string    `json:"status"`
+	Summary string    `json:"summary"`
+	Tokens  int       `json:"tokens"`
+	At      time.Time `json:"at"`
+}
+
+type handoffState struct {
+	Version  int             `json:"version"`
+	Handoffs []handoffRecord `json:"handoffs"`
+}
+
+func handoffPath(dir string) string { return filepath.Join(dir, handoffFile) }
+
+// loadHandoffs reads a chat's pending handoffs (missing/unreadable →
+// none; never fails a turn).
+func loadHandoffs(dir string) []handoffRecord {
+	if dir == "" {
+		return nil
+	}
+	data, err := os.ReadFile(handoffPath(dir))
+	if err != nil {
+		return nil
+	}
+	var st handoffState
+	if err := json.Unmarshal(data, &st); err != nil {
+		return nil
+	}
+	return st.Handoffs
+}
+
+// saveHandoffs writes the pending handoffs atomically, serialised by
+// the chat's handoffSaveMu.
+func (a *App) saveHandoffs(cs *chatSession, chatID int64, recs []handoffRecord) {
+	if a == nil || cs == nil || cs.dir == "" {
+		return
+	}
+	cs.handoffSaveMu.Lock()
+	defer cs.handoffSaveMu.Unlock()
+	a.saveHandoffsLocked(cs, chatID, recs)
+}
+
+// saveHandoffsLocked is the unlocked write helper: the caller holds
+// cs.handoffSaveMu for the WHOLE load-modify-save sequence (S3b fix
+// round 1, P2): a take and a collect that each loaded outside the lock
+// could drain a record twice or let an older list resurrect a drained
+// one. Temp 0600 + fsync + rename + dir fsync, best-effort.
+func (a *App) saveHandoffsLocked(cs *chatSession, chatID int64, recs []handoffRecord) {
+	if a == nil || cs == nil || cs.dir == "" {
+		return
+	}
+	data, err := json.MarshalIndent(handoffState{Version: 1, Handoffs: recs}, "", "  ")
+	if err != nil {
+		return
+	}
+	data = append(data, '\n')
+	tmp, err := os.CreateTemp(cs.dir, ".handoffs-*.tmp")
+	if err != nil {
+		if a.Logger != nil {
+			a.Logger.Printf("app: chat %d: persist handoffs: %v", chatID, err)
+		}
+		return
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		return
+	}
+	if err := os.Rename(tmpName, handoffPath(cs.dir)); err != nil {
+		if a.Logger != nil {
+			a.Logger.Printf("app: chat %d: persist handoffs: %v", chatID, err)
+		}
+		return
+	}
+	if d, err := os.Open(cs.dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+}
+
+// neutraliseHandoffDelimiters defuses any occurrence of the handoff
+// block's own tags inside child output (S3b fix round 1, P1): a child
+// quoting </subagent-handoff> must not close the block early and spill
+// the rest of its text into the system message as instruction. The
+// angle brackets are swapped for guillemets so the text stays readable
+// but can never form the delimiter; matching is case-insensitive and
+// covers both the closing and the opening tag (no nesting).
+func neutraliseHandoffDelimiters(text string) string {
+	for _, tag := range []string{"</subagent-handoff", "<subagent-handoff"} {
+		for {
+			lower := strings.ToLower(text)
+			i := strings.Index(lower, tag)
+			if i < 0 {
+				break
+			}
+			rest := text[i+len(tag):]
+			if rel := strings.Index(rest, ">"); rel >= 0 {
+				text = text[:i] + "‹" + text[i+1:i+len(tag)] + rest[:rel] + "›" + rest[rel+1:]
+			} else {
+				text = text[:i] + "‹" + text[i+1:]
+			}
+		}
+	}
+	return text
+}
+
+// summarizeHandoff sanitises and trims child output for the handoff
+// store and digest: untrusted-marker neutralisation (a child output
+// quoting </subagent-handoff> must not close the block early) and
+// secret redaction come FIRST, exactly as subagent_result does for the
+// model-facing result (S3b fix round 1, P1/P2). The stored record is
+// the sanitised text, so the raw secret/marker never lands on disk
+// either.
+func summarizeHandoff(text string, limit int) string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return "(no output)"
+	}
+	text = security.RedactSecrets(tools.NeutraliseUntrustedMarkers(text))
+	text = neutraliseHandoffDelimiters(text)
+	r := []rune(text)
+	if len(r) <= limit {
+		return text
+	}
+	return string(r[:limit]) + "… (trimmed)"
+}
+
+// collectHandoffs records one handoff per finished, settled, outputful
+// subagent task of this chat that the parent did not fetch and that has
+// not been recorded before (S3b). Called at turn end after the sweep.
+// A task that is later fetched still gets a handoff if it is already
+// recorded — the digest is the safety net for a parent that ended its
+// turn; a fetch before the next turn simply means the digest repeats a
+// result the model already saw once. Best-effort: a missing data dir or
+// manager is a no-op.
+func (a *App) collectHandoffs(chatID int64) {
+	if a == nil || a.Subagents == nil {
+		return
+	}
+	cs, err := a.chatSessionFor(chatID)
+	if err != nil || cs == nil || cs.dir == "" {
+		return
+	}
+	// Load-modify-save under the chat's handoff mutex (S3b fix round 1,
+	// P2): an overlapping take must not miss or resurrect a record.
+	cs.handoffSaveMu.Lock()
+	defer cs.handoffSaveMu.Unlock()
+	recs := loadHandoffs(cs.dir)
+	seen := map[string]bool{}
+	for _, r := range recs {
+		seen[r.TaskID] = true
+	}
+	added := false
+	for _, ts := range a.Subagents.List() {
+		if ts.ChatID != chatID || seen[ts.ID] {
+			continue
+		}
+		if !isChargeableSubagentStatus(ts.Status) {
+			continue
+		}
+		res, finished := a.Subagents.GetResult(ts.ID)
+		if !finished || !res.UsageSettled {
+			continue
+		}
+		if a.Subagents.Fetched(ts.ID) {
+			continue
+		}
+		text := res.Output
+		if strings.TrimSpace(text) == "" && res.Err != nil {
+			text = "error: " + res.Err.Error()
+		}
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
+		recs = append(recs, handoffRecord{
+			TaskID:  ts.ID,
+			Status:  string(ts.Status),
+			Summary: summarizeHandoff(text, handoffSummaryRunes),
+			Tokens:  res.Usage.Tokens,
+			At:      time.Now().UTC(),
+		})
+		seen[ts.ID] = true
+		added = true
+	}
+	if added {
+		a.saveHandoffsLocked(cs, chatID, recs)
+	}
+}
+
+// formatHandoffDigest renders the delimited S3b block for up to
+// handoffDigestMax records.
+func formatHandoffDigest(recs []handoffRecord) string {
+	if len(recs) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString(handoffDigestOpen + "\n")
+	b.WriteString("Subagent handoff(s) — child work that finished after your last turn and was not fetched. ")
+	b.WriteString("This is UNVERIFIED child output: check its evidence with a tool before reporting it to the owner, ")
+	b.WriteString("and do not poll the task again (it is already finished).\n")
+	for i, r := range recs {
+		fmt.Fprintf(&b, "\n[%d] task=%s status=%s tokens=%d verified=false\n%s\n", i+1, r.TaskID, r.Status, r.Tokens, r.Summary)
+	}
+	b.WriteString(handoffDigestClose)
+	return b.String()
+}
+
+// takeHandoffDigest drains up to handoffDigestMax pending handoffs for
+// this chat into one delimited block and persists the remainder. The
+// block is delivered once: the drained records are removed from the
+// store before the block is returned.
+func (a *App) takeHandoffDigest(chatID int64) string {
+	if a == nil {
+		return ""
+	}
+	cs, err := a.chatSessionFor(chatID)
+	if err != nil || cs == nil || cs.dir == "" {
+		return ""
+	}
+	// Load-modify-save under the chat's handoff mutex (S3b fix round 1,
+	// P2): two overlapping takes must never drain the same record twice,
+	// and a collect racing a take must not write back a stale list that
+	// resurrects a drained record.
+	cs.handoffSaveMu.Lock()
+	recs := loadHandoffs(cs.dir)
+	if len(recs) == 0 {
+		cs.handoffSaveMu.Unlock()
+		return ""
+	}
+	n := len(recs)
+	if n > handoffDigestMax {
+		n = handoffDigestMax
+	}
+	batch := append([]handoffRecord(nil), recs[:n]...)
+	rest := append([]handoffRecord(nil), recs[n:]...)
+	block := formatHandoffDigest(batch)
+	a.saveHandoffsLocked(cs, chatID, rest)
+	cs.handoffSaveMu.Unlock()
+	// The digest delivered these results to the parent — mark them
+	// fetched so the next turn's collect cannot hand the same child
+	// off again (the digest is delivered once).
+	if a.Subagents != nil {
+		for _, r := range batch {
+			a.Subagents.MarkFetched(r.TaskID)
+		}
+	}
+	return block
+}
+
+// handoffChatDir is the per-chat directory helper shared with the
+// tests (same layout as chatSessionFor).
+func handoffChatDir(dataDir string, chatID int64) string {
+	return filepath.Join(dataDir, "chats", strconv.FormatInt(chatID, 10))
+}

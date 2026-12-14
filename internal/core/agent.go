@@ -210,6 +210,13 @@ type Agent struct {
 	// the next provider response.
 	limitMu        sync.RWMutex
 	turnUsageLimit func(usage model.Usage) error
+	// handoffDigest, when set via SetHandoffDigest, returns the
+	// delimited handoff block (S3b) to inject as its own system
+	// message AFTER the history and BEFORE the user message on the
+	// next turn. Called once per turn; "" means nothing pending.
+	// Guarded by handoffMu.
+	handoffMu     sync.Mutex
+	handoffDigest func() string
 	// gate is the permission/confirmation gate (P1-O2), installed
 	// by the daemon via SetPermissionGate. Nil means no gate: the
 	// agent runs ungated, exactly as before (local CLI runs never
@@ -804,6 +811,15 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 		memoriesUsed = len(typed)
 		recallItems += len(typed)
 		messages = append(messages, model.Message{Role: "system", Content: formatTypedMemorySection(typed)})
+	}
+	// S3b: subagent handoffs that finished since the last turn are
+	// injected as their OWN delimited system message AFTER the recall
+	// sections and BEFORE the user message (the user's message text is
+	// never touched). The block tells the model it is unverified child
+	// output and to check evidence with a tool before reporting. It is
+	// in-flight only — never recorded into memory as history.
+	if block := a.takeHandoffDigest(); block != "" {
+		messages = append(messages, model.Message{Role: "system", Content: block})
 	}
 	userMsg := model.Message{Role: "user", Content: input, Images: images}
 	messages = append(messages, userMsg)

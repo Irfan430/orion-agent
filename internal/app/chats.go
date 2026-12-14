@@ -187,6 +187,11 @@ type chatSession struct {
 	// map and must not be held across disk I/O; the file is small and
 	// per chat, so serialising only this chat's save is enough.
 	sweepSaveMu sync.Mutex
+	// id is this session's chat id (the agent's handoff digest provider
+	// is scoped to it).
+	id int64
+	// handoffSaveMu serialises this chat's handoff-store writes (S3b).
+	handoffSaveMu sync.Mutex
 }
 
 // chatSessionFor returns the chat's session, creating its store (and
@@ -205,7 +210,7 @@ func (a *App) chatSessionFor(chatID int64) (*chatSession, error) {
 	if a.Config == nil || a.Memory == nil {
 		return nil, errors.New("app: per-chat session needs a configured App (nil Config or Memory)")
 	}
-	cs := &chatSession{}
+	cs := &chatSession{id: chatID}
 	dataDir := ""
 	if a.Config != nil {
 		dataDir = a.Config.DataDir
@@ -311,6 +316,10 @@ func (a *App) rebuildChatAgentLocked(cs *chatSession, provider model.Provider, p
 	// Skill wiring: the rebuilt agent advertises the same skills
 	// as the app (nil-safe: a hand-built App has no Skills).
 	a.applySkillWiring(agent)
+	// S3b: handoff digest provider — child results that finished
+	// unfetched are injected once, as a delimited system block after
+	// the history and ahead of the user message.
+	agent.SetHandoffDigest(func() string { return a.takeHandoffDigest(cs.id) })
 	// Hook wiring (rc9): the chat agent enforces the same hook
 	// policy as the global agent (nil-safe: a hand-built App has
 	// no Hooks, and SetHooks(nil) means "no hooks").
@@ -911,6 +920,9 @@ func (a *App) runChatTurnWithImages(ctx context.Context, chatID int64, input str
 				stats.SubagentTokens += swept
 			}
 		}
+		// S3b: finished child results the parent never fetched become
+		// handoffs for the next turn (digest injected there, once).
+		a.collectHandoffs(chatID)
 	}
 	if stats != nil && a.Budget != nil {
 		// The spend is recorded even for failed turns, and an

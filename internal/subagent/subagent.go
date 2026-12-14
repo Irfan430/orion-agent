@@ -159,6 +159,11 @@ type taskEntry struct {
 	// Eviction folds only uncharged tokens into the dead-letter
 	// ledger (F-A9-P2-8); a charged task contributes 0 tokens.
 	charged bool
+	// fetched is set by MarkFetched when the parent consumed the
+	// result through subagent_result (S3b). A finished task the
+	// parent never fetched becomes a Handoff for its next turn;
+	// a fetched one is already in the conversation and does not.
+	fetched bool
 }
 
 // Manager runs subagent tasks with bounded concurrency.
@@ -387,6 +392,38 @@ func (m *Manager) MarkCharged(id string) bool {
 	// an already-charged task's tokens into the ledger.
 	m.persistSnapshot()
 	return true
+}
+
+// MarkFetched records that a task's result was delivered to the
+// parent through subagent_result (S3b). It reports whether this call
+// newly marked the task. Persisted with the task snapshot so a
+// restart does not hand off a result the parent already saw.
+func (m *Manager) MarkFetched(id string) bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	entry, ok := m.entries[id]
+	if !ok || entry.fetched {
+		m.mu.Unlock()
+		return false
+	}
+	entry.fetched = true
+	m.mu.Unlock()
+	m.persistSnapshot()
+	return true
+}
+
+// Fetched reports whether a task's result was fetched by the parent
+// (in this process or before a restart).
+func (m *Manager) Fetched(id string) bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	entry, ok := m.entries[id]
+	return ok && entry.fetched
 }
 
 // DrainDeadLetter returns the dead-letter ledger's uncharged token
