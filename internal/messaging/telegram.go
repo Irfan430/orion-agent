@@ -228,6 +228,13 @@ type TelegramGateway struct {
 	// disables queue persistence — the queue still runs through the
 	// per-chat lock, but nothing survives a crash.
 	inboxDir string
+	// debounceWindow, when >0 (WithMessageDebounce; production
+	// wirings pass MessageDebounceFromEnv(), default 2s), is the
+	// quiet window rapid plain-text messages from one
+	// (chat,sender) coalesce over into a single turn (see
+	// debounce.go). Zero disables: immediate dispatch, as
+	// before. Set at construction; never mutated while polling.
+	debounceWindow time.Duration
 	// offsetAhead is the persisted decided-ahead set: update ids
 	// already decided but still behind an earlier in-flight
 	// update, so the watermark cannot pass them yet. It persists

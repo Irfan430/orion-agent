@@ -1611,6 +1611,11 @@ func newTelegramGateway(a *app.App) (*messaging.TelegramGateway, error) {
 		// speech_to_text toggle is enabled; disabled means zero
 		// requests and the honest cannot-process reply.
 		messaging.WithSpeechToText(a.Config.SpeechToTextSettings()),
+		// Message debounce (owner order 2026-12-14): rapid
+		// plain-text parts coalesce over a 2s quiet window into
+		// one turn; ORION_MESSAGE_DEBOUNCE_MS overrides (0
+		// disables). Commands/callbacks/media never wait.
+		messaging.WithMessageDebounce(messaging.MessageDebounceFromEnv()),
 	}
 	if a.Config.AllowAllTelegramChats {
 		// P2-O5 / F-A17-4: the opt-in is time-boxed — IsChatAllowed

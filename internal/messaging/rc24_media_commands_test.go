@@ -235,6 +235,12 @@ func TestNonPhotoMediaGetsHonestReply(t *testing.T) {
 			defer stopPollStream(t, cancel, errCh)
 
 			want := cannotProcessMediaMessage(kind)
+			if kind == "document" {
+				// Documents route to handleDocument now: the
+				// fixture is notes.pdf, so the honest reply names
+				// PDF as unsupported (owner order 2026-12-14).
+				want = DocumentUnsupportedMessage("notes.pdf", "application/pdf")
+			}
 			waitFor(t, kind+" honest reply", func() bool {
 				sent, _, _ := fake.snapshot()
 				for _, m := range sent {

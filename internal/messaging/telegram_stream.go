@@ -1013,6 +1013,56 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 		handleTurn(upd, upd.Message.Text, nil, false)
 	}
 
+	// Debounce coalescing (owner order 2026-12-14, see
+	// debounce.go): rapid plain-text parts from one
+	// (chat,sender) buffer over a quiet window and run as ONE
+	// merged turn. flushDebounced is the debouncer's onFlush:
+	// it stamps dispatch (busy snapshot + FIFO ticket) at flush
+	// time — serialised by the debouncer, so a command/media
+	// flush stamps ahead of the command/media dispatch that
+	// triggered it and ordering holds — then spawns the merged
+	// turn on one semaphore slot. Every part stays undecided
+	// until the merged turn completes (markDecided per part in
+	// the spawn's defer), so a crash inside the window or the
+	// turn re-delivers all parts. On ctx cancellation while
+	// waiting for a slot, the ticket is released and the parts
+	// stay undecided for redelivery. The typing callback shows
+	// "typing" during the window (first part, then at most
+	// every typingResendInterval), best-effort in a tracked
+	// goroutine so the dispatch loop never blocks on it.
+	typing := newTypingGate(typingResendInterval)
+	deb := newDebouncer(g.debounceWindow, func(key debounceKey, parts []Update) {
+		merged := mergeDebouncedUpdates(parts)
+		g.stampDispatch(merged.UpdateID, key.chatID)
+		go func() {
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				if stamp, ok := g.dispatchStampFor(merged.UpdateID); ok {
+					g.ticketQueueFor(key.chatID).release(stamp.ticket)
+				}
+				return
+			}
+			defer func() { <-sem }()
+			defer func() {
+				for _, p := range parts {
+					markDecided(p.UpdateID)
+				}
+			}()
+			handleTurn(merged, merged.Message.Text, nil, false)
+		}()
+	}, func(key debounceKey, first bool) {
+		if !typing.due(key, first, time.Now()) {
+			return
+		}
+		handlers.Add(1)
+		go func() {
+			defer handlers.Done()
+			_ = g.SendChatAction(ctx, key.chatID, "typing") // best-effort indicator during the window
+		}()
+	})
+	defer deb.close()
+
 	// handlePhoto answers a photo message (F-A17-9). Two paths:
 	//   - The chat's provider/model supports vision: the largest
 	//     size is downloaded and the photo runs as a real turn
@@ -1152,6 +1202,113 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 		g.logf("telegram poll: %s from chat %d (%d bytes, %ds) transcribed to %d chars (language %s) in %dms, running as a turn",
 			kind, chatID, len(data), duration, len([]rune(transcript)), g.sttCfg.Language, time.Since(voiceStart).Milliseconds())
 		handleTurn(upd, voiceTurnText(transcript, upd.Message.Caption), nil, true)
+	}
+
+	// handleDocument answers a document message (owner order
+	// 2026-12-14): a plain-text document (.md/.txt/.json/.csv/.log)
+	// is downloaded (capped at MaxDocumentBytes, in memory only)
+	// and its extracted text runs as one turn with the caption —
+	// caption + document = one turn, content delimited as
+	// untrusted data (see document.go, the surface-agnostic core).
+	// Unsupported types (PDF included), oversize, empty/binary
+	// content and download failures each get their own honest
+	// reply naming the type/limit, never silence and never a turn
+	// on content the model never received. Type and size are
+	// refused on Telegram's metadata BEFORE any download, so an
+	// unsupported file costs zero requests. It mirrors
+	// handleVoice's confirmation discipline (markDecided on
+	// completion, never at spawn); the download runs outside the
+	// per-chat lock, handleTurn takes it for the turn, and the
+	// fallback sends take it for the reply. Document content and
+	// filename are never logged — type and byte count only.
+	handleDocument := func(upd Update) {
+		defer handlers.Done()
+		defer markDecided(upd.UpdateID)
+		defer func() { <-sem }()
+		chatID := upd.Message.Chat.ID
+		doc := upd.Message.Document
+		// replyHonest sends the honest reply in dispatch order:
+		// the document was stamped at dispatch (fix round 1
+		// P2-1), so consuming the stamp here and waiting for
+		// its FIFO ticket orders the reply behind any text
+		// flushed ahead of the document — the chat lock alone
+		// could not, since the flushed turn's goroutine might
+		// not have taken it yet. The ticket is released after
+		// the send so later turns are never stalled behind a
+		// reply that ran no turn. On the success path the stamp
+		// is left for handleTurn to consume (busy snapshot +
+		// ticket wait there).
+		replied := false
+		replyHonest := func(msg string) {
+			replied = true
+			stamp, stamped := g.dispatchStampFor(upd.UpdateID)
+			if stamped {
+				g.ticketQueueFor(chatID).wait(stamp.ticket)
+				defer g.ticketQueueFor(chatID).release(stamp.ticket)
+			}
+			lock := chatLock(chatID)
+			lock.Lock()
+			defer lock.Unlock()
+			g.sendFinalReply(ctx, chatID, "document reply", msg)
+		}
+		// Defence in depth (fix round 1 P1): a panic anywhere in
+		// download/extraction must not kill the daemon and
+		// crash-loop on redelivery — handleTurn's recover only
+		// covers the turn itself, which starts after extraction.
+		// The update is still marked decided by the defers
+		// above, so a poison document is answered once, honestly,
+		// and never re-delivered into the same panic.
+		defer func() {
+			if r := recover(); r != nil {
+				g.logf("telegram poll: document handler panicked: %v", security.RedactSecrets(fmt.Sprint(r)))
+				if !replied {
+					replyHonest(DocumentDownloadFailedMessage)
+				}
+			}
+		}()
+		if doc == nil {
+			replyHonest(DocumentUnsupportedMessage("", ""))
+			return
+		}
+		if !DocumentSupported(doc.FileName, doc.MimeType) {
+			g.logf("telegram poll: document from chat %d refused as unsupported type %s (no download)", chatID, documentTypeLabel(doc.FileName, doc.MimeType))
+			replyHonest(DocumentUnsupportedMessage(doc.FileName, doc.MimeType))
+			return
+		}
+		if doc.FileSize > MaxDocumentBytes {
+			g.logf("telegram poll: document from chat %d refused as too large (%d bytes, cap %d)", chatID, doc.FileSize, MaxDocumentBytes)
+			replyHonest(DocumentTooLargeMessage)
+			return
+		}
+		data, _, err := g.downloadFile(ctx, doc.FileID, MaxDocumentBytes, errDocumentTooLargeDownload, "document")
+		if err != nil {
+			if errors.Is(err, ErrDocumentTooLarge) {
+				g.logf("telegram poll: document from chat %d exceeds MaxDocumentBytes, refused", chatID)
+				replyHonest(DocumentTooLargeMessage)
+				return
+			}
+			g.logf("telegram poll: document from chat %d could not be downloaded: %v", chatID, err)
+			replyHonest(DocumentDownloadFailedMessage)
+			return
+		}
+		text, err := DocumentTurnText(doc.FileName, doc.MimeType, data, upd.Message.Caption)
+		if err != nil {
+			g.logf("telegram poll: document from chat %d (%d bytes, %s) not extracted: %v", chatID, len(data), documentTypeLabel(doc.FileName, doc.MimeType), err)
+			switch {
+			case errors.Is(err, ErrDocumentTooLarge):
+				replyHonest(DocumentTooLargeMessage)
+			case errors.Is(err, ErrDocumentEmpty):
+				replyHonest(DocumentEmptyMessage)
+			case errors.Is(err, ErrDocumentNotText):
+				replyHonest(DocumentNotTextMessage)
+			default:
+				replyHonest(DocumentUnsupportedMessage(doc.FileName, doc.MimeType))
+			}
+			return
+		}
+		g.logf("telegram poll: document from chat %d (%d bytes, %s) extracted to %d chars, running as a turn",
+			chatID, len(data), documentTypeLabel(doc.FileName, doc.MimeType), len([]rune(text)))
+		handleTurn(upd, text, nil, false)
 	}
 
 	// handleCallback answers one callback query (an inline-keyboard
@@ -1528,6 +1685,17 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 				progress++
 				return true
 			}
+			// Debounce (owner order 2026-12-14, debounce.go): a
+			// photo, any media, or a command flushes this
+			// (chat,sender)'s pending text first, so the pending
+			// turn is stamped ahead of it and nothing is dropped
+			// or reordered; the photo/media/command itself is
+			// never merged into the text buffer. Plain text
+			// buffers below, after the media branches.
+			debKey := debounceKey{chatID: upd.Message.Chat.ID, senderID: upd.Message.From.ID}
+			if hasPhoto || mediaKind != "" || isBusyExemptCommand(upd.Message.Text) {
+				deb.flushKey(debKey)
+			}
 			// Photo (F-A17-9): handlePhoto decides — a vision
 			// turn when the chat's model can see images, the
 			// honest Bengali cannot-see reply otherwise. The
@@ -1572,11 +1740,25 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 				handlers.Add(1)
 				// Voice/audio with speech_to_text enabled
 				// (owner order 2026-12-11) transcribes into a
-				// turn; every other kind — and voice/audio
-				// while the toggle is off — keeps the honest
-				// cannot-process reply with zero requests.
+				// turn; a document (owner order 2026-12-14)
+				// extracts into a turn or an honest
+				// unsupported-type reply; every other kind —
+				// and voice/audio while the toggle is off —
+				// keeps the honest cannot-process reply with
+				// zero requests.
 				if (mediaKind == "voice" || mediaKind == "audio") && g.speechToTextEnabled() {
 					go handleVoice(upd, mediaKind)
+				} else if mediaKind == "document" {
+					// Stamp like a text dispatch (fix round 1
+					// P2-1): busy snapshot + FIFO ticket, taken
+					// after the debounce flush above stamped any
+					// pending text ahead of this document and
+					// after the semaphore slot is held, so the
+					// document turn (or its honest reply) can
+					// neither overtake the flushed text nor ack
+					// against a newer turn's busy state.
+					g.stampDispatch(upd.UpdateID, upd.Message.Chat.ID)
+					go handleDocument(upd)
 				} else {
 					go handleMedia(upd, mediaKind)
 				}
@@ -1585,6 +1767,28 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 			}
 			if ctx.Err() != nil {
 				return false
+			}
+			// Debounce buffer (owner order 2026-12-14): plain
+			// text coalesces over the quiet window into one
+			// turn. Commands already flushed + bypass above; a
+			// typed answer to a pending question bypasses too
+			// (merging would corrupt the answer). The part is
+			// claimed in-flight before buffering, so re-fetches
+			// during the window dedupe instead of double-
+			// buffering, and it stays undecided until the merged
+			// turn completes. No semaphore slot is held while
+			// buffering — the flush takes one for the merged
+			// turn. A refused add (disabled/closed) falls
+			// through to immediate dispatch below.
+			if deb.enabled() && !isBusyExemptCommand(upd.Message.Text) && !g.questionPendingFor(upd.Message.Chat.ID) {
+				if !markInFlight(upd.UpdateID) {
+					return true
+				}
+				if deb.add(debKey, upd) {
+					progress++
+					return true
+				}
+				unmarkInFlight(upd.UpdateID)
 			}
 			// In-flight dedup (F-A8-2): the offset stays behind
 			// a running turn, so the next fetch re-delivers it

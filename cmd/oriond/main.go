@@ -108,6 +108,8 @@ Environment:
                           failed boot then re-execs/retries
                           instead of exiting stranded
   ORION_POLL_WATCHDOG_MS  poll watchdog interval override (ms)
+  ORION_MESSAGE_DEBOUNCE_MS  rapid-message coalescing window
+                          (ms; default 2000, 0 disables)
   ORION_HEALTH_TICK_MS    health-supervisor tick override (ms,
                           minimum 100; default 30000)
   ORION_STALL_RESTART_MS  scale the stall ladder (rebuild/notify/
@@ -424,6 +426,11 @@ func run(args []string) int {
 		// speech_to_text toggle is enabled; disabled means zero
 		// requests and the honest cannot-process reply.
 		messaging.WithSpeechToText(a.Config.SpeechToTextSettings()),
+		// Message debounce (owner order 2026-12-14): rapid
+		// plain-text parts coalesce over a 2s quiet window into
+		// one turn; ORION_MESSAGE_DEBOUNCE_MS overrides (0
+		// disables). Commands/callbacks/media never wait.
+		messaging.WithMessageDebounce(messaging.MessageDebounceFromEnv()),
 	}
 	// M-G3: operator/proof tuning for the poll watchdog interval.
 	if raw := os.Getenv("ORION_POLL_WATCHDOG_MS"); raw != "" {

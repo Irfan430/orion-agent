@@ -58,12 +58,17 @@ type TGVideo struct {
 	Duration int    `json:"duration"`
 }
 
-// TGDocument is a file attached to a message (F-A18-9). Orion
-// cannot read files sent here; the bytes are never fetched.
+// TGDocument is a file attached to a message (F-A18-9). Plain-
+// text documents (.md/.txt/.json/.csv/.log, capped — see
+// document.go) are downloaded and extracted into the turn;
+// other types get an honest unsupported-type reply and their
+// bytes are never fetched. FileSize is Telegram's own size
+// metadata, checked before any download.
 type TGDocument struct {
 	FileID   string `json:"file_id"`
 	FileName string `json:"file_name,omitempty"`
 	MimeType string `json:"mime_type,omitempty"`
+	FileSize int64  `json:"file_size,omitempty"`
 }
 
 // TGLocation is a location attached to a message (F-A18-9). Orion
@@ -258,7 +263,10 @@ func cannotProcessMediaMessage(kind string) string {
 	case "video":
 		return "🎬 I can't process videos yet — Orion has no video support, so I can't watch video clips sent here. Please describe what you need in words and I'll help from that."
 	case "document":
-		return "📄 I can't process documents yet — Orion can't read files sent here. Please paste the text you need help with and I'll help from that."
+		// Documents normally route to handleDocument (extract or
+		// honest unsupported-type reply); this is only the
+		// fallback form.
+		return "📄 I can't process that document type yet — Orion reads .md, .txt, .json, .csv and .log files (up to 2 MiB). Please send one of those, or paste the text and I'll help from that."
 	case "location":
 		return "📍 I can't process locations yet — Orion has no maps support, so please type the place name or address in words and I'll help from that."
 	case "animation":

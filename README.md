@@ -5,7 +5,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Go-1.27%2B-00ADD8?style=for-the-badge&logo=go&logoColor=white" alt="Go 1.27+">
   <img src="https://img.shields.io/badge/version-v0.2.0--rc25-8B5CF6?style=for-the-badge" alt="v0.2.0-rc25">
-  <img src="https://img.shields.io/badge/tests-3%2C396-22D3EE?style=for-the-badge" alt="3,396 tests">
+  <img src="https://img.shields.io/badge/tests-3%2C419-22D3EE?style=for-the-badge" alt="3,419 tests">
   <img src="https://img.shields.io/badge/packages-35%2F35-3B82F6?style=for-the-badge" alt="35/35 packages">
   <img src="https://img.shields.io/badge/license-MIT-EC4899?style=for-the-badge" alt="MIT">
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-14172B?style=for-the-badge" alt="Linux | macOS">
@@ -53,7 +53,7 @@ Sandboxed shell by default when bwrap is available (loud warn-and-run when it is
 <td width="33%" valign="top">
 
 ### 💬 Everywhere you chat
-Telegram gateway with streaming replies and a 25-command menu, Discord adapter, CLI chat, and a localhost control UI. Proactive watchers (`/watch morning|news|price`, owner-only, off by default, quiet hours + best-effort change-only messages) ride the cron scheduler as unattended, tool-less turns.
+Telegram gateway with streaming replies and a 25-command menu, Discord adapter, CLI chat, and a localhost control UI. Rapid messages coalesce over a 2s quiet window into one turn (commands/callbacks/media never wait; `ORION_MESSAGE_DEBOUNCE_MS` overrides, 0 disables), and plain-text documents (.md/.txt/.json/.csv/.log, ≤2 MiB, delimited as untrusted data) are read into the turn — other types get an honest unsupported-type reply naming the type. Proactive watchers (`/watch morning|news|price`, owner-only, off by default, quiet hours + best-effort change-only messages) ride the cron scheduler as unattended, tool-less turns.
 
 </td>
 <td width="33%" valign="top">
@@ -82,7 +82,7 @@ Per-turn usage logging, per-chat budgets, live price refresh, prompt-cache-aware
 | | |
 |---|---|
 | **Language** | Go (single static binaries: `orion` + `oriond`) |
-| **Tests** | 3,396 total · 35/35 packages green |
+| **Tests** | 3,419 total · 35/35 packages green |
 | **Providers** | DeepSeek · OpenRouter · Anthropic · OpenAI · Ollama · any OpenAI-compatible |
 | **Channels** | Telegram · Discord · CLI · localhost control UI |
 | **Memory** | Typed, provenance-tracked, per-chat isolated (JSONL sessions) |
@@ -90,7 +90,7 @@ Per-turn usage logging, per-chat budgets, live price refresh, prompt-cache-aware
 
 > **Status: v0.2.0-rc25.** The Go core, agent loop, tools, memory, security,
 > Telegram gateway, CLI channel, subagents, skills, and CLI are fully built
-> and tested (3,396 tests total — 3,392 pass, 0 fail, 4 skip; 35/35 packages). The TypeScript desktop/web UI is v0.2 only
+> and tested (3,419 tests total — 3,415 pass, 0 fail, 4 skip; 35/35 packages). The TypeScript desktop/web UI is v0.2 only
 > (see [LANGUAGE_DECISION.md](LANGUAGE_DECISION.md)).
 
 ---
@@ -110,7 +110,7 @@ Per-turn usage logging, per-chat budgets, live price refresh, prompt-cache-aware
 
 ## Tests
 
-35/35 packages, 3,396 tests total (3,392 passing, 0 failing, 4 skipped).
+35/35 packages, 3,419 tests total (3,415 passing, 0 failing, 4 skipped).
 Run the suite with `go test ./...` or `make test` — details in
 [Quick start](docs/quick-start.md#tests).
 
