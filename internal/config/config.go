@@ -1685,8 +1685,37 @@ func (c *Config) Validate() error {
 	if c.TelegramOwnerID < 0 {
 		return errors.New("config: telegram_owner_id must be a positive Telegram user id (0 means unset: fall back to the first telegram_allowed_chats entry)")
 	}
-	if err := c.Sandbox.Validate(); err != nil {
-		return err
+	// Sandbox root placement (system trees, "/") is validated
+	// here only when the sandbox is enabled. The default root
+	// is HOME-derived (<data_dir>/sandbox), so under a root
+	// HOME it is /root/.orion/sandbox — inside the "/root"
+	// system tree — and validating placement unconditionally
+	// made startup as root fail even though the shell_exec
+	// sandbox is off by default. Disabled does not mean the
+	// root is unused, though: code_exec forces Enabled=true on
+	// this same config, so it does use the root while the
+	// shell_exec sandbox is off. That use is fail-closed —
+	// sandbox Prepare re-validates the resolved,
+	// symlink-canonicalized root before creating anything and
+	// refuses the call on failure — so a badly placed root
+	// surfaces as a code_exec refusal, never an unsafe run.
+	// While disabled, an explicitly set root therefore gets
+	// only cheap, HOME-independent form sanity here (absolute
+	// or empty, the same form check sandbox.Validate applies).
+	// When enabled, placement is enforced here at load, with
+	// two gaps Load cannot see: an empty root (Validate allows
+	// it — it means "resolve the default") and a root that is
+	// a symlink into a system tree (Validate is lexical only)
+	// are both caught later at Prepare, not here.
+	// sandbox.Config.Validate itself stays strict regardless
+	// of Enabled: Prepare's canonical-root checks call it on a
+	// bare Config{Root: ...} and rely on full validation.
+	if c.Sandbox.Enabled {
+		if err := c.Sandbox.Validate(); err != nil {
+			return err
+		}
+	} else if root := strings.TrimSpace(c.Sandbox.Root); root != "" && !filepath.IsAbs(root) {
+		return fmt.Errorf("sandbox: root %q must be an absolute path", c.Sandbox.Root)
 	}
 	// Image generation (P2-8a): absent means OFF. A present
 	// section must be complete and spendable-only-as-configured —
