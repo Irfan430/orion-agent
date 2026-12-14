@@ -355,8 +355,9 @@ func (t *shellExecTool) Execute(ctx context.Context, args json.RawMessage) (stri
 	// Without this, cmd.Run can block until a grandchild holding the
 	// stdout pipe exits, even after the shell itself is dead.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	// Sandbox mode (opt-in via config; see
-	// sandbox.DefaultConfig): confine the command to the namespace
+	// Sandbox mode (KA default on when bwrap is available,
+	// explicit sandbox.enabled wins; see internal/config):
+	// confine the command to the namespace
 	// chroot. The denylist above has already run, so this is a
 	// second layer, not a substitute. Fail-closed by default:
 	// when the sandbox is enabled but cannot be established
@@ -412,12 +413,13 @@ func (t *shellExecTool) Execute(ctx context.Context, args json.RawMessage) (stri
 			}
 		}
 	} else {
-		// Sandbox disabled: this is the default state (opt-in
-		// only). Log every unsandboxed run, so the unconfined
-		// state is visible in the log, not just in the file.
-		// (A zero sandbox.Config in tests hits this branch too;
-		// the log line is the same fact: no isolation.)
-		log.Printf("orion: shell_exec: sandbox disabled; running command without sandbox isolation (set sandbox.enabled=true to confine shell_exec)")
+		// Sandbox disabled: explicit off, or the KA warn-and-run
+		// default when bwrap is missing. Log every unsandboxed
+		// run, so the unconfined state is visible in the log, not
+		// just in the file. (A zero sandbox.Config in tests hits
+		// this branch too; the log line is the same fact: no
+		// isolation.)
+		log.Printf("orion: shell_exec: sandbox disabled; running command without sandbox isolation (enable with `orion sandbox on` to confine shell_exec)")
 	}
 	cmd.Cancel = func() error {
 		if cmd.Process != nil {

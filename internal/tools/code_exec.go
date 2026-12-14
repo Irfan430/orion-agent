@@ -9,7 +9,8 @@
 //     the seccomp settings. Enabled is forced true,
 //     AllowNetwork forced false, and AllowUnsandboxedFallback
 //     forced false, whatever config says: the shell_exec
-//     sandbox being off by default (or opted into network /
+//     sandbox being off (explicit off, KA warn-and-run, or
+//     opted into network /
 //     the fallback) does not thereby weaken code_exec.
 //     The seccomp opt-ins (disable_seccomp /
 //     allow_without_seccomp) are honoured as configured —

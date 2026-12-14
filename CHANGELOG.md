@@ -6,6 +6,40 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Sandbox KA: default ON when bwrap is available (2026-12-14)
+
+- **The `shell_exec` sandbox now defaults ON when bwrap is
+  available** (owner option KA, superseding the default-off
+  below in the bwrap-available case only): a fresh install and
+  a config omitting `sandbox.enabled` confine `shell_exec`
+  where bubblewrap is installed, and **warn-and-run** — loud
+  startup warning naming bwrap, `shell_exec` unconfined — where
+  it is missing. An explicit `sandbox.enabled` in config (on
+  or off) always wins over the default, `ORION_SANDBOX=on|off`
+  wins over both, and the new **`orion sandbox on|off|status`**
+  command is the toggle (explicit choice saved to config;
+  restart oriond to apply). A default- or env-derived state is
+  never cemented into the config file by an unrelated save
+  (neither `sandbox.enabled` nor a default/env-derived
+  `sandbox.root` — a root saved during a root-HOME downgrade
+  must not keep the default downgraded OFF after HOME is
+  fixed), and
+  the installer no longer writes an explicit `"enabled": false`.
+  `orion config show` and `orion sandbox status` print the
+  state, its source (`sandbox_source:`), and the one-line
+  `sandbox_warning:` while off (F-02). The permission gate is
+  untouched; `code_exec` forced-sandbox and MCP confinement are
+  preserved. Denylist review rule (F-04.1): the denylist is
+  layer two — ask *would the sandbox have caught it?* first.
+- **Fuzz corpus wiring (F-04.1)**: the blocked/allowed seed
+  tables plus the secret-path tables (shared with the F-A16-9
+  sensitive-path test, no drift) are corpus for
+  `FuzzIsBlockedCommand`, with a secret-path invariant — a
+  complete secret-read segment prefixed to any mutated input
+  must block the whole command. 60s fuzz run: 16,514 execs, no
+  crasher, invariant held.
+
+
 ### Sandbox default OFF, opt-in (2026-12-14)
 
 - **The `shell_exec` sandbox is now OFF by default** (owner order,

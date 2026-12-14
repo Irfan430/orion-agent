@@ -67,6 +67,8 @@ func main() {
 		err = cmdChat(ctx, os.Args[2:])
 	case "config":
 		err = cmdConfig(os.Args[2:])
+	case "sandbox":
+		err = cmdSandbox(os.Args[2:])
 	case "status":
 		err = cmdStatus(os.Args[2:])
 	case "tools":
@@ -218,6 +220,7 @@ Usage:
   orion run [--config <path>] "prompt"   run one prompt through the agent
   orion chat                  interactive CLI chat (same agent, same memory)
   orion config show           show config (secrets masked)
+  orion sandbox on|off|status shell_exec sandbox toggle (default on when bwrap is available)
   orion config set-provider <openai|anthropic|ollama|deepseek|openrouter|or-free|custom>
   orion config set-model <model>
   orion config set-api-key <openai|anthropic|ollama|deepseek|openrouter|or-free|custom> <key>
@@ -380,7 +383,8 @@ after the flags are joined with spaces into a single prompt.
 		return err
 	}
 	defer a.Close()
-	// F-A23W2-16: LOUD warning when the sandbox is off (the default) —
+	// F-A23W2-16: LOUD warning when the sandbox is off (explicit
+	// off, or the KA warn-and-run default when bwrap is missing) —
 	// with the sandbox off, the denylist's documented bypass
 	// classes are uncontained.
 	if w := a.Config.SandboxDisabledWarning(); w != "" {
@@ -411,7 +415,8 @@ Type /quit to exit. Takes no arguments.
 		return err
 	}
 	defer a.Close()
-	// F-A23W2-16: LOUD warning when the sandbox is off (the default) —
+	// F-A23W2-16: LOUD warning when the sandbox is off (explicit
+	// off, or the KA warn-and-run default when bwrap is missing) —
 	// with the sandbox off, the denylist's documented bypass
 	// classes are uncontained.
 	if w := a.Config.SandboxDisabledWarning(); w != "" {
@@ -642,6 +647,11 @@ func cmdConfig(args []string) error {
 			fmt.Printf("error_log: disabled (errors go to stderr/journal only)\n")
 		}
 		fmt.Printf("sandbox_enabled: %v\n", cfg.Sandbox.Enabled)
+		// KA: where the enabled state came from — explicit file
+		// choice, env override, or the bwrap-dependent default —
+		// so sandbox_enabled: false is never read without its
+		// reason (and the warning line below, F-02).
+		fmt.Printf("sandbox_source:  %s\n", cfg.SandboxSource())
 		fmt.Printf("sandbox_root:    %s\n", cfg.Sandbox.Root)
 		// F-A21-11: the probe RESULT, not just the config flag — a
 		// host can show sandbox_enabled: true while every
@@ -658,6 +668,12 @@ func cmdConfig(args []string) error {
 			// result is cached for its lifetime) with no
 			// pointer to the restart that re-probes.
 			fmt.Printf("sandbox_probe:   unavailable: %v (cached for the process lifetime — restart oriond to re-probe)\n", sandbox.AvailabilityError())
+		}
+		// F-02 residue: while the sandbox is off, config show
+		// must carry the warning, not just the flag — one line,
+		// naming why it is off and that shell_exec is unconfined.
+		if w := cfg.SandboxWarningLine(); w != "" {
+			fmt.Printf("sandbox_warning: %s\n", w)
 		}
 		fmt.Println("providers:")
 		names := make([]string, 0, len(cfg.Providers))
@@ -1183,7 +1199,8 @@ func cmdTelegram(ctx context.Context, args []string) error {
 	if w := a.Config.AllowAllTelegramWarning(); w != "" {
 		fmt.Fprintf(os.Stderr, "orion: %s\n", w)
 	}
-	// F-A23W2-16: LOUD warning when the sandbox is off (the default) —
+	// F-A23W2-16: LOUD warning when the sandbox is off (explicit
+	// off, or the KA warn-and-run default when bwrap is missing) —
 	// with the sandbox off, the denylist's documented bypass
 	// classes are uncontained.
 	if w := a.Config.SandboxDisabledWarning(); w != "" {
@@ -1275,7 +1292,8 @@ Run Telegram polling until interrupted. Takes no arguments.
 	if w := a.Config.AllowAllTelegramWarning(); w != "" {
 		fmt.Fprintf(os.Stderr, "orion: %s\n", w)
 	}
-	// F-A23W2-16: LOUD warning when the sandbox is off (the default) —
+	// F-A23W2-16: LOUD warning when the sandbox is off (explicit
+	// off, or the KA warn-and-run default when bwrap is missing) —
 	// with the sandbox off, the denylist's documented bypass
 	// classes are uncontained.
 	if w := a.Config.SandboxDisabledWarning(); w != "" {

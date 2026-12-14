@@ -126,8 +126,9 @@ func (c *Client) sandboxWorkDir() string {
 // because MCP servers are network-class and API-backed servers
 // need egress to function. Enabled is set explicitly here: MCP
 // confinement is per-server opt-out ("sandbox": false) and does
-// NOT follow the shell_exec sandbox default, which is OFF since
-// 2026-12-14 (sandbox.DefaultConfig).
+// NOT follow the shell_exec sandbox default (KA: on when bwrap
+// is available, warn-and-run off when it is missing, explicit
+// sandbox.enabled wins).
 func (c *Client) sandboxConfig() sandbox.Config {
 	cfg := sandbox.DefaultConfig(c.dataDir)
 	cfg.Enabled = true

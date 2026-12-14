@@ -70,7 +70,8 @@ internal/permissions Permission gate: destructive/network tool classes,
                expiry edit. The denylist stays absolute and can never
                be approved.
 internal/sandbox  Namespace + pivot_root sandbox for shell_exec
-               (off by default, opt-in; user/mount/net namespaces,
+               (KA default on when bwrap is available, warn-and-run
+               off when missing; user/mount/net namespaces,
                read-only /usr, minimal /etc copy, writable /work),
                with a seccomp syscall filter (orion-seccomp helper)
                when the helper is installed. Refuses the command
@@ -127,8 +128,11 @@ Telegram update / CLI line
   via `model.NewProvider`.
 - No package duplicates the denylist. `security.IsBlockedCommand`
   is the single implementation; tools delegate to it.
-- Sandbox mode is opt-in (off by default since 2026-12-14) and
-  a second layer, never a replacement: the permission gate and
+- Sandbox mode defaults ON when bwrap is available and
+  warn-and-run OFF when bwrap is missing (owner option KA);
+  an explicit `sandbox.enabled` always wins, and
+  `orion sandbox on|off|status` is the toggle. It is a second
+  layer, never a replacement: the permission gate and
   denylist remain the controls when it is off, the denylist
   still runs first when it is on, and when the sandbox is
   enabled but

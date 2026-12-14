@@ -177,6 +177,7 @@ package sandbox
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -190,23 +191,25 @@ import (
 	"time"
 )
 
-// Config controls sandbox mode for shell_exec. It is opt-in, not
-// opt-out: the Orion default is OFF (owner order 2026-12-14,
-// superseding the 2026-11-14 ON-by-default; see DefaultConfig and
-// config.Default — a fresh install does not confine shell_exec,
-// the permission gate and denylist remain the controls), and
-// sandboxing turns on only when the operator explicitly enables
-// it with sandbox.enabled=true in config (or ORION_SANDBOX=on).
-// A bare Config{} literal has Enabled=false (Go zero value),
-// matching the production default.
+// Config controls sandbox mode for shell_exec. The production
+// default is resolved by internal/config at load (owner option
+// KA): ON when bwrap is available on the host
+// (BwrapAvailable), OFF with a loud warning (warn-and-run) when
+// it does not, and an explicit sandbox.enabled in the config
+// file — on or off — always wins over that default. This
+// package's bare DefaultConfig stays OFF (see below): the
+// bwrap-dependent choice belongs to config load, not to every
+// caller that builds a sandbox config. A bare Config{} literal
+// has Enabled=false (Go zero value).
 //
 // Three distinct degradations, three distinct opt-ins — neither
 // implies another:
 //
-//   - enabled=false (the default): no sandbox at all; the
-//     command runs unsandboxed, protected by the denylist and
-//     the permission gate. shell_exec logs every such run so
-//     the unconfined state is visible.
+//   - enabled=false (explicit off, or the KA warn-and-run
+//     default when bwrap is unavailable): no sandbox at all;
+//     the command runs unsandboxed, protected by the denylist
+//     and the permission gate. shell_exec logs every such run
+//     so the unconfined state is visible.
 //   - allow_without_seccomp=true: sandboxed, but WITHOUT syscall
 //     filtering when no usable orion-seccomp launcher can be
 //     found. The command is still confined by the namespaces and
@@ -217,15 +220,32 @@ import (
 //     filter absence: a missing filter is refused even with this
 //     opt-in (see ErrSeccompUnavailable).
 type Config struct {
-	// Enabled turns sandbox mode on for shell_exec. Default
-	// false (see DefaultConfig); true is an explicit operator
-	// opt-in.
+	// Enabled turns sandbox mode on for shell_exec. The bare
+	// DefaultConfig leaves it false; config load resolves the
+	// KA default (on when bwrap is available) and an explicit
+	// sandbox.enabled in the file always wins.
 	Enabled bool `json:"enabled"`
+	// OmitEnabledOnMarshal drops the "enabled" key when this
+	// config is marshaled to JSON. config.Save sets it when
+	// Enabled came from the KA default or the environment, so
+	// an unrelated config write never cements a host-dependent
+	// default (or an env override) into the file as an explicit
+	// choice. It is never read from JSON.
+	OmitEnabledOnMarshal bool `json:"-"`
 	// Root is the sandbox root on the host. <root>/work is the
 	// command's working directory inside the sandbox (visible as
 	// /work); <root>/.orion-root holds the chroot tree. Empty means
 	// the default (see Resolve).
 	Root string `json:"root"`
+	// OmitRootOnMarshal drops the "root" key when this config
+	// is marshaled to JSON. config.Save sets it when Root came
+	// from the HOME-derived default or ORION_SANDBOX_ROOT, so
+	// an unrelated config write never cements a host-dependent
+	// root into the file — a cemented /root/.orion/sandbox
+	// (saved during a root-HOME downgrade) would keep the KA
+	// default downgraded OFF forever, even after HOME is
+	// fixed. It is never read from JSON.
+	OmitRootOnMarshal bool `json:"-"`
 	// AllowNetwork, when true, keeps the host network namespace
 	// instead of creating an empty one. Default false: no network.
 	AllowNetwork bool `json:"allow_network"`
@@ -279,25 +299,47 @@ func DefaultRoot(dataDir string) string {
 	return filepath.Join(dataDir, "sandbox")
 }
 
-// DefaultConfig returns the sandbox configuration Orion uses when
-// the operator configured nothing: sandboxing OFF, rooted at
-// <dataDir>/sandbox (empty when dataDir is empty; Resolve fills it
-// in from the home directory later) so an opt-in needs no root
-// setup. This is the single place the default-off decision lives
-// (owner order 2026-12-14) — config.defaultConfig builds on it,
-// so a fresh install and a config file that omits the sandbox
-// section both leave shell_exec unconfined. Turning the sandbox
-// on is an explicit act (Enabled=true in the file, or
-// ORION_SANDBOX=on); an omitted "enabled" key never turns it on,
-// because Load unmarshals over these defaults. Callers that
-// confine by their own policy (MCP servers, code_exec) set
-// Enabled=true explicitly instead of relying on this default.
+// DefaultConfig returns the bare sandbox configuration: OFF,
+// rooted at <dataDir>/sandbox (empty when dataDir is empty;
+// Resolve fills it in from the home directory later) so enabling
+// needs no root setup. This is deliberately NOT the production
+// default: internal/config resolves the KA default over it at
+// load (on when bwrap is available, warn-and-run off when missing,
+// explicit sandbox.enabled always wins). Keeping the bare
+// default off means callers that confine by their own policy
+// (MCP servers, code_exec) set Enabled=true explicitly, and no
+// other caller silently inherits a host-dependent state.
 func DefaultConfig(dataDir string) Config {
 	cfg := Config{Enabled: false}
 	if strings.TrimSpace(dataDir) != "" {
 		cfg.Root = DefaultRoot(dataDir)
 	}
 	return cfg
+}
+
+// MarshalJSON marshals the config, omitting the "enabled" and/or
+// "root" keys when OmitEnabledOnMarshal / OmitRootOnMarshal are
+// set (config.Save sets them for KA-default- or env-derived
+// state, so the file keeps no explicit choice and the next load
+// re-resolves the default against the host as it is then). Every
+// other field marshals exactly as the struct tags say.
+func (c Config) MarshalJSON() ([]byte, error) {
+	type alias Config
+	if !c.OmitEnabledOnMarshal && !c.OmitRootOnMarshal {
+		return json.Marshal((*alias)(&c))
+	}
+	shadow := struct {
+		*alias
+		Enabled *bool   `json:"enabled,omitempty"`
+		Root    *string `json:"root,omitempty"`
+	}{alias: (*alias)(&c)}
+	if !c.OmitEnabledOnMarshal {
+		shadow.Enabled = &c.Enabled
+	}
+	if !c.OmitRootOnMarshal {
+		shadow.Root = &c.Root
+	}
+	return json.Marshal(shadow)
 }
 
 // Resolve returns c with defaults filled in: an empty Root becomes
@@ -543,6 +585,50 @@ func Available() bool {
 func AvailabilityError() error {
 	probeOnce.Do(runProbe)
 	return probeErr
+}
+
+var (
+	bwrapProbeOnce sync.Once
+	bwrapProbeErr  error
+	// bwrapProbeFn is the bwrap-presence probe BwrapAvailable
+	// caches. It is a variable so tests can drive the available /
+	// unavailable branches without a live host; production code
+	// never reassigns it.
+	bwrapProbeFn = func() error {
+		_, err := findBwrap()
+		return err
+	}
+)
+
+// BwrapAvailable reports whether the bwrap binary is installed on
+// this host (PATH, then /usr/bin/bwrap and /bin/bwrap — the same
+// resolution prepareBwrap uses). It is a presence probe, not a
+// functional one: config load consults it to resolve the sandbox
+// default (owner option KA: default ON when bwrap is available,
+// warn-and-run with a loud warning when bwrap is missing), and
+// whether a backend actually works on the host stays Available's
+// functional probe — on a host where bwrap is present but no
+// backend can be established, an enabled sandbox refuses
+// shell_exec fail-closed (the long-standing enabled behaviour),
+// it never silently runs unsandboxed. Note the known host split:
+// on this VM the bwrap backend's proc mount is refused and the
+// unshare orderings carry the sandbox, while on the laptop
+// AppArmor blocks unshare and bwrap carries it — presence is the
+// KA gate, Available picks the working backend. The result is
+// probed once and cached for the process lifetime; an operator
+// who installs bubblewrap needs a daemon restart to re-probe.
+func BwrapAvailable() bool {
+	bwrapProbeOnce.Do(func() { bwrapProbeErr = bwrapProbeFn() })
+	return bwrapProbeErr == nil
+}
+
+// BwrapAvailabilityError returns nil when bwrap is available, else
+// the reason the probe failed (bwrap not found). It runs the probe
+// itself when needed, sharing BwrapAvailable's process-lifetime
+// cache.
+func BwrapAvailabilityError() error {
+	bwrapProbeOnce.Do(func() { bwrapProbeErr = bwrapProbeFn() })
+	return bwrapProbeErr
 }
 
 // Ordering reports which namespace ordering the probe selected:

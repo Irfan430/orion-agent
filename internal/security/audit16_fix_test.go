@@ -18,90 +18,30 @@ func TestRC22SensitivePathReadsBlocked(t *testing.T) {
 	t.Setenv("HOME", home)
 	t.Chdir(home)
 
+	// Home-joined forms (need the scratch HOME) plus the shared
+	// static secret-path table, which is also fuzz corpus
+	// (fuzz_test.go) — one table, no drift between the two.
 	blocked := []string{
-		// The finding's own example, in every path form.
-		"cat ~/.orion/config.json",
-		"cat $HOME/.orion/config.json",
-		"cat ${HOME}/.orion/config.json",
 		"cat " + filepath.Join(home, ".orion", "config.json"),
-		// The other two directories the file tool blocks.
-		"cat ~/.ssh/id_ed25519",
-		"cat ~/.ssh/config",
 		"cat " + filepath.Join(home, ".ssh", "id_ed25519"),
-		"cat ~/.gnupg/private-keys-v1.d/x.key",
-		// The directory itself, not just a file inside it.
-		"cat ~/.orion",
-		"ls ~/.ssh",
-		// Other readers, not just cat.
-		"head -n 5 ~/.orion/config.json",
-		"grep token ~/.orion/config.json",
-		"cp ~/.orion/config.json /tmp/x",
-		"base64 ~/.ssh/id_ed25519",
-		"tar czf /tmp/x.tgz ~/.orion",
-		// Any one sensitive operand blocks the whole command.
-		"cat /tmp/notes.txt ~/.orion/config.json",
-		// Pipes: each segment is checked.
-		"cat ~/.orion/config.json | head",
-		"cat ~/.orion/config.json | grep token",
-		// Input redirection: the path token survives tokenizing.
-		"grep x < ~/.orion/config.json",
-		// Globs over a sensitive directory.
-		"cat ~/.orion/*",
-		// --flag=<path> form: the check is binary-agnostic.
-		"app --config=$HOME/.orion/config.json",
-		// Reached through a variable.
-		"f=$HOME/.orion/config.json; cat $f",
-		"f=~/.ssh/id_ed25519; cat $f",
-		// Other users' homes and root's home.
-		"cat /home/other/.ssh/id_ed25519",
-		"cat /home/other/.orion/config.json",
-		"cat /root/.gnupg/pubring.kbx",
-		"cat /root/.orion/config.json",
-		// Tilde for another user.
-		"cat ~other/.ssh/id_ed25519",
 		// Inline interpreter code naming the path.
 		`python3 -c "print(open('` + filepath.Join(home, ".orion", "config.json") + `').read())"`,
 		`node -e "require('fs').readFileSync('` + filepath.Join(home, ".ssh", "id_ed25519") + `')"`,
-		// Merely mentioning the path is refused too (fail-closed:
-		// the denylist cannot prove a binary will not read its
-		// operand; see the section comment in security.go).
-		"echo ~/.orion/config.json",
-		// A HOME reassignment does not unblock the literal
-		// ~/ $HOME forms (fail-closed, documented in security.go).
-		"HOME=/tmp; cat $HOME/.orion/config.json",
 	}
+	blocked = append(blocked, secretPathBlockedCommands...)
 	for _, cmd := range blocked {
 		if !IsBlockedCommand(cmd) {
 			t.Errorf("IsBlockedCommand(%q) = false, want true (sensitive-path read)", cmd)
 		}
 	}
 
+	// Shared static allowed table (also fuzz corpus) plus the
+	// home-named near-miss that only makes sense against a
+	// known home.
 	allowed := []string{
-		// Normal reads stay allowed.
-		"cat README.md",
-		"cat /etc/hostname",
-		"cat /tmp/notes.txt",
-		"cat ~/.gitconfig",
-		"cat ~/.bashrc",
-		"head -n 5 /tmp/notes.txt",
-		"grep token /tmp/notes.txt",
-		// A directory merely NAMED .orion/.ssh elsewhere is not
-		// the home one: ~/workspace/.orion is not ~/.orion.
-		"cat ~/workspace/.orion/notes.md",
-		"cat /tmp/work/.ssh/config",
-		// Near-miss names are not sensitive.
-		"cat ~/.orionconfig",
-		"cat /home/hatch/.orion-backup/x",
-		"cat ~/.ssh-keys/id_ed25519",
-		// An operand whose variable cannot be resolved statically
-		// is left to the sandbox (documented limit): $HOME is the
-		// exception because it resolves from the environment.
-		"cat $UNSET_VAR/.orion/config.json",
-		// Innocent commands that only mention the words.
-		"echo hello",
-		"ls -la",
-		"echo ip addr",
+		"cat " + filepath.Join(home, ".orion-backup", "x"),
 	}
+	allowed = append(allowed, secretPathAllowedCommands...)
 	for _, cmd := range allowed {
 		if IsBlockedCommand(cmd) {
 			t.Errorf("IsBlockedCommand(%q) = true, want false (ordinary read must stay allowed)", cmd)

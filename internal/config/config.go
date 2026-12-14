@@ -386,19 +386,20 @@ type Config struct {
 	PriceRefresh *bool `json:"price_refresh,omitempty"`
 
 	// Sandbox configures sandbox mode for shell_exec (user+mount
-	// namespace chroot; see internal/sandbox). Disabled by
-	// default (owner order 2026-12-14): shell_exec runs
-	// unconfined, protected by the denylist and permission gate,
-	// unless the operator opts in with sandbox.enabled=true (or
-	// ORION_SANDBOX=on). When enabled, shell_exec runs confined
+	// namespace chroot; see internal/sandbox). Default (owner
+	// option KA, superseding the 2026-12-14 default-off in the
+	// bwrap-available case only): ON when bwrap is available
+	// on this host, OFF with a loud warning (warn-and-run)
+	// when bwrap is missing. An explicit sandbox.enabled in the
+	// config file always wins over the default — an owner's
+	// explicit off is never flipped — and ORION_SANDBOX=on|off
+	// wins over both. When enabled, shell_exec runs confined
 	// to Sandbox.Root/work, and a command whose sandbox cannot
 	// be established is REFUSED (fail-closed) unless
 	// sandbox.allow_unsandboxed_fallback is explicitly true, and
 	// a command whose seccomp filter cannot be applied is
 	// REFUSED unless sandbox.allow_without_seccomp is explicitly
-	// true. An omitted "enabled" key in the config file never
-	// turns it on — Load unmarshals over the disabled-by-default
-	// value, so only an explicit true opts in.
+	// true. Toggle with `orion sandbox on|off|status`.
 	Sandbox sandbox.Config `json:"sandbox"`
 
 	// Media configures Telegram file delivery: when the agent's reply
@@ -531,6 +532,39 @@ type Config struct {
 	envAPIKeys     map[string]string
 	envTelegram    string
 	envTelegramSet bool
+
+	// sandboxSource records where Sandbox.Enabled came from
+	// (owner option KA): an explicit sandbox.enabled in the
+	// config file, the ORION_SANDBOX environment override, or
+	// the bwrap-dependent default resolved at load. It drives
+	// the sandbox-off warning wording, `orion sandbox status`,
+	// and Save: a default- or env-derived state is never
+	// cemented into the file as an explicit choice (see Save).
+	// Empty means the Config was built in code, not loaded.
+	sandboxSource string
+	// sandboxRootSource is the same provenance for
+	// Sandbox.Root: explicit file choice, ORION_SANDBOX_ROOT,
+	// or the HOME-derived default. Save omits a default- or
+	// env-derived root for the same reason it omits a
+	// default/env enabled state — cementing the root saved
+	// during a root-HOME downgrade (/root/.orion/sandbox)
+	// would keep the KA default downgraded OFF forever.
+	sandboxRootSource string
+	// fileSandboxEnabled / fileSandboxRoot retain the underlying
+	// explicit file choice (nil when the file had no such key)
+	// separately from the effective Sandbox state, mirroring
+	// fileAPIKeys/fileTelegram for secrets. applyEnv overwrites
+	// the effective value AND its provenance, so without this
+	// snapshot Save could not tell "env override over an explicit
+	// choice" from "no explicit choice" and omitted the key —
+	// destroying the owner's explicit enabled/root on any Save
+	// under ORION_SANDBOX / ORION_SANDBOX_ROOT (KA re-review P2).
+	// Save writes the retained explicit value when one exists
+	// (never the env value) and omits the key only when none
+	// does. SetSandboxEnabled/SetSandboxRoot update the snapshot
+	// too: a fresh explicit choice replaces the file's.
+	fileSandboxEnabled *bool
+	fileSandboxRoot    *string
 
 	// Debug configures the optional pprof/debug endpoint (F-A3-2).
 	// Disabled by default: the daemon listens on nothing extra
@@ -1326,11 +1360,15 @@ func defaultConfig(dataDir string) *Config {
 		AllowAllTelegramChatsWindowMinutes: DefaultAllowAllTelegramWindowMinutes,
 		PerChatDailyTokenBudget:            DefaultPerChatDailyTokenBudget,
 	}
-	// Sandbox defaults OFF (sandbox.DefaultConfig, owner order
-	// 2026-12-14): a fresh install does not confine shell_exec,
-	// and only an explicit opt-in (sandbox.enabled=true, or
-	// ORION_SANDBOX=on) turns it on.
+	// Sandbox starts from the bare sandbox.DefaultConfig (off,
+	// rooted at <dataDir>/sandbox); DefaultE/Load then resolve
+	// the KA default over it (on when bwrap is available,
+	// warn-and-run off when it is missing — see
+	// resolveSandboxDefault). The
+	// bare default stays off so code that confines by its own
+	// policy (code_exec, MCP) keeps setting Enabled explicitly.
 	cfg.Sandbox = sandbox.DefaultConfig(dataDir)
+	cfg.sandboxRootSource = sandboxRootDefault
 	// Media delivery defaults ON (enabled, 5 files, 50 MiB): the
 	// agent may send files with MEDIA: tags. Only an explicit
 	// media.enabled=false in the config file opts out — Load
@@ -1351,7 +1389,108 @@ func DefaultE() (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("config: cannot determine home directory: %w", err)
 	}
-	return defaultConfig(filepath.Join(home, ".orion")), nil
+	cfg := defaultConfig(filepath.Join(home, ".orion"))
+	cfg.resolveSandboxDefault()
+	return cfg, nil
+}
+
+// Sandbox source values: where Sandbox.Enabled came from. These
+// strings are operator-facing (`orion sandbox status`,
+// `orion config show`), so they say the source in plain words.
+const (
+	sandboxSourceExplicit            = "explicit (sandbox.enabled in config file)"
+	sandboxSourceEnv                 = "environment (ORION_SANDBOX)"
+	sandboxSourceDefaultBwrap        = "default (bwrap available)"
+	sandboxSourceDefaultNoBwrap      = "default (bwrap unavailable)"
+	sandboxSourceDefaultRootUnusable = "default (sandbox root unusable)"
+)
+
+// bwrapAvailable is the probe config load consults to resolve the
+// KA sandbox default. It is a variable so tests can drive the
+// bwrap-available / bwrap-missing branches without depending on
+// the runner's bubblewrap; production code never reassigns it.
+var bwrapAvailable = sandbox.BwrapAvailable
+
+// resolveSandboxDefault applies the KA default to a freshly built
+// default config: sandbox ON when bwrap is available on this
+// host, OFF (warn-and-run — the loud SandboxDisabledWarning names
+// bwrap) when bwrap is missing. Load calls this via DefaultE before the
+// file and environment override it, so an explicit
+// sandbox.enabled (on or off) and ORION_SANDBOX always win.
+func (c *Config) resolveSandboxDefault() {
+	if bwrapAvailable() {
+		c.Sandbox.Enabled = true
+		c.sandboxSource = sandboxSourceDefaultBwrap
+		c.downgradeSandboxDefaultIfRootUnusable()
+	} else {
+		c.Sandbox.Enabled = false
+		c.sandboxSource = sandboxSourceDefaultNoBwrap
+	}
+}
+
+// downgradeSandboxDefaultIfRootUnusable keeps the KA default from
+// breaking startup (audit step 1) or confining to an unsafe root:
+// when the sandbox is on only by default and the effective root
+// is an absolute path in a place the sandbox must never occupy
+// (a system tree, e.g. the HOME-derived /root/.orion/sandbox
+// under a root HOME), the default downgrades to OFF and the loud
+// warning names the root. An explicitly enabled sandbox with the
+// same root still fails Validate at load, and a relative root
+// still fails the cheap form check — only the default's own
+// placement problem warn-and-runs.
+func (c *Config) downgradeSandboxDefaultIfRootUnusable() {
+	if !c.Sandbox.Enabled || c.sandboxSource != sandboxSourceDefaultBwrap {
+		return
+	}
+	eff := c.Sandbox.Resolve(c.DataDir)
+	if root := strings.TrimSpace(eff.Root); root == "" || !filepath.IsAbs(root) {
+		return
+	}
+	if err := eff.Validate(); err != nil {
+		c.Sandbox.Enabled = false
+		c.sandboxSource = sandboxSourceDefaultRootUnusable
+	}
+}
+
+// SandboxSource reports where Sandbox.Enabled came from: an
+// explicit sandbox.enabled in the config file, the ORION_SANDBOX
+// environment override, or the KA bwrap-dependent default.
+func (c *Config) SandboxSource() string {
+	if c.sandboxSource == "" {
+		return "unset (no config loaded)"
+	}
+	return c.sandboxSource
+}
+
+// SetSandboxEnabled records an explicit operator choice (the
+// `orion sandbox on|off` toggle): Save persists it as
+// sandbox.enabled in the file, where it wins over the KA default
+// on every later load. Setting Sandbox.Enabled directly after a
+// Load does not mark the choice explicit — a default- or
+// env-derived state is deliberately not cemented by Save.
+func (c *Config) SetSandboxEnabled(on bool) {
+	c.Sandbox.Enabled = on
+	c.sandboxSource = sandboxSourceExplicit
+	c.fileSandboxEnabled = &on
+}
+
+// Sandbox root provenance values (internal; SandboxSource is the
+// operator-facing enabled-state source).
+const (
+	sandboxRootExplicit = "explicit"
+	sandboxRootEnv      = "environment"
+	sandboxRootDefault  = "default"
+)
+
+// SetSandboxRoot records an explicit operator root choice: Save
+// persists it as sandbox.root, where it is respected on every
+// later load. Setting Sandbox.Root directly after a Load does
+// not mark the choice explicit — a default- or env-derived root
+// is deliberately not cemented by Save.
+func (c *Config) SetSandboxRoot(root string) {
+	c.Sandbox.Root = root
+	c.sandboxRootSource = sandboxRootExplicit
+	c.fileSandboxRoot = &root
 }
 
 // Default returns a safe, local-first configuration. It cannot return
@@ -1397,22 +1536,56 @@ func (c *Config) AllowAllTelegramWarning() string {
 }
 
 // SandboxDisabledWarning returns the LOUD startup warning for
-// the sandbox-off state (F-A23W2-16; off is the default since
-// 2026-12-14): with the sandbox off, the shell
-// denylist's documented bypass classes are uncontained — the
-// denylist cannot see them, and nothing else contains them. It
-// returns "" when the sandbox is enabled, so callers can print it
-// unconditionally. The daemon startup paths print this to stderr
-// whenever it is non-empty — an operator running without the
-// sandbox must not be able to miss that shell_exec can read
-// the agent's own config and keys. The warning is a warning, not
-// a Validate error: sandbox-off is the default, so startup must
-// stay possible while the loss of containment stays loud.
+// the sandbox-off state (F-A23W2-16): with the sandbox off, the
+// shell denylist's documented bypass classes are uncontained —
+// the denylist cannot see them, and nothing else contains them.
+// It returns "" when the sandbox is enabled, so callers can print
+// it unconditionally. The daemon startup paths print this to
+// stderr whenever it is non-empty — an operator running without
+// the sandbox must not be able to miss that shell_exec can read
+// the agent's own config and keys, or WHY it is off (bwrap
+// missing, explicit off, env off, unusable default root — the
+// prefix names the source and the fix). The warning is a
+// warning, not a Validate error: warn-and-run is the KA default
+// when bwrap is missing, so startup must stay possible while the
+// loss of containment stays loud.
 func (c *Config) SandboxDisabledWarning() string {
 	if c.Sandbox.Enabled {
 		return ""
 	}
-	return "WARNING: sandbox is OFF (off by default; opt in with sandbox.enabled=true or ORION_SANDBOX=on) — shell_exec runs unconfined, and the shell denylist's documented bypass classes are now UNCONTAINED: (1) an operand whose variable cannot be resolved statically (cat $X/.orion/config.json with $X unassigned, including a relative operand after cd $X/popd); (2) a path built by string concatenation inside an interpreter; (3) a file read through an already-open file descriptor (cat <&3). Symlink aliases are resolved by the denylist (M-F3, including glued input redirection, glob/brace components, cd-relative and $PWD/$OLDPWD targets, parameter-expansion operator forms (${PWD:-/tmp}/..., checked on both branches), statically-known assignment capture (for-loop list values, set --/shift/function-call positional parameters, conditional/subshell and if/else/case branch reassignment unioned, getopts OPTARG, function-call and special-builtin assignment prefixes, word-splitting at the use site and into positional parameters (empty fields from non-whitespace IFS delimiters and explicit tab/newline IFS, eval-assigned included), \"$*\"/\"$@\" join capture with empty fields preserved, statically-known eval assignments (including eval code held in a variable, positional parameter or array element with quoted whitespace preserved through every capture channel, eval -- included), function bodies re-checked at call time (including definitions inside if/elif/for/while/until bodies and bash time f() definitions unioned with any prior definition, conditional unset -f, and unset carrying both -f and -v keeping the function), trap/background/coproc deferred code, bash nameref (declare -n) aliasing including deep chains, heredoc read capture, printf -v format suffixes, array assignment including explicit indices, static echo/printf/pwd/eval command-substitution producer output with whitespace preserved in append/concat assignments (glued backtick/quoted producer concatenation, multi-argument printf -v including its -- terminator, the glued printf -vx and array-element printf -v x[1] targets and multi-argument eval-code building, and other arguments after a producer, single unquoted backtick array element split, whole-array copy (b=(\"${a[@]}\")) preserving elements and indices, whole-array slice/substitution (${a[@]:1}, ${a[@]/tmp/etc}) preserving the element sequence, scalar whole-array join (b=\"${a[*]}\") captured at assignment time, eval code copied through another variable, array element, positional parameter or for-loop variable, whole-array join through read/mapfile/a producer (read b <<< \"${a[*]}\", b=$(echo \"${a[*]}\")), an IFS=/ join separator preserved through trim/substring and ##* trim uses, eval code through an operator-word/indirect/substring-length copy (e=\"${u:-$c}\", n=c; e=\"${!n}\", positional/special left-hand side and indirect-through-element/positional forms included: e=\"${1:-$c}\", e=\"${@:-$c}\", d=(c); e=\"${!d[0]}\", f(){ echo \"${!1}\"; }; e=$(f c), subscript-expression element d=(x c); i=1; e=\"${!d[i]}\", indirect assign n=u; e=\"${!n:=$c}\" assigns through the indirect name, substring-length tail ${!d[0]:0:${#c}}, empty-array keys default d=(); e=\"${!d[@]:-$c}\", nameref-to-array/element declare -n r=d; e=\"${r[0]}\", prefix/postfix subscript inc/dec and compound-assign (+=, &=, |=, ...) side effects recorded in a subscript, slice, $((...)), ((...)) or let (d=(x c); i=0; e=\"${!d[++i]}\", ((i+=1)); f=\"${!d[i]}\", trap-action copy trap 'f=\"${!d[++i]}\"' DEBUG; eval \"$f\", a parenthesized compound assign if (( (i-=1)<9 )), a plain-element copy with a side-effect subscript e=\"${d[++i]}\"; eval \"${!e}\", a slice side effect in an array element a=(\"${v:i++:1}\"), a trap action held in a variable, array element, printf -v/read/mapfile value or positional, or copying in two steps, old-style $[i&=1], a newline (or CRLF/line continuation) inside ((...))/$((...))/$[...] treated as whitespace, an empty-init for-header for ((; i<2; i+=1)) with empty clauses in any position, space/tab before ] in old-style $[i+=1 ], and trap code-string shapes beyond the quoted assignment (unquoted f=${!d[++i]}, leading-space, :; f=..., declare/export f=..., eval \"${!d[++i]}\", printf format-built printf -v t 'f=\"%s\"' '${!d[++i]}' and explicit-index element a=([0]='f=...')) through those channels), nameref assign side effect through a subscript too (declare -n r=u; e=\"${r:=$c}\"; eval \"$u\", e=\"${r[0]:=$c}\") and non-EXIT trap assignment/eval propagation (trap 'x=$HOME' DEBUG; cat $x/..., EXIT traps do not propagate) included), an IFS=-prefixed read and a function producer (f(){ echo \"$c\"; }; e=$(f)), leading-whitespace glued code, direct-eval quoted-first glued code and backtick-append eval-code building with the quote split across appends, herestring read and array-append forms included), $(pwd); commands past 64 KiB or with substitution nesting past 16 levels refused fail-closed) and in-command ln -s), except a symlink swapped between check and exec (TOCTOU). The denylist cannot see the three classes above, and with the sandbox off nothing else stops them — a shell command can read ~/.orion/config.json (Telegram token, API keys), ~/.ssh, and ~/.gnupg. Enable the sandbox (sandbox.enabled=true or ORION_SANDBOX=on) to confine shell_exec. See \"Sandbox (shell_exec)\" in README.md and SECURITY.md."
+	return c.sandboxOffWarningPrefix() + " — shell_exec runs unconfined, and the shell denylist's documented bypass classes are now UNCONTAINED: (1) an operand whose variable cannot be resolved statically (cat $X/.orion/config.json with $X unassigned, including a relative operand after cd $X/popd); (2) a path built by string concatenation inside an interpreter; (3) a file read through an already-open file descriptor (cat <&3). Symlink aliases are resolved by the denylist (M-F3, including glued input redirection, glob/brace components, cd-relative and $PWD/$OLDPWD targets, parameter-expansion operator forms (${PWD:-/tmp}/..., checked on both branches), statically-known assignment capture (for-loop list values, set --/shift/function-call positional parameters, conditional/subshell and if/else/case branch reassignment unioned, getopts OPTARG, function-call and special-builtin assignment prefixes, word-splitting at the use site and into positional parameters (empty fields from non-whitespace IFS delimiters and explicit tab/newline IFS, eval-assigned included), \"$*\"/\"$@\" join capture with empty fields preserved, statically-known eval assignments (including eval code held in a variable, positional parameter or array element with quoted whitespace preserved through every capture channel, eval -- included), function bodies re-checked at call time (including definitions inside if/elif/for/while/until bodies and bash time f() definitions unioned with any prior definition, conditional unset -f, and unset carrying both -f and -v keeping the function), trap/background/coproc deferred code, bash nameref (declare -n) aliasing including deep chains, heredoc read capture, printf -v format suffixes, array assignment including explicit indices, static echo/printf/pwd/eval command-substitution producer output with whitespace preserved in append/concat assignments (glued backtick/quoted producer concatenation, multi-argument printf -v including its -- terminator, the glued printf -vx and array-element printf -v x[1] targets and multi-argument eval-code building, and other arguments after a producer, single unquoted backtick array element split, whole-array copy (b=(\"${a[@]}\")) preserving elements and indices, whole-array slice/substitution (${a[@]:1}, ${a[@]/tmp/etc}) preserving the element sequence, scalar whole-array join (b=\"${a[*]}\") captured at assignment time, eval code copied through another variable, array element, positional parameter or for-loop variable, whole-array join through read/mapfile/a producer (read b <<< \"${a[*]}\", b=$(echo \"${a[*]}\")), an IFS=/ join separator preserved through trim/substring and ##* trim uses, eval code through an operator-word/indirect/substring-length copy (e=\"${u:-$c}\", n=c; e=\"${!n}\", positional/special left-hand side and indirect-through-element/positional forms included: e=\"${1:-$c}\", e=\"${@:-$c}\", d=(c); e=\"${!d[0]}\", f(){ echo \"${!1}\"; }; e=$(f c), subscript-expression element d=(x c); i=1; e=\"${!d[i]}\", indirect assign n=u; e=\"${!n:=$c}\" assigns through the indirect name, substring-length tail ${!d[0]:0:${#c}}, empty-array keys default d=(); e=\"${!d[@]:-$c}\", nameref-to-array/element declare -n r=d; e=\"${r[0]}\", prefix/postfix subscript inc/dec and compound-assign (+=, &=, |=, ...) side effects recorded in a subscript, slice, $((...)), ((...)) or let (d=(x c); i=0; e=\"${!d[++i]}\", ((i+=1)); f=\"${!d[i]}\", trap-action copy trap 'f=\"${!d[++i]}\"' DEBUG; eval \"$f\", a parenthesized compound assign if (( (i-=1)<9 )), a plain-element copy with a side-effect subscript e=\"${d[++i]}\"; eval \"${!e}\", a slice side effect in an array element a=(\"${v:i++:1}\"), a trap action held in a variable, array element, printf -v/read/mapfile value or positional, or copying in two steps, old-style $[i&=1], a newline (or CRLF/line continuation) inside ((...))/$((...))/$[...] treated as whitespace, an empty-init for-header for ((; i<2; i+=1)) with empty clauses in any position, space/tab before ] in old-style $[i+=1 ], and trap code-string shapes beyond the quoted assignment (unquoted f=${!d[++i]}, leading-space, :; f=..., declare/export f=..., eval \"${!d[++i]}\", printf format-built printf -v t 'f=\"%s\"' '${!d[++i]}' and explicit-index element a=([0]='f=...')) through those channels), nameref assign side effect through a subscript too (declare -n r=u; e=\"${r:=$c}\"; eval \"$u\", e=\"${r[0]:=$c}\") and non-EXIT trap assignment/eval propagation (trap 'x=$HOME' DEBUG; cat $x/..., EXIT traps do not propagate) included), an IFS=-prefixed read and a function producer (f(){ echo \"$c\"; }; e=$(f)), leading-whitespace glued code, direct-eval quoted-first glued code and backtick-append eval-code building with the quote split across appends, herestring read and array-append forms included), $(pwd); commands past 64 KiB or with substitution nesting past 16 levels refused fail-closed) and in-command ln -s), except a symlink swapped between check and exec (TOCTOU). The denylist cannot see the three classes above, and with the sandbox off nothing else stops them — a shell command can read ~/.orion/config.json (Telegram token, API keys), ~/.ssh, and ~/.gnupg. Enable the sandbox (sandbox.enabled=true or ORION_SANDBOX=on) to confine shell_exec. See \"Sandbox (shell_exec)\" in README.md and SECURITY.md."
+}
+
+// sandboxOffWarningPrefix names why the sandbox is off and how to
+// turn it on, per source. The full warning appends the uncontained
+// bypass classes; SandboxWarningLine is the one-line form.
+func (c *Config) sandboxOffWarningPrefix() string {
+	switch c.sandboxSource {
+	case sandboxSourceDefaultNoBwrap:
+		return "WARNING: sandbox is OFF (bwrap unavailable on this host — install bubblewrap for the default-on sandbox, or enable it explicitly with `orion sandbox on`, sandbox.enabled=true, or ORION_SANDBOX=on)"
+	case sandboxSourceDefaultRootUnusable:
+		return fmt.Sprintf("WARNING: sandbox is OFF (the default sandbox root %q is unusable — inside a system tree; set sandbox.root to a safe absolute path, then run `orion sandbox on`)", c.Sandbox.Resolve(c.DataDir).Root)
+	case sandboxSourceExplicit:
+		return "WARNING: sandbox is OFF (explicitly disabled with sandbox.enabled=false; re-enable with `orion sandbox on`)"
+	case sandboxSourceEnv:
+		return "WARNING: sandbox is OFF (ORION_SANDBOX=off in the environment; unset it or set ORION_SANDBOX=on)"
+	default:
+		return "WARNING: sandbox is OFF (enable it with `orion sandbox on`, sandbox.enabled=true, or ORION_SANDBOX=on)"
+	}
+}
+
+// SandboxWarningLine is the one-line sandbox-off warning for
+// operator surfaces that list state (`orion config show`,
+// `orion sandbox status` — external audit F-02 residue: config
+// show printed the flag and probe but no warning, so an operator
+// could read sandbox_enabled: false without seeing that
+// shell_exec is unconfined). It returns "" when the sandbox is
+// enabled. The startup paths keep the full SandboxDisabledWarning.
+func (c *Config) SandboxWarningLine() string {
+	if c.Sandbox.Enabled {
+		return ""
+	}
+	return c.sandboxOffWarningPrefix() + " — shell_exec runs unconfined and the denylist's documented bypass classes are UNCONTAINED (see SECURITY.md)."
 }
 
 // DebugPprofPort returns the effective pprof port (F-A3-2): the
@@ -1690,8 +1863,11 @@ func (c *Config) Validate() error {
 	// is HOME-derived (<data_dir>/sandbox), so under a root
 	// HOME it is /root/.orion/sandbox — inside the "/root"
 	// system tree — and validating placement unconditionally
-	// made startup as root fail even though the shell_exec
-	// sandbox is off by default. Disabled does not mean the
+	// made startup as root fail. Under KA the default-on state
+	// downgrades to warn-and-run off for such a root before
+	// Validate (downgradeSandboxDefaultIfRootUnusable), so only
+	// an explicitly enabled sandbox reaches this check with a
+	// badly placed root, and it still fails. Disabled does not mean the
 	// root is unused, though: code_exec forces Enabled=true on
 	// this same config, so it does use the root while the
 	// shell_exec sandbox is off. That use is fail-closed —
@@ -2089,6 +2265,7 @@ func Load(path string) (*Config, error) {
 		if os.IsNotExist(err) {
 			cfg.snapshotFileSecrets()
 			cfg.applyEnv()
+			cfg.downgradeSandboxDefaultIfRootUnusable()
 			return cfg, cfg.Validate()
 		}
 		return nil, fmt.Errorf("config: read %s: %w", path, err)
@@ -2105,6 +2282,34 @@ func Load(path string) (*Config, error) {
 	if err := json.Unmarshal(data, cfg); err != nil {
 		return nil, fmt.Errorf("config: parse %s: %w", path, err)
 	}
+	// KA: an explicit sandbox.enabled in the file (true OR false)
+	// wins over the bwrap-dependent default DefaultE resolved —
+	// in particular an owner's explicit off is never flipped.
+	// Presence is what counts, so probe the raw file for the key;
+	// an omitted key keeps the default. (The main unmarshal above
+	// already applied the value; this only records the source.)
+	var sandboxPresence struct {
+		Sandbox *struct {
+			Enabled *bool   `json:"enabled"`
+			Root    *string `json:"root"`
+		} `json:"sandbox"`
+	}
+	if err := json.Unmarshal(data, &sandboxPresence); err == nil && sandboxPresence.Sandbox != nil {
+		if sandboxPresence.Sandbox.Enabled != nil {
+			cfg.sandboxSource = sandboxSourceExplicit
+			// Retain the explicit file value: applyEnv below may
+			// override the effective state and its provenance,
+			// and Save must still write this choice, not delete
+			// it (KA re-review P2).
+			enabled := *sandboxPresence.Sandbox.Enabled
+			cfg.fileSandboxEnabled = &enabled
+		}
+		if sandboxPresence.Sandbox.Root != nil {
+			cfg.sandboxRootSource = sandboxRootExplicit
+			root := *sandboxPresence.Sandbox.Root
+			cfg.fileSandboxRoot = &root
+		}
+	}
 	// Merge file entries over the defaults field-by-field (P1-8):
 	// json.Unmarshal replaces a provider entry wholesale, so a file
 	// that only sets providers.openai.api_key would otherwise zero
@@ -2119,6 +2324,7 @@ func Load(path string) (*Config, error) {
 	}
 	cfg.snapshotFileSecrets()
 	cfg.applyEnv()
+	cfg.downgradeSandboxDefaultIfRootUnusable()
 	return cfg, cfg.Validate()
 }
 
@@ -2217,12 +2423,15 @@ func (c *Config) applyEnv() {
 		switch strings.ToLower(strings.TrimSpace(v)) {
 		case "on", "true", "1", "yes":
 			c.Sandbox.Enabled = true
+			c.sandboxSource = sandboxSourceEnv
 		case "off", "false", "0", "no":
 			c.Sandbox.Enabled = false
+			c.sandboxSource = sandboxSourceEnv
 		}
 	}
 	if v := os.Getenv("ORION_SANDBOX_ROOT"); v != "" {
 		c.Sandbox.Root = v
+		c.sandboxRootSource = sandboxRootEnv
 	}
 	if v := os.Getenv("ORION_PRICE_REFRESH"); v != "" {
 		switch strings.ToLower(strings.TrimSpace(v)) {
@@ -2251,6 +2460,43 @@ func (c *Config) Save(path string) error {
 		return fmt.Errorf("config: mkdir: %w", err)
 	}
 	out := *c
+	// KA: a sandbox state that came from the bwrap-dependent
+	// default or the environment is not an explicit operator
+	// choice, so Save never cements the effective state — the
+	// next load re-resolves the default against the host as it
+	// is then (bwrap installed/removed), and an env-supplied
+	// state is never persisted, like env secrets. But when an
+	// explicit file choice sits UNDER an env override, Save
+	// writes that retained choice instead of omitting the key:
+	// omitting it would destroy the owner's explicit on/off on
+	// any unrelated Save under ORION_SANDBOX (KA re-review P2).
+	// The key is omitted only when no explicit choice exists.
+	// A hand-built Config (source unset) marshals its Enabled
+	// as set.
+	if c.sandboxSource != "" && c.sandboxSource != sandboxSourceExplicit {
+		if c.fileSandboxEnabled != nil {
+			out.Sandbox.Enabled = *c.fileSandboxEnabled
+		} else {
+			out.Sandbox.OmitEnabledOnMarshal = true
+		}
+	}
+	// Same rule for the root (review P2-1, KA re-review P2): a
+	// HOME-derived default root or an ORION_SANDBOX_ROOT value
+	// is not an explicit choice. Cementing the root saved
+	// during a root-HOME downgrade would keep the KA default
+	// downgraded OFF forever, even after HOME is fixed;
+	// cementing an env root would persist env state. An
+	// explicit file root under an env override is written from
+	// the retained snapshot, not deleted; with no explicit
+	// root the key is omitted. A hand-built Config (source
+	// unset) marshals its Root as set.
+	if c.sandboxRootSource != "" && c.sandboxRootSource != sandboxRootExplicit {
+		if c.fileSandboxRoot != nil {
+			out.Sandbox.Root = *c.fileSandboxRoot
+		} else {
+			out.Sandbox.OmitRootOnMarshal = true
+		}
+	}
 	if len(c.envAPIKeys) > 0 {
 		providers := make(map[string]ProviderConfig, len(c.Providers))
 		for name, p := range c.Providers {

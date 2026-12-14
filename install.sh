@@ -197,9 +197,10 @@ fi
 
 # Seccomp launcher: the sandbox's orion-seccomp helper is discovered
 # next to the orion binary, so install it alongside when present in
-# the tree. The shell_exec sandbox is OFF by default (opt-in,
-# 2026-12-14), but code_exec and MCP servers are always confined
-# and an opted-in shell_exec FAILS CLOSED (refused, F-A3-1)
+# the tree. The shell_exec sandbox defaults ON when bwrap is
+# available (owner option KA; warn-and-run off when bwrap is
+# missing), code_exec and MCP servers are always confined,
+# and an enabled shell_exec FAILS CLOSED (refused, F-A3-1)
 # without the launcher unless the operator explicitly opted into
 # unfiltered runs with sandbox.allow_without_seccomp=true — so a
 # fresh install without the launcher ships broken confinement,
@@ -217,8 +218,8 @@ fi
 # Default config, first install only. Never overwrite an existing
 # config: it may hold API keys and a Telegram token. This matches
 # config.Default() (default provider ollama, local-first, sandbox
-# OFF by default) and is written 0600. Secrets are added afterwards
-# by the user, never here.
+# default resolved at load: on when bwrap is available) and is
+# written 0600. Secrets are added afterwards by the user, never here.
 CONFIG_DIR="$HOME/.orion"
 CONFIG_PATH="$CONFIG_DIR/config.json"
 
@@ -226,8 +227,8 @@ CONFIG_PATH="$CONFIG_DIR/config.json"
 # $CONFIG_PATH via temp file + rename (see the atomic-install note
 # above). It never overwrites an existing file — callers check first.
 # This matches config.Default() (default provider ollama,
-# local-first, sandbox OFF by default) and is written 0600. Secrets
-# are added afterwards by the user, never here.
+# local-first, sandbox default resolved at load) and is written
+# 0600. Secrets are added afterwards by the user, never here.
 write_default_config() {
 	mkdir -p "$CONFIG_DIR"
 	chmod 0700 "$CONFIG_DIR"
@@ -238,13 +239,16 @@ write_default_config() {
 	# "already exists" branch), so the install would look done
 	# while Orion cannot start. mktemp is 0600 already; chmod
 	# explicitly so the mode never depends on that.
-	# The sandbox block is explicit even though config.Default()
-	# disables it anyway: a fresh install does not confine
-	# shell_exec (off by default, opt-in), and the file should
-	# say so instead of relying on the reader knowing the code
-	# default. Only an explicit "enabled": true (or
-	# ORION_SANDBOX=on) opts in; the root is recorded so opting
-	# in needs no further setup.
+	# The sandbox block deliberately omits "enabled" (owner
+	# option KA): the default is resolved at config load — ON
+	# when bwrap is available, warn-and-run OFF with a loud
+	# warning when bwrap is missing. Writing an explicit false
+	# here would cement the old default-off and defeat KA on
+	# every fresh install; writing true would brick shell_exec
+	# on hosts with no working backend. The root is recorded so
+	# the default (or `orion sandbox on`) needs no further setup,
+	# and an explicit choice is recorded only when the operator
+	# makes one (`orion sandbox on|off`).
 	CONFIG_TMP="$(mktemp "$CONFIG_DIR/.install-config.XXXXXX")" || die "cannot create temp config in $CONFIG_DIR"
 	STAGE_TMP="$STAGE_TMP $CONFIG_TMP"
 	cat >"$CONFIG_TMP" <<EOF
@@ -283,7 +287,6 @@ write_default_config() {
   "max_steps": 20,
   "timeout_seconds": 120,
   "sandbox": {
-    "enabled": false,
     "root": "$HOME/.orion/sandbox"
   }
 }
@@ -331,17 +334,24 @@ fi
 # Sandbox probe (F-A21-11): `orion config show` prints the live
 # probe result (sandbox_probe: available/unavailable), not just
 # the config flag. Warn when the probe reports unavailable AND
-# the sandbox is enabled — an opted-in shell_exec will refuse
+# the sandbox is enabled — an enabled shell_exec will refuse
 # every command on this host until the host allows user
 # namespaces (or the agent runs as root); see README.md "Sandbox
-# (shell_exec)". With the sandbox off (the default) shell_exec
-# still runs, so no warning. Warn, never fail the install. When
-# config show itself fails the probe is skipped here — the
-# config failure is already warned about above.
+# (shell_exec)". When the sandbox is off (explicit off, or the KA
+# warn-and-run default when bwrap is missing) config show prints
+# a sandbox_warning line — surface it at install time too, so a
+# fresh install never silently runs shell_exec unconfined. Warn,
+# never fail the install. When config show itself fails the
+# probe is skipped here — the config failure is already warned
+# about above.
 if SANDBOX_SHOW="$("$BIN_DIR/orion" config show 2>/dev/null)"; then
 	if printf '%s\n' "$SANDBOX_SHOW" | grep -q "sandbox_enabled: true" && printf '%s\n' "$SANDBOX_SHOW" | grep -q "sandbox_probe:.*unavailable"; then
 		PROBE_LINE="$(printf '%s\n' "$SANDBOX_SHOW" | grep "sandbox_probe:" | head -n 1)"
 		echo "warning: $PROBE_LINE — shell_exec will refuse commands on this host (see README.md \"Sandbox (shell_exec)\"); fix the host's user-namespace support or run as root, then restart oriond to re-probe" >&2
+	fi
+	if printf '%s\n' "$SANDBOX_SHOW" | grep -q "^sandbox_warning:"; then
+		WARNING_LINE="$(printf '%s\n' "$SANDBOX_SHOW" | grep "^sandbox_warning:" | head -n 1)"
+		echo "warning: $WARNING_LINE" >&2
 	fi
 fi
 
@@ -413,7 +423,7 @@ echo "  $BIN_DIR/orion"
 [ "$HAS_ORIOND" -eq 1 ] && echo "  $BIN_DIR/oriond"
 [ -x "$BIN_DIR/orion-seccomp" ] && echo "  $BIN_DIR/orion-seccomp"
 echo "config: $CONFIG_PATH"
-echo "sandbox: off by default (opt in with sandbox.enabled=true; needs root or a host that allows unprivileged user namespaces — see README.md \"Sandbox (shell_exec)\")"
+echo "sandbox: on by default when bwrap is available, warn-and-run off when bwrap is missing (toggle with 'orion sandbox on|off|status' — see README.md \"Sandbox (shell_exec)\")"
 case ":$PATH:" in
 *":$BIN_DIR:"*) ;;
 *)

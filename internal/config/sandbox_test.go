@@ -22,9 +22,13 @@ func sandboxTestHome(t *testing.T) {
 
 func TestSandboxDefaults(t *testing.T) {
 	sandboxTestHome(t)
+	// KA: the default follows bwrap availability (covered both
+	// ways in sandbox_ka_test.go); pin bwrap missing here so the
+	// warn-and-run off default and the root are what is tested.
+	stubBwrapAvailable(t, false)
 	cfg := Default()
 	if cfg.Sandbox.Enabled {
-		t.Error("sandbox must be OFF by default (owner order 2026-12-14; opt-in via sandbox.enabled=true)")
+		t.Error("sandbox must default OFF when bwrap is unavailable (owner option KA, warn-and-run)")
 	}
 	want := filepath.Join(cfg.DataDir, "sandbox")
 	if cfg.Sandbox.Root != want {
@@ -32,13 +36,14 @@ func TestSandboxDefaults(t *testing.T) {
 	}
 }
 
-// TestSandboxExplicitOptInPreserved proves the opt-in is explicit
-// and only explicit: a config file that sets sandbox.enabled=true
-// loads enabled, while a file whose sandbox block omits "enabled"
-// entirely loads DISABLED — omission is not an opt-in, because Load
-// unmarshals over the disabled-by-default value.
+// TestSandboxExplicitOptInPreserved proves an explicit
+// sandbox.enabled=true loads enabled on any host, while a file
+// whose sandbox block omits "enabled" entirely takes the KA
+// default — DISABLED here, with bwrap pinned missing (the
+// bwrap-available direction is covered in sandbox_ka_test.go).
 func TestSandboxExplicitOptInPreserved(t *testing.T) {
 	sandboxTestHome(t)
+	stubBwrapAvailable(t, false)
 	dir := t.TempDir()
 
 	on := filepath.Join(dir, "on.json")
@@ -63,7 +68,7 @@ func TestSandboxExplicitOptInPreserved(t *testing.T) {
 		t.Fatalf("Load omitted-enabled config: %v", err)
 	}
 	if cfg.Sandbox.Enabled {
-		t.Error("a sandbox block that omits \"enabled\" must load DISABLED (omission is not an opt-in)")
+		t.Error("a sandbox block that omits \"enabled\" must load DISABLED when bwrap is unavailable (KA warn-and-run)")
 	}
 	if cfg.Sandbox.Root != root {
 		t.Errorf("sandbox root = %q, want %q", cfg.Sandbox.Root, root)
@@ -71,13 +76,16 @@ func TestSandboxExplicitOptInPreserved(t *testing.T) {
 }
 
 // TestSandboxOptInRoundTrip proves an explicit opt-in survives
-// Save + Load: enabling the sandbox is a durable operator choice,
-// not something a re-save silently disables.
+// Save + Load: enabling the sandbox is a durable operator choice
+// (SetSandboxEnabled, the `orion sandbox on` seam), not something
+// a re-save silently disables — even on a host without bwrap,
+// where the KA default alone would load OFF.
 func TestSandboxOptInRoundTrip(t *testing.T) {
 	sandboxTestHome(t)
+	stubBwrapAvailable(t, false)
 	dir := t.TempDir()
 	cfg := Default()
-	cfg.Sandbox.Enabled = true
+	cfg.SetSandboxEnabled(true)
 	path := filepath.Join(dir, "config.json")
 	if err := cfg.Save(path); err != nil {
 		t.Fatalf("Save: %v", err)
@@ -120,18 +128,19 @@ func TestSandboxEnvOff(t *testing.T) {
 }
 
 // TestSandboxDisabledWarning (F-A23W2-16): the warning is LOUD
-// when the sandbox is off (including by default) and empty when
-// it is on — naming all three
-// documented denylist bypass classes that are uncontained without
-// the sandbox, the sensitive paths they expose, and the fix. The
-// warning is a warning, not a Validate error: running with the
-// sandbox off is the default, so Validate must still pass it.
+// when the sandbox is off (including the KA warn-and-run default
+// when bwrap is missing) and empty when it is on — naming all
+// three documented denylist bypass classes that are uncontained
+// without the sandbox, the sensitive paths they expose, why it
+// is off, and the fix. The warning is a warning, not a Validate
+// error: warn-and-run must still pass Validate.
 func TestSandboxDisabledWarning(t *testing.T) {
 	sandboxTestHome(t)
+	stubBwrapAvailable(t, false)
 	cfg := Default()
 	w := cfg.SandboxDisabledWarning()
 	if w == "" {
-		t.Error("SandboxDisabledWarning with the default (sandbox off) = empty, want the LOUD warning")
+		t.Error("SandboxDisabledWarning with the KA default off (bwrap missing) = empty, want the LOUD warning")
 	}
 	cfg.Sandbox.Enabled = true
 	if w := cfg.SandboxDisabledWarning(); w != "" {
@@ -141,7 +150,8 @@ func TestSandboxDisabledWarning(t *testing.T) {
 	w = cfg.SandboxDisabledWarning()
 	for _, want := range []string{
 		"WARNING",
-		"off by default",
+		"bwrap unavailable",
+		"orion sandbox on",
 		"ORION_SANDBOX=on",
 		// The three bypass classes (security.go "Deliberate limits").
 		"variable cannot be resolved",
@@ -207,6 +217,7 @@ func TestSandboxValidateRejectsBadRoot(t *testing.T) {
 // temp dir so the test is independent of the runner's uid/HOME:
 // only the sandbox root still comes from HOME=/root.
 func TestSandboxRootHomeLoadDisabled(t *testing.T) {
+	stubBwrapAvailable(t, false)
 	t.Setenv("HOME", "/root")
 	t.Setenv("ORION_SANDBOX", "")
 	t.Setenv("ORION_SANDBOX_ROOT", "")
@@ -221,7 +232,7 @@ func TestSandboxRootHomeLoadDisabled(t *testing.T) {
 		t.Fatalf("Load with HOME=/root and sandbox disabled: %v", err)
 	}
 	if cfg.Sandbox.Enabled {
-		t.Error("sandbox must stay disabled by default")
+		t.Error("sandbox must stay disabled (KA warn-and-run, bwrap missing)")
 	}
 	if want := "/root/.orion/sandbox"; cfg.Sandbox.Root != want {
 		t.Errorf("default sandbox root = %q, want %q", cfg.Sandbox.Root, want)
@@ -289,10 +300,11 @@ func TestSandboxDisabledRootCheapSanityOnly(t *testing.T) {
 
 func TestSandboxSaveLoadRoundTrip(t *testing.T) {
 	sandboxTestHome(t)
+	stubBwrapAvailable(t, false)
 	dir := t.TempDir()
 	cfg := Default()
-	cfg.Sandbox.Enabled = true
-	cfg.Sandbox.Root = filepath.Join(dir, "sbx")
+	cfg.SetSandboxEnabled(true)
+	cfg.SetSandboxRoot(filepath.Join(dir, "sbx"))
 	cfg.Sandbox.AllowWithoutSeccomp = true
 	path := filepath.Join(dir, "config.json")
 	if err := cfg.Save(path); err != nil {

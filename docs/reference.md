@@ -10,6 +10,7 @@
 | `orion run "prompt"` | One agent run, print the reply |
 | `orion chat` | Interactive CLI chat |
 | `orion config show / set-provider / set-model` | Inspect and change config |
+| `orion sandbox on|off|status` | Show or set the shell_exec sandbox (default on when bwrap is available, warn-and-run off when missing; explicit choice saved to config, restart oriond to apply) |
 | `orion status` | Provider, tools, memory, skills, Telegram status |
 | `orion tools` / `orion tools exec <name> '<json>'` | List / run a tool |
 | `orion memory list/add/get/search` | Long-term facts |
@@ -35,8 +36,9 @@
 ## Tools (all wired into the agent)
 
 `shell_exec` (denylist + timeout + 64KB cap; namespace/chroot
-sandbox with seccomp filter when opted in — off by default,
-see [SECURITY.md](../SECURITY.md)), `file_read`,
+sandbox with seccomp filter — on by default when bwrap is
+available, warn-and-run off when bwrap is missing, toggle with
+`orion sandbox on|off|status`; see [SECURITY.md](../SECURITY.md)), `file_read`,
 `file_write`, `file_edit`, `file_list`, `grep` (confined content
 search — use instead of shell grep, which bypasses confinement),
 `glob` (recursive glob patterns), `web_fetch`, `web_search`

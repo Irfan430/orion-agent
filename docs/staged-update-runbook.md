@@ -67,7 +67,8 @@ them before running.
    probe fails on this host (Ubuntu 26.04,
    `kernel.apparmor_restrict_unprivileged_userns=1`), leaving
    `sandbox unavailable`, refusing code_exec/MCP confinement and
-   an opted-in `shell_exec` sandbox (off by default). Only
+   an enabled `shell_exec` sandbox (KA default-on when bwrap is
+   available). Only
    `NoNewPrivileges=true` is kept; it was verified harmless to the probe.
    (Full evidence: header of `deploy/systemd/orion.service`.)
 6. **Config changes need a restart.** Editing `config.json` alone changes

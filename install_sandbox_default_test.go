@@ -1,8 +1,11 @@
 // install_sandbox_default_test.go — pin the first-install
-// sandbox default: OFF (owner order 2026-12-14, opt-in), in the
-// config install.sh actually generates. Runs the real script
-// against a scratch HOME / prefix, like install_systemd_test.go,
-// so it never touches the real ~/.orion.
+// sandbox default (owner option KA): install.sh must NOT cement
+// an explicit sandbox.enabled in the generated config — the
+// default is resolved at load (on when bwrap is available,
+// warn-and-run off when it is missing) — and the install output
+// must say so. Runs the real script against a scratch HOME /
+// prefix, like install_systemd_test.go, so it never touches the
+// real ~/.orion.
 package orion_test
 
 import (
@@ -15,7 +18,7 @@ import (
 	"testing"
 )
 
-func TestInstallDefaultConfigSandboxOff(t *testing.T) {
+func TestInstallDefaultConfigSandboxKA(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("install.sh is a bash script; not runnable on Windows")
 	}
@@ -52,26 +55,24 @@ func TestInstallDefaultConfigSandboxOff(t *testing.T) {
 	if err != nil {
 		t.Fatalf("install.sh --prefix %s failed: %v\noutput:\n%s", prefix, err, out)
 	}
-	if !strings.Contains(string(out), "sandbox: off by default") {
-		t.Errorf("install output does not state the sandbox is off by default:\n%s", out)
+	if !strings.Contains(string(out), "sandbox: on by default when bwrap is available") {
+		t.Errorf("install output does not state the KA sandbox default:\n%s", out)
 	}
 	data, err := os.ReadFile(filepath.Join(home, ".orion", "config.json"))
 	if err != nil {
 		t.Fatalf("read generated config: %v", err)
 	}
 	var cfg struct {
-		Sandbox struct {
-			Enabled bool   `json:"enabled"`
-			Root    string `json:"root"`
-		} `json:"sandbox"`
+		Sandbox map[string]json.RawMessage `json:"sandbox"`
 	}
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		t.Fatalf("generated config is not valid JSON: %v\n%s", err, data)
 	}
-	if cfg.Sandbox.Enabled {
-		t.Errorf("generated config sandbox.enabled = true, want false (default OFF, opt-in):\n%s", data)
+	if _, ok := cfg.Sandbox["enabled"]; ok {
+		t.Errorf("generated config cements an explicit sandbox.enabled, want it omitted so the KA default resolves at load:\n%s", data)
 	}
-	if cfg.Sandbox.Root == "" {
-		t.Errorf("generated config sandbox.root is empty, want the opt-in root recorded:\n%s", data)
+	var root string
+	if raw, ok := cfg.Sandbox["root"]; !ok || json.Unmarshal(raw, &root) != nil || root == "" {
+		t.Errorf("generated config sandbox.root is missing/empty, want the root recorded:\n%s", data)
 	}
 }

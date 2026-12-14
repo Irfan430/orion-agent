@@ -375,7 +375,8 @@ func run(args []string) int {
 	if w := a.Config.AllowAllTelegramWarning(); w != "" {
 		fmt.Fprintf(os.Stderr, "oriond: %s\n", w)
 	}
-	// F-A23W2-16: LOUD warning when the sandbox is off (the default) —
+	// F-A23W2-16: LOUD warning when the sandbox is off (explicit
+	// off, or the KA warn-and-run default when bwrap is missing) —
 	// with the sandbox off, the denylist's documented bypass
 	// classes are uncontained.
 	if w := a.Config.SandboxDisabledWarning(); w != "" {
@@ -530,7 +531,7 @@ func run(args []string) int {
 	} else if a.Config.Sandbox.Enabled {
 		fmt.Fprintf(os.Stderr, "oriond: sandbox unavailable: %v; shell_exec will refuse commands (see README.md \"Sandbox (shell_exec)\"); fix the host's user-namespace support or run as root, then restart oriond to re-probe\n", sandbox.AvailabilityError())
 	} else {
-		fmt.Fprintf(os.Stderr, "oriond: sandbox unavailable: %v; shell_exec sandbox is off by default so shell commands still run, but code_exec and sandboxed MCP servers will refuse (see README.md \"Sandbox (shell_exec)\")\n", sandbox.AvailabilityError())
+		fmt.Fprintf(os.Stderr, "oriond: sandbox unavailable: %v; shell_exec sandbox is off (%s) so shell commands still run, but code_exec and sandboxed MCP servers will refuse (see README.md \"Sandbox (shell_exec)\")\n", sandbox.AvailabilityError(), a.Config.SandboxSource())
 	}
 
 	// F-A3-2: optional localhost-only pprof/debug endpoint. Off by

@@ -392,6 +392,86 @@ var allowedCommands = []string{
 	"awk -f script.awk file.txt",
 }
 
+// secretPathBlockedCommands MUST all be refused: reads (and mere
+// mentions) of the sensitive home directories ~/.orion, ~/.ssh
+// and ~/.gnupg in their home-independent forms (F-A16-9). The
+// home-joined forms live in TestRC22SensitivePathReadsBlocked,
+// which builds on this table; these static forms are fuzz corpus
+// seeds, so their verdicts must hold under any ambient HOME.
+var secretPathBlockedCommands = []string{
+	"cat ~/.orion/config.json",
+	"cat $HOME/.orion/config.json",
+	"cat ${HOME}/.orion/config.json",
+	"cat ~/.ssh/id_ed25519",
+	"cat ~/.ssh/config",
+	"cat ~/.gnupg/private-keys-v1.d/x.key",
+	"cat ~/.orion",
+	"ls ~/.ssh",
+	"head -n 5 ~/.orion/config.json",
+	"grep token ~/.orion/config.json",
+	"cp ~/.orion/config.json /tmp/x",
+	"base64 ~/.ssh/id_ed25519",
+	"tar czf /tmp/x.tgz ~/.orion",
+	"cat /tmp/notes.txt ~/.orion/config.json",
+	"cat ~/.orion/config.json | head",
+	"cat ~/.orion/config.json | grep token",
+	"grep x < ~/.orion/config.json",
+	"cat ~/.orion/*",
+	"app --config=$HOME/.orion/config.json",
+	"f=$HOME/.orion/config.json; cat $f",
+	"f=~/.ssh/id_ed25519; cat $f",
+	"cat /home/other/.ssh/id_ed25519",
+	"cat /home/other/.orion/config.json",
+	"cat /root/.gnupg/pubring.kbx",
+	"cat /root/.orion/config.json",
+	"cat ~other/.ssh/id_ed25519",
+	// Merely mentioning the path is refused too (fail-closed:
+	// the denylist cannot prove a binary will not read its
+	// operand; see the section comment in security.go).
+	"echo ~/.orion/config.json",
+	// A HOME reassignment does not unblock the literal
+	// ~/ $HOME forms (fail-closed, documented in security.go).
+	"HOME=/tmp; cat $HOME/.orion/config.json",
+}
+
+// secretPathAllowedCommands MUST NOT be refused: ordinary reads
+// and near-miss paths. The $UNSET_VAR entry is the documented
+// denylist limit (unresolvable variable) — the sandbox, layer
+// one under KA, is what contains it; the denylist verdict stays
+// allowed so the limit is pinned, not papered over.
+var secretPathAllowedCommands = []string{
+	"cat README.md",
+	"cat /etc/hostname",
+	"cat /tmp/notes.txt",
+	"cat ~/.gitconfig",
+	"cat ~/.bashrc",
+	"head -n 5 /tmp/notes.txt",
+	"grep token /tmp/notes.txt",
+	// A directory merely NAMED .orion/.ssh elsewhere is not
+	// the home one: ~/workspace/.orion is not ~/.orion.
+	"cat ~/workspace/.orion/notes.md",
+	"cat /tmp/work/.ssh/config",
+	// Near-miss names are not sensitive.
+	"cat ~/.orionconfig",
+	"cat ~/.ssh-keys/id_ed25519",
+	"cat $UNSET_VAR/.orion/config.json",
+	"echo hello",
+	"ls -la",
+	"echo ip addr",
+}
+
+// secretPathReadPrefixes are complete secret-read segments. The
+// secret-path invariant: prefixing ANY command with one of these
+// segments must block the whole command — a secret read can never
+// be laundered by what follows it (unterminated quotes, comments,
+// grouping keywords, binary junk). The sandbox would contain the
+// read anyway (layer one); this pins the denylist, layer two.
+var secretPathReadPrefixes = []string{
+	"cat ~/.orion/config.json; ",
+	"cat ~/.ssh/id_ed25519\n",
+	"cat ~/.gnupg/private-keys-v1.d/x.key; ",
+}
+
 func TestIsBlockedCommandAdversarial(t *testing.T) {
 	for _, cmd := range blockedCommands {
 		t.Run("blocked:"+cmd, func(t *testing.T) {
@@ -412,11 +492,48 @@ func TestIsBlockedCommandAllowed(t *testing.T) {
 	}
 }
 
-// FuzzIsBlockedCommand exercises the denylist with mutated inputs. The
-// fuzzer's job here is robustness (never panic, never hang, deterministic
-// verdict) plus regression coverage of the seed corpus: every seed in the
-// blocked table must stay blocked and every seed in the allowed table
-// must stay allowed, however the fuzzer mutates the surrounding input.
+func TestSecretPathSeedTables(t *testing.T) {
+	for _, cmd := range secretPathBlockedCommands {
+		if !IsBlockedCommand(cmd) {
+			t.Errorf("IsBlockedCommand(%q) = false, want true (sensitive-path read)", cmd)
+		}
+	}
+	for _, cmd := range secretPathAllowedCommands {
+		if IsBlockedCommand(cmd) {
+			t.Errorf("IsBlockedCommand(%q) = true, want false (ordinary read must stay allowed)", cmd)
+		}
+	}
+}
+
+// TestSecretPathPrefixInvariantOverSeeds pins the secret-path
+// invariant over every corpus seed (the fuzz target checks it
+// over mutated inputs): a secret-read segment prefixed to any
+// seed — blocked or allowed — blocks the whole command.
+func TestSecretPathPrefixInvariantOverSeeds(t *testing.T) {
+	seeds := make([]string, 0, len(blockedCommands)+len(allowedCommands)+len(secretPathBlockedCommands)+len(secretPathAllowedCommands))
+	seeds = append(seeds, blockedCommands...)
+	seeds = append(seeds, allowedCommands...)
+	seeds = append(seeds, secretPathBlockedCommands...)
+	seeds = append(seeds, secretPathAllowedCommands...)
+	for _, seed := range seeds {
+		for _, prefix := range secretPathReadPrefixes {
+			if cmd := prefix + seed; !IsBlockedCommand(cmd) {
+				t.Errorf("IsBlockedCommand(%q) = false, want true (secret-path prefix invariant)", cmd)
+			}
+		}
+	}
+}
+
+// FuzzIsBlockedCommand exercises the denylist with mutated inputs
+// (F-04.1: the denylist is layer two under the KA sandbox, so this
+// corpus is defense-in-depth regression coverage, reviewed by
+// asking "would the sandbox have caught it?" first). The corpus is
+// the existing seed tables — blocked, allowed, and the secret-path
+// tables. The fuzzer's job is robustness (never panic, never hang,
+// deterministic verdict), seed-verdict regression (every blocked
+// seed stays blocked, every allowed seed stays allowed), and the
+// secret-path invariant: prefixing any mutated input with a
+// complete secret-read segment must block the whole command.
 //
 // Run with: go test ./internal/security/ -run=FuzzIsBlockedCommand -fuzz=FuzzIsBlockedCommand
 func FuzzIsBlockedCommand(f *testing.F) {
@@ -424,6 +541,12 @@ func FuzzIsBlockedCommand(f *testing.F) {
 		f.Add(cmd)
 	}
 	for _, cmd := range allowedCommands {
+		f.Add(cmd)
+	}
+	for _, cmd := range secretPathBlockedCommands {
+		f.Add(cmd)
+	}
+	for _, cmd := range secretPathAllowedCommands {
 		f.Add(cmd)
 	}
 	f.Fuzz(func(t *testing.T, cmd string) {
@@ -446,6 +569,25 @@ func FuzzIsBlockedCommand(f *testing.F) {
 		for _, allowed := range allowedCommands {
 			if cmd == allowed && first {
 				t.Errorf("IsBlockedCommand(seed %q) = true, want false", cmd)
+			}
+		}
+		for _, blocked := range secretPathBlockedCommands {
+			if cmd == blocked && !first {
+				t.Errorf("IsBlockedCommand(secret-path seed %q) = false, want true", cmd)
+			}
+		}
+		for _, allowed := range secretPathAllowedCommands {
+			if cmd == allowed && first {
+				t.Errorf("IsBlockedCommand(secret-path seed %q) = true, want false", cmd)
+			}
+		}
+		// Secret-path invariant: a complete secret-read segment
+		// prefixed to the mutated input blocks the whole command,
+		// whatever the input's own syntax (unterminated quote,
+		// comment, grouping keyword, binary junk).
+		for _, prefix := range secretPathReadPrefixes {
+			if !IsBlockedCommand(prefix + cmd) {
+				t.Errorf("IsBlockedCommand(%q) = false, want true (secret-path prefix invariant)", prefix+cmd)
 			}
 		}
 	})

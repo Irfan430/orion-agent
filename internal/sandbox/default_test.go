@@ -8,17 +8,17 @@ import (
 	"testing"
 )
 
-// TestDefaultConfig proves the sandbox is OFF by default (owner
-// order 2026-12-14, superseding the 2026-11-14 ON-by-default):
-// the default configuration does not confine shell_exec (the
-// permission gate remains the control), but still roots the
-// opt-in sandbox at <dataDir>/sandbox, and a data-dir-less
-// default is likewise off (Resolve fills the root in later).
+// TestDefaultConfig proves the BARE sandbox default is OFF: the
+// KA production default (on when bwrap is available) is resolved
+// by internal/config at load, not here, so DefaultConfig never
+// confines by itself. It still roots the sandbox at
+// <dataDir>/sandbox, and a data-dir-less default is likewise off
+// (Resolve fills the root in later).
 func TestDefaultConfig(t *testing.T) {
 	dir := t.TempDir()
 	cfg := DefaultConfig(dir)
 	if cfg.Enabled {
-		t.Error("DefaultConfig must NOT enable the sandbox (default OFF, opt-in)")
+		t.Error("DefaultConfig must NOT enable the sandbox (bare default OFF; KA default is config load's)")
 	}
 	if cfg.Root != filepath.Join(dir, "sandbox") {
 		t.Errorf("DefaultConfig root = %q, want %q", cfg.Root, filepath.Join(dir, "sandbox"))

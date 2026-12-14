@@ -254,13 +254,13 @@
   "timeout_seconds": 120,
   "max_tool_result_bytes": 262144,
   "max_history_tokens": 0,
-  "sandbox": { "enabled": false, "root": "~/.orion/sandbox", "allow_network": false, "allow_without_seccomp": false }
+  "sandbox": { "root": "~/.orion/sandbox", "allow_network": false, "allow_without_seccomp": false }
 }
 ```
 
 Environment overrides: `ORION_PROVIDER`, `ORION_API_KEY`, `ORION_MODEL`,
 `ORION_TELEGRAM_TOKEN`, `ORION_TELEGRAM_BASE_URL` (Bot API endpoint —
-honoured by `oriond`, `orion daemon` and `orion telegram poll`), `ORION_DATA_DIR`, `ORION_SANDBOX` (`on`/`off`),
+honoured by `oriond`, `orion daemon` and `orion telegram poll`), `ORION_DATA_DIR`, `ORION_SANDBOX` (`on`/`off`; an omitted `sandbox.enabled` defaults on when bwrap is available and warn-and-run off when bwrap is missing — toggle with `orion sandbox on|off|status`),
 `ORION_SANDBOX_ROOT`, `ORION_DEBUG_USAGE` (`1` logs each
 provider call's raw usage object verbatim — usage only, never
 content or credentials — so a `cached=0` is provable

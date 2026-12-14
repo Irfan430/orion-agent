@@ -5,15 +5,18 @@
 
 ## Sandbox (shell_exec)
 
-`shell_exec` runs unconfined by default, protected by the
-denylist and the permission gate; the sandbox (Linux namespaces
+`shell_exec` is confined by the sandbox (Linux namespaces
 + chroot, see [SECURITY.md](../SECURITY.md), with a seccomp
-filter when the `orion-seccomp` launcher is installed) is
-**opt-in** since 2026-12-14. A fresh install does not confine
-`shell_exec`, and a config file that omits the `sandbox` section
-does not either. Turning it on is an explicit operator opt-in:
-set `sandbox.enabled=true` in `~/.orion/config.json`, or export
-`ORION_SANDBOX=on`. An unconfined run is logged every time
+filter when the `orion-seccomp` launcher is installed) **by
+default when bwrap is available** (owner option KA). When bwrap
+is missing the default is warn-and-run: the sandbox stays off,
+startup prints a LOUD warning naming bwrap, and `shell_exec`
+runs unconfined, protected by the denylist and the permission
+gate. An explicit `sandbox.enabled` in `~/.orion/config.json`
+— on or off — always wins over the default, `ORION_SANDBOX=on|off`
+wins over both, and `orion sandbox on|off|status` is the toggle
+(`status` and `orion config show` print the state, its source,
+and the one-line warning while off). An unconfined run is logged every time
 (`shell_exec: sandbox disabled; running command without sandbox
 isolation`), so the loss of confinement is visible per command,
 not once per process. When the sandbox is on but cannot be
@@ -147,19 +150,23 @@ between check and exec (TOCTOU). The
 sandbox was the only layer containing those three classes; with it
 off, nothing else stops a shell command from reading
 `~/.orion/config.json` (Telegram token, API keys), `~/.ssh`, or
-`~/.gnupg`. A daemon running with the sandbox off (the default)
-therefore prints a LOUD startup warning naming all three
-classes, and every unsandboxed `shell_exec` is still logged per
-command. The limits are deliberate and documented in
-`internal/security/security.go` — the fix is the warning, not a
-wider denylist: opt in to the sandbox (`sandbox.enabled=true`
-or `ORION_SANDBOX=on`) to close them.
+`~/.gnupg`. A daemon running with the sandbox off therefore
+prints a LOUD startup warning naming all three classes and why
+the sandbox is off, and every unsandboxed `shell_exec` is still
+logged per command. The limits are deliberate and documented in
+`internal/security/security.go`. With the sandbox containing
+these classes, the denylist is layer two: denylist changes are
+reviewed by asking *would the sandbox have caught it?* first
+(F-04.1), and the blocked/allowed seed tables run as fuzz
+corpus for `FuzzIsBlockedCommand` with a secret-path invariant.
+Turn the sandbox on (`orion sandbox on`) to close the classes
+on a warn-and-run host.
 
 The sandbox needs a host that lets it create Linux user namespaces:
 it works when the agent runs as root, or on a host that allows
 unprivileged user namespaces. A plain unprivileged user on a host
 without that capability cannot run the sandbox at all — an
-opted-in `shell_exec` then refuses every command (fail-closed),
+enabled `shell_exec` then refuses every command (fail-closed),
 and `orion config show`
 reports `sandbox_probe: unavailable` with the reason. Orion probes
 both namespace orderings at startup (user namespace created after
@@ -174,8 +181,8 @@ for the full reasoning and the fail-closed rules.
 
 MCP servers configured in `<data_dir>/mcp.json` (e.g. `~/.orion/mcp.json`,
 never read from the repo) run **confined by default**, under the same
-sandbox mechanism `shell_exec` can opt into (MCP confinement does
-not follow the `shell_exec` default-off): new mount/PID/IPC/UTS namespaces, a
+sandbox mechanism as `shell_exec` (MCP confinement does
+not follow the `shell_exec` KA default): new mount/PID/IPC/UTS namespaces, a
 pivot_root into a chroot holding only `/usr` (read-only) and the
 sandbox work dir, and the `orion-seccomp` filter. A sandboxed server
 cannot read `~/.orion/config.json` (the provider keys, the Telegram
