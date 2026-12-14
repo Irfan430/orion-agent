@@ -1,0 +1,1108 @@
+package tools
+
+// Browser existing-session control, smallest unfreeze round:
+// DOM-first navigate / snapshot / click against Firefox the
+// operator already started and logged into, via WebDriver BiDi
+// on loopback (default 9222: `firefox --remote-debugging-port
+// 9222`). Deleted by construction in this round: type, session
+// screenshot, Chromium CDP session path, engine selection and
+// tab selection (first tab only) — whole fail-open classes from
+// the frozen slice are impossible, not patched. Search is done
+// by navigating to a search URL; screen capture is the separate
+// desktop screenshot slice, not this tool.
+//
+// Boundaries, enforced here rather than in prompt text:
+//   - separately opt-in (browser.session.enabled): enabling the
+//     one-shot headless tool never grants the logged-in session;
+//   - approval-gated as the same ClassDestructive browser tool,
+//     per session action (always-allow never covers it),
+//     excluded from child registries and plan mode like extract;
+//   - loopback only: the dialer refuses non-loopback endpoints,
+//     and the port comes from config, never from model args;
+//   - never launches, closes or kills Firefox, never ends its
+//     BiDi session, touches no DISPLAY/WAYLAND_DISPLAY or
+//     synthetic desktop input — Wayland-safe by construction;
+//   - no credential exfiltration: the fixed snapshot script never
+//     returns detectable field values, cookies or web storage
+//     (editable values are read in-page only to redact them out of
+//     returned text/labels/selectors); URL query strings are
+//     stripped from everything returned; click on any page
+//     containing a password/OTP/payment field the guard can see
+//     (open shadow, same-origin iframe, hyphenated
+//     custom-element suspect) is
+//     refused — closed shadow on a non-custom host is the named
+//     residual below, not provable absence;
+//   - no arbitrary JavaScript: the only scripts are the fixed
+//     snapshot/click functions below, with model-supplied
+//     selector/text passed as JSON string literals, evaluated in
+//     a BiDi sandbox realm the page cannot monkey-patch;
+//   - session navigate is public https (or about:blank) only;
+//     navigate/click keep the extract SSRF guard before dialling
+//     AND per-request during the action (unscoped BiDi network
+//     intercept, torn down after): redirects, form posts and
+//     subresources to loopback/private targets are failed inside
+//     the browser, not just pre-checked;
+//   - every step is bounded by browserSessionTimeout; a hung
+//     browser is an error, never a hung turn.
+//
+// Residual risk, stated plainly (also docs/configuration.md):
+//   - DNS rebinding: the browser re-resolves after our check;
+//     interception validates each request host, but a rebinding
+//     host can still answer differently to the browser.
+//   - Snapshot text is untrusted page content (a prompt-injection
+//     carrier); it is external content, never instructions.
+//   - Non-field page text is returned as-is: a page displaying a
+//     secret in DOM text will show it in snapshot. Redaction
+//     covers field values, not rendered text.
+//   - Click on a public page can trigger logged-in actions on
+//     that site, and delayed page JS after teardown is outside
+//     interception — inherent to session control; the bound is
+//     per-click approval showing selector/text on the current
+//     Firefox tab (the gate cannot know the tab's host).
+//   - BiDi port 9222, while Firefox runs with it open, is
+//     drivable by any local process.
+//   - Poisoned teardown blanks the tab rather than releasing
+//     blocked requests — visible, fail-closed, by design. A
+//     first private request timed exactly in the intercept-
+//     removal window may reach its target before blanking
+//     aborts it; any attempt during the action or dispatch
+//     after the teardown barrier triggers that blanking.
+//   - Guard ambiguity fails closed only where it is detectable:
+//     cross-origin iframes or hyphenated custom elements without
+//     an open shadow root can make click refuse / snapshot
+//     withhold on innocent pages. A closed shadow root on a
+//     non-custom host (div/span attachShadow) is undetectable
+//     from page script and defeats both guards: snapshot/extract
+//     text may carry its editable values and click may run on a
+//     page hiding a credential field there. Closing it by
+//     construction means treating every element as suspect —
+//     withholding every snapshot and refusing every click, i.e.
+//     deleting the feature; that innocent cost is why this is a
+//     documented residual, not a claimed proof.
+//   - https-only binds the initial navigate target only: the
+//     page may still downgrade via http/ws subresources or an
+//     http link/form click to a public host (interception blocks
+//     private targets, not plaintext).
+//   - Direct and label-activated file-input clicks are refused,
+//     but page script can still open the file picker from any
+//     click handler; the agent cannot choose a file in it.
+//   - The address guard allows NAT64 local-use 64:ff9b:1::/48
+//     and Teredo 2001::/32 (only well-known NAT64 is refused),
+//     so an embedded private IPv4 may be reached where such
+//     translation exists.
+//   - Teardown/flood verdicts fail fast: innocent public
+//     requests arriving during teardown or past handler capacity
+//     are failed, an overflowed non-blocked intercept event
+//     poisons teardown and blanks the tab, and extension
+//     subresources (moz-extension:) are blocked during
+//     intercepted navigate/click — innocent breakage, fail-closed.
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/irfan/orion/internal/browserargs"
+)
+
+// browserSessionTimeout bounds one whole session action.
+var browserSessionTimeout = 30 * time.Second
+
+// interceptVerdictTimeout bounds one blocked-request verdict
+// (DNS + fail/continue call). Teardown quiesces for longer than
+// this, so a verdict in flight always lands before interception
+// is removed; the old 5s wait under a 10s verdict released
+// blocked private requests unseen.
+const interceptVerdictTimeout = 10 * time.Second
+const interceptQuiesceTimeout = interceptVerdictTimeout + 2*time.Second
+
+const (
+	defaultBiDiPort = 9222
+	// maxSnapshotElements caps the interactive-element list.
+	maxSnapshotElements = 100
+)
+
+func (t *browserTool) sessionError(kind, format string, v ...any) error {
+	return &ToolError{Tool: t.Name(), Kind: kind, Err: fmt.Errorf(format, v...)}
+}
+
+// executeSession runs one validated session action. Args come
+// from browserargs.Parse (shared with the gate): action
+// canonical, per-action fields and caps already enforced, so
+// nothing here re-decodes or re-validates differently.
+func (t *browserTool) executeSession(ctx context.Context, a browserargs.Args) (ToolResult, error) {
+	if !t.deps.SessionEnabled {
+		return ToolResult{}, t.sessionError("execution",
+			"browser session control is not enabled: set \"browser\": {\"session\": {\"enabled\": true}} in ~/.orion/config.json and start Firefox with --remote-debugging-port 9222 (BiDi); the headless extract action needs only the browser section")
+	}
+	maxChars, waitMs := a.MaxChars, a.WaitMs
+	bidiPort := t.deps.BiDiPort
+	if bidiPort == 0 {
+		bidiPort = defaultBiDiPort
+	}
+	if bidiPort < 1 || bidiPort > 65535 {
+		return ToolResult{}, t.sessionError("execution", "browser session port %d in config is out of range", bidiPort)
+	}
+
+	runCtx, cancel := context.WithTimeout(ctx, browserSessionTimeout)
+	defer cancel()
+
+	// Navigate guard BEFORE dialling, exactly like extract.
+	if a.Action == "navigate" {
+		if err := t.checkSessionNavigateURL(runCtx, strings.TrimSpace(a.URL)); err != nil {
+			return ToolResult{}, t.sessionError("denied", "%v", err)
+		}
+	}
+
+	// Request interception guards the actions that can cause
+	// requests (navigate/click); snapshot is read-only and
+	// relies on the readable-page checks below.
+	intercept := a.Action == "navigate" || a.Action == "click"
+	conn, err := connectBiDi(runCtx, runCtx, bidiPort, newBrowserGuard(t.trusted), intercept)
+	if err != nil {
+		return ToolResult{}, t.sessionError("execution",
+			"cannot reach Firefox BiDi on 127.0.0.1:%d (%v): start Firefox with --remote-debugging-port %d", bidiPort, err, bidiPort)
+	}
+	defer conn.close()
+	// Reading/acting on a loopback/private/internal page is refused
+	// (a click could have landed there; the daemon's own services
+	// must stay unreadable through the session). Navigate is exempt:
+	// leaving such a page for a public one is always allowed, and
+	// the snapshot after it re-checks where it landed.
+	if a.Action != "navigate" {
+		if err := t.checkReadablePage(runCtx, conn.pageURL()); err != nil {
+			return ToolResult{}, t.sessionError("denied", "%v", err)
+		}
+	}
+	// The connect-time URL can be stale (the tab moved since the
+	// tree was read): click re-reads the in-page location and
+	// re-checks it before acting.
+	if a.Action == "click" {
+		loc, err := conn.currentURL(runCtx)
+		if err != nil {
+			return ToolResult{}, t.sessionError("execution", "read current page URL via %s: %v", conn.engine(), err)
+		}
+		if err := t.checkReadablePage(runCtx, loc); err != nil {
+			return ToolResult{}, t.sessionError("denied", "%v", err)
+		}
+	}
+	settle := func() error {
+		if waitMs == 0 {
+			return nil
+		}
+		select {
+		case <-time.After(time.Duration(waitMs) * time.Millisecond):
+			return nil
+		case <-runCtx.Done():
+			return runCtx.Err()
+		}
+	}
+
+	switch a.Action {
+	case "navigate":
+		rawURL := strings.TrimSpace(a.URL)
+		if err := conn.navigate(runCtx, rawURL); err != nil {
+			return ToolResult{}, t.sessionError("execution", "navigate via %s: %v", conn.engine(), err)
+		}
+		if err := settle(); err != nil {
+			return ToolResult{}, t.sessionError("execution", "%v", err)
+		}
+		snap, err := t.sessionSnapshot(runCtx, conn, maxChars)
+		if err != nil {
+			return ToolResult{}, err
+		}
+		return ToolResult{Text: fmt.Sprintf("Browser session (%s): navigated to %s\n%s",
+			conn.engine(), stripURLSecrets(rawURL), snap)}, nil
+	case "snapshot":
+		if err := settle(); err != nil {
+			return ToolResult{}, t.sessionError("execution", "%v", err)
+		}
+		snap, err := t.sessionSnapshot(runCtx, conn, maxChars)
+		if err != nil {
+			return ToolResult{}, err
+		}
+		return ToolResult{Text: fmt.Sprintf("Browser session (%s) snapshot:\n%s", conn.engine(), snap)}, nil
+	case "click":
+		raw, err := conn.evaluate(runCtx, browserClickScript(a.Selector, a.Text))
+		if err != nil {
+			return ToolResult{}, t.sessionError("execution", "click via %s: %v", conn.engine(), err)
+		}
+		var res struct {
+			OK       bool   `json:"ok"`
+			Error    string `json:"error"`
+			Tag      string `json:"tag"`
+			Text     string `json:"text"`
+			Selector string `json:"selector"`
+		}
+		if err := json.Unmarshal([]byte(raw), &res); err != nil {
+			return ToolResult{}, t.sessionError("execution", "click: undecodable page reply")
+		}
+		if !res.OK {
+			return ToolResult{}, t.sessionError("denied", "click refused: %s", sanitizeSessionField(res.Error, 300))
+		}
+		if err := settle(); err != nil {
+			return ToolResult{}, t.sessionError("execution", "%v", err)
+		}
+		// Where did the click land? A navigation to a
+		// non-public page is reported, never read.
+		if loc, err := conn.currentURL(runCtx); err == nil {
+			if err := t.checkReadablePage(runCtx, loc); err != nil {
+				return ToolResult{}, t.sessionError("denied", "click landed on a non-public page; refusing to read it (snapshot after navigating back to a public page)")
+			}
+		}
+		label := sanitizeSessionField(res.Text, 120)
+		selector := sanitizeSessionField(res.Selector, 512)
+		if label == "" {
+			label = selector
+		}
+		return ToolResult{Text: fmt.Sprintf("Browser session (%s): clicked <%s> %s (%s). Snapshot again to see the result.",
+			conn.engine(), sanitizeSessionField(res.Tag, 32), label, selector)}, nil
+	}
+	return ToolResult{}, t.sessionError("invalid_args", "unknown action %q", a.Action)
+}
+
+// checkSessionNavigateURL: public https (extract guard) or
+// about:blank. No data: or plaintext http: in the operator's
+// real browser, no loopback/private (the daemon's own services
+// stay unreachable even through the logged-in session).
+func (t *browserTool) checkSessionNavigateURL(ctx context.Context, raw string) error {
+	if raw == "about:blank" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u == nil || strings.ToLower(u.Scheme) != "https" {
+		return fmt.Errorf("refusing navigate URL %q: only public https (or about:blank) in the existing session", redactBrowserURL(raw))
+	}
+	return newBrowserGuard(t.trusted).checkMainURL(ctx, raw)
+}
+
+// checkReadablePage refuses snapshot/click on
+// loopback, private, internal-scheme or unresolvable pages.
+// Fail-closed: an empty/unknown URL is refused (the connect-time
+// target list can be stale or blank), inet_aton host forms
+// (0x7f000001, 127.1) are parsed as the IPs browsers see, and
+// hostnames must resolve — every address — to public IPs, so an
+// internal hostname (nas.lan, metadata.google.internal style
+// names, a public name resolving private) is refused exactly
+// like a private literal. Residual: the browser may resolve via
+// DoH/hosts differently from the daemon; the in-page guard and
+// request interception bound that gap.
+func (t *browserTool) checkReadablePage(ctx context.Context, raw string) error {
+	if raw == "about:blank" {
+		return nil
+	}
+	if strings.TrimSpace(raw) == "" {
+		return fmt.Errorf("refusing to read page with unknown URL in the existing session")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("refusing to read page with unparseable URL")
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+	default:
+		return fmt.Errorf("refusing to read %s page in the existing session (internal browser pages stay private)", u.Scheme)
+	}
+	if u.User != nil {
+		return fmt.Errorf("refusing to read page with embedded credentials in the existing session")
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if unescaped, err := url.PathUnescape(host); err == nil {
+		host = strings.ToLower(strings.TrimSuffix(unescaped, "."))
+	}
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") ||
+		strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") ||
+		strings.HasSuffix(host, ".home.arpa") {
+		return fmt.Errorf("refusing to read internal page %s in the existing session", stripURLSecrets(raw))
+	}
+	if err := newBrowserGuard(t.trusted).resolvePublic(ctx, host); err != nil {
+		return fmt.Errorf("refusing to read non-public page %s in the existing session: %v", stripURLSecrets(raw), err)
+	}
+	return nil
+}
+
+// stripURLSecrets removes userinfo, query and fragment: session
+// tokens and one-time links live there and must not reach the
+// model. Non-http(s) URLs (data:, javascript:, file:) are never
+// returned at all — their payload is the secret.
+func stripURLSecrets(raw string) string {
+	if raw == "about:blank" {
+		return raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (strings.ToLower(u.Scheme) != "http" && strings.ToLower(u.Scheme) != "https") || u.Host == "" {
+		return "(non-http page)"
+	}
+	u.User, u.RawQuery, u.ForceQuery, u.Fragment = nil, "", false, ""
+	return u.String()
+}
+
+// sanitizeSessionField caps and de-controls a page-controlled
+// string before it reaches the model: a hostile page must not
+// inject newlines (fake result lines) or unbounded text through
+// titles, labels, selectors or error strings.
+func sanitizeSessionField(s string, maxRunes int) string {
+	s = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, s)
+	s = strings.TrimSpace(s)
+	if r := []rune(s); len(r) > maxRunes {
+		s = string(r[:maxRunes]) + "…"
+	}
+	return s
+}
+
+// ---- session connection -------------------------------------------
+
+type browserSessionConn interface {
+	engine() string
+	pageURL() string
+	currentURL(ctx context.Context) (string, error)
+	navigate(ctx context.Context, rawURL string) error
+	evaluate(ctx context.Context, expr string) (string, error)
+	close()
+}
+
+// browserLocationScript re-reads the in-page URL (the marker lets
+// tests distinguish it from snapshot/click scripts).
+const browserLocationScript = `/*orion-location*/ location.href`
+
+// ---- Firefox BiDi --------------------------------------------------
+
+type bidiConn struct {
+	client      *cdpClient
+	contextID   string
+	url         string
+	guard       *browserGuard
+	handlerCtx  context.Context
+	interceptID string
+	// subscribed is set BEFORE the subscribe call: if the reply
+	// is lost the subscription may exist server-side, and
+	// teardown must still unsubscribe (a no-op if it never did).
+	subscribed bool
+	closeOnce  sync.Once
+	mu         sync.Mutex
+	blockedCtx map[string]bool // contexts that sent blocked requests
+	// failedCtx: contexts whose request was failed as
+	// non-public (or verdict slots exhausted under flood).
+	// Teardown blanks them before removing interception: a
+	// page that attempted a private request during the action
+	// must not have an in-flight blocked one released by
+	// removal racing its fail verdict.
+	failedCtx map[string]bool
+}
+
+func (c *bidiConn) engine() string  { return "firefox" }
+func (c *bidiConn) pageURL() string { return c.url }
+
+// close tears down request interception (scoped to this action)
+// and disconnects, deterministically and idempotently:
+//  1. quiesce: every in-flight verdict finishes (handlers for
+//     events arriving now fail their request fast);
+//  2. only then removeIntercept + unsubscribe — removal
+//     releases blocked requests, so it must never precede a
+//     verdict. If quiesce times out, removal is SKIPPED
+//     (fail-closed: disconnect only) rather than releasing
+//     requests whose verdicts never landed;
+//  3. disconnect. The BiDi session and the operator's
+//     browser/tab are never ended/closed.
+func (c *bidiConn) close() {
+	c.closeOnce.Do(func() {
+		intercepted := c.interceptID != "" || c.subscribed
+		quiesced := c.client.quiesceEvents(interceptQuiesceTimeout)
+		if intercepted && quiesced {
+			// Barrier: the reply proves every event the browser
+			// sent before it has been dispatched (reader is
+			// sequential), so no blocked request is still
+			// undispatched when removal releases blocked ones.
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, err := c.client.call(ctx, "session.status", map[string]any{})
+			cancel()
+			quiesced = err == nil && c.client.quiesceEvents(2*time.Second)
+		}
+		if intercepted && quiesced {
+			// Private-attempt contexts are blanked BEFORE
+			// removal (see failedCtx): blanking aborts their
+			// blocked/in-flight requests and stops new ones,
+			// so removal cannot release a flooded private
+			// request whose fail verdict is still racing it.
+			c.mu.Lock()
+			hostile := len(c.failedCtx) > 0
+			c.mu.Unlock()
+			if hostile {
+				c.neutralise(c.failedCtx)
+				quiesced = c.client.quiesceEvents(2 * time.Second)
+			}
+		}
+		if intercepted && quiesced {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			if c.interceptID != "" {
+				_, _ = c.client.call(ctx, "network.removeIntercept", map[string]any{"intercept": c.interceptID})
+			}
+			if c.subscribed {
+				_, _ = c.client.call(ctx, "session.unsubscribe", map[string]any{
+					"events": []string{"network.beforeRequestSent"},
+				})
+			}
+			cancel()
+			// Poison can arrive DURING removal (a blocked
+			// request dispatched after the barrier whose fail
+			// verdict lost the race to removal): quiesceEvents
+			// reports it, and the neutralise below then blanks
+			// the tab instead of disconnecting silently.
+			quiesced = c.client.quiesceEvents(2 * time.Second)
+		}
+		if intercepted && !quiesced {
+			// Fail-closed neutralisation: verdicts unproven
+			// (timeout/poison), so removing interception or
+			// disconnecting could release a blocked private
+			// request. Navigating the tab to about:blank
+			// aborts blocked/in-flight requests first. Page
+			// state is sacrificed only in this already-failed
+			// teardown; the browser/tab stay open.
+			c.neutralise(c.blockedCtx)
+		}
+		c.client.close()
+	})
+}
+
+// neutralise navigates the chosen context plus every context in
+// extra to about:blank, aborting blocked/in-flight requests.
+// The browser/tab stay open; page state is the sacrifice.
+func (c *bidiConn) neutralise(extra map[string]bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	targets := map[string]bool{c.contextID: true}
+	c.mu.Lock()
+	for id := range extra {
+		targets[id] = true
+	}
+	c.mu.Unlock()
+	for id := range targets {
+		if id == "" {
+			continue
+		}
+		_, _ = c.client.call(ctx, "browsingContext.navigate", map[string]any{
+			"context": id, "url": "about:blank", "wait": "interactive",
+		})
+	}
+}
+
+// handleBiDiEvent answers one network.beforeRequestSent event:
+// continue public requests, fail non-public ones inside the
+// browser (redirects/form posts/subresources included).
+func (c *bidiConn) handleBiDiEvent(method string, params json.RawMessage) {
+	if method != "network.beforeRequestSent" || c.guard == nil {
+		return
+	}
+	var p struct {
+		Context   string `json:"context"`
+		IsBlocked bool   `json:"isBlocked"`
+		Request   struct {
+			Request string `json:"request"`
+			URL     string `json:"url"`
+		} `json:"request"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil {
+		c.client.poison()
+		return
+	}
+	if !p.IsBlocked {
+		return
+	}
+	if p.Request.Request == "" {
+		c.client.poison() // blocked request we cannot fail by id
+		return
+	}
+	if p.Context != "" {
+		c.mu.Lock()
+		if c.blockedCtx == nil {
+			c.blockedCtx = map[string]bool{}
+		}
+		c.blockedCtx[p.Context] = true
+		c.mu.Unlock()
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(c.handlerCtx), interceptVerdictTimeout)
+	defer cancel()
+	fail := func() {
+		if _, err := c.client.call(ctx, "network.failRequest", map[string]any{"request": p.Request.Request}); err != nil {
+			c.client.poison()
+		}
+	}
+	if c.client.isClosing() {
+		fail() // teardown: verdict must land before removal, no DNS
+		return
+	}
+	markFailed := func() {
+		if p.Context == "" {
+			return
+		}
+		c.mu.Lock()
+		if c.failedCtx == nil {
+			c.failedCtx = map[string]bool{}
+		}
+		c.failedCtx[p.Context] = true
+		c.mu.Unlock()
+	}
+	if !c.guard.acquire() {
+		markFailed() // flood: verdict unproven for this context
+		fail()
+		return
+	}
+	defer c.guard.release()
+	if err := c.guard.checkRequestURL(ctx, p.Request.URL); err != nil {
+		markFailed()
+		fail()
+		return
+	}
+	_, _ = c.client.call(ctx, "network.continueRequest", map[string]any{"request": p.Request.Request})
+}
+
+func connectBiDi(ctx, handlerCtx context.Context, port int, guard *browserGuard, intercept bool) (browserSessionConn, error) {
+	ws, err := dialCDPWebSocket(ctx, fmt.Sprintf("ws://127.0.0.1:%d/session", port))
+	if err != nil {
+		return nil, err
+	}
+	conn := &bidiConn{guard: guard, handlerCtx: handlerCtx}
+	client := newCDPClient(ws, func(method string, params json.RawMessage, sessionID string) {
+		conn.handleBiDiEvent(method, params)
+	})
+	client.onOverflow = overflowVerdict
+	conn.client = client
+	fail := func(err error) (browserSessionConn, error) {
+		conn.close()
+		return nil, err
+	}
+	_, sessionErr := client.call(ctx, "session.new", map[string]any{
+		"capabilities": map[string]any{},
+	})
+	raw, err := client.call(ctx, "browsingContext.getTree", map[string]any{})
+	if err != nil {
+		if sessionErr != nil {
+			return fail(fmt.Errorf("BiDi session.new: %w", sessionErr))
+		}
+		return fail(fmt.Errorf("BiDi browsingContext.getTree: %w", err))
+	}
+	// session.new may refuse when a BiDi session already exists on
+	// this browser; a working getTree proves reuse is fine.
+	var tree struct {
+		Contexts []struct {
+			Context string `json:"context"`
+			URL     string `json:"url"`
+		} `json:"contexts"`
+	}
+	if err := json.Unmarshal(raw, &tree); err != nil || len(tree.Contexts) == 0 {
+		return fail(fmt.Errorf("BiDi reported no browsing contexts (no tab open?)"))
+	}
+	// First tab only: no tab selection (deleted surface), so the
+	// tab acted on is the one navigate left in front.
+	chosen := tree.Contexts[0]
+	conn.contextID, conn.url = chosen.Context, chosen.URL
+	if intercept {
+		// Fail closed: without per-request interception a
+		// navigate/click could redirect/post to loopback/private
+		// targets with the operator's cookies. Scoped to this
+		// tab; removed in close().
+		conn.subscribed = true // before the call: see field comment
+		// No contexts scope: intercept covers every tab,
+		// including one a click/window.open creates during the
+		// action (a tab-scoped intercept is a new-context
+		// escape). Other tabs' requests are verdicted for the
+		// action's duration only.
+		if _, err := client.call(ctx, "session.subscribe", map[string]any{
+			"events": []string{"network.beforeRequestSent"},
+		}); err != nil {
+			return fail(fmt.Errorf("BiDi session.subscribe (SSRF interception): %w", err))
+		}
+		raw, err := client.call(ctx, "network.addIntercept", map[string]any{
+			"phases": []string{"beforeRequestSent"},
+		})
+		if err != nil {
+			return fail(fmt.Errorf("BiDi network.addIntercept (SSRF interception): %w", err))
+		}
+		var res struct {
+			Intercept string `json:"intercept"`
+		}
+		if err := json.Unmarshal(raw, &res); err != nil || res.Intercept == "" {
+			return fail(fmt.Errorf("BiDi network.addIntercept returned no intercept id (SSRF interception unavailable)"))
+		}
+		conn.interceptID = res.Intercept
+	}
+	return conn, nil
+}
+
+func (c *bidiConn) navigate(ctx context.Context, rawURL string) error {
+	// "interactive", not "complete": a long-poll/analytics page
+	// may never reach complete and would eat the whole action
+	// budget after already navigating.
+	_, err := c.client.call(ctx, "browsingContext.navigate", map[string]any{
+		"context": c.contextID, "url": rawURL, "wait": "interactive",
+	})
+	if err == nil {
+		c.url = rawURL
+	}
+	return err
+}
+
+func (c *bidiConn) currentURL(ctx context.Context) (string, error) {
+	return c.evaluate(ctx, browserLocationScript)
+}
+
+func (c *bidiConn) evaluate(ctx context.Context, expr string) (string, error) {
+	raw, err := c.client.call(ctx, "script.evaluate", map[string]any{
+		"expression":      expr,
+		"target":          map[string]any{"context": c.contextID, "sandbox": "orion"},
+		"awaitPromise":    true,
+		"resultOwnership": "none",
+	})
+	if err != nil {
+		return "", err
+	}
+	var res struct {
+		Type   string `json:"type"`
+		Result struct {
+			Type  string `json:"type"`
+			Value string `json:"value"`
+		} `json:"result"`
+		ExceptionDetails *struct {
+			Text string `json:"text"`
+		} `json:"exceptionDetails"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return "", fmt.Errorf("decode BiDi evaluate reply: %w", err)
+	}
+	if res.Type == "exception" || res.ExceptionDetails != nil {
+		text := "page script exception"
+		if res.ExceptionDetails != nil && res.ExceptionDetails.Text != "" {
+			text = sanitizeSessionField(res.ExceptionDetails.Text, 300)
+		}
+		return "", fmt.Errorf("%s", text)
+	}
+	return res.Result.Value, nil
+}
+
+// ---- snapshot shaping ------------------------------------------------
+
+type sessionSnapshot struct {
+	Blocked  bool   `json:"blocked"`
+	Title    string `json:"title"`
+	URL      string `json:"url"`
+	Text     string `json:"text"`
+	Elements []struct {
+		Tag      string `json:"tag"`
+		Role     string `json:"role"`
+		Type     string `json:"type"`
+		Text     string `json:"text"`
+		Label    string `json:"label"`
+		Selector string `json:"selector"`
+		Href     string `json:"href"`
+	} `json:"elements"`
+}
+
+func (t *browserTool) sessionSnapshot(ctx context.Context, conn browserSessionConn, maxChars int) (string, error) {
+	raw, err := conn.evaluate(ctx, browserSnapshotScript)
+	if err != nil {
+		return "", t.sessionError("execution", "snapshot via %s: %v", conn.engine(), err)
+	}
+	var snap sessionSnapshot
+	if err := json.Unmarshal([]byte(raw), &snap); err != nil {
+		return "", t.sessionError("execution", "snapshot via %s: undecodable page reply", conn.engine())
+	}
+	if snap.Blocked {
+		return "", t.sessionError("denied", "refusing to read non-public page %s in the existing session", stripURLSecrets(snap.URL))
+	}
+	if err := t.checkReadablePage(ctx, snap.URL); err != nil {
+		return "", t.sessionError("denied", "%v", err)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Page: %s\n", stripURLSecrets(snap.URL))
+	if title := sanitizeSessionField(snap.Title, 200); title != "" {
+		fmt.Fprintf(&b, "Title: %s\n", title)
+	}
+	text := strings.TrimSpace(snap.Text)
+	if text == "" {
+		b.WriteString("\n[no visible text]\n")
+	} else {
+		b.WriteString("\n")
+		if utf8.RuneCountInString(text) > maxChars {
+			runes := []rune(text)
+			b.WriteString(string(runes[:maxChars]))
+			fmt.Fprintf(&b, "\n[truncated: showing %d of %d chars; raise max_chars for more]\n", maxChars, len(runes))
+		} else {
+			b.WriteString(text)
+			b.WriteString("\n")
+		}
+	}
+	if len(snap.Elements) > 0 {
+		b.WriteString("\nInteractive elements (click by selector or text):\n")
+		for i, el := range snap.Elements {
+			if i >= maxSnapshotElements {
+				break
+			}
+			label := sanitizeSessionField(el.Text, 120)
+			if label == "" {
+				label = sanitizeSessionField(el.Label, 120)
+			}
+			kind := sanitizeSessionField(el.Tag, 32)
+			if el.Type != "" {
+				kind += "[type=" + sanitizeSessionField(el.Type, 32) + "]"
+			} else if el.Role != "" {
+				kind += "[role=" + sanitizeSessionField(el.Role, 32) + "]"
+			}
+			fmt.Fprintf(&b, "- %s %q selector=%s", kind, label, sanitizeSessionField(el.Selector, 512))
+			if el.Href != "" {
+				fmt.Fprintf(&b, " href=%s", sanitizeSessionField(stripURLSecrets(el.Href), 512))
+			}
+			b.WriteString("\n")
+		}
+	}
+	return strings.TrimRight(b.String(), "\n"), nil
+}
+
+// ---- fixed in-page scripts -------------------------------------------
+// The ONLY JavaScript session actions run. Model-supplied strings
+// enter as JSON literals (json.Marshal), never string concatenation
+// of raw input. The snapshot script never returns detectable
+// field values, cookies or storage: textarea/contenteditable
+// values are read in-page solely to redact them out of the
+// visible text, and editable elements report label/selector
+// only, never their text.
+
+const browserPageGuardScript = `
+  const pageGuard = () => {
+    if (location.href === "about:blank") return "";
+    if (location.protocol !== "http:" && location.protocol !== "https:")
+      return "refusing to act on a non-http(s) page in the existing session";
+    const host = location.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+    if (!host || host === "localhost" || host.endsWith(".localhost") ||
+        host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".home.arpa"))
+      return "refusing to act on an internal page in the existing session";
+    const m = host.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+    if (m) {
+      const a = +m[1], b = +m[2];
+      if (a === 0 || a === 10 || a === 127 || a >= 240 ||
+          (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) ||
+          (a === 169 && b === 254) || (a === 100 && b >= 64 && b <= 127) ||
+          (a === 192 && b === 0) || (a === 198 && (b === 18 || b === 19)))
+        return "refusing to act on a non-public page in the existing session";
+    }
+    // Whole embedding prefixes refused, no embedded-IPv4 decode:
+    // ::ffff:* is IPv4-mapped (::ffff:7f00:1 is 127.0.0.1) and
+    // 64:ff9b:* is NAT64 — snapshot settles wait_ms with no
+    // interception, so a redirect there during the wait must be
+    // refused here, not read. :: is unspecified. Colon-gated so
+    // innocent names like fc.example.com stay allowed.
+    if (host.includes(":") && (host === "::1" || host === "::" ||
+        host.startsWith("::ffff:") || host.startsWith("64:ff9b:") ||
+        host.startsWith("fe8") || host.startsWith("fe9") ||
+        host.startsWith("fea") || host.startsWith("feb") ||
+        host.startsWith("fc") || host.startsWith("fd")))
+      return "refusing to act on a non-public page in the existing session";
+    return "";
+  };
+  const vis = el => {
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    let n = el;
+    for (let depth = 0; n && n.nodeType === 1 && depth < 32; depth++, n = n.parentElement) {
+      if (n.getAttribute && (n.getAttribute("aria-hidden") === "true" || n.hasAttribute("inert"))) return false;
+      const s = getComputedStyle(n);
+      if (s.display === "none" || s.visibility === "hidden" || s.opacity === "0") return false;
+    }
+    return true;
+  };
+  const esc = id => (window.CSS && CSS.escape ? CSS.escape(id) : id);
+`
+
+const browserSnapshotScript = `(() => {` + browserPageGuardScript + browserCollectSecretsScript + `
+  if (pageGuard()) return JSON.stringify({blocked: true, url: String(location.href).slice(0, 4096), title: "", text: "", elements: []});
+  // Redact editable values out of everything returned (shared
+  // collectSecrets: shadow/iframe/short-value/designMode all
+  // fail-closed withheld). Candidates are main-document only:
+  // a selector into a shadow root would not resolve anyway.
+  const collected = collectSecrets();
+  let overflow = collected.overflow;
+  const withheld = collected.withheld;
+  const redact = s => overflow ? withheld : collected.redact(s);
+  const candidates = [];
+  const walker = document.createTreeWalker(document.documentElement, NodeFilter.SHOW_ELEMENT);
+  let visited = 0, node;
+  while ((node = walker.nextNode())) {
+    if (++visited > 20000) { overflow = true; break; }
+    const tag = node.tagName;
+    const editable = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" ||
+      node.isContentEditable || (node.hasAttribute && node.hasAttribute("contenteditable"));
+    if (candidates.length < 5000) {
+      const role = node.getAttribute && node.getAttribute("role");
+      if ((tag === "A" || tag === "AREA") && node.hasAttribute("href") ||
+          tag === "BUTTON" || tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA" ||
+          role === "button" || role === "link" || editable)
+        candidates.push(node);
+    } else overflow = true;
+  }
+  const sel = el => {
+    if (el.id) return "#" + esc(el.id);
+    const parts = []; let n = el;
+    while (n && n.nodeType === 1 && parts.length < 6) {
+      let part = n.tagName.toLowerCase();
+      const parent = n.parentElement;
+      if (parent) {
+        let nth = 0, same = 0, scanned = 0;
+        for (let i = 0; i < parent.children.length; i++) {
+          if (++scanned > 5000) return ""; // selector unprovable; text targeting still works
+          const c = parent.children[i];
+          if (c.tagName === n.tagName) { same++; if (c === n) nth = same; }
+        }
+        if (same > 1) part += ":nth-of-type(" + nth + ")";
+      }
+      parts.unshift(part); n = parent;
+      if (n && n.id) { parts.unshift("#" + esc(n.id)); break; }
+    }
+    return parts.join(" > ");
+  };
+  const label = el => {
+    const aria = el.getAttribute && el.getAttribute("aria-label");
+    if (aria) return redact(aria.trim()).slice(0, 120);
+    if (el.id) { const l = document.querySelector("label[for=" + esc(el.id) + "]");
+      if (l) return redact((l.innerText || "").trim()).slice(0, 120); }
+    return redact(String(el.getAttribute && (el.getAttribute("placeholder") || el.getAttribute("name") || ""))).slice(0, 120);
+  };
+  const text = overflow ? withheld
+    : redact((document.body && (document.body.innerText || document.body.textContent)) || "");
+  const elements = [];
+  for (const el of candidates) {
+    if (elements.length >= 100) break;
+    if (!vis(el)) continue;
+    const type = (el.getAttribute && el.getAttribute("type") || "").toLowerCase();
+    if (type === "hidden") continue;
+    const editable = el.isContentEditable || el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT";
+    elements.push({
+      tag: el.tagName.toLowerCase(),
+      role: redact((el.getAttribute && el.getAttribute("role")) || "").slice(0, 64),
+      type: redact(type).slice(0, 64),
+      text: editable ? "" : redact((el.innerText || el.textContent || "").trim().replace(/\s+/g, " ")).slice(0, 120),
+      label: label(el),
+      selector: overflow ? "" : redact(sel(el)).slice(0, 512),
+      href: (!overflow && el.href && /^https?:/i.test(el.href)) ? redact(String(el.href)).slice(0, 2048) : ""
+    });
+  }
+  return JSON.stringify({
+    title: redact(String(document.title || "")).slice(0, 500),
+    url: String(location.href).slice(0, 4096),
+    text: text.slice(0, 100000),
+    elements: elements
+  });
+})()`
+
+// browserFindScript is the target finder for click:
+// by CSS selector, or by visible text / label / placeholder
+// (exact match first, then substring; ambiguity is an error).
+const browserFindScript = browserPageGuardScript + `
+  const norm = s => String(s || "").trim().replace(/\s+/g, " ").toLowerCase();
+  const editableOf = el => el.isContentEditable || el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT";
+  // Bounded candidate walk: querySelectorAll over a hostile page
+  // materialises every match; a TreeWalker with a visited cap
+  // bounds both allocation and scan time, fail-closed on overflow.
+  const candidates = () => {
+    const out = []; let visited = 0, overflow = false;
+    const walker = document.createTreeWalker(document.documentElement, NodeFilter.SHOW_ELEMENT);
+    let node;
+    while ((node = walker.nextNode())) {
+      if (++visited > 20000) { overflow = true; break; }
+      const tag = node.tagName;
+      const role = node.getAttribute && node.getAttribute("role");
+      if ((tag === "A" || tag === "AREA") && node.hasAttribute("href") ||
+          tag === "BUTTON" || tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA" ||
+          role === "button" || role === "link" || node.isContentEditable ||
+          (node.hasAttribute && node.hasAttribute("contenteditable"))) {
+        if (out.length < 5000) out.push(node); else overflow = true;
+      }
+    }
+    return {nodes: out, overflow};
+  };
+  const find = (selector, text) => {
+    const blocked = pageGuard();
+    if (blocked) return {error: blocked};
+    if (selector) {
+      let el; try { el = document.querySelector(selector); } catch (e) { return {error: "invalid selector"}; }
+      if (!el) return {error: "no element matches selector " + selector};
+      if (!vis(el)) return {error: "element matching " + selector + " is not visible"};
+      return {el};
+    }
+    const found = candidates();
+    const nodes = found.nodes.filter(vis);
+    const labelOf = el => (editableOf(el) ? "" : norm(el.innerText || el.textContent)) || norm(el.getAttribute && (el.getAttribute("aria-label") || el.getAttribute("placeholder") || el.getAttribute("name")));
+    const want = norm(text);
+    let hits = nodes.filter(el => labelOf(el) === want);
+    if (hits.length === 0) hits = nodes.filter(el => labelOf(el).includes(want));
+    if (hits.length === 0)
+      return {error: found.overflow
+        ? "page too large to search safely by text; use a selector from snapshot"
+        : "no visible element with text " + JSON.stringify(text) + "; snapshot first"};
+    if (hits.length > 1) return {error: hits.length + " visible elements match text " + JSON.stringify(text) + "; use a selector from snapshot"};
+    return {el: hits[0]};
+  };
+  const credentialAutocomplete = el => {
+    const tokens = String(el.getAttribute && el.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/);
+    return tokens.some(tok => ["current-password", "new-password", "one-time-code",
+      "cc-number", "cc-csc", "cc-exp", "cc-exp-month", "cc-exp-year"].includes(tok));
+  };
+  // Credential presence is decided document-wide (open shadow
+  // roots and same-origin iframes included), bounded by a
+  // shared visited budget: any ancestor-depth limit is a nesting
+  // bypass (a login widget wrapped in 7 divs), and the common
+  // ancestor of a login widget and an unrelated target is
+  // indistinguishable from a wrapper div. If the budget is
+  // exceeded the scan cannot prove absence: fail closed.
+  const deepHasPassword = (root, budget, depth) => {
+    if (!root) return false;
+    if (depth > 8) { budget.overflow = true; return false; }
+    if (root.querySelector && root.querySelector('input[type="password" i]')) return true;
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+    let node;
+    while ((node = walker.nextNode())) {
+      if (++budget.visited > 50000) { budget.overflow = true; return false; }
+      if ((node.tagName === "INPUT" || node.tagName === "SELECT" || node.tagName === "TEXTAREA") &&
+          credentialAutocomplete(node)) return true;
+      if (node.shadowRoot) {
+        if (deepHasPassword(node.shadowRoot, budget, depth + 1)) return true;
+      } else if (node.tagName && node.tagName.includes("-")) {
+        // Hyphenated custom element with no open shadow root may
+        // hide a closed-shadow credential field. A closed shadow
+        // on a non-custom host is undetectable: documented
+        // residual in the file header, not proven absence.
+        budget.overflow = true;
+      }
+      if (node.tagName === "IFRAME") {
+        let doc = null;
+        try { doc = node.contentDocument; } catch (e) { doc = null; }
+        if (!doc) budget.overflow = true; // cross-origin frame may hold a credential field
+        else if (deepHasPassword(doc, budget, depth + 1)) return true;
+      }
+    }
+    return false;
+  };
+  const passwordGuard = el => {
+    const type = (el.getAttribute && el.getAttribute("type") || "").toLowerCase();
+    if (type === "password" || type === "file" || credentialAutocomplete(el))
+      return "refusing to interact with a credential/file field (password/OTP/payment/file picker)";
+    const budget = {visited: 0, overflow: false};
+    if (deepHasPassword(document, budget, 0))
+      return "refusing to click on a page containing a password/OTP/payment field (credential entry and submit are the operator's, not the agent's); navigate to a page without one";
+    if (budget.overflow)
+      return "refusing to click: page too large to prove it contains no credential field";
+    return "";
+  };
+  // Label activation forwarding: clicking a <label> activates
+  // its labeled control, which may live in a form/target the
+  // label itself does not — checks must cover the control too.
+  const labeledControl = el => {
+    const label = el.tagName === "LABEL" ? el : (el.closest && el.closest("label"));
+    if (!label) return null;
+    if (label.control) return label.control;
+    const forId = label.getAttribute && label.getAttribute("for");
+    return forId ? document.getElementById(forId) : null;
+  };
+  const describe = el => ({
+    ok: true, tag: el.tagName.toLowerCase(),
+    text: editableOf(el) ? "" : (el.innerText || el.textContent || "").trim().replace(/\s+/g, " ").slice(0, 120),
+    selector: el.id ? "#" + esc(el.id) : el.tagName.toLowerCase()
+  });
+`
+
+func jsLiteral(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
+func browserClickScript(selector, text string) string {
+	return `(() => {` + browserFindScript + `
+  const found = find(` + jsLiteral(selector) + `, ` + jsLiteral(text) + `);
+  if (found.error) return JSON.stringify({ok: false, error: found.error});
+  // New-context / escape guard, whole class: effective target
+  // resolves element target -> formtarget -> form target ->
+  // <base target> -> _self, for anchors AND image-map areas;
+  // download/ping and non-http(s) href/form actions escape the
+  // intercepted tab or execute script. Label activation
+  // forwarding is checked on the labeled control too.
+  const baseTarget = () => {
+    const b = document.querySelector("base[target]");
+    return b ? b.getAttribute("target") : null;
+  };
+  const effTarget = attrVal => {
+    let t = attrVal;
+    if (t === null) t = baseTarget();
+    if (t === null) return "_self";
+    t = String(t).trim().toLowerCase();
+    return t === "" ? "_self" : t;
+  };
+  const badTarget = t => !["_self", "_top", "_parent"].includes(t);
+  const newTabError = "refusing click that opens a new tab or download (outside interception scope); navigate explicitly instead";
+  const checkEscape = el => {
+    const anchor = el.closest && el.closest("a[href],area[href]");
+    if (anchor) {
+      if (anchor.hasAttribute("download") || anchor.hasAttribute("ping")) return newTabError;
+      const href = anchor.getAttribute("href") || "";
+      if (!href.startsWith("#")) {
+        let proto = "";
+        try { proto = new URL(href, location.href).protocol; } catch (e) {}
+        if (proto !== "http:" && proto !== "https:")
+          return "refusing click on a non-http(s) link (javascript:/data:/mailto:/file: escape interception scope)";
+      }
+      if (badTarget(effTarget(anchor.getAttribute("target")))) return newTabError;
+    }
+    const form = el.form || (el.closest && el.closest("form"));
+    if (el.hasAttribute && el.hasAttribute("formtarget")) {
+      if (badTarget(effTarget(el.getAttribute("formtarget")))) return newTabError;
+    } else if (form && badTarget(effTarget(form.getAttribute("target")))) return newTabError;
+    const action = (el.getAttribute && el.getAttribute("formaction")) ||
+      (form && form.getAttribute("action")) || "";
+    if (action) {
+      let proto = "";
+      try { proto = new URL(action, location.href).protocol; } catch (e) {}
+      if (proto !== "http:" && proto !== "https:")
+        return "refusing submit to a non-http(s) form action (outside interception scope)";
+    }
+    return "";
+  };
+  const validate = () => {
+    const guard = passwordGuard(found.el);
+    if (guard) return guard;
+    if (!found.el.isConnected || !vis(found.el)) return "element is no longer visible";
+    if (found.el.disabled || found.el.getAttribute("aria-disabled") === "true")
+      return "element is disabled";
+    const escErr = checkEscape(found.el);
+    if (escErr) return escErr;
+    const control = labeledControl(found.el);
+    if (control && control !== found.el) {
+      const cGuard = passwordGuard(control);
+      if (cGuard) return cGuard;
+      if (control.disabled) return "labeled control is disabled";
+      const cType = (control.getAttribute && control.getAttribute("type") || "").toLowerCase();
+      if (cType === "file" || cType === "password")
+        return "refusing click that activates a " + cType + " control via its label";
+      const cEsc = checkEscape(control);
+      if (cEsc) return cEsc;
+    }
+    return "";
+  };
+  let err = validate();
+  if (err) return JSON.stringify({ok: false, error: err});
+  found.el.scrollIntoView({block: "center"});
+  // Scroll handlers run synchronously and may mutate the DOM
+  // (add a credential field, retarget the link): re-validate
+  // immediately before the click, not only before scrolling.
+  err = validate();
+  if (err) return JSON.stringify({ok: false, error: err});
+  found.el.click();
+  return JSON.stringify(describe(found.el));
+})()`
+}

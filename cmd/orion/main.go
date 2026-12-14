@@ -625,11 +625,15 @@ func cmdConfig(args []string) error {
 		if cfg.Browser == nil {
 			fmt.Printf("browser: (disabled)\n")
 		} else {
-			binary, noSandbox, _ := cfg.BrowserSettings()
+			binary, noSandbox, headlessEnabled := cfg.BrowserSettings()
 			if binary == "" {
 				binary = "auto"
 			}
-			fmt.Printf("browser: binary=%s no_sandbox=%v\n", binary, noSandbox)
+			sessionEnabled, bidiPort := cfg.BrowserSessionSettings()
+			if bidiPort == 0 {
+				bidiPort = 9222
+			}
+			fmt.Printf("browser: headless_enabled=%v binary=%s no_sandbox=%v session_enabled=%v firefox_bidi_port=%d\n", headlessEnabled, binary, noSandbox, sessionEnabled, bidiPort)
 		}
 		// M-F8: dedicated error log state (on by default).
 		if s := cfg.ErrorLogSettings(); s.Enabled {

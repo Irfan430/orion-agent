@@ -883,8 +883,25 @@ func (c *Config) SpeechToTextSettings() STTSettings {
 // where Chromium's sandbox cannot start; it weakens renderer
 // isolation, so it defaults off and is never retried silently.
 type BrowserConfig struct {
+	// Enabled optionally disables the one-shot headless tool
+	// while keeping the session opt-in below (session-only
+	// operation). Nil = headless enabled by section presence,
+	// the original semantics; explicit false = headless off.
+	Enabled   *bool  `json:"enabled,omitempty"`
 	Binary    string `json:"binary,omitempty"`
 	NoSandbox bool   `json:"no_sandbox,omitempty"`
+	// Session opts in to existing-session control (the operator's
+	// already-running, logged-in Firefox). Nil/disabled = off,
+	// even when the headless tool above is enabled.
+	Session *BrowserSessionConfig `json:"session,omitempty"`
+}
+
+// BrowserSessionConfig is the existing-session opt-in: Firefox via
+// WebDriver BiDi, loopback-only. Port 0 means the 9222 default.
+// There is no Chromium CDP session path and no engine selection.
+type BrowserSessionConfig struct {
+	Enabled         bool `json:"enabled,omitempty"`
+	FirefoxBiDiPort int  `json:"firefox_bidi_port,omitempty"`
 }
 
 // BrowserSettings resolves the browser settings from the config:
@@ -897,7 +914,20 @@ func (c *Config) BrowserSettings() (binary string, noSandbox bool, enabled bool)
 	if c == nil || c.Browser == nil {
 		return "", false, false
 	}
+	if c.Browser.Enabled != nil && !*c.Browser.Enabled {
+		return strings.TrimSpace(c.Browser.Binary), c.Browser.NoSandbox, false
+	}
 	return strings.TrimSpace(c.Browser.Binary), c.Browser.NoSandbox, true
+}
+
+// BrowserSessionSettings resolves the existing-session opt-in.
+// enabled is false unless browser.session.enabled is true; the
+// port is returned as configured (0 = the tool's 9222 default).
+func (c *Config) BrowserSessionSettings() (enabled bool, bidiPort int) {
+	if c == nil || c.Browser == nil || c.Browser.Session == nil || !c.Browser.Session.Enabled {
+		return false, 0
+	}
+	return true, c.Browser.Session.FirefoxBiDiPort
 }
 
 // BackgroundReviewConfig is the background-review loop's
@@ -1827,6 +1857,11 @@ func (c *Config) Validate() error {
 			}
 			if strings.Contains(binary, "/") && !filepath.IsAbs(binary) && binary != "~" && !strings.HasPrefix(binary, "~/") {
 				return fmt.Errorf("config: browser.binary %q must be a PATH name or an absolute or ~-prefixed path", br.Binary)
+			}
+		}
+		if sess := br.Session; sess != nil {
+			if sess.FirefoxBiDiPort < 0 || sess.FirefoxBiDiPort > 65535 {
+				return fmt.Errorf("config: browser.session.firefox_bidi_port %d must be 0 (9222 default) or 1-65535", sess.FirefoxBiDiPort)
 			}
 		}
 	}

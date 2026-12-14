@@ -24,4 +24,11 @@ func TestChildRegistryExcludesBrowser(t *testing.T) {
 	if deps := browserDeps(testSubagentConfig(5)); deps.Enabled {
 		t.Fatalf("browserDeps without config = %+v, want disabled (off)", deps)
 	}
+	// Session-only config: headless off, session on, deps carry both.
+	off := false
+	cfg2 := testSubagentConfig(5)
+	cfg2.Browser = &config.BrowserConfig{Enabled: &off, Session: &config.BrowserSessionConfig{Enabled: true}}
+	if deps := browserDeps(cfg2); deps.Enabled || !deps.SessionEnabled {
+		t.Fatalf("session-only browserDeps = %+v, want headless off + session on", deps)
+	}
 }

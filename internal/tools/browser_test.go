@@ -164,6 +164,10 @@ func (f *fakeCDP) serveWS(w http.ResponseWriter, r *http.Request) {
 					})
 				}
 			}()
+		case "Page.getFrameTree":
+			reply(map[string]any{"frameTree": map[string]any{"frame": map[string]any{"id": "F1"}}})
+		case "Page.createIsolatedWorld":
+			reply(map[string]any{"executionContextId": 42})
 		case "Runtime.evaluate":
 			result := map[string]any{"result": map[string]any{"type": "string", "value": f.extractJSON}}
 			if f.fragmentReply {

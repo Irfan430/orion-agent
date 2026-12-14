@@ -100,6 +100,57 @@
   // executable; "no_sandbox": true adds --no-sandbox for hosts
   // where Chromium's sandbox cannot start.
   //   "browser": {},
+  // Existing-session control is a SEPARATE opt-in (the operator's
+  // logged-in Firefox; headless above never grants it). Add
+  // "enabled": false at the browser level for session-only
+  // operation (headless extract off):
+  //   "browser": {"session": {"enabled": true}},
+  // Start Firefox with --remote-debugging-port 9222 (WebDriver
+  // BiDi; optional "firefox_bidi_port" overrides 9222). Actions
+  // are navigate/snapshot/click on the first tab only — no type,
+  // session screenshot, Chromium CDP session, or engine/tab
+  // selection. Loopback only; Orion never launches, closes or
+  // kills Firefox. Every session action prompts for approval
+  // (an "always allow" rule never covers it; snapshot/click cards
+  // name the current Firefox tab, whose host the gate cannot
+  // know), session navigate is public https only, and
+  // navigate/click requests are intercepted so redirects or form
+  // posts to loopback/private targets fail in-browser.
+  // Residual risk, stated plainly: DNS rebinding (the browser
+  // re-resolves after our check; interception validates each
+  // request host, but a rebinding host can answer differently to
+  // the browser); snapshot text is untrusted page content (a
+  // prompt-injection carrier, never instructions); non-field
+  // page text is returned as-is, so a page displaying a secret
+  // in DOM text shows it in snapshot (redaction covers field
+  // values, not rendered text; detectable credential-field pages
+  // are refused for click); click can trigger logged-in actions on
+  // that site and delayed page JS after teardown is outside
+  // interception; BiDi port 9222, while Firefox runs with it
+  // open, is drivable by any local process; poisoned/hostile
+  // teardown blanks the tab rather than releasing blocked
+  // requests (visible, fail-closed), and a first private request
+  // timed exactly in the intercept-removal window may reach its
+  // target before blanking aborts it; guard ambiguity fails
+  // closed only where detectable, so cross-origin iframes or
+  // hyphenated custom elements without an open shadow root can
+  // make click refuse / snapshot withhold on innocent pages,
+  // while a closed shadow root on a non-custom host (div/span)
+  // is undetectable from page script and defeats the secret /
+  // credential guards (snapshot text may carry its editable
+  // values; click may run beside a hidden credential field) —
+  // closing that by construction would withhold every snapshot
+  // and refuse every click, so it is a documented residual;
+  // https-only binds the initial navigate target only (http/ws
+  // subresource or http link/form downgrade to a public host is
+  // not blocked); page script can still open a file picker from
+  // a click handler (direct/label file-input clicks are
+  // refused); NAT64 local-use 64:ff9b:1::/48 and Teredo
+  // 2001::/32 are allowed by the address guard; teardown/flood
+  // verdicts fail innocent public requests fast, an overflowed
+  // non-blocked intercept event poisons teardown and blanks the
+  // tab, and extension subresources (moz-extension:) are
+  // blocked during intercepted navigate/click.
   // Background review (OFF unless "enabled": true): `orion review
   // run` reviews a finished CLI session and stores structured
   // PENDING proposals (memory/feedback/skill) under

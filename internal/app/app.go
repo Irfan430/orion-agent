@@ -788,13 +788,16 @@ func ttsDeps(cfg *config.Config) tools.TTSDeps {
 // off, and no browser process is ever launched.
 func browserDeps(cfg *config.Config) tools.BrowserDeps {
 	binary, noSandbox, enabled := cfg.BrowserSettings()
-	if !enabled {
+	sessionEnabled, bidiPort := cfg.BrowserSessionSettings()
+	if !enabled && !sessionEnabled {
 		return tools.BrowserDeps{}
 	}
 	return tools.BrowserDeps{
-		Enabled:   true,
-		Binary:    binary,
-		NoSandbox: noSandbox,
+		Enabled:        enabled,
+		Binary:         binary,
+		NoSandbox:      noSandbox,
+		SessionEnabled: sessionEnabled,
+		BiDiPort:       bidiPort,
 	}
 }
 

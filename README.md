@@ -5,8 +5,8 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Go-1.27%2B-00ADD8?style=for-the-badge&logo=go&logoColor=white" alt="Go 1.27+">
   <img src="https://img.shields.io/badge/version-v0.2.0--rc25-8B5CF6?style=for-the-badge" alt="v0.2.0-rc25">
-  <img src="https://img.shields.io/badge/tests-3%2C226-22D3EE?style=for-the-badge" alt="3,226 tests">
-  <img src="https://img.shields.io/badge/packages-31%2F31-3B82F6?style=for-the-badge" alt="31/31 packages">
+  <img src="https://img.shields.io/badge/tests-3%2C276-22D3EE?style=for-the-badge" alt="3,276 tests">
+  <img src="https://img.shields.io/badge/packages-32%2F32-3B82F6?style=for-the-badge" alt="32/32 packages">
   <img src="https://img.shields.io/badge/license-MIT-EC4899?style=for-the-badge" alt="MIT">
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-14172B?style=for-the-badge" alt="Linux | macOS">
 </p>
@@ -59,7 +59,7 @@ Telegram gateway with streaming replies and a 25-command menu, Discord adapter, 
 <td width="33%" valign="top">
 
 ### 🖥️ Sees & touches the desktop
-Screenshot + DOM-first browser control (headless, Chromium CDP, Firefox BiDi), input scroll/chords, vision, voice in (Whisper) and out (TTS, opt-in: config `text_to_speech` + per-chat `/voice`, both default off, Telegram/oriond only).
+Screenshot + DOM-first browser control (one-shot headless extract; existing-session navigate/snapshot/click via Firefox WebDriver BiDi on loopback 9222, separately opt-in with `browser.session.enabled`, approval-gated per action — always-allow never covers it), input scroll/chords, vision, voice in (Whisper) and out (TTS, opt-in: config `text_to_speech` + per-chat `/voice`, both default off, Telegram/oriond only).
 
 </td>
 <td width="33%" valign="top">
@@ -82,7 +82,7 @@ Per-turn usage logging, per-chat budgets, live price refresh, prompt-cache-aware
 | | |
 |---|---|
 | **Language** | Go (single static binaries: `orion` + `oriond`) |
-| **Tests** | 3,226 total · 31/31 packages green |
+| **Tests** | 3,276 total · 32/32 packages green |
 | **Providers** | DeepSeek · OpenRouter · Anthropic · OpenAI · Ollama · any OpenAI-compatible |
 | **Channels** | Telegram · Discord · CLI · localhost control UI |
 | **Memory** | Typed, provenance-tracked, per-chat isolated (JSONL sessions) |
@@ -90,7 +90,7 @@ Per-turn usage logging, per-chat budgets, live price refresh, prompt-cache-aware
 
 > **Status: v0.2.0-rc25.** The Go core, agent loop, tools, memory, security,
 > Telegram gateway, CLI channel, subagents, skills, and CLI are fully built
-> and tested (3,226 tests total — 3,222 pass, 0 fail, 4 skip; 31/31 packages). The TypeScript desktop/web UI is v0.2 only
+> and tested (3,276 tests total — 3,272 pass, 0 fail, 4 skip; 32/32 packages). The TypeScript desktop/web UI is v0.2 only
 > (see [LANGUAGE_DECISION.md](LANGUAGE_DECISION.md)).
 
 ---
@@ -110,7 +110,7 @@ Per-turn usage logging, per-chat budgets, live price refresh, prompt-cache-aware
 
 ## Tests
 
-31/31 packages, 3,226 tests total (3,222 passing, 0 failing, 4 skipped).
+32/32 packages, 3,276 tests total (3,272 passing, 0 failing, 4 skipped).
 Run the suite with `go test ./...` or `make test` — details in
 [Quick start](docs/quick-start.md#tests).
 

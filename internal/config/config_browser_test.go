@@ -67,3 +67,49 @@ func TestBrowserValidateErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestBrowserSessionConfig(t *testing.T) {
+	// Headless enabled, session absent: session stays off.
+	cfg, err := loadBrowserConfig(t, `{"default_provider":"ollama","data_dir":"__DIR__","browser":{}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if enabled, _ := cfg.BrowserSessionSettings(); enabled {
+		t.Fatal("session enabled without browser.session.enabled")
+	}
+	// Explicit opt-in, default port (0 = 9222 in the tool).
+	cfg, err = loadBrowserConfig(t, `{"default_provider":"ollama","data_dir":"__DIR__","browser":{"session":{"enabled":true}}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enabled, bidi := cfg.BrowserSessionSettings()
+	if !enabled || bidi != 0 {
+		t.Fatalf("session settings = %v %d, want true 0", enabled, bidi)
+	}
+	// Explicit port.
+	cfg, err = loadBrowserConfig(t, `{"default_provider":"ollama","data_dir":"__DIR__","browser":{"session":{"enabled":true,"firefox_bidi_port":9222}}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enabled, bidi = cfg.BrowserSessionSettings()
+	if !enabled || bidi != 9222 {
+		t.Fatalf("session settings = %v %d, want true 9222", enabled, bidi)
+	}
+	// Session-only: "enabled": false disables headless extract
+	// while the session opt-in stays on.
+	cfg, err = loadBrowserConfig(t, `{"default_provider":"ollama","data_dir":"__DIR__","browser":{"enabled":false,"session":{"enabled":true}}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, headless := cfg.BrowserSettings(); headless {
+		t.Fatal("headless enabled despite browser.enabled=false")
+	}
+	if enabled, _ := cfg.BrowserSessionSettings(); !enabled {
+		t.Fatal("session disabled in session-only config")
+	}
+	// Out-of-range port rejected at load, field named.
+	_, err = loadBrowserConfig(t, `{"default_provider":"ollama","data_dir":"__DIR__","browser":{"session":{"enabled":true,"firefox_bidi_port":70000}}}`)
+	if err == nil || !strings.Contains(err.Error(), "firefox_bidi_port") {
+		t.Fatalf("err = %v, want firefox_bidi_port validation", err)
+	}
+}

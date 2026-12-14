@@ -60,12 +60,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/irfan/orion/internal/browserargs"
 	"github.com/irfan/orion/internal/security"
 )
 
@@ -440,16 +442,28 @@ const maxSummaryRunes = 200
 func RequestSummary(tool, argsJSON string) string {
 	class := Classify(tool)
 	detail := ""
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(argsJSON), &raw); err == nil {
-		detail = summaryArg(tool, raw)
-	}
-	if detail == "" {
-		detail = strings.TrimSpace(argsJSON)
+	budget := maxSummaryRunes
+	if NormalizeToolName(tool) == "browser" {
+		// One strict parser shared with the tool: the card shows
+		// exactly the canonical call that will execute, or an
+		// invalid-arguments marker — never a benign-looking
+		// action decoded differently from the tool's reading.
+		// The parser caps every shown field, so a larger budget
+		// shows the whole target instead of truncating it away.
+		detail = browserSummary(argsJSON)
+		budget = maxBrowserSummaryRunes
+	} else {
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(argsJSON), &raw); err == nil {
+			detail = summaryArg(tool, raw)
+		}
+		if detail == "" {
+			detail = strings.TrimSpace(argsJSON)
+		}
 	}
 	detail = security.RedactSecrets(detail)
-	if r := []rune(detail); len(r) > maxSummaryRunes {
-		detail = string(r[:maxSummaryRunes]) + "…"
+	if r := []rune(detail); len(r) > budget {
+		detail = string(r[:budget]) + "…"
 	}
 	detail = strings.TrimSpace(detail)
 	if detail == "" {
@@ -465,6 +479,9 @@ func RequestSummary(tool, argsJSON string) string {
 // so an unpatterned secret in the arguments cannot sit in the
 // store file (review fix round 1, M-F9 P3).
 func persistedSummary(tool, argsJSON string) string {
+	if NormalizeToolName(tool) == "browser" {
+		return RequestSummary(tool, argsJSON)
+	}
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(argsJSON), &raw); err != nil || summaryArg(tool, raw) == "" {
 		return fmt.Sprintf("%s (%s)", tool, Classify(tool))
@@ -505,6 +522,88 @@ func summaryArg(tool string, raw map[string]json.RawMessage) string {
 		return string(v)
 	}
 	return ""
+}
+
+// maxBrowserSummaryRunes: browserargs caps selector/text at 192
+// bytes and hosts at DNS length, so this budget always shows
+// the whole decision-relevant target.
+const maxBrowserSummaryRunes = 640
+
+// browserSessionAction reports whether a browser call drives the
+// operator's logged-in existing session (vs one-shot headless
+// extract), decided by the SAME strict parser the tool executes
+// with. Session actions never honour or persist an "always
+// allow" rule. Unparseable args fail closed as session: the gate
+// cannot prove the call is a headless extract, so it prompts
+// every time and the tool then refuses the invalid call.
+func browserSessionAction(tool, argsJSON string) bool {
+	if NormalizeToolName(tool) != "browser" {
+		return false
+	}
+	a, err := browserargs.Parse([]byte(argsJSON))
+	if err != nil {
+		return true
+	}
+	return a.IsSession()
+}
+
+// browserSummary renders the canonical browser call for the
+// approval prompt: action + target, never URL
+// userinfo/query/fragment (session tokens live there).
+// Snapshot/click act on the current (first) Firefox tab, whose
+// host the gate cannot know — the card says so explicitly
+// instead of implying a known site. Invalid args render as an
+// explicit marker, never raw JSON and never a guessed benign
+// action.
+func browserSummary(argsJSON string) string {
+	a, err := browserargs.Parse([]byte(argsJSON))
+	if err != nil {
+		return "browser call (invalid arguments hidden; the tool will refuse it)"
+	}
+	clean := func(v string) string {
+		return strings.TrimSpace(strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f || (r >= 0x202a && r <= 0x202e) ||
+				(r >= 0x2066 && r <= 0x2069) || r == 0x200e || r == 0x200f ||
+				r == 0x061c || r == 0x2028 || r == 0x2029 || r == 0xfeff {
+				return ' '
+			}
+			return r
+		}, v))
+	}
+	detail := "browser " + a.Action
+	if a.IsSession() {
+		detail += " via firefox"
+	}
+	switch a.Action {
+	case "extract", "navigate":
+		if strings.HasPrefix(strings.ToLower(a.URL), "data:") {
+			detail += " data:text/html (inline)"
+		} else if u, err := url.Parse(a.URL); err == nil && u.Host != "" {
+			hidden := u.RawQuery != "" || u.ForceQuery || u.Fragment != ""
+			u.User, u.RawQuery, u.ForceQuery, u.Fragment = nil, "", false, ""
+			// Host whole (it is the decision); path capped with
+			// an explicit marker so truncation is never silent.
+			if r := []rune(u.Path); len(r) > 120 {
+				u.Path = string(r[:120]) + "…"
+			}
+			detail += " " + u.String()
+			if hidden {
+				detail += " (query/fragment hidden)"
+			}
+		} else {
+			detail += " " + clean(a.URL)
+		}
+	case "click":
+		if a.Selector != "" {
+			detail += " selector=" + clean(a.Selector)
+		} else {
+			detail += " text=" + clean(a.Text)
+		}
+		detail += " on current Firefox tab"
+	case "snapshot":
+		detail += " of current Firefox tab"
+	}
+	return detail
 }
 
 // pendingRequest is a registered approval wait: the request plus the
@@ -1078,9 +1177,13 @@ func (g *Gate) check(ctx context.Context, tool, args string) (bool, string, stri
 	if g.rules != nil {
 		if action, ok := g.rules.LookupForChat(chatID, tool); ok {
 			if action == ActionAllow {
-				if !unattended {
+				if !unattended && !browserSessionAction(tool, args) {
 					return true, "", "rule"
 				}
+				// Browser session actions fall through to the
+				// prompt even with an allow rule (see
+				// browserSessionAction); unattended turns are
+				// denied promptly below as before.
 				// Unattended: fall through — the
 				// allow rule is ignored and the
 				// call is denied promptly below.
@@ -1237,7 +1340,13 @@ func (g *Gate) applyResult(tool, args string, chatID int64, res pendingResult) (
 		if *res.persist == ActionAllow && ((tool == "shell_exec" && isDenylistedCommand(args)) || (tool == "code_exec" && isDenylistedCode(args))) {
 			return false, "denied: command is blocked by the shell denylist and cannot be approved", "denylist"
 		}
-		if chatID != 0 {
+		// An "always allow" tapped on a browser session action
+		// approves this call only: persisting it would extend
+		// standing approval to the logged-in browser (and
+		// mislead — session actions ignore allow rules anyway).
+		if *res.persist == ActionAllow && browserSessionAction(tool, args) {
+			res.persist = nil
+		} else if chatID != 0 {
 			_ = g.rules.SetForChat(chatID, tool, *res.persist)
 		} else {
 			_ = g.rules.Set(tool, *res.persist)
@@ -1386,13 +1495,21 @@ func (g *Gate) Resolve(id string, approved bool, persist *Action) bool {
 	if store := g.PendingCardStore(); store != nil {
 		store.Audit("pending_card_resolve", "approval "+id+" tool "+req.Tool)
 	}
+	// A restored browser card has no Arguments (never persisted),
+	// so session vs extract is unprovable here: its "always
+	// allow" must never persist, or a session snapshot/click
+	// card would grant standing extract approval. A restored
+	// extract card loses always-allow too (re-tap live); a
+	// "never" tap still persists (fail-closed direction).
+	restoredBrowserAllow := restored && persist != nil &&
+		*persist == ActionAllow && NormalizeToolName(req.Tool) == "browser"
 	if restored {
 		// M-G5: a restored card's decision bypasses Check (the
 		// waiting turn died with the old process), so record it
 		// here — live cards are recorded by the Check wrapper
 		// and must not be recorded twice.
 		source := "restored"
-		if persist != nil {
+		if persist != nil && !restoredBrowserAllow {
 			if *persist == ActionAllow {
 				source = "restored-always"
 			} else {
@@ -1404,7 +1521,7 @@ func (g *Gate) Resolve(id string, approved bool, persist *Action) bool {
 			Approved: approved, Source: source,
 		})
 	}
-	if restored && persist != nil && g.rules != nil {
+	if restored && persist != nil && !restoredBrowserAllow && g.rules != nil {
 		// No Check is waiting to applyResult a restored card, so
 		// an Always/Never tap persists its rule here. The rule is
 		// per-tool/per-chat only; the denylist still guards every

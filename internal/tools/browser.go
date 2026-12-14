@@ -48,6 +48,15 @@
 // network or file — the offline rendering/proof path. file://
 // and every other scheme are refused.
 //
+// Existing-session control (browser_session.go) is the second
+// mode: DOM-first navigate/snapshot/click against Firefox the
+// OPERATOR already started (WebDriver BiDi on loopback 9222,
+// first tab only), separately opt-in via browser.session.enabled.
+// No type, session screenshot, CDP session or engine/tab
+// selection. It never launches, closes or kills Firefox and
+// never touches DISPLAY/WAYLAND_DISPLAY (Wayland-safe: protocol
+// only, no synthetic desktop input).
+//
 // Approval class: ClassDestructive, not ClassNetwork. The tool
 // execs a local binary, writes a profile, and runs page JS with
 // network egress — the shell_exec/file_write class. That also
@@ -73,6 +82,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/irfan/orion/internal/browserargs"
 	"github.com/irfan/orion/internal/model"
 	"github.com/irfan/orion/internal/permissions"
 )
@@ -99,22 +109,29 @@ type BrowserDeps struct {
 	Enabled   bool
 	Binary    string
 	NoSandbox bool
+	// SessionEnabled separately opts in to existing-session
+	// control (the operator's logged-in browser). Enabling the
+	// headless tool alone never grants it.
+	SessionEnabled bool
+	// BiDiPort is the loopback port of the running Firefox
+	// (WebDriver BiDi). 0 = 9222.
+	BiDiPort int
 }
 
 const (
 	// maxBrowserURLBytes caps the target URL (data: URLs carry
 	// their markup inline, so this also caps inline page size).
-	maxBrowserURLBytes = 32 * 1024
+	maxBrowserURLBytes = browserargs.MaxURLBytes
 	// defaultBrowserMaxChars / maxBrowserMaxChars bound extracted
 	// text returned to the model (web_fetch's ~8K default shape).
-	defaultBrowserMaxChars = 8000
-	maxBrowserMaxChars     = 32000
+	defaultBrowserMaxChars = browserargs.DefaultMaxChars
+	maxBrowserMaxChars     = browserargs.MaxMaxChars
 	// maxBrowserLinks bounds the link list in the result.
 	maxBrowserLinks = 50
 	// defaultBrowserWaitMs is the post-load settle time for
 	// JS-rendered content; maxBrowserWaitMs caps the model's ask.
-	defaultBrowserWaitMs = 500
-	maxBrowserWaitMs     = 5000
+	defaultBrowserWaitMs = browserargs.DefaultWaitMs
+	maxBrowserWaitMs     = browserargs.MaxWaitMs
 )
 
 // Timeouts, as vars so tests can shrink them. The tool timeout is
@@ -167,65 +184,67 @@ func (t *browserTool) Name() string { return "browser" }
 func (t *browserTool) RiskClass() permissions.Class { return permissions.ClassDestructive }
 
 func (t *browserTool) Description() string {
-	return "Open a web page in a headless browser (JavaScript executed) and return its title, visible text and links. Use for JS-rendered pages web_fetch cannot read. One page per call, no login/session state. Requires browser config; without it the tool reports not configured. Only public http/https URLs (and inline data:text/html) are allowed."
+	return "Browser control, DOM-first. Default (no action, or action=\"extract\"): open a public page in a one-shot headless Chromium and return title, visible text and links — no login state. Existing-session actions (navigate, snapshot, click) drive the operator's already-running Firefox — WebDriver BiDi loopback 9222, first tab only — and need browser.session.enabled in config; snapshot returns visible text plus interactive elements with CSS selectors (detectable field values, cookies and storage are never returned; clicking on a page with a detectable password/OTP/payment field is refused; navigate/click requests are intercepted and loopback/private targets failed in-browser; every session action prompts for approval — an always-allow rule never covers it). Search by navigating to a search URL, then snapshot+click. Approval-gated. Session navigate is public https only."
 }
 
 func (t *browserTool) Definition() model.ToolDefinition {
+	str := func(desc string) map[string]any { return map[string]any{"type": "string", "description": desc} }
 	return model.ToolDefinition{
 		Name:        t.Name(),
 		Description: t.Description(),
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"url": map[string]any{
-					"type":        "string",
-					"description": "Public http/https URL to open (or inline data:text/html markup).",
-				},
+				"action":   str("extract (default, one-shot headless) | navigate | snapshot | click (existing Firefox session)."),
+				"url":      str("Public https URL for navigate; public http/https for extract (inline data:text/html extract only)."),
+				"selector": str("CSS selector of the element to click (from snapshot). Exactly one of selector/text."),
+				"text":     str("Visible text (or label/placeholder) of the element to click. Exactly one of selector/text."),
 				"max_chars": map[string]any{
 					"type":        "integer",
 					"description": "Max characters of page text to return (default 8000, max 32000).",
 				},
 				"wait_ms": map[string]any{
 					"type":        "integer",
-					"description": "Extra milliseconds to wait after load for JS rendering (default 500, max 5000; 0 for none).",
+					"description": "Extra milliseconds to wait after load/action for JS rendering (default 500, max 5000; 0 for none).",
 				},
 			},
-			"required": []string{"url"},
 		},
 	}
 }
 
-// Execute validates config, args and the target URL (SSRF guard)
-// before anything is launched, then runs the one-shot browser
-// session and shapes the extraction.
+// Execute is the text view of ExecuteResult.
 func (t *browserTool) Execute(ctx context.Context, args json.RawMessage) (string, error) {
+	res, err := t.ExecuteResult(ctx, args)
+	return res.Text, err
+}
+
+// ExecuteResult dispatches on the canonical call from
+// browserargs.Parse — the same strict decode+validate the
+// permission gate used to render the approval card, so what was
+// approved is exactly what executes (no case-variant/duplicate
+// key, unknown-field or type-coercion reading can differ).
+func (t *browserTool) ExecuteResult(ctx context.Context, args json.RawMessage) (ToolResult, error) {
+	a, err := browserargs.Parse(args)
+	if err != nil {
+		return ToolResult{}, &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: err}
+	}
+	if a.Action == "extract" {
+		text, err := t.executeExtract(ctx, a)
+		return ToolResult{Text: text}, err
+	}
+	return t.executeSession(ctx, a)
+}
+
+// executeExtract validates config and the target URL (SSRF
+// guard) before anything is launched, then runs the one-shot
+// headless browser and shapes the extraction. Args are already
+// validated by browserargs.Parse.
+func (t *browserTool) executeExtract(ctx context.Context, a browserargs.Args) (string, error) {
 	if !t.deps.Enabled {
 		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: fmt.Errorf(
 			"browser is not configured: add a browser section to ~/.orion/config.json (\"browser\": {} enables the local headless Chromium) to enable it")}
 	}
-	var parsed struct {
-		URL      string `json:"url"`
-		MaxChars *int   `json:"max_chars"`
-		WaitMs   *int   `json:"wait_ms"`
-	}
-	if err := json.Unmarshal(args, &parsed); err != nil {
-		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: fmt.Errorf("url must be a string: %v", err)}
-	}
-	rawURL := strings.TrimSpace(parsed.URL)
-	maxChars := defaultBrowserMaxChars
-	if parsed.MaxChars != nil {
-		maxChars = *parsed.MaxChars
-	}
-	if maxChars < 1 || maxChars > maxBrowserMaxChars {
-		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: fmt.Errorf("max_chars must be between 1 and %d", maxBrowserMaxChars)}
-	}
-	waitMs := defaultBrowserWaitMs
-	if parsed.WaitMs != nil {
-		waitMs = *parsed.WaitMs
-	}
-	if waitMs < 0 || waitMs > maxBrowserWaitMs {
-		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: fmt.Errorf("wait_ms must be between 0 and %d", maxBrowserWaitMs)}
-	}
+	rawURL, maxChars, waitMs := a.URL, a.MaxChars, a.WaitMs
 
 	runCtx, cancel := context.WithTimeout(ctx, browserToolTimeout)
 	defer cancel()
@@ -460,7 +479,7 @@ func (t *browserTool) drivePage(ctx context.Context, proc *browserProcess, guard
 	}
 	loadCh := make(chan struct{}, 1)
 	var client *cdpClient
-	client = newCDPClient(ws, func(method string, params json.RawMessage) {
+	client = newCDPClient(ws, func(method string, params json.RawMessage, sessionID string) {
 		switch method {
 		case "Page.loadEventFired":
 			select {
@@ -468,10 +487,25 @@ func (t *browserTool) drivePage(ctx context.Context, proc *browserProcess, guard
 			default:
 			}
 		case "Fetch.requestPaused":
-			guard.handlePaused(ctx, client, params)
+			guard.handlePaused(ctx, client, params, sessionID)
+		case "Target.attachedToTarget":
+			handleAttachedTarget(ctx, client, params)
 		}
 	})
-	defer client.close()
+	client.onOverflow = overflowVerdict
+	// Deterministic teardown: barrier (drain undispatched
+	// events) + quiesce verdicts before disconnect; the process
+	// group is reaped by the caller right after, so no paused
+	// request can be released into a live browser.
+	defer func() {
+		if client.quiesceEvents(interceptQuiesceTimeout) {
+			bctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, _ = client.call(bctx, "Page.getNavigationHistory", map[string]any{})
+			cancel()
+			client.quiesceEvents(2 * time.Second)
+		}
+		client.close()
+	}()
 
 	if _, err := client.call(ctx, "Page.enable", map[string]any{}); err != nil {
 		return nil, false, fmt.Errorf("CDP Page.enable: %w", err)
@@ -482,6 +516,14 @@ func (t *browserTool) drivePage(ctx context.Context, proc *browserProcess, guard
 		"patterns": []map[string]any{{"urlPattern": "*"}},
 	}); err != nil {
 		return nil, false, fmt.Errorf("CDP Fetch.enable (SSRF interception): %w", err)
+	}
+	// Child targets (popups/workers) pause on start until
+	// interception is installed on them: window.open cannot
+	// escape the guard. Fail closed if auto-attach is refused.
+	if _, err := client.call(ctx, "Target.setAutoAttach", map[string]any{
+		"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true,
+	}); err != nil {
+		return nil, false, fmt.Errorf("CDP Target.setAutoAttach (SSRF interception): %w", err)
 	}
 	// Downloads are never wanted from an extraction tool.
 	_, _ = client.call(ctx, "Browser.setDownloadBehavior", map[string]any{"behavior": "deny"})
@@ -520,30 +562,12 @@ func (t *browserTool) drivePage(ctx context.Context, proc *browserProcess, guard
 		}
 	}
 
-	evalRaw, err := client.call(ctx, "Runtime.evaluate", map[string]any{
-		"expression":    browserExtractScript,
-		"returnByValue": true,
-	})
+	evalValue, err := cdpEvaluateIsolated(ctx, client, browserExtractScript)
 	if err != nil {
-		return nil, false, fmt.Errorf("CDP Runtime.evaluate: %w", err)
-	}
-	var eval struct {
-		Result struct {
-			Type  string `json:"type"`
-			Value string `json:"value"`
-		} `json:"result"`
-		ExceptionDetails *struct {
-			Text string `json:"text"`
-		} `json:"exceptionDetails"`
-	}
-	if err := json.Unmarshal(evalRaw, &eval); err != nil {
-		return nil, false, fmt.Errorf("decode extraction result: %w", err)
-	}
-	if eval.ExceptionDetails != nil {
-		return nil, false, fmt.Errorf("page extraction failed: %s", eval.ExceptionDetails.Text)
+		return nil, false, fmt.Errorf("CDP extraction evaluate: %w", err)
 	}
 	var page browserPage
-	if err := json.Unmarshal([]byte(eval.Result.Value), &page); err != nil {
+	if err := json.Unmarshal([]byte(evalValue), &page); err != nil {
 		return nil, false, fmt.Errorf("decode extracted page: %w", err)
 	}
 	// Final-URL sanity: interception should have kept the page on
@@ -564,15 +588,81 @@ func (t *browserTool) drivePage(ctx context.Context, proc *browserProcess, guard
 // in-page caps so a huge page cannot produce a huge CDP reply.
 // innerText is the rendered visible text (what a reader sees);
 // textContent is the fallback for non-HTML documents.
-const browserExtractScript = `(() => {
-  const text = (document.body && (document.body.innerText || document.body.textContent)) || "";
+// browserCollectSecretsScript is shared by extract and session
+// snapshot: every editable value (input/textarea/select,
+// contenteditable variants, open shadow roots, same-origin
+// iframes) is collected in-page solely to redact it out of
+// returned text. Anything that cannot be proven collected —
+// walk/byte/line caps, designMode, a short (<4 char) value
+// that cannot be redacted safely, a hyphenated custom element
+// that may hide a closed-shadow editable whose composed text
+// innerText would carry — withholds the text fail-closed
+// instead. A closed shadow on a non-custom host (div/span) is
+// undetectable here and is a documented residual
+// (browser_session.go header), not covered by this withhold.
+const browserCollectSecretsScript = `
+  const collectSecrets = () => {
+    let overflow = document.designMode === "on";
+    const secrets = []; let secretBytes = 0, visited = 0;
+    const withheld = "[withheld: page has too many editable fields to redact safely]";
+    const addSecret = raw => {
+      const v = String(raw || "").trim();
+      if (!v) return;
+      if (v.length < 4) { overflow = true; return; }
+      const lines = v.split(/\n/);
+      if (lines.length > 200) overflow = true;
+      const variants = [v, v.replace(/\s+/g, " "), v.replace(/\u00a0/g, " ")];
+      for (const line of lines.slice(0, 200)) variants.push(line.trim());
+      for (const t of variants) {
+        if (t.length < 4) continue;
+        secretBytes += t.length;
+        if (secretBytes > 262144) { overflow = true; return; }
+        secrets.push(t);
+      }
+    };
+    const scan = (root, depth) => {
+      if (depth > 8) { overflow = true; return; }
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+      let node; const roots = [];
+      while ((node = walker.nextNode())) {
+        if (++visited > 20000) { overflow = true; return; }
+        const tag = node.tagName;
+        const editable = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" ||
+          node.isContentEditable || (node.hasAttribute && node.hasAttribute("contenteditable"));
+        if (editable) addSecret(node.value !== undefined ? node.value : (node.innerText || node.textContent || ""));
+        if (node.shadowRoot) roots.push(node.shadowRoot);
+        else if (tag && tag.includes("-")) overflow = true;
+        if (tag === "IFRAME") { try { if (node.contentDocument) roots.push(node.contentDocument); } catch (e) {} }
+      }
+      for (const r of roots) scan(r, depth + 1);
+    };
+    scan(document.documentElement, 0);
+    secrets.sort((x, y) => y.length - x.length);
+    const redact = s => {
+      if (overflow) return withheld;
+      let out = String(s || "");
+      for (const v of secrets) out = out.split(v).join("[field value redacted]");
+      return out;
+    };
+    return {overflow, redact, withheld};
+  };
+`
+
+const browserExtractScript = `(() => {` + browserCollectSecretsScript + `
+  const {overflow, redact, withheld} = collectSecrets();
+  const text = overflow ? withheld
+    : redact((document.body && (document.body.innerText || document.body.textContent)) || "");
   const links = [];
-  for (const a of document.querySelectorAll("a[href]")) {
-    if (links.length >= 50) break;
-    links.push({text: (a.innerText || a.textContent || "").trim().slice(0, 200), href: String(a.href).slice(0, 2048)});
+  const walker = document.createTreeWalker(document.documentElement, NodeFilter.SHOW_ELEMENT);
+  let node, visited = 0;
+  while ((node = walker.nextNode()) && links.length < 50) {
+    if (++visited > 20000) break;
+    if (node.tagName === "A" && node.hasAttribute("href"))
+      links.push({text: redact((node.innerText || node.textContent || "").trim()).slice(0, 200),
+        href: overflow ? "" : redact(String(node.href)).slice(0, 2048)});
   }
   return JSON.stringify({
-    title: String(document.title || "").slice(0, 500),
+    title: redact(String(document.title || "")).slice(0, 500),
     url: String(location.href).slice(0, 4096),
     text: text.slice(0, 100000),
     links: links
@@ -595,9 +685,13 @@ type browserPage struct {
 // a second net, not the primary cap.
 func shapeBrowserResult(page *browserPage, maxChars int, loadTimedOut bool) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Browser page: %s\n", page.URL)
-	if page.Title != "" {
-		fmt.Fprintf(&b, "Title: %s\n", page.Title)
+	pageURL := stripURLSecrets(page.URL)
+	if strings.HasPrefix(strings.ToLower(page.URL), "data:") {
+		pageURL = "data:text/html (inline)"
+	}
+	fmt.Fprintf(&b, "Browser page: %s\n", pageURL)
+	if title := sanitizeSessionField(page.Title, 200); title != "" {
+		fmt.Fprintf(&b, "Title: %s\n", title)
 	}
 	if loadTimedOut {
 		b.WriteString("(page load timed out; showing what had rendered)\n")
@@ -622,11 +716,15 @@ func shapeBrowserResult(page *browserPage, maxChars int, loadTimedOut bool) stri
 			if i >= maxBrowserLinks {
 				break
 			}
-			label := strings.TrimSpace(l.Text)
-			if label == "" {
-				label = l.Href
+			href := stripURLSecrets(l.Href)
+			if href == "(non-http page)" {
+				continue // javascript:/data:/file: hrefs never returned
 			}
-			fmt.Fprintf(&b, "- %s <%s>\n", label, l.Href)
+			label := sanitizeSessionField(l.Text, 200)
+			if label == "" {
+				label = href
+			}
+			fmt.Fprintf(&b, "- %s <%s>\n", label, href)
 		}
 	}
 	return strings.TrimRight(b.String(), "\n")
@@ -640,6 +738,12 @@ func pageTargetWSURL(ctx context.Context, port int) (string, error) {
 	client := &http.Client{
 		Transport: &http.Transport{Proxy: nil},
 		Timeout:   5 * time.Second,
+		// Never follow a redirect from the DevTools endpoint:
+		// that would be a daemon-issued GET to an attacker-chosen
+		// (possibly loopback/private) URL.
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 	deadline := time.Now().Add(browserLaunchTimeout)
 	for {
@@ -652,13 +756,17 @@ func pageTargetWSURL(ctx context.Context, port int) (string, error) {
 		if err == nil {
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				body = nil
+			}
 			var targets []struct {
 				Type                 string `json:"type"`
 				WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
 			}
 			if json.Unmarshal(body, &targets) == nil {
 				for _, target := range targets {
-					if target.Type == "page" && target.WebSocketDebuggerURL != "" {
+					if target.Type == "page" && target.WebSocketDebuggerURL != "" &&
+						validateDebuggerWSURL(target.WebSocketDebuggerURL, port) == nil {
 						return target.WebSocketDebuggerURL, nil
 					}
 				}
@@ -681,11 +789,28 @@ type browserGuard struct {
 	trusted []*net.IPNet
 	mu      sync.Mutex
 	verdict map[string]error // host -> nil (public) or refusal
+	// sem bounds concurrent paused-request verdicts: a page
+	// firing thousands of subresource requests must not spawn
+	// thousands of DNS-resolving goroutines in the daemon.
+	sem chan struct{}
 }
 
 func newBrowserGuard(trusted []*net.IPNet) *browserGuard {
-	return &browserGuard{trusted: trusted, verdict: map[string]error{}}
+	return &browserGuard{trusted: trusted, verdict: map[string]error{}, sem: make(chan struct{}, 32)}
 }
+
+// acquire takes a verdict slot or reports false (caller fails
+// the request closed rather than queueing unboundedly).
+func (g *browserGuard) acquire() bool {
+	select {
+	case g.sem <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (g *browserGuard) release() { <-g.sem }
 
 // checkMainURL validates the model-supplied target before launch.
 func (g *browserGuard) checkMainURL(ctx context.Context, raw string) error {
@@ -704,7 +829,8 @@ func (g *browserGuard) checkMainURL(ctx context.Context, raw string) error {
 		// Inline markup only: data:text/html renders in an opaque
 		// origin with no network/file access.
 		rest := strings.ToLower(raw[len("data:"):])
-		if strings.HasPrefix(rest, "text/html") {
+		if rest == "text/html" || strings.HasPrefix(rest, "text/html;") ||
+			strings.HasPrefix(rest, "text/html,") {
 			return nil
 		}
 		return fmt.Errorf("refusing data: URL that is not text/html")
@@ -756,11 +882,66 @@ func (g *browserGuard) checkHTTPURL(ctx context.Context, u *url.URL) error {
 	return err
 }
 
+// parseBrowserHostIP parses an IP-literal host the way a browser
+// URL parser does, including inet_aton forms net.ParseIP rejects
+// (0x7f000001, 2130706433, 127.1, 0177.0.0.1, 0): browsers
+// canonicalise those to dotted quads, so a guard that treats
+// them as DNS names can be walked straight to loopback. ok=false
+// means "not an IP literal, resolve as a hostname".
+func parseBrowserHostIP(host string) (net.IP, bool) {
+	if ip := net.ParseIP(host); ip != nil {
+		return ip, true
+	}
+	parts := strings.Split(strings.TrimSuffix(host, "."), ".")
+	if len(parts) > 4 {
+		return nil, false
+	}
+	vals := make([]uint64, len(parts))
+	for i, part := range parts {
+		if part == "" {
+			return nil, false
+		}
+		v, err := strconv.ParseUint(part, 0, 64)
+		if err != nil {
+			// Decimal with leading zeros is octal in inet_aton;
+			// ParseUint base 0 already handles 0x/0o/leading-0.
+			return nil, false
+		}
+		vals[i] = v
+	}
+	// inet_aton packing: last part fills the remaining bytes.
+	n := len(vals)
+	for i := 0; i < n-1; i++ {
+		if vals[i] > 255 {
+			return nil, false
+		}
+	}
+	lastBits := uint(8 * (5 - n))
+	if vals[n-1] >= (uint64(1) << lastBits) {
+		return nil, false
+	}
+	var addr uint32
+	for i := 0; i < n-1; i++ {
+		addr |= uint32(vals[i]) << (24 - 8*uint(i))
+	}
+	addr |= uint32(vals[n-1])
+	return net.IPv4(byte(addr>>24), byte(addr>>16), byte(addr>>8), byte(addr)), true
+}
+
 // resolvePublic requires EVERY address the host resolves to be
 // public (isPublicIP + trusted egress CIDRs) — the web_fetch
 // rule, so a host answering public+private is refused whole.
 func (g *browserGuard) resolvePublic(ctx context.Context, host string) error {
-	if ip := net.ParseIP(host); ip != nil {
+	// Percent-encoded and non-ASCII hosts are canonicalised by
+	// browsers (percent-decode + IDNA/punycode) in ways the
+	// daemon resolver does not reproduce: refuse rather than
+	// guess which host the browser will actually reach.
+	for _, r := range host {
+		if r > 127 || r == '%' {
+			return fmt.Errorf("refusing host %q with percent-encoding or non-ASCII characters", host)
+		}
+	}
+	if ip, ok := parseBrowserHostIP(host); ok {
 		if !isPublicIP(ip, g.trusted) {
 			return fmt.Errorf("refusing to open a non-public address %q (loopback/private/link-local targets are blocked)", host)
 		}
@@ -787,7 +968,7 @@ func (g *browserGuard) resolvePublic(ctx context.Context, host string) error {
 // the request when the guard allows its URL, fail it inside the
 // browser otherwise. Runs on its own goroutine (CDP event
 // dispatch), so DNS here never stalls the reader.
-func (g *browserGuard) handlePaused(ctx context.Context, client *cdpClient, params json.RawMessage) {
+func (g *browserGuard) handlePaused(ctx context.Context, client *cdpClient, params json.RawMessage, sessionID string) {
 	var p struct {
 		RequestID string `json:"requestId"`
 		Request   struct {
@@ -795,20 +976,151 @@ func (g *browserGuard) handlePaused(ctx context.Context, client *cdpClient, para
 		} `json:"request"`
 	}
 	if err := json.Unmarshal(params, &p); err != nil || p.RequestID == "" {
+		client.poison() // blocked request we cannot fail by id
 		return
 	}
-	callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	// Detached from the action ctx: the verdict must still be
+	// delivered if the action timed out, or teardown would
+	// release the blocked request.
+	callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), interceptVerdictTimeout)
 	defer cancel()
-	if err := g.checkRequestURL(callCtx, p.Request.URL); err != nil {
-		_, _ = client.call(callCtx, "Fetch.failRequest", map[string]any{
+	fail := func() {
+		if _, err := client.callWithSession(callCtx, sessionID, "Fetch.failRequest", map[string]any{
 			"requestId":   p.RequestID,
 			"errorReason": "BlockedByClient",
-		})
+		}); err != nil {
+			client.poison() // fail verdict unproven: teardown must not release it
+		}
+	}
+	if client.isClosing() || !g.acquire() {
+		fail() // teardown fail-fast, or verdict slots exhausted
 		return
 	}
-	_, _ = client.call(callCtx, "Fetch.continueRequest", map[string]any{
+	defer g.release()
+	if err := g.checkRequestURL(callCtx, p.Request.URL); err != nil {
+		fail()
+		return
+	}
+	_, _ = client.callWithSession(callCtx, sessionID, "Fetch.continueRequest", map[string]any{
 		"requestId": p.RequestID,
 	})
+}
+
+// handleAttachedTarget guards a child target (popup tab,
+// worker, OOPIF) the page created during an intercepted action:
+// Fetch interception is installed on its session before it is
+// resumed (waitForDebuggerOnStart), so a window.open to a
+// private URL is verdicted like any in-tab request. If
+// interception cannot be installed the target is closed and
+// the client poisoned — never resumed unguarded.
+func handleAttachedTarget(handlerCtx context.Context, client *cdpClient, params json.RawMessage) {
+	var p struct {
+		SessionID  string `json:"sessionId"`
+		TargetInfo struct {
+			TargetID string `json:"targetId"`
+		} `json:"targetInfo"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil || p.SessionID == "" {
+		client.poison()
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(handlerCtx), 5*time.Second)
+	defer cancel()
+	if _, err := client.callWithSession(ctx, p.SessionID, "Fetch.enable", map[string]any{
+		"patterns": []map[string]any{{"urlPattern": "*"}},
+	}); err != nil {
+		client.poison()
+		if p.TargetInfo.TargetID != "" {
+			_, _ = client.call(ctx, "Target.closeTarget", map[string]any{"targetId": p.TargetInfo.TargetID})
+		}
+		return
+	}
+	_, _ = client.callWithSession(ctx, p.SessionID, "Runtime.runIfWaitingForDebugger", map[string]any{})
+}
+
+// cdpEvaluateIsolated runs a fixed script in an isolated world
+// the page cannot monkey-patch (its JSON/querySelector/prototype
+// overrides live in the main world). No main-world fallback: if
+// the isolated world cannot be created, evaluation is refused.
+func cdpEvaluateIsolated(ctx context.Context, client *cdpClient, expr string) (string, error) {
+	raw, err := client.call(ctx, "Page.getFrameTree", map[string]any{})
+	if err != nil {
+		return "", fmt.Errorf("CDP Page.getFrameTree: %w", err)
+	}
+	var tree struct {
+		FrameTree struct {
+			Frame struct {
+				ID string `json:"id"`
+			} `json:"frame"`
+		} `json:"frameTree"`
+	}
+	if err := json.Unmarshal(raw, &tree); err != nil || tree.FrameTree.Frame.ID == "" {
+		return "", fmt.Errorf("CDP Page.getFrameTree returned no frame")
+	}
+	raw, err = client.call(ctx, "Page.createIsolatedWorld", map[string]any{
+		"frameId": tree.FrameTree.Frame.ID, "worldName": "orion",
+		"grantUniveralAccess": false,
+	})
+	if err != nil {
+		return "", fmt.Errorf("CDP Page.createIsolatedWorld: %w", err)
+	}
+	var world struct {
+		ExecutionContextID int `json:"executionContextId"`
+	}
+	if err := json.Unmarshal(raw, &world); err != nil || world.ExecutionContextID == 0 {
+		return "", fmt.Errorf("CDP Page.createIsolatedWorld returned no context")
+	}
+	raw, err = client.call(ctx, "Runtime.evaluate", map[string]any{
+		"expression": expr, "returnByValue": true, "awaitPromise": true,
+		"contextId": world.ExecutionContextID,
+	})
+	if err != nil {
+		return "", err
+	}
+	var eval struct {
+		Result struct {
+			Type  string `json:"type"`
+			Value string `json:"value"`
+		} `json:"result"`
+		ExceptionDetails *struct {
+			Text string `json:"text"`
+		} `json:"exceptionDetails"`
+	}
+	if err := json.Unmarshal(raw, &eval); err != nil {
+		return "", fmt.Errorf("decode CDP evaluate reply: %w", err)
+	}
+	if eval.ExceptionDetails != nil {
+		return "", fmt.Errorf("page script exception: %s", sanitizeSessionField(eval.ExceptionDetails.Text, 300))
+	}
+	return eval.Result.Value, nil
+}
+
+// overflowVerdict turns an intercept event that arrived while
+// handler capacity was exhausted into a fire-and-forget fail
+// command (see cdpClient.onOverflow): bounded goroutines, and
+// the blocked request is failed rather than dropped/released.
+func overflowVerdict(method string, params json.RawMessage) (string, any, bool) {
+	switch method {
+	case "Fetch.requestPaused":
+		var p struct {
+			RequestID string `json:"requestId"`
+		}
+		if json.Unmarshal(params, &p) == nil && p.RequestID != "" {
+			return "Fetch.failRequest", map[string]any{
+				"requestId": p.RequestID, "errorReason": "BlockedByClient"}, true
+		}
+	case "network.beforeRequestSent":
+		var p struct {
+			IsBlocked bool `json:"isBlocked"`
+			Request   struct {
+				Request string `json:"request"`
+			} `json:"request"`
+		}
+		if json.Unmarshal(params, &p) == nil && p.IsBlocked && p.Request.Request != "" {
+			return "network.failRequest", map[string]any{"request": p.Request.Request}, true
+		}
+	}
+	return "", nil, false
 }
 
 // redactBrowserURL renders a URL for error messages without any

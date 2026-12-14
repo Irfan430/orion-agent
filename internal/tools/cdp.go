@@ -29,6 +29,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -42,9 +43,10 @@ const maxCDPMessageBytes = 8 << 20
 
 // wsConn is one WebSocket connection to a loopback CDP endpoint.
 type wsConn struct {
-	conn net.Conn
-	br   *bufio.Reader
-	mu   sync.Mutex // serialises frame writes (calls + pongs)
+	conn      net.Conn
+	br        *bufio.Reader
+	mu        sync.Mutex // serialises frame writes (calls + pongs)
+	closeOnce sync.Once
 }
 
 // dialCDPWebSocket performs the RFC 6455 opening handshake against
@@ -61,10 +63,16 @@ func dialCDPWebSocket(ctx context.Context, rawURL string) (*wsConn, error) {
 	if u.Scheme != "ws" {
 		return nil, fmt.Errorf("DevTools websocket URL scheme %q, want ws", u.Scheme)
 	}
+	// Loopback IP literal only: "localhost" is a DNS name whose
+	// answer is environment-controlled, and userinfo/fragment in
+	// a debugger URL are spoofing shapes, never Chromium's.
 	host := u.Hostname()
 	ip := net.ParseIP(host)
-	if host != "localhost" && (ip == nil || !ip.IsLoopback()) {
-		return nil, fmt.Errorf("refusing DevTools websocket to non-loopback host %q", host)
+	if u.User != nil || u.Fragment != "" || ip == nil || !ip.IsLoopback() {
+		return nil, fmt.Errorf("refusing DevTools websocket to non-loopback host %q (want a loopback IP literal)", host)
+	}
+	if _, port, err := net.SplitHostPort(u.Host); err != nil || port == "" {
+		return nil, fmt.Errorf("refusing DevTools websocket without explicit loopback port %q", u.Host)
 	}
 	d := net.Dialer{Timeout: 5 * time.Second}
 	conn, err := d.DialContext(ctx, "tcp", u.Host)
@@ -92,7 +100,29 @@ func dialCDPWebSocket(ctx context.Context, rawURL string) (*wsConn, error) {
 	fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n",
 		path, u.Host, key)
 	br := bufio.NewReader(conn)
-	status, err := br.ReadString('\n')
+	// Bounded handshake: a spoofed/broken endpoint must not make
+	// the daemon buffer unbounded header bytes.
+	readLine := func(budget *int) (string, error) {
+		// ReadSlice fragments: a peer streaming one huge line
+		// without a newline is cut at the budget instead of
+		// being buffered whole (ReadString allocated it all
+		// before the cap was checked).
+		var line []byte
+		for {
+			frag, err := br.ReadSlice('\n')
+			if len(frag) > *budget {
+				return "", fmt.Errorf("DevTools handshake headers over cap")
+			}
+			*budget -= len(frag)
+			line = append(line, frag...)
+			if err == bufio.ErrBufferFull {
+				continue
+			}
+			return string(line), err
+		}
+	}
+	budget := 16 << 10
+	status, err := readLine(&budget)
 	if err != nil {
 		return fail(fmt.Errorf("read DevTools handshake: %w", err))
 	}
@@ -101,7 +131,7 @@ func dialCDPWebSocket(ctx context.Context, rawURL string) (*wsConn, error) {
 	}
 	accept := ""
 	for {
-		line, err := br.ReadString('\n')
+		line, err := readLine(&budget)
 		if err != nil {
 			return fail(fmt.Errorf("read DevTools handshake headers: %w", err))
 		}
@@ -125,8 +155,18 @@ func dialCDPWebSocket(ctx context.Context, rawURL string) (*wsConn, error) {
 // all three length forms are implemented and tested via the fake
 // server's replies in the other direction.
 func (c *wsConn) writeFrame(opcode byte, payload []byte) error {
+	return c.writeFrameDeadline(opcode, payload, time.Now().Add(10*time.Second))
+}
+
+// writeFrameDeadline bounds a blocked socket write: ctx timeout
+// alone cannot interrupt a write to a peer that stopped reading,
+// so every frame write carries a write deadline (the earlier of
+// the caller's ctx deadline and a fixed cap).
+func (c *wsConn) writeFrameDeadline(opcode byte, payload []byte, deadline time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.conn.SetWriteDeadline(deadline)
+	defer c.conn.SetWriteDeadline(time.Time{})
 	var mask [4]byte
 	if _, err := rand.Read(mask[:]); err != nil {
 		return err
@@ -195,7 +235,18 @@ func (c *wsConn) readFrame() (fin bool, opcode byte, payload []byte, err error) 
 	}
 	fin = hdr[0]&0x80 != 0
 	opcode = hdr[0] & 0x0f
+	if hdr[0]&0x70 != 0 {
+		return false, 0, nil, fmt.Errorf("DevTools frame with RSV bits set")
+	}
+	if opcode >= 0x8 && !fin {
+		return false, 0, nil, fmt.Errorf("fragmented DevTools control frame")
+	}
 	masked := hdr[1]&0x80 != 0
+	if masked {
+		// RFC 6455: servers must not mask. A masking peer is not
+		// a DevTools endpoint.
+		return false, 0, nil, fmt.Errorf("masked DevTools server frame")
+	}
 	length := uint64(hdr[1] & 0x7f)
 	switch length {
 	case 126:
@@ -213,6 +264,9 @@ func (c *wsConn) readFrame() (fin bool, opcode byte, payload []byte, err error) 
 	}
 	if length > maxCDPMessageBytes {
 		return false, 0, nil, fmt.Errorf("DevTools frame over %d byte cap", maxCDPMessageBytes)
+	}
+	if opcode >= 0x8 && length > 125 {
+		return false, 0, nil, fmt.Errorf("oversized DevTools control frame")
 	}
 	var mask [4]byte
 	if masked {
@@ -232,12 +286,15 @@ func (c *wsConn) readFrame() (fin bool, opcode byte, payload []byte, err error) 
 	return fin, opcode, payload, nil
 }
 
+// close is idempotent: teardown paths (connect failure, action
+// end, deferred cleanup) may race or repeat, and a second close
+// frame on a dead socket must never be written.
 func (c *wsConn) close() {
-	// Best-effort close frame, then drop the socket: the browser
-	// process is killed right after regardless.
-	c.conn.SetWriteDeadline(time.Now().Add(time.Second))
-	_ = c.writeFrame(0x8, nil)
-	c.conn.Close()
+	c.closeOnce.Do(func() {
+		c.conn.SetWriteDeadline(time.Now().Add(time.Second))
+		_ = c.writeFrame(0x8, nil)
+		c.conn.Close()
+	})
 }
 
 // cdpClient multiplexes CDP commands and events over one wsConn:
@@ -250,22 +307,52 @@ type cdpClient struct {
 	mu      sync.Mutex
 	nextID  int
 	pending map[int]chan cdpReply
-	onEvent func(method string, params json.RawMessage)
+	onEvent func(method string, params json.RawMessage, sessionID string)
 	done    chan struct{}
+	// closing/inflight/cond are the deterministic teardown state
+	// machine (guarded by mu): quiesceEvents sets closing and
+	// waits for inflight handlers to reach zero before the
+	// caller removes interception (removing an intercept
+	// releases blocked requests — a private request must be
+	// failed first, not released). Events dispatched while
+	// closing are still tracked and their handlers fail the
+	// blocked request fast (isClosing), never dropped unseen.
+	// A sync.WaitGroup could not express this: Add racing Wait
+	// at counter zero is undefined, and a bounded Wait that
+	// expired proceeded to removal anyway.
+	closing   bool
+	poisoned  bool
+	inflight  int
+	cond      *sync.Cond
+	closeOnce sync.Once
+	// onOverflow, when set, turns an event that arrives while
+	// maxInflightEvents handlers are already running into a
+	// fire-and-forget command (fail the blocked request)
+	// instead of spawning another goroutine or dropping the
+	// event (a dropped paused request is released unguarded
+	// at teardown).
+	onOverflow func(method string, params json.RawMessage) (string, any, bool)
 }
+
+// maxInflightEvents bounds concurrent event-handler goroutines.
+// Intercept verdicts additionally take the guard's 32-slot DNS
+// semaphore; excess handlers fail their request immediately, so
+// 64 is ample headroom without unbounded spawn under a flood.
+const maxInflightEvents = 64
 
 type cdpReply struct {
 	result json.RawMessage
 	err    error
 }
 
-func newCDPClient(ws *wsConn, onEvent func(method string, params json.RawMessage)) *cdpClient {
+func newCDPClient(ws *wsConn, onEvent func(method string, params json.RawMessage, sessionID string)) *cdpClient {
 	c := &cdpClient{
 		ws:      ws,
 		pending: map[int]chan cdpReply{},
 		onEvent: onEvent,
 		done:    make(chan struct{}),
 	}
+	c.cond = sync.NewCond(&c.mu)
 	go c.readLoop()
 	return c
 }
@@ -283,23 +370,29 @@ func (c *cdpClient) readLoop() {
 			c.mu.Unlock()
 			return
 		}
+		// CDP and WebDriver BiDi share the id/method/params/result
+		// envelope; they differ in errors (CDP: error{code,message};
+		// BiDi: type:"error", error:"<code>", message:"...") and
+		// events (BiDi adds type:"event"). One client serves both.
 		var msg struct {
-			ID     int             `json:"id"`
-			Method string          `json:"method"`
-			Params json.RawMessage `json:"params"`
-			Result json.RawMessage `json:"result"`
-			Error  *struct {
-				Code    int    `json:"code"`
-				Message string `json:"message"`
-			} `json:"error"`
+			ID        int             `json:"id"`
+			SessionID string          `json:"sessionId"`
+			Type      string          `json:"type"`
+			Method    string          `json:"method"`
+			Params    json.RawMessage `json:"params"`
+			Result    json.RawMessage `json:"result"`
+			Error     json.RawMessage `json:"error"`
+			Message   string          `json:"message"`
 		}
 		if err := json.Unmarshal(raw, &msg); err != nil {
+			// A garbled message may have been a blocked-request
+			// event: poison teardown rather than dropping it
+			// unseen (removal would release that request).
+			c.poison()
 			continue
 		}
 		if msg.Method != "" {
-			if c.onEvent != nil {
-				go c.onEvent(msg.Method, msg.Params)
-			}
+			c.dispatchEventSession(msg.Method, msg.Params, msg.SessionID)
 			continue
 		}
 		c.mu.Lock()
@@ -311,8 +404,18 @@ func (c *cdpClient) readLoop() {
 		if !ok {
 			continue
 		}
-		if msg.Error != nil {
-			ch <- cdpReply{err: fmt.Errorf("CDP error %d: %s", msg.Error.Code, msg.Error.Message)}
+		if len(msg.Error) > 0 && string(msg.Error) != "null" {
+			var cdpErr struct {
+				Code    int    `json:"code"`
+				Message string `json:"message"`
+			}
+			if json.Unmarshal(msg.Error, &cdpErr) == nil && cdpErr.Message != "" {
+				ch <- cdpReply{err: fmt.Errorf("CDP error %d: %s", cdpErr.Code, cdpErr.Message)}
+			} else {
+				var code string
+				_ = json.Unmarshal(msg.Error, &code)
+				ch <- cdpReply{err: fmt.Errorf("BiDi error %s: %s", code, msg.Message)}
+			}
 		} else {
 			ch <- cdpReply{result: msg.Result}
 		}
@@ -321,17 +424,32 @@ func (c *cdpClient) readLoop() {
 
 // call sends one CDP command and waits for its reply or ctx.
 func (c *cdpClient) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	return c.callWithSession(ctx, "", method, params)
+}
+
+func (c *cdpClient) callWithSession(ctx context.Context, sessionID, method string, params any) (json.RawMessage, error) {
 	c.mu.Lock()
 	c.nextID++
 	id := c.nextID
 	ch := make(chan cdpReply, 1)
 	c.pending[id] = ch
 	c.mu.Unlock()
-	payload, err := json.Marshal(map[string]any{"id": id, "method": method, "params": params})
+	frame := map[string]any{"id": id, "method": method, "params": params}
+	if sessionID != "" {
+		frame["sessionId"] = sessionID
+	}
+	payload, err := json.Marshal(frame)
 	if err != nil {
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
 		return nil, err
 	}
-	if err := c.ws.writeFrame(0x1, payload); err != nil {
+	deadline := time.Now().Add(10 * time.Second)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	if err := c.ws.writeFrameDeadline(0x1, payload, deadline); err != nil {
 		c.mu.Lock()
 		delete(c.pending, id)
 		c.mu.Unlock()
@@ -348,4 +466,160 @@ func (c *cdpClient) call(ctx context.Context, method string, params any) (json.R
 	}
 }
 
-func (c *cdpClient) close() { c.ws.close() }
+// sendOnly writes one command frame without awaiting a reply
+// (the reply, if any, carries an id with no pending entry and
+// is ignored by the reader). Used to fail blocked requests
+// when handler capacity is exhausted: awaiting a reply on the
+// reader goroutine would deadlock reply routing.
+func (c *cdpClient) sendOnly(method string, params any) bool {
+	return c.sendOnlySession("", method, params)
+}
+
+func (c *cdpClient) sendOnlySession(sessionID, method string, params any) bool {
+	if c.ws == nil {
+		return false
+	}
+	c.mu.Lock()
+	c.nextID++
+	id := c.nextID
+	c.mu.Unlock()
+	frame := map[string]any{"id": id, "method": method, "params": params}
+	if sessionID != "" {
+		frame["sessionId"] = sessionID
+	}
+	payload, err := json.Marshal(frame)
+	if err != nil {
+		return false
+	}
+	return c.ws.writeFrameDeadline(0x1, payload, time.Now().Add(2*time.Second)) == nil
+}
+
+// poison marks the client as having an intercept event whose
+// verdict cannot be proven delivered. quiesceEvents then
+// reports false and teardown must not remove interception
+// (which would release the blocked request); it neutralises
+// the tab instead. Fail-closed by construction.
+func (c *cdpClient) poison() {
+	c.mu.Lock()
+	c.poisoned = true
+	if c.cond != nil {
+		c.cond.Broadcast()
+	}
+	c.mu.Unlock()
+}
+
+func (c *cdpClient) isPoisoned() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.poisoned
+}
+
+// dispatchEvent runs one event handler on its own goroutine
+// (verdicts resolve DNS; the reader must keep routing replies),
+// tracked in inflight from before the goroutine starts until it
+// finishes — including during teardown, so quiesceEvents can
+// never observe idle while a verdict is still to be delivered.
+func (c *cdpClient) dispatchEvent(method string, params json.RawMessage) {
+	c.dispatchEventSession(method, params, "")
+}
+
+func (c *cdpClient) dispatchEventSession(method string, params json.RawMessage, sessionID string) {
+	if c.onEvent == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.inflight >= maxInflightEvents {
+		overflow := c.onOverflow
+		c.mu.Unlock()
+		handled := false
+		if overflow != nil {
+			if cmd, params, ok := overflow(method, params); ok {
+				handled = c.sendOnlySession(sessionID, cmd, params)
+			}
+		}
+		if !handled && (method == "Fetch.requestPaused" ||
+			method == "network.beforeRequestSent" ||
+			method == "Target.attachedToTarget") {
+			// Blocked request / paused target with no verdict:
+			// teardown must not release it unseen.
+			c.poison()
+		}
+		return
+	}
+	c.inflight++
+	c.mu.Unlock()
+	go func() {
+		defer func() {
+			c.mu.Lock()
+			c.inflight--
+			if c.cond != nil {
+				c.cond.Broadcast()
+			}
+			c.mu.Unlock()
+		}()
+		c.onEvent(method, params, sessionID)
+	}()
+}
+
+// isClosing reports whether teardown has begun: intercept
+// handlers must then fail blocked requests immediately instead
+// of resolving DNS, so their verdict lands before removal.
+func (c *cdpClient) isClosing() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closing
+}
+
+// quiesceEvents begins teardown and waits (bounded) until every
+// in-flight event handler has finished. It returns false on
+// timeout: the caller must then NOT remove interception (that
+// would release blocked requests whose verdicts never landed)
+// and should disconnect only. Idempotent and safe to repeat.
+func (c *cdpClient) quiesceEvents(timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cond == nil {
+		c.cond = sync.NewCond(&c.mu)
+	}
+	c.closing = true
+	for c.inflight > 0 {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return false
+		}
+		timer := time.AfterFunc(remaining, func() {
+			c.mu.Lock()
+			c.cond.Broadcast()
+			c.mu.Unlock()
+		})
+		c.cond.Wait()
+		timer.Stop()
+	}
+	return !c.poisoned
+}
+
+// close disconnects, idempotently. Callers that must deliver
+// intercept verdicts first quiesceEvents before calling this.
+func (c *cdpClient) close() {
+	c.closeOnce.Do(func() { c.ws.close() })
+}
+
+// validateDebuggerWSURL checks a webSocketDebuggerUrl from a
+// /json/list reply against the port we actually dialled: loopback
+// IP literal, exact port, no userinfo/fragment. A spoofed list
+// reply must not move the control channel to another local
+// service's websocket.
+func validateDebuggerWSURL(raw string, wantPort int) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("parse DevTools websocket URL: %w", err)
+	}
+	ip := net.ParseIP(u.Hostname())
+	port, _ := strconv.Atoi(u.Port())
+	if u.Scheme != "ws" || u.User != nil || u.Fragment != "" ||
+		ip == nil || !ip.IsLoopback() || port != wantPort {
+		return fmt.Errorf("refusing DevTools websocket %q: want ws://127.0.0.1:%d/... from the configured endpoint", raw, wantPort)
+	}
+	return nil
+}
