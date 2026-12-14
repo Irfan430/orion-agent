@@ -174,6 +174,19 @@ type chatSession struct {
 	// still be charged by the next sweep, and a FinishedAt window
 	// would skip it forever. Guarded by chatsMu.
 	sweptSubagents map[string]bool
+	// sweptOrder is the same ids in sweep insertion order (newest last),
+	// so the persisted file keeps the newest tail at the cap (F-09 —
+	// the Manager only reloads its newest 200 finished tasks).
+	sweptOrder []string
+	// sweepSaveMu serialises the swept-set FILE write of this chat
+	// (snapshot + temp write + rename + dir fsync) — S3a fix round 2.
+	// Without it two concurrent sweeps could snapshot at different
+	// times and the older snapshot's rename could land last, dropping
+	// the newer ids from disk (reloaded + re-charged after a restart).
+	// A dedicated mutex, not chatsMu: chatsMu guards the app-wide chat
+	// map and must not be held across disk I/O; the file is small and
+	// per chat, so serialising only this chat's save is enough.
+	sweepSaveMu sync.Mutex
 }
 
 // chatSessionFor returns the chat's session, creating its store (and
@@ -206,6 +219,17 @@ func (a *App) chatSessionFor(chatID int64) (*chatSession, error) {
 	} else {
 		dir := filepath.Join(dataDir, "chats", strconv.FormatInt(chatID, 10))
 		cs.dir = dir
+		// F-09: the swept set survives a restart (persisted per chat,
+		// insertion-ordered), so reloaded subagent tasks are not charged
+		// to the budget a second time. A corrupt file is logged, not
+		// silently treated as empty (that would re-charge everything
+		// reloadable).
+		sweptSet, sweptOrder, serr := loadSweptSubagents(dir)
+		if serr != nil && a.Logger != nil {
+			a.Logger.Printf("app: chat %d: subagent swept set unreadable (%v); starting with an empty swept set", chatID, serr)
+		}
+		cs.sweptSubagents = sweptSet
+		cs.sweptOrder = sweptOrder
 		chatMem, err := memory.NewFileStore(dir)
 		if err != nil {
 			return nil, fmt.Errorf("app: chat %d: open chat memory: %w", chatID, err)
@@ -1309,7 +1333,6 @@ func (a *App) sweepFinishedSubagents(cs *chatSession, chatID int64) int {
 	if cs.sweptSubagents == nil {
 		cs.sweptSubagents = map[string]bool{}
 	}
-	swept := cs.sweptSubagents
 	a.chatsMu.Unlock()
 	total := 0
 	for _, ts := range a.Subagents.List() {
@@ -1330,10 +1353,17 @@ func (a *App) sweepFinishedSubagents(cs *chatSession, chatID int64) int {
 			// the late usage once it arrives (F-A7-2a).
 			continue
 		}
+		// Atomic claim under ONE lock (Muse #1 S3a review P2-2): two
+		// concurrent sweeps (turn-end vs session-close) must never both
+		// see the task unswept and both charge it.
 		a.chatsMu.Lock()
-		already := swept[ts.ID]
+		already := cs.sweptSubagents[ts.ID]
 		if !already {
-			swept[ts.ID] = true
+			if cs.sweptSubagents == nil {
+				cs.sweptSubagents = map[string]bool{}
+			}
+			cs.sweptSubagents[ts.ID] = true
+			cs.sweptOrder = append(cs.sweptOrder, ts.ID)
 		}
 		a.chatsMu.Unlock()
 		if already {
@@ -1345,6 +1375,8 @@ func (a *App) sweepFinishedSubagents(cs *chatSession, chatID int64) int {
 		// MarkCharged only marks settled tasks, and this task is
 		// settled (unsettled ones were skipped above).
 		a.Subagents.MarkCharged(ts.ID)
+		a.saveSweptSubagents(cs, chatID)
+		a.appendSubagentLedger(cs, chatID, ts.ID, res.Usage.Tokens)
 		total += res.Usage.Tokens
 	}
 	return total
