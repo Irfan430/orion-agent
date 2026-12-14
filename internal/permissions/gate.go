@@ -68,6 +68,7 @@ import (
 	"time"
 
 	"github.com/irfan/orion/internal/browserargs"
+	"github.com/irfan/orion/internal/launchargs"
 	"github.com/irfan/orion/internal/security"
 )
 
@@ -120,6 +121,10 @@ var destructiveTools = map[string]bool{
 	// shell_exec/file_write class, not merely network. Plan mode
 	// refuses it and the child registry excludes it entirely.
 	"browser": true,
+	// launch (owner order 2026-12-14) execs local programs /
+	// desktop entries on the owner's session — the shell_exec class
+	// (plan mode refuses it, the child registry excludes it).
+	"launch": true,
 	// code_exec (P2-8d) execs an interpreter running
 	// model-supplied code — always inside the sandbox with
 	// no network and no unsandboxed fallback, but still the
@@ -452,6 +457,13 @@ func RequestSummary(tool, argsJSON string) string {
 		// shows the whole target instead of truncating it away.
 		detail = browserSummary(argsJSON)
 		budget = maxBrowserSummaryRunes
+	} else if NormalizeToolName(tool) == "launch" {
+		// Muse #1 review round 1 (P1): launch executes model-supplied
+		// argv, so the card must show kind, target AND the whole
+		// argv — one strict parser shared with the tool, a budget
+		// that covers the parser's own caps.
+		detail = launchSummary(argsJSON)
+		budget = maxLaunchSummaryRunes
 	} else {
 		var raw map[string]json.RawMessage
 		if err := json.Unmarshal([]byte(argsJSON), &raw); err == nil {
@@ -479,7 +491,7 @@ func RequestSummary(tool, argsJSON string) string {
 // so an unpatterned secret in the arguments cannot sit in the
 // store file (review fix round 1, M-F9 P3).
 func persistedSummary(tool, argsJSON string) string {
-	if NormalizeToolName(tool) == "browser" {
+	if NormalizeToolName(tool) == "browser" || NormalizeToolName(tool) == "launch" {
 		return RequestSummary(tool, argsJSON)
 	}
 	var raw map[string]json.RawMessage
@@ -511,6 +523,8 @@ func summaryArg(tool string, raw map[string]json.RawMessage) string {
 		key = "url"
 	case "web_search":
 		key = "query"
+	case "launch":
+		key = "target"
 	default:
 		return ""
 	}
@@ -547,6 +561,72 @@ func browserSessionAction(tool, argsJSON string) bool {
 	return a.IsSession()
 }
 
+// maxLaunchSummaryRunes: launchargs caps target at 512 bytes and
+// argv at 16×256 bytes (plus the kind); this budget always shows the
+// whole decision on the card instead of truncating it away.
+const maxLaunchSummaryRunes = 4096
+
+// cleanSummaryText strips control/format characters and trims, so a
+// field cannot render differently than the bytes that execute.
+func cleanSummaryText(v string) string {
+	return strings.TrimSpace(strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || (r >= 0x202a && r <= 0x202e) ||
+			(r >= 0x2066 && r <= 0x2069) || r == 0x200e || r == 0x200f ||
+			r == 0x061c || r == 0x2028 || r == 0x2029 || r == 0xfeff {
+			return ' '
+		}
+		return r
+	}, v))
+}
+
+// launchSummary renders the canonical launch call for the approval
+// prompt: kind, target and the whole argv (Muse #1 review round 1,
+// P1 — the card used to show only target, hiding kind=binary and
+// every model-supplied arg). Invalid args render as an explicit
+// marker, never raw JSON and never a guessed benign call.
+func launchSummary(argsJSON string) string {
+	a, err := launchargs.Parse([]byte(argsJSON))
+	if err != nil {
+		return "launch call (invalid arguments hidden; the tool will refuse it)"
+	}
+	detail := "launch kind=" + a.Kind + " target=" + cleanSummaryText(a.Target)
+	if len(a.Args) > 0 {
+		parts := make([]string, 0, len(a.Args))
+		for _, s := range a.Args {
+			parts = append(parts, cleanSummaryText(s))
+		}
+		detail += " args=[" + strings.Join(parts, ", ") + "]"
+	}
+	if a.WaitMs > 0 {
+		detail += fmt.Sprintf(" wait_ms=%d", a.WaitMs)
+	}
+	return detail
+}
+
+// launchRestrictedCall reports whether a launch call carries
+// model-supplied argv or names a raw binary: such calls prompt
+// every time and never honour/persist an "always allow" rule
+// (Muse #1 review round 1, P1 — a standing allow earned on a benign
+// launch must not cover an arg-bearing call). Decided by the same
+// strict parser the tool executes with; unparseable args fail
+// closed as restricted.
+func launchRestrictedCall(tool, argsJSON string) bool {
+	if NormalizeToolName(tool) != "launch" {
+		return false
+	}
+	a, err := launchargs.Parse([]byte(argsJSON))
+	if err != nil {
+		return true
+	}
+	return len(a.Args) > 0 || a.Kind == "binary"
+}
+
+// sessionSensitiveCall is the union of the "prompt every time"
+// calls: browser session actions and arg-bearing/binary launches.
+func sessionSensitiveCall(tool, argsJSON string) bool {
+	return browserSessionAction(tool, argsJSON) || launchRestrictedCall(tool, argsJSON)
+}
+
 // browserSummary renders the canonical browser call for the
 // approval prompt: action + target, never URL
 // userinfo/query/fragment (session tokens live there).
@@ -560,22 +640,13 @@ func browserSummary(argsJSON string) string {
 	if err != nil {
 		return "browser call (invalid arguments hidden; the tool will refuse it)"
 	}
-	clean := func(v string) string {
-		return strings.TrimSpace(strings.Map(func(r rune) rune {
-			if r < 0x20 || r == 0x7f || (r >= 0x202a && r <= 0x202e) ||
-				(r >= 0x2066 && r <= 0x2069) || r == 0x200e || r == 0x200f ||
-				r == 0x061c || r == 0x2028 || r == 0x2029 || r == 0xfeff {
-				return ' '
-			}
-			return r
-		}, v))
-	}
+	clean := cleanSummaryText
 	detail := "browser " + a.Action
-	if a.IsSession() {
+	if a.Action == "navigate" || a.Action == "snapshot" || a.Action == "click" {
 		detail += " via firefox"
 	}
 	switch a.Action {
-	case "extract", "navigate":
+	case "extract", "auto", "navigate":
 		if strings.HasPrefix(strings.ToLower(a.URL), "data:") {
 			detail += " data:text/html (inline)"
 		} else if u, err := url.Parse(a.URL); err == nil && u.Host != "" {
@@ -602,6 +673,9 @@ func browserSummary(argsJSON string) string {
 		detail += " on current Firefox tab"
 	case "snapshot":
 		detail += " of current Firefox tab"
+	}
+	if a.Action == "auto" {
+		detail += " (tries headless, then the Firefox session, then a real browser window)"
 	}
 	return detail
 }
@@ -1177,7 +1251,7 @@ func (g *Gate) check(ctx context.Context, tool, args string) (bool, string, stri
 	if g.rules != nil {
 		if action, ok := g.rules.LookupForChat(chatID, tool); ok {
 			if action == ActionAllow {
-				if !unattended && !browserSessionAction(tool, args) {
+				if !unattended && !sessionSensitiveCall(tool, args) {
 					return true, "", "rule"
 				}
 				// Browser session actions fall through to the
@@ -1344,7 +1418,7 @@ func (g *Gate) applyResult(tool, args string, chatID int64, res pendingResult) (
 		// approves this call only: persisting it would extend
 		// standing approval to the logged-in browser (and
 		// mislead — session actions ignore allow rules anyway).
-		if *res.persist == ActionAllow && browserSessionAction(tool, args) {
+		if *res.persist == ActionAllow && sessionSensitiveCall(tool, args) {
 			res.persist = nil
 		} else if chatID != 0 {
 			_ = g.rules.SetForChat(chatID, tool, *res.persist)

@@ -263,6 +263,7 @@ var deferredCatalogPurpose = map[string]string{
 	"ground":            "map screen elements with numbers for precise clicking",
 	"image_generate":    "generate an image from a text prompt (needs image provider config)",
 	"input":             "move, click, scroll, drag, type, or press keys on the desktop",
+	"launch":            "open an app, file or URL on the desktop with fallbacks",
 	"screenshot":        "take a desktop screenshot the model can see",
 	"self_setup":        "check missing machine capabilities and propose owner-run setup",
 	"subagent_list":     "list subagent tasks and their status",

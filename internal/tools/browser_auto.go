@@ -1,0 +1,106 @@
+// Package tools — browser auto: one call, ordered modes, honest
+// report (owner order 2026-12-14).
+//
+//  1. headless one-shot Chromium (extract, the SSRF-guarded path)
+//  2. the operator's logged-in Firefox session (WebDriver BiDi,
+//     only when browser.session.enabled)
+//  3. a real browser window opened through the launch chain
+//     (xdg-open → gio open → a browser binary → shell nohup)
+//
+// Each mode is tried at most once per call; the reply says which
+// mode worked and, on total failure, names every mode that was
+// tried plus the next step. Auto is NOT extract: it is classified
+// as a session action by the approval gate, so it prompts on every
+// call (an "always allow" earned by extract never covers it).
+package tools
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/irfan/orion/internal/browserargs"
+)
+
+func (t *browserTool) executeAuto(ctx context.Context, a browserargs.Args) (ToolResult, error) {
+	if a.Action != "auto" {
+		return ToolResult{}, t.sessionError("invalid_args", "auto called with action %q", a.Action)
+	}
+	var attempts []string
+
+	headless, err := t.executeExtract(ctx, a)
+	if err == nil {
+		return ToolResult{Text: "Browser auto: headless extract worked.\n" + headless}, nil
+	}
+	if autoGuardRefusal(err) {
+		return ToolResult{}, autoDenied(err)
+	}
+	attempts = append(attempts, "headless extract: "+autoErrLine(err))
+
+	sessionReason := "not enabled (browser.session.enabled is false)"
+	if t.deps.SessionEnabled {
+		sa := a
+		sa.Action = "navigate"
+		res, serr := t.executeSession(ctx, sa)
+		if serr == nil {
+			return ToolResult{Text: "Browser auto: headless extract failed (" + autoErrLine(err) +
+				"); the Firefox session worked.\n" + res.Text}, nil
+		}
+		if autoGuardRefusal(serr) {
+			return ToolResult{}, autoDenied(serr)
+		}
+		sessionReason = autoErrLine(serr)
+		attempts = append(attempts, "firefox session: "+sessionReason)
+	} else {
+		attempts = append(attempts, "firefox session: "+sessionReason)
+	}
+
+	msg, lerr := t.launchURL(ctx, a.URL)
+	if lerr == nil {
+		return ToolResult{Text: fmt.Sprintf(
+			"Browser auto: headless extract failed (%s); the Firefox session was not usable (%s); opened the URL in a real browser window instead: %s. Use screenshot or ground to see it; if Firefox BiDi is running, browser action=snapshot reads the tab.",
+			autoErrLine(err), sessionReason, msg)}, nil
+	}
+	attempts = append(attempts, "real browser window: "+autoErrLine(lerr))
+
+	return ToolResult{}, &ToolError{Tool: t.Name(), Kind: "execution", Err: fmt.Errorf(
+		"browser auto failed for %s. tried: %s. next: check the URL with web_fetch (the page may be unreachable), or open it with shell_exec (xdg-open) and confirm with screenshot/ground; fix the browser config (browser.enabled / browser.session.enabled) before retrying; do not repeat this exact call with the same url",
+		redactBrowserURL(a.URL), strings.Join(attempts, " | "))}
+}
+
+// autoErrLine flattens a tool error to a one-line, bounded reason
+// for the attempts list (never a wall of text in the result).
+func autoErrLine(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return "timed out/cancelled"
+	}
+	msg = strings.ReplaceAll(strings.ReplaceAll(msg, "\n", " "), "\r", " ")
+	msg = strings.TrimSpace(msg)
+	if len(msg) > 240 {
+		msg = msg[:240] + "…"
+	}
+	return msg
+}
+
+// autoGuardRefusal reports whether err is a guard/SSRF refusal
+// (ToolError kind "denied"): such a refusal is terminal for the
+// auto ladder — falling back to the session or to a real browser
+// window would route around the guard (Muse #1 review round 1, P2).
+func autoGuardRefusal(err error) bool {
+	var te *ToolError
+	return errors.As(err, &te) && te.Kind == "denied"
+}
+
+// autoDenied is the terminal error for a guard refusal: honest,
+// names the refusal, says no fallback was attempted and tells the
+// model not to retry the same call.
+func autoDenied(err error) error {
+	return &ToolError{Tool: "browser", Kind: "denied", Err: fmt.Errorf(
+		"browser auto refused by the guard: %s. This refusal is terminal — no fallback mode (Firefox session, real browser window) was tried, because a guard refusal must not be routed around. Fix the URL/target; do not repeat this call",
+		autoErrLine(err))}
+}

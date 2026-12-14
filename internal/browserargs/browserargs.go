@@ -64,7 +64,7 @@ const (
 // navigate/snapshot/click against the first Firefox tab only:
 // no type, no session screenshot, no engine or tab selection.
 type Args struct {
-	Action   string // extract|navigate|snapshot|click
+	Action   string // extract|auto|navigate|snapshot|click
 	URL      string // extract/navigate, trimmed
 	Selector string // click target (exactly one of Selector/Text)
 	Text     string
@@ -80,6 +80,7 @@ func (a Args) IsSession() bool { return a.Action != "extract" }
 // field can ride along hidden from the approval card.
 var allowed = map[string]map[string]bool{
 	"extract":  {"action": true, "url": true, "max_chars": true, "wait_ms": true},
+	"auto":     {"action": true, "url": true, "max_chars": true, "wait_ms": true},
 	"navigate": {"action": true, "url": true, "max_chars": true, "wait_ms": true},
 	"snapshot": {"action": true, "max_chars": true, "wait_ms": true},
 	"click":    {"action": true, "selector": true, "text": true, "wait_ms": true},
@@ -163,7 +164,7 @@ func Parse(raw []byte) (Args, error) {
 	}
 	fields, ok := allowed[a.Action]
 	if !ok {
-		return Args{}, fmt.Errorf("unknown action %q: use extract, navigate, snapshot or click (there is no type, session-screenshot or arbitrary-JavaScript action)", a.Action)
+		return Args{}, fmt.Errorf("unknown action %q: use extract, auto, navigate, snapshot or click (there is no type, session-screenshot or arbitrary-JavaScript action)", a.Action)
 	}
 	for key := range seen {
 		if !fields[key] {
@@ -177,7 +178,7 @@ func Parse(raw []byte) (Args, error) {
 		a.MaxChars = n
 	}
 	switch a.Action {
-	case "extract", "navigate", "click":
+	case "extract", "auto", "navigate", "click":
 		a.WaitMs = DefaultWaitMs
 	}
 	if n, ok := ints["wait_ms"]; ok {
@@ -187,7 +188,7 @@ func Parse(raw []byte) (Args, error) {
 		a.WaitMs = n
 	}
 	switch a.Action {
-	case "extract", "navigate":
+	case "extract", "auto", "navigate":
 		if a.URL == "" {
 			return Args{}, fmt.Errorf("%s needs url", a.Action)
 		}
@@ -257,10 +258,10 @@ func validateURL(action, raw string) error {
 	if u != nil {
 		scheme = strings.ToLower(u.Scheme)
 	}
-	if err != nil || (scheme != "https" && !(action == "extract" && scheme == "http")) {
+	if err != nil || (scheme != "https" && !((action == "extract" || action == "auto") && scheme == "http")) {
 		return fmt.Errorf("url must be public %s%s", map[string]string{
-			"extract": "http/https", "navigate": "https"}[action], map[string]string{
-			"extract": " or inline data:text/html", "navigate": " or about:blank"}[action])
+			"extract": "http/https", "auto": "http/https", "navigate": "https"}[action], map[string]string{
+			"extract": " or inline data:text/html", "auto": "", "navigate": " or about:blank"}[action])
 	}
 	if u.Host == "" || u.Opaque != "" {
 		return fmt.Errorf("url has no host; give the canonical https://host/ form")

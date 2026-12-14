@@ -169,10 +169,20 @@ type browserTool struct {
 	// A field so tests can substitute the fake CDP server; the
 	// production value is launchBrowser.
 	start func(ctx context.Context, binary, profileDir string, noSandbox bool) (*browserProcess, error)
+	// launchURL opens a URL in a real browser window (the auto
+	// ladder's last step). A field so tests never spawn a browser.
+	launchURL func(ctx context.Context, rawURL string) (string, error)
 }
 
 func newBrowserTool(deps BrowserDeps, trusted []*net.IPNet) (*browserTool, error) {
-	return &browserTool{deps: deps, trusted: trusted, start: launchBrowser}, nil
+	return &browserTool{deps: deps, trusted: trusted, start: launchBrowser, launchURL: browserLaunchURL}, nil
+}
+
+// browserLaunchURL is the real-browser-window fallback used by the
+// auto ladder: the launch tool's URL chain.
+func browserLaunchURL(ctx context.Context, rawURL string) (string, error) {
+	lt := newLaunchTool()
+	return lt.launchTarget(ctx, "url", rawURL, nil, 1500)
 }
 
 func (t *browserTool) Name() string { return "browser" }
@@ -195,7 +205,7 @@ func (t *browserTool) Definition() model.ToolDefinition {
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"action":   str("extract (default, one-shot headless) | navigate | snapshot | click (existing Firefox session)."),
+				"action":   str("extract (default, one-shot headless) | auto (headless → Firefox session → real browser window, with fallbacks) | navigate | snapshot | click (existing Firefox session)."),
 				"url":      str("Public https URL for navigate; public http/https for extract (inline data:text/html extract only)."),
 				"selector": str("CSS selector of the element to click (from snapshot). Exactly one of selector/text."),
 				"text":     str("Visible text (or label/placeholder) of the element to click. Exactly one of selector/text."),
@@ -231,6 +241,9 @@ func (t *browserTool) ExecuteResult(ctx context.Context, args json.RawMessage) (
 	if a.Action == "extract" {
 		text, err := t.executeExtract(ctx, a)
 		return ToolResult{Text: text}, err
+	}
+	if a.Action == "auto" {
+		return t.executeAuto(ctx, a)
 	}
 	return t.executeSession(ctx, a)
 }

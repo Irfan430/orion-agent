@@ -390,6 +390,7 @@ type bidiConn struct {
 	subscribed bool
 	closeOnce  sync.Once
 	mu         sync.Mutex
+	ownSession bool // session.new succeeded: the session is ours to end on close
 	blockedCtx map[string]bool // contexts that sent blocked requests
 	// failedCtx: contexts whose request was failed as
 	// non-public (or verdict slots exhausted under flood).
@@ -469,6 +470,19 @@ func (c *bidiConn) close() {
 			// state is sacrificed only in this already-failed
 			// teardown; the browser/tab stay open.
 			c.neutralise(c.blockedCtx)
+		}
+		// End the BiDi session we created. Firefox keeps a session
+		// alive after the socket closes and then refuses every later
+		// session.new with "Maximum number of active sessions" (live
+		// check 2026-12-14, Firefox 8763: a second snapshot call
+		// could not connect until the browser was restarted). Ending
+		// our own session makes the next call work; a session that
+		// was already there (session.new refused, reused via
+		// getTree) is never ended — not ours.
+		if c.ownSession {
+			endCtx, endCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_, _ = c.client.call(endCtx, "session.end", map[string]any{})
+			endCancel()
 		}
 		c.client.close()
 	})
@@ -584,6 +598,9 @@ func connectBiDi(ctx, handlerCtx context.Context, port int, guard *browserGuard,
 	_, sessionErr := client.call(ctx, "session.new", map[string]any{
 		"capabilities": map[string]any{},
 	})
+	if sessionErr == nil {
+		conn.ownSession = true
+	}
 	raw, err := client.call(ctx, "browsingContext.getTree", map[string]any{})
 	if err != nil {
 		if sessionErr != nil {

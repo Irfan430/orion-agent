@@ -109,7 +109,11 @@
   // BiDi; optional "firefox_bidi_port" overrides 9222). Actions
   // are navigate/snapshot/click on the first tab only — no type,
   // session screenshot, Chromium CDP session, or engine/tab
-  // selection. Loopback only; Orion never launches, closes or
+  // selection. action "auto" takes a public http/https URL and
+  // tries in order: one-shot headless extract, the Firefox session
+  // (when enabled), then a real browser window through the launch
+  // chain; it is a session-class action (prompts every time) and
+  // names every mode it tried in its failure. Loopback only; Orion never launches, closes or
   // kills Firefox. Every session action prompts for approval
   // (an "always allow" rule never covers it; snapshot/click cards
   // name the current Firefox tab, whose host the gate cannot

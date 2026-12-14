@@ -137,6 +137,7 @@ var externalErrorTools = map[string]bool{
 	"ground":            true,
 	"image_generate":    true,
 	"input":             true,
+	"launch":            true,
 	"process_list":      true,
 	"screenshot":        true,
 	"self_setup":        true,

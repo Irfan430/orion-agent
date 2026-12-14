@@ -78,7 +78,7 @@ func TestToolSearchCoreDefinitions(t *testing.T) {
 		}
 	}
 	// Nothing deferred may leak into the core set.
-	for _, name := range []string{"ask_user_question", "glob", "process_list", "input", "ground", "screenshot", "image_generate", "text_to_speech", "browser", "code_exec", "cron_schedule", "cron_once", "task_create", "todo_write", "enter_plan_mode", "subagent_spawn"} {
+	for _, name := range []string{"ask_user_question", "glob", "process_list", "input", "ground", "screenshot", "image_generate", "text_to_speech", "browser", "launch", "code_exec", "cron_schedule", "cron_once", "task_create", "todo_write", "enter_plan_mode", "subagent_spawn"} {
 		if got[name] {
 			t.Fatalf("CoreDefinitions() must not contain deferred tool %q", name)
 		}
@@ -89,8 +89,8 @@ func TestToolSearchCoreDefinitions(t *testing.T) {
 	// M-C9d, P2-8d; cron_once in M-F4, P3-5; ask_user_question,
 	// glob and process_list in token-cut slice A).
 	def := reg.DeferredDefinitions()
-	if len(def) != 27 {
-		t.Fatalf("DeferredDefinitions() = %d tools, want 27", len(def))
+	if len(def) != 28 {
+		t.Fatalf("DeferredDefinitions() = %d tools, want 28", len(def))
 	}
 }
 

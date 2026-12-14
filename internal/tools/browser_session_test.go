@@ -257,11 +257,17 @@ func TestBrowserSessionBiDiSnapshotRedacts(t *testing.T) {
 			t.Errorf("snapshot script contains banned %q", banned)
 		}
 	}
-	// Never end the user's session / close their browser.
-	for _, banned := range []string{"session.end", "browser.close", "browsingContext.close"} {
+	// Close nothing on the user's browser. session.end IS ours to
+	// call when session.new succeeded (live Firefox keeps the session
+	// after the socket closes and refuses later ones otherwise) —
+	// see TestBrowserSessionEndsOwnSessionOnly.
+	for _, banned := range []string{"browser.close", "browsingContext.close"} {
 		if strings.Contains(f.joined(), banned) {
 			t.Errorf("called %s on the user's browser", banned)
 		}
+	}
+	if !strings.Contains(f.joined(), "session.end") {
+		t.Errorf("own session was not ended (calls=%q): the next session.new would hit Firefox's active-session limit", f.joined())
 	}
 }
 
@@ -405,5 +411,31 @@ func TestBrowserSessionPrivateCurrentPageRefused(t *testing.T) {
 	}
 	if !strings.Contains(out, "example.com") {
 		t.Fatalf("out = %q", out)
+	}
+}
+
+// TestBrowserSessionEndsOwnSessionOnly (live check 2026-12-14):
+// a session.new that succeeded is ours and must be ended before the
+// socket closes, or Firefox refuses every later session.new with
+// "Maximum number of active sessions"; a pre-existing session that
+// session.new refused (reused via getTree) must never be ended.
+func TestBrowserSessionEndsOwnSessionOnly(t *testing.T) {
+	f := newFakeBiDi(t)
+	tool := sessionTool(f.port(t))
+	if _, err := tool.Execute(context.Background(), json.RawMessage(`{"action":"snapshot"}`)); err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	if !strings.Contains(f.joined(), "session.end") {
+		t.Errorf("own session not ended: calls=%q", f.joined())
+	}
+
+	f2 := newFakeBiDi(t)
+	f2.sessionNewErr = true
+	tool2 := sessionTool(f2.port(t))
+	if _, err := tool2.Execute(context.Background(), json.RawMessage(`{"action":"snapshot"}`)); err != nil {
+		t.Fatalf("snapshot with existing session: %v", err)
+	}
+	if strings.Contains(f2.joined(), "session.end") {
+		t.Errorf("ended a session that session.new refused (not ours): calls=%q", f2.joined())
 	}
 }

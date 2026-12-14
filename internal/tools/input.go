@@ -1123,7 +1123,7 @@ func (t *inputTool) readCursor(ctx context.Context) (inputCursorOutput, error) {
 	}
 	raw, err := t.runKWinHelper(ctx, helperPath)
 	if err != nil {
-		return inputCursorOutput{}, fmt.Errorf("cannot read the cursor position (KWin oracle): %v", err)
+		return inputCursorOutput{}, fmt.Errorf("cannot read the cursor position (KWin oracle): %v%s", err, inputDesktopHint())
 	}
 	var out inputCursorOutput
 	if err := json.Unmarshal(raw, &out); err != nil {
@@ -1918,7 +1918,7 @@ func (t *inputTool) revalidateSnapshotElement(ctx context.Context, snapshotID st
 	}
 	cur, err := t.readCursor(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("cannot re-check element %d (%s %q) before the click: the KWin oracle failed (%v) — ground again", elementID, want.Role, want.Name, err)
+		return nil, fmt.Errorf("cannot re-check element %d (%s %q) before the click: the KWin oracle failed (%v) — ground again%s", elementID, want.Role, want.Name, err, inputDesktopHint())
 	}
 	if len(cur.Windows) > 0 {
 		applyWindowOffsets(tree, matchKWinWindows(tree, cur.Windows))
@@ -2666,7 +2666,7 @@ func (t *inputTool) focusIdentity(ctx context.Context) (id focusIdentity, sensCa
 	}
 	tree, _, terr := t.ground.atspiTree(ctx)
 	if terr != nil || tree == nil || tree.FocusedWindow == nil || tree.FocusedWindow.Title == "" {
-		return focusIdentity{}, sensCat, kwinUnverified, fmt.Errorf("KWin oracle unavailable and no accessibility tree names a focused window")
+		return focusIdentity{}, sensCat, kwinUnverified, fmt.Errorf("KWin oracle unavailable and no accessibility tree names a focused window%s", inputDesktopHint())
 	}
 	return focusIdentity{known: true, title: tree.FocusedWindow.Title}, sensCat, kwinUnverified, nil
 }
@@ -2929,4 +2929,17 @@ func (t *inputTool) checkRateLimit() error {
 	}
 	t.lastCall = now
 	return nil
+}
+
+// inputDesktopHint is the actionable next step when the KWin
+// oracle (cursor position / window geometry) is unavailable on a
+// non-Plasma desktop. On GNOME/Wayland, launching things is the
+// launch tool's job, not cursor input: a KWin-only gate must not
+// hard-fail the model without telling it where to go (owner
+// incident 2026-12-14 22:02 — 171k tokens burned on this error).
+func inputDesktopHint() string {
+	if desktopKind(os.Getenv("XDG_CURRENT_DESKTOP")) == "non-plasma" {
+		return " — this session is not KDE Plasma (KWin is not available): open apps/files/URLs with the launch tool (or shell_exec), and read the screen with screenshot/ground; do not use input clicks on desktop icons to launch things here"
+	}
+	return ""
 }

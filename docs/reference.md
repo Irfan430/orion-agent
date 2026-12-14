@@ -64,7 +64,8 @@ cron_enable re-enables a disabled recurring job), `screenshot` (capture the
 desktop and return the image to the model; read-only, no input;
 refuses on sensitive windows and in unattended turns; backend chain
 spectacle/grim/gnome-screenshot/scrot detected per session —
-`docs/screenshot-wayland.md`), `self_setup` (probe machine capabilities — screenshot backend, /dev/uinput, ydotoold socket — and propose owner-run setup commands for anything missing, plus a sudoers rule only where one can be genuinely scoped to a single exact command (uinput is owner-command only); read-only, never asks for a sudo password), `ground` (ground the screen: numbered-marker
+`docs/screenshot-wayland.md`), `launch` (open an app, file or URL on the desktop with an ordered fallback chain — for an app: its desktop entry (Exec), gtk-launch, flatpak run, snap run, the binary on PATH, then shell nohup; for a file or URL: xdg-open, gio open, a browser binary, bare nohup; detached start (setsid, stdio on /dev/null), verifies a process appeared in /proc or reports unverified, names every method tried on failure with an actionable next step, and never uses cursor-input clicks on icons to launch; deferred and approval-gated as a destructive tool),
+`self_setup` (probe machine capabilities — screenshot backend, /dev/uinput, ydotoold socket — and propose owner-run setup commands for anything missing, plus a sudoers rule only where one can be genuinely scoped to a single exact command (uinput is owner-command only); read-only, never asks for a sudo password), `ground` (ground the screen: numbered-marker
 screenshot plus the exact name/role/bounding box of every interactive element; read-only; stale
 snapshots are refused), `input` (move the cursor, click, type or press a key on the desktop; gated as
 destructive; refuses on sensitive windows and in unattended turns), `image_generate`
@@ -83,6 +84,9 @@ piper — saved as a WAV under `~/Music/orion-generated` for
 `"enabled": true` in the text_to_speech config section), `browser` (open a page in a
 one-shot headless Chromium via CDP and return its title, visible
 text and links — for JS-rendered pages web_fetch cannot read;
+action auto takes a public http/https URL and falls back in order:
+headless extract, the Firefox session when enabled, then a real
+browser window through the launch chain, naming what it tried;
 throwaway profile per call, fixed extraction script, SSRF guard
 with per-request interception so loopback/private targets stay
 unreachable; deferred and approval-gated as a destructive
