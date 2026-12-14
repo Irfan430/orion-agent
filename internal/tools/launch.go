@@ -79,7 +79,7 @@ type launchTool struct {
 	mu sync.Mutex // serialises attempts (a launch is a user-visible action)
 
 	// Seams, overridable in tests. Defaults run the real system.
-	start    func(cmd string, args []string, extraEnv []string) (int, error)
+	start func(cmd string, args []string, extraEnv []string) (int, error)
 	// startShell runs one POSIX-sh script that must echo the
 	// background pid on success (the nohup fallback): unlike a
 	// detached /bin/sh start, it reports "command not found" as an
@@ -87,13 +87,13 @@ type launchTool struct {
 	// 2026-12-14: a missing app must not report "launched").
 	startShell func(ctx context.Context, script string) (int, error)
 	lookPath   func(string) (string, error)
-	readDir  func(string) ([]os.DirEntry, error)
-	readFile func(string) ([]byte, error)
-	stat     func(string) (os.FileInfo, error)
-	procScan func() []launchProc
-	now      func() time.Time
-	runQuery func(ctx context.Context, name string, args ...string) (string, error)
-	getenv   func(string) string
+	readDir    func(string) ([]os.DirEntry, error)
+	readFile   func(string) ([]byte, error)
+	stat       func(string) (os.FileInfo, error)
+	procScan   func() []launchProc
+	now        func() time.Time
+	runQuery   func(ctx context.Context, name string, args ...string) (string, error)
+	getenv     func(string) string
 }
 
 type launchProc struct {
@@ -106,13 +106,13 @@ func newLaunchTool() *launchTool {
 		start:      launchStartDetached,
 		startShell: launchStartShell,
 		lookPath:   exec.LookPath,
-		readDir:  os.ReadDir,
-		readFile: os.ReadFile,
-		stat:     os.Stat,
-		procScan: launchScanProcs,
-		now:      time.Now,
-		runQuery: launchRunQuery,
-		getenv:   os.Getenv,
+		readDir:    os.ReadDir,
+		readFile:   os.ReadFile,
+		stat:       os.Stat,
+		procScan:   launchScanProcs,
+		now:        time.Now,
+		runQuery:   launchRunQuery,
+		getenv:     os.Getenv,
 	}
 }
 

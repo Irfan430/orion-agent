@@ -24,7 +24,7 @@ func TestReviewCardJointRedactionSplitLexeme(t *testing.T) {
 	p := review.Proposal{
 		ID: "rev-0123456789abcdef01234567", Kind: review.KindMemory,
 		Title: "pass", Description: "note",
-		Body: "word rotation happens monthly for the team.",
+		Body:       "word rotation happens monthly for the team.",
 		MemoryType: "user", SessionID: "s1", Confidence: 0.9,
 		Status: review.StatusPending,
 	}
@@ -86,7 +86,7 @@ func TestReviewCardTooLongHasNoApprove(t *testing.T) {
 	p := review.Proposal{
 		ID: "rev-0123456789abcdef01234567", Kind: review.KindMemory,
 		Title: "Long note", Description: "long",
-		Body: strings.Repeat("The user likes long detailed notes about gardening. ", 120),
+		Body:       strings.Repeat("The user likes long detailed notes about gardening. ", 120),
 		MemoryType: "user", SessionID: "s1", Confidence: 0.9,
 		Status: review.StatusPending,
 	}

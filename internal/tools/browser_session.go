@@ -426,7 +426,7 @@ type bidiConn struct {
 	subscribed bool
 	closeOnce  sync.Once
 	mu         sync.Mutex
-	ownSession bool // session.new succeeded: the session is ours to end on close
+	ownSession bool            // session.new succeeded: the session is ours to end on close
 	blockedCtx map[string]bool // contexts that sent blocked requests
 	// failedCtx: contexts whose request was failed as
 	// non-public (or verdict slots exhausted under flood).
