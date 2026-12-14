@@ -262,10 +262,10 @@ func TestSetupProposalsOnlyForMissing(t *testing.T) {
 
 func TestSetupProposalScreenshotCommandMatchesDesktop(t *testing.T) {
 	cases := []struct{ desktop, want string }{
-		{"GNOME", "sudo apt install -y gnome-screenshot"},
+		{"GNOME", "sudo apt install -y xdg-desktop-portal xdg-desktop-portal-gnome libglib2.0-bin"},
 		{"KDE", "sudo apt install -y spectacle"},
 		{"sway", "sudo apt install -y grim"},
-		{"", "sudo apt install -y gnome-screenshot"},
+		{"", "sudo apt install -y xdg-desktop-portal xdg-desktop-portal-gnome libglib2.0-bin"},
 	}
 	for _, c := range cases {
 		p := fakeProbes(nil, nil, nil)

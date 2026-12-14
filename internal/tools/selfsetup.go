@@ -152,7 +152,7 @@ func probeScreenshotBackend(p capabilityProbes) capabilityStatus {
 	}
 	var unusable, checked []string
 	for _, b := range captureBackends {
-		path, err := p.lookPath(b.name)
+		path, err := p.lookPath(b.binaryName())
 		if !backendSupports(b, session) {
 			if err == nil && path != "" {
 				unusable = append(unusable, b.name)
@@ -161,8 +161,15 @@ func probeScreenshotBackend(p capabilityProbes) capabilityStatus {
 		}
 		checked = append(checked, b.name)
 		if err == nil && path != "" {
-			return capabilityStatus{ID: capScreenshotBackend, Present: true,
-				Detail: "screenshot backend present for this " + session + " session: " + b.name + " (" + path + ")"}
+			detail := "screenshot backend present for this " + session + " session: " + b.name + " (" + path + ")"
+			if b.name == "portal" {
+				// gdbus on PATH is not proof the portal
+				// service offers Screenshot; the capture
+				// chain probes the interface per call and
+				// falls through when it is absent.
+				detail += "; the portal Screenshot interface itself is verified at capture time"
+			}
+			return capabilityStatus{ID: capScreenshotBackend, Present: true, Detail: detail}
 		}
 	}
 	detail := "no screenshot backend for this " + session + " session on PATH (checked " +
@@ -234,9 +241,12 @@ func setupProposals(statuses []capabilityStatus, p capabilityProbes) []setupProp
 	return out
 }
 
-// screenshotPackage picks the capture tool for the owner's desktop:
-// KDE→spectacle, wlroots→grim, everything else→gnome-screenshot
-// (the proven GNOME/Ubuntu default).
+// screenshotPackage picks the capture route for the owner's
+// desktop: KDE→spectacle, wlroots→grim, everything else→the
+// portal Screenshot packages (GNOME Shell denies the Screenshot
+// D-Bus API gnome-screenshot uses, so on GNOME/Ubuntu the
+// sanctioned route is xdg-desktop-portal + its GNOME backend +
+// gdbus from libglib2.0-bin).
 func screenshotPackage(p capabilityProbes) string {
 	desktop := strings.ToLower(p.getenv("XDG_CURRENT_DESKTOP"))
 	switch {
@@ -246,7 +256,7 @@ func screenshotPackage(p capabilityProbes) string {
 		strings.Contains(desktop, "wlroots"):
 		return "grim"
 	default:
-		return "gnome-screenshot"
+		return "xdg-desktop-portal xdg-desktop-portal-gnome libglib2.0-bin"
 	}
 }
 

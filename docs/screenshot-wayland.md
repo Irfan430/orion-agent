@@ -23,8 +23,31 @@ through instead of blocking the tool:
 |---|---|---|---|
 | `spectacle` | KDE Plasma | Wayland, X11 | `spectacle -b -n -o <file>` |
 | `grim` | wlroots (sway, Hyprland, …) | Wayland only | `grim -t png <file>` |
+| `portal` | any with xdg-desktop-portal (preferred on GNOME) | Wayland, X11 | `org.freedesktop.portal.Screenshot` via the Python `gi` helper |
 | `gnome-screenshot` | GNOME | Wayland, X11 | `gnome-screenshot -f <file>` |
 | `scrot` | any | X11 only | `scrot <file>` |
+
+The portal backend is the one-shot `org.freedesktop.portal.Screenshot`
+interface (version 2). Probe by introspecting the portal object with
+`gdbus` for the Screenshot interface; the call + wait runs in the
+embedded Python `gi` helper `portal_screenshot.py` on one Gio bus
+connection, because the portal sends the `Request.Response` signal
+**unicast to the caller's unique bus name** — a separate `gdbus monitor`
+process can never receive it (the first implementation did exactly that
+and timed out live). The helper prints one JSON line `{code, uri}`; the
+returned `file://` URI is copied into the raw capture path under the same
+size bound and the portal's own copy is removed when it lives under the
+home dir. It exists because GNOME Shell denies the
+`org.gnome.Shell.Screenshot` D-Bus API that `gnome-screenshot` uses, so
+on GNOME the portal is the sanctioned route and is tried first;
+`gnome-screenshot` remains the fall-through when the portal is absent or
+its consent dialog is declined (response 1). The desktop may show its
+own consent dialog for a portal capture — that gate is the desktop's,
+on top of Orion's approval and sensitive-window gates. The portal
+capture bound is 60 s (a dialog waits for a human); `ground`'s whole-
+grounding budget is 30 s, so a ground-embedded portal capture is cut by
+that tighter deadline. This is not portal ScreenCast/PipeWire streaming
+(below), which remains unvendored.
 
 Session kind: `wayland` when `WAYLAND_DISPLAY` is set — even if
 `DISPLAY` is also set, because that `DISPLAY` is XWayland and an X11-only
@@ -38,7 +61,14 @@ changes how pixels are obtained, never what is allowed:
   refused outright in unattended/cron turns;
 - sensitive-window check before any capture (password manager / bank /
   payment / OTP window focused or visible ⇒ refusal naming only the
-  category), fail-closed when no window list can be read;
+  category), fail-closed when no window list can be read where a
+  source is expected to answer (X11, Plasma/unknown Wayland via KWin);
+  on a known non-Plasma Wayland desktop the `xdotool` list is advisory
+  — with only native Wayland windows open it errors, which is the
+  normal desktop shape, so the capture proceeds labelled
+  `sensitive_check: "partial"` instead of refusing blind (a sensitive
+  title it can see still refuses). A fail-closed denial names the
+  source that failed and why;
 - shared capture budget (min 1 s between captures, per-turn and
   per-hour caps) — one charge covers the whole fall-through chain.
   The charge happens at the budget gate, before probing: a call
@@ -89,8 +119,9 @@ Orion, for two concrete reasons:
 
 Fallback guidance: install your desktop's capture tool from the table
 above (`spectacle` on KDE, `grim` on sway/Hyprland,
-`gnome-screenshot` on GNOME, `scrot` on X11) and the tool works with no
-dialog. If a future milestone needs continuous capture, that is when
+`xdg-desktop-portal` + `gdbus` or `gnome-screenshot` on GNOME, `scrot`
+on X11); the desktop tools work with no dialog, the portal may show
+the desktop's consent dialog. If a future milestone needs continuous capture, that is when
 the PipeWire consumer earns its build cost — behind these same
 sensitive-window and approval gates, with bounded frame size/format.
 

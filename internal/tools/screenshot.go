@@ -17,8 +17,14 @@
 //     portal dialog (M0/M1 live probes). The routine path on KDE.
 //  2. grim — wlroots compositors (sway, Hyprland, …) via
 //     wlr-screencopy, Wayland only.
-//  3. gnome-screenshot — GNOME (Wayland + X11).
-//  4. scrot — X11 only; never run on Wayland (it would capture the
+//  3. portal — org.freedesktop.portal.Screenshot via the Python gi
+//     helper (screenshot_portal.go). Preferred on GNOME, where GNOME
+//     Shell denies the Screenshot D-Bus API gnome-screenshot
+//     uses; fall-through elsewhere. May show the desktop's own
+//     consent dialog.
+//  4. gnome-screenshot — GNOME (Wayland + X11), fall-through
+//     where the portal is absent or declined.
+//  5. scrot — X11 only; never run on Wayland (it would capture the
 //     XWayland root, not the desktop).
 //
 // Every backend writes a PNG into Orion's 0700 screenshot dir
@@ -279,6 +285,9 @@ type screenshotTool struct {
 	activeWindow func(ctx context.Context) (string, error)
 	cursor       func(ctx context.Context) (cursorPos, bool)
 	screenLocked func(ctx context.Context) (locked bool, checked bool)
+	// portalCapture runs the portal Screenshot exchange and
+	// writes the PNG to the raw path (screenshot_portal.go).
+	portalCapture func(ctx context.Context, rawPath string) error
 }
 
 func newScreenshotTool() *screenshotTool {
@@ -310,6 +319,7 @@ func newScreenshotToolWithBudget(budget *CaptureBudget, owner bool) *screenshotT
 	t.activeWindow = t.defaultActiveWindow
 	t.cursor = t.defaultCursor
 	t.screenLocked = t.defaultScreenLocked
+	t.portalCapture = t.defaultPortalCapture
 	return t
 }
 
@@ -381,7 +391,7 @@ func truncateForError(s string) string {
 func (t *screenshotTool) Name() string { return "screenshot" }
 
 func (t *screenshotTool) Description() string {
-	return "Take a screenshot of the desktop and return it as an image the model can see (on a text-only main model the capture is instead described by the configured aux vision model and returned as text), with a JSON summary (focused window, numeric cursor position, file). Read-only on the desktop: it takes no input and changes nothing on screen. DISCLOSURE: the captured image is sent to the model provider (data leaves this machine) — this call is gated and needs approval. The pointer is NOT visible in the screenshot image on this machine — use the numeric cursor position in the JSON, never look for the pointer in the picture. Refuses when a password manager, bank/payment app or one-time-code dialog is focused or visible (native Wayland windows included via KWin on Plasma and on unclassifiable Wayland desktops, which fail closed if KWin cannot verify), and never runs in unattended (cron) turns. With send_to_user:true the capture is also staged to ~/Pictures/orion-screenshots and the summary carries media_tag — put that MEDIA: line in your reply to send the screenshot to the user; if staging or MEDIA sendability fails the summary carries media_error instead and no tag is promised. Backends: the desktop's own capture tool, detected per call — spectacle (KDE), grim (wlroots Wayland), gnome-screenshot (GNOME), scrot (X11) — with fall-through when one cannot capture on this compositor; portal ScreenCast/PipeWire is not supported yet (it needs a portal dialog click per session)."
+	return "Take a screenshot of the desktop and return it as an image the model can see (on a text-only main model the capture is instead described by the configured aux vision model and returned as text), with a JSON summary (focused window, numeric cursor position, file). Read-only on the desktop: it takes no input and changes nothing on screen. DISCLOSURE: the captured image is sent to the model provider (data leaves this machine) — this call is gated and needs approval. The pointer is NOT visible in the screenshot image on this machine — use the numeric cursor position in the JSON, never look for the pointer in the picture. Refuses when a password manager, bank/payment app or one-time-code dialog is focused or visible (native Wayland windows included via KWin on Plasma and on unclassifiable Wayland desktops, which fail closed if KWin cannot verify), and never runs in unattended (cron) turns. With send_to_user:true the capture is also staged to ~/Pictures/orion-screenshots and the summary carries media_tag — put that MEDIA: line in your reply to send the screenshot to the user; if staging or MEDIA sendability fails the summary carries media_error instead and no tag is promised. Backends: the desktop's own capture route, detected per call — spectacle (KDE), grim (wlroots Wayland), the xdg-desktop-portal Screenshot interface (preferred on GNOME, where the desktop may show its own consent dialog), gnome-screenshot (GNOME fall-through), scrot (X11) — with fall-through when one cannot capture on this compositor; portal ScreenCast/PipeWire streaming is not supported yet (it needs a portal dialog click per session)."
 }
 
 func (t *screenshotTool) Definition() model.ToolDefinition {
@@ -567,10 +577,10 @@ func (t *screenshotTool) executeResult(ctx context.Context, args json.RawMessage
 		// hardcoded "ok" (M-J1 fix round 2, P2-3).
 		sensitiveCheck = label
 	} else {
-		var sensitiveErr string
-		sensitiveCheck, sensitiveErr = t.checkSensitive(ctx, session)
+		var sensitiveErr, sensitiveDetail string
+		sensitiveCheck, sensitiveErr, sensitiveDetail = t.checkSensitive(ctx, session)
 		if sensitiveCheck == "unavailable" {
-			return denied("cannot determine the visible windows (no window list available): I will not capture blind")
+			return denied("cannot determine the visible windows (%s): I will not capture blind", sensitiveDetail)
 		}
 		if sensitiveErr != "" {
 			// The refusal names the category only — never the window
@@ -770,22 +780,41 @@ func (t *screenshotTool) executeResult(ctx context.Context, args json.RawMessage
 
 // --- capture backend chain (M-F6) ---
 
-// captureBackend is one desktop capture tool. sessions lists the
-// session kinds it can capture ("wayland", "x11"); probeArgs is a
-// harmless smoke call proving the binary runs (nil = LookPath
-// only, for tools with no reliable --version); captureArgs builds
-// the non-interactive capture command writing a PNG to path;
-// install is the package name in the no-backend guidance.
+// captureBackend is one desktop capture route. sessions lists the
+// session kinds it can capture ("wayland", "x11"); binary is the
+// PATH name probed/invoked (default: name — the portal backend's
+// binary is gdbus); probeArgs is a harmless smoke call proving
+// the binary runs (nil = LookPath only, for tools with no
+// reliable --version) and probeCheck, when set, must also accept
+// the probe output (the portal probe requires the Screenshot
+// interface to be offered); captureArgs builds the
+// non-interactive capture command writing a PNG to path, or
+// customCapture runs a multi-step capture instead (the portal
+// call+Response exchange); captureTimeout overrides the tool's
+// per-capture bound (the portal consent dialog waits for a
+// human); install is the package name in the no-backend guidance.
 type captureBackend struct {
-	name        string
-	sessions    []string
-	probeArgs   []string
-	captureArgs func(path string) []string
-	install     string
+	name           string
+	binary         string
+	sessions       []string
+	probeArgs      []string
+	probeCheck     func(out string) bool
+	captureArgs    func(path string) []string
+	customCapture  func(t *screenshotTool, ctx context.Context, path string) error
+	captureTimeout time.Duration
+	install        string
+}
+
+// binaryName is the PATH binary for this backend.
+func (b captureBackend) binaryName() string {
+	if b.binary != "" {
+		return b.binary
+	}
+	return b.name
 }
 
 // captureBackends is the full chain in default order. The desktop
-// hint (XDG_CURRENT_DESKTOP) promotes its own tool to the front
+// hint (XDG_CURRENT_DESKTOP) promotes its own routes to the front
 // in orderedBackends; the rest keep this order as fall-through.
 var captureBackends = []captureBackend{
 	{
@@ -800,6 +829,16 @@ var captureBackends = []captureBackend{
 		// capture fall-through is the honest check.
 		captureArgs: func(p string) []string { return []string{"-t", "png", p} },
 		install:     "grim (wlroots: sway/Hyprland)",
+	},
+	{
+		name: "portal", binary: "gdbus", sessions: []string{"wayland", "x11"},
+		probeArgs:  portalProbeArgs,
+		probeCheck: portalProbeCheck,
+		customCapture: func(t *screenshotTool, ctx context.Context, p string) error {
+			return t.portalCapture(ctx, p)
+		},
+		captureTimeout: portalCaptureTimeout,
+		install:        "xdg-desktop-portal + gdbus (portal Screenshot)",
 	},
 	{
 		name: "gnome-screenshot", sessions: []string{"wayland", "x11"},
@@ -837,28 +876,41 @@ func sessionKindFrom(getenv func(string) string) string {
 }
 
 // orderedBackends returns the chain filtered to session, with the
-// current desktop's own tool first (KDE→spectacle, GNOME→
-// gnome-screenshot, sway/Hyprland→grim). XDG_CURRENT_DESKTOP is a
-// colon-separated list, matched case-insensitively by substring.
+// current desktop's own routes first, in preference order
+// (KDE→spectacle; GNOME→portal then gnome-screenshot, because
+// GNOME Shell denies the Screenshot D-Bus API gnome-screenshot
+// uses and the portal is the sanctioned route; sway/Hyprland→
+// grim). XDG_CURRENT_DESKTOP is a colon-separated list, matched
+// case-insensitively by substring.
 func (t *screenshotTool) orderedBackends(session string) []captureBackend {
 	desktop := strings.ToLower(t.getenv("XDG_CURRENT_DESKTOP"))
-	preferred := ""
+	var preferred []string
 	switch {
 	case strings.Contains(desktop, "kde") || strings.Contains(desktop, "plasma"):
-		preferred = "spectacle"
+		preferred = []string{"spectacle"}
 	case strings.Contains(desktop, "gnome"):
-		preferred = "gnome-screenshot"
+		preferred = []string{"portal", "gnome-screenshot"}
 	case strings.Contains(desktop, "sway") || strings.Contains(desktop, "hyprland") || strings.Contains(desktop, "wlroots"):
-		preferred = "grim"
+		preferred = []string{"grim"}
+	}
+	isPreferred := func(name string) bool {
+		for _, p := range preferred {
+			if p == name {
+				return true
+			}
+		}
+		return false
 	}
 	var out []captureBackend
-	for _, b := range captureBackends {
-		if b.name == preferred && backendSupports(b, session) {
-			out = append(out, b)
+	for _, name := range preferred {
+		for _, b := range captureBackends {
+			if b.name == name && backendSupports(b, session) {
+				out = append(out, b)
+			}
 		}
 	}
 	for _, b := range captureBackends {
-		if b.name != preferred && backendSupports(b, session) {
+		if !isPreferred(b.name) && backendSupports(b, session) {
 			out = append(out, b)
 		}
 	}
@@ -882,7 +934,7 @@ func backendSupports(b captureBackend, session string) bool {
 // is probed lazily inside captureWithChain (M-F6 review P2-1).
 func (t *screenshotTool) installedBackends(session string) (candidates []captureBackend, tried []string) {
 	for _, b := range t.orderedBackends(session) {
-		path, err := t.lookPath(b.name)
+		path, err := t.lookPath(b.binaryName())
 		if err != nil || path == "" {
 			tried = append(tried, b.name+" (not installed)")
 			continue
@@ -921,15 +973,38 @@ func (t *screenshotTool) captureWithChain(ctx context.Context, candidates []capt
 	reachedCapture := false
 	for _, b := range candidates {
 		if b.probeArgs != nil {
-			if _, probeErr := t.runBounded(ctx, t.probeTimeout, b.name, b.probeArgs...); probeErr != nil {
+			probeOut, probeErr := t.runBounded(ctx, t.probeTimeout, b.binaryName(), b.probeArgs...)
+			if probeErr != nil {
 				failures = append(failures, b.name+" (installed but does not run: "+truncateForError(probeErr.Error())+")")
+				continue
+			}
+			if b.probeCheck != nil && !b.probeCheck(probeOut) {
+				failures = append(failures, b.name+" (probe output does not offer the capture interface)")
 				continue
 			}
 		}
 		reachedCapture = true
 		_ = os.Remove(rawPath) // never read a previous attempt's file
-		out, execErr := t.runBounded(ctx, t.captureTimeout, b.name, b.captureArgs(rawPath)...)
+		captureTimeout := t.captureTimeout
+		if b.captureTimeout > 0 {
+			captureTimeout = b.captureTimeout
+		}
+		var out string
+		var execErr error
+		if b.customCapture != nil {
+			cctx, cancel := context.WithTimeout(ctx, captureTimeout)
+			execErr = b.customCapture(t, cctx, rawPath)
+			if execErr != nil && ctx.Err() == nil && errors.Is(cctx.Err(), context.DeadlineExceeded) {
+				execErr = fmt.Errorf("%s timed out after %v: %w", b.name, captureTimeout, execErr)
+			}
+			cancel()
+		} else {
+			out, execErr = t.runBounded(ctx, captureTimeout, b.binaryName(), b.captureArgs(rawPath)...)
+		}
 		if execErr != nil {
+			if errors.Is(execErr, errScreenshotRawTooLarge) {
+				return "", nil, fmt.Errorf("%s produced a raw capture too large to decode safely: %v: refusing", b.name, execErr)
+			}
 			failures = append(failures, fmt.Sprintf("%s failed: %s (output: %s)", b.name, truncateForError(execErr.Error()), truncateForError(out)))
 			continue
 		}
@@ -1034,7 +1109,7 @@ func (t *screenshotTool) noBackendError(session string, tried []string) (ToolRes
 	}
 	return ToolResult{}, &ToolError{
 		Tool: t.Name(), Kind: "invalid_args",
-		Err: fmt.Errorf("no screenshot backend is available on this %s session (%s): tried %s. Install your desktop's capture tool — %s — and ask again, or call self_setup for a setup proposal to present to the owner (never ask for a sudo password). The portal ScreenCast/PipeWire backend is not supported yet: the PipeWire consumer was proven by the M1 probe but is not vendored into Orion (it needs a native consumer in a zero-dependency repo), and every ScreenCast session costs a portal dialog click because grants do not persist, so routine screenshots use the desktop's own tool instead (docs/screenshot-wayland.md)",
+		Err: fmt.Errorf("no screenshot backend is available on this %s session (%s): tried %s. Install your desktop's capture tool — %s — and ask again, or call self_setup for a setup proposal to present to the owner (never ask for a sudo password). The portal ScreenCast/PipeWire streaming backend is not supported yet: the PipeWire consumer was proven by the M1 probe but is not vendored into Orion (it needs a native consumer in a zero-dependency repo), and every ScreenCast session costs a portal dialog click because grants do not persist, so routine screenshots use the desktop's own tool or the one-shot portal Screenshot interface instead (docs/screenshot-wayland.md)",
 			session, desktop, strings.Join(tried, ", "), strings.Join(installs, ", ")),
 	}
 }
@@ -1113,8 +1188,11 @@ func desktopKind(desktop string) string {
 }
 
 // checkSensitive inspects the visible windows before capture.
-// It returns ("ok"|"partial"|"unavailable", "") on pass, or
-// ("", category) when a sensitive window is present.
+// It returns ("ok"|"partial"|"unavailable", "", detail) on pass
+// or unavailable, or ("", category, "") when a sensitive window
+// is present. detail is the honest reason an "unavailable"
+// denial carries (which source failed and why) — never a window
+// title.
 //
 // Sources, unioned (M-J1 — closing the XWayland-only gap):
 //   - xdotool titles: every window on X11, XWayland windows only
@@ -1129,27 +1207,35 @@ func desktopKind(desktop string) string {
 // only XWayland/active windows could be checked — a known
 // non-Plasma Wayland desktop has no enumeration source, so the
 // capture proceeds honestly labelled instead of falsely "ok".
-// "unavailable" means nothing could be verified and the CALLER
-// must refuse (F-M2R-5) — including Plasma Wayland when the
-// KWin helper fails or returns malformed output: there the
-// source exists, so its failure is fail-closed, never a silent
+// On such a desktop the xdotool list is ADVISORY: with only
+// native Wayland windows open, xdotool enumeration errors ("no
+// windows found") and there is no active X window — that is the
+// normal shape of the desktop, not an unverifiable screen, and
+// denying on it made every GNOME screenshot refuse blind before
+// any backend ran (owner live failure 2026-12-14). A sensitive
+// title xdotool CAN see still refuses, always.
+// "unavailable" means nothing could be verified where a source
+// is expected to answer and the CALLER must refuse (F-M2R-5):
+// X11 with no xdotool list, and Plasma Wayland when the KWin
+// helper fails or returns malformed output — there the source
+// exists, so its failure is fail-closed, never a silent
 // downgrade to the XWayland-only check. The same applies to an
 // unclassifiable desktop (empty/unrecognised
 // XDG_CURRENT_DESKTOP — possibly Plasma with a stripped env):
 // KWin must verify, or the capture refuses (P2-2). An
 // enumeration that succeeds but finds no windows is a result,
 // not a failure.
-func (t *screenshotTool) checkSensitive(ctx context.Context, session string) (string, string) {
+func (t *screenshotTool) checkSensitive(ctx context.Context, session string) (string, string, string) {
 	kwinChecked := false
 	if session == "wayland" && kwinVerificationRequiredEnv(t.getenv) {
 		wins, err := t.kwinWindows(ctx)
 		if err != nil {
-			return "unavailable", ""
+			return "unavailable", "", "KWin window enumeration failed on this Plasma/unclassified Wayland desktop: " + truncateForError(err.Error())
 		}
 		kwinChecked = true
 		for _, w := range wins {
 			if w.Sens != "" {
-				return "", SensitiveTitleCategory(w.Sens)
+				return "", SensitiveTitleCategory(w.Sens), ""
 			}
 		}
 	}
@@ -1158,25 +1244,34 @@ func (t *screenshotTool) checkSensitive(ctx context.Context, session string) (st
 		if kwinChecked {
 			// KWin already verified every window, XWayland
 			// included; xdotool adds nothing.
-			return "ok", ""
+			return "ok", "", ""
 		}
 		// No list: fall back to the active window alone.
 		active, aerr := t.activeWindow(ctx)
-		if aerr != nil || active == "" {
-			return "unavailable", ""
+		if aerr == nil && active != "" {
+			if TitleLooksSensitive(active) {
+				return "", SensitiveTitleCategory(active), ""
+			}
+			return "partial", "", ""
 		}
-		if TitleLooksSensitive(active) {
-			return "", SensitiveTitleCategory(active)
+		if session == "wayland" && desktopKind(t.getenv("XDG_CURRENT_DESKTOP")) == "non-plasma" {
+			// Advisory list on a known non-Plasma Wayland
+			// desktop: no enumeration source exists there,
+			// and xdotool seeing no XWayland windows is
+			// expected with native windows only. Proceed
+			// honestly labelled partial — the documented
+			// policy — instead of refusing blind.
+			return "partial", "", ""
 		}
-		return "partial", ""
+		return "unavailable", "", "no window list available (xdotool enumeration failed: " + truncateForError(err.Error()) + ")"
 	}
 	if hit := FindSensitiveTitle(titles); hit != "" {
-		return "", SensitiveTitleCategory(hit)
+		return "", SensitiveTitleCategory(hit), ""
 	}
 	if session == "wayland" && !kwinChecked {
-		return "partial", ""
+		return "partial", "", ""
 	}
-	return "ok", ""
+	return "ok", "", ""
 }
 
 // defaultKWinWindows runs ground's embedded KWin helper once

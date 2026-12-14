@@ -180,19 +180,24 @@ const (
 	// vision_only (live 2026-11-15 20:31). 10 s keeps a bound
 	// against a hung walk while leaving headroom for heavier pages.
 	groundHelperTimeout = 10 * time.Second
-	// Ground time budget: 10 s (raised from the 3 s design target,
-	// 2026-11-15). Measured floor ~8.1 s: AT-SPI walk 5.44 s
-	// (D-Bus round-trip bound, ~5.8 ms/node on a 942-node tree),
-	// spectacle ~1.0 s, probe 0.36 s, KWin query ~0.1-0.5 s.
-	// Depth caps cannot help — the tree is wide, not deep. The
-	// budget is ENFORCED (F-M2R-10): ExecuteResult runs under one
-	// context deadline for the whole grounding (probe + walk +
-	// KWin + capture), so the worst case is the budget, not the
-	// ~25 s+ the sequential per-step timeouts allowed. The
-	// enforced bounds inside it are groundHelperTimeout (10 s),
-	// the KWin helper timeout (half the budget), and the agent's
-	// 120 s step timeout. Grounding is a deliberate
-	// once-per-decision action, not a hot path.
+	// Ground time budget: 30 s (raised from the 3 s design target
+	// 2026-11-15, then from 10 s 2026-12-14). Measured floor
+	// ~8.1 s: AT-SPI walk 5.44 s (D-Bus round-trip bound,
+	// ~5.8 ms/node on a 942-node tree), spectacle ~1.0 s, probe
+	// 0.36 s, KWin query ~0.1-0.5 s — a 10 s budget left under
+	// 2 s for capture, so ground failed "time budget exceeded
+	// during capture" in the owner turn even before the portal
+	// backend, whose consent dialog waits for a human click on
+	// top of the capture itself. Depth caps cannot help — the
+	// tree is wide, not deep. The budget is ENFORCED
+	// (F-M2R-10): ExecuteResult runs under one context deadline
+	// for the whole grounding (probe + walk + KWin + capture),
+	// so the worst case is the budget, not the sum of the
+	// sequential per-step timeouts. The enforced bounds inside
+	// it are groundHelperTimeout (10 s), the KWin helper
+	// timeout (half the budget), the per-backend capture
+	// timeouts, and the agent's 120 s step timeout. Grounding
+	// is a deliberate once-per-decision action, not a hot path.
 	groundDefaultMaxElements = 60
 	groundMaxMaxElements     = 200
 	groundSnapshotTTL        = 60 * time.Second
@@ -204,7 +209,7 @@ const (
 // groundTimeBudget is the enforced whole-grounding deadline
 // (F-M2R-10). It is a var, not a const, so tests can shrink it to
 // prove the deadline fires (see TestGroundTimeBudget).
-var groundTimeBudget = 10 * time.Second
+var groundTimeBudget = 30 * time.Second
 
 // groundKWinTimeout bounds one KWin helper run: half the ground
 // time budget, so a KWin failure (no KWin, no journal, hung

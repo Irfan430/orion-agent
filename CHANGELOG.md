@@ -6,6 +6,34 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Portal screenshot backend + advisory window list on GNOME (2026-12-14)
+
+- **Screenshot works on GNOME Wayland again (owner live failure):**
+  the capture was denied blind before any backend ran — with only
+  native Wayland windows open, `xdotool` enumeration errors and
+  the sensitive check read that as "unavailable". On a known
+  non-Plasma Wayland desktop the `xdotool` list is now advisory
+  (a sensitive title it can see still refuses; the capture is
+  honestly labelled `sensitive_check: "partial"`), while X11 and
+  Plasma/unknown Wayland (KWin) keep failing closed, and a
+  fail-closed denial now names the source that failed.
+- **New `portal` capture backend:**
+  `org.freedesktop.portal.Screenshot` (preferred on GNOME where
+  GNOME Shell denies the Screenshot D-Bus API
+  `gnome-screenshot` uses, fall-through elsewhere; probe via
+  `gdbus introspect`, capture via the embedded Python `gi` helper
+  `portal_screenshot.py` on one Gio bus connection — the portal
+  sends `Request.Response` unicast to the caller, so a separate
+  `gdbus monitor` never receives it (live failure of the first
+  cut: "portal Screenshot response did not arrive")). The desktop
+  may show its own consent dialog; a declined dialog falls through
+  to the existing backends. Portal ScreenCast/PipeWire streaming
+  remains unvendored.
+- **`ground` budget 10 s → 30 s:** the measured floor (~8.1 s)
+  left under 2 s for capture, so grounding failed "time budget
+  exceeded during capture"; the portal consent dialog needs the
+  headroom. The budget stays enforced as one deadline.
+
 ### Sandbox KA: default ON when bwrap is available (2026-12-14)
 
 - **The `shell_exec` sandbox now defaults ON when bwrap is
