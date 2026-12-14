@@ -140,9 +140,9 @@ func newImageGenerateTool(deps ImageGenDeps) *imageGenerateTool {
 func (t *imageGenerateTool) Name() string { return "image_generate" }
 
 // RiskClass declares the tool network: the prompt leaves the
-// machine and the call spends provider balance, so Telegram turns
-// prompt for approval (the gate's maps are the authority and must
-// agree). CLI runs are ungated, as with every tool.
+// machine and the call spends provider balance, so gated turns
+// (Telegram, CLI run/chat) prompt for approval (the gate's maps
+// are the authority and must agree).
 func (t *imageGenerateTool) RiskClass() permissions.Class { return permissions.ClassNetwork }
 
 func (t *imageGenerateTool) Description() string {

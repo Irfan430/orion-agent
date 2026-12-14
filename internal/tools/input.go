@@ -1029,6 +1029,9 @@ func (t *inputTool) defaultYdotool(ctx context.Context, stdin string, args ...st
 	cctx, cancel := context.WithTimeout(ctx, inputYdotoolTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, path, args...)
+	// Scrubbed env (audit P1-3/P2-5): YDOTOOL_SOCKET /
+	// XDG_RUNTIME_DIR survive scrubEnv; credentials do not.
+	cmd.Env = scrubEnv()
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
@@ -1092,6 +1095,8 @@ func (t *inputTool) defaultRunKWinHelper(ctx context.Context, helperPath string)
 	hctx, cancel := context.WithTimeout(ctx, inputKWinTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(hctx, "python3", append([]string{helperPath}, sensitiveWindowTitles...)...)
+	// Scrubbed env (audit P1-3/P2-5), as in ground's helper.
+	cmd.Env = scrubEnv()
 	var stdout bytes.Buffer
 	// Stderr rides inside the error the model reads; cap its
 	// capture (M-G2), as in ground's runHelperProcess.

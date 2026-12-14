@@ -552,6 +552,7 @@ func listProcsViaPS(ctx context.Context) ([]procInfo, error) {
 	// Only pid, command name and state: `args` would leak the full
 	// command line (and any secret passed in it) to the model.
 	cmd := exec.CommandContext(timeoutCtx, "ps", "-eo", "pid,comm,stat")
+	cmd.Env = scrubEnv() // audit P1-3/P2-5: no daemon credentials in any child
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("ps failed: %w", err)

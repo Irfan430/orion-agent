@@ -102,7 +102,7 @@ console.log(JSON.stringify(out));`
 // just like label activation (already refused); refuse both
 // by the same guard.
 func TestBrowserPageGuardIPv6AndFileInput(t *testing.T) {
-	if !strings.Contains(browserClickScript("#x", ""), `type === "file"`) {
+	if !strings.Contains(browserClickScript("#x", "", "https://example.com"), `type === "file"`) {
 		t.Error("click script does not refuse a direct file-input click (picker escape)")
 	}
 }

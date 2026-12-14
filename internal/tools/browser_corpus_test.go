@@ -134,7 +134,7 @@ func TestBrowserCorpusAttackSSRFIntercept(t *testing.T) {
 }
 
 func TestBrowserCorpusAttackScriptGuards(t *testing.T) {
-	click := browserClickScript("#x", "")
+	click := browserClickScript("#x", "", "https://example.com")
 	snap := browserSnapshotScript
 	checks := []struct{ name, script, want string }{
 		{"escape target=_blank class", click, "base[target]"},
@@ -222,14 +222,14 @@ func TestBrowserCorpusInnocent(t *testing.T) {
 	run("khasara snapshot", `{"action":"snapshot","wait_ms":0}`, false)
 	f.evalReply = `{"ok":true,"tag":"a","text":"Khasara song","selector":"a#video-title"}`
 	run("khasara click result by text",
-		`{"action":"click","text":"Khasara song","wait_ms":0}`, false)
+		`{"action":"click","text":"Khasara song","expect_origin":"https://www.youtube.com","wait_ms":0}`, false)
 	// Benign pages.
 	f.pageURL = "https://example.com/dash"
 	f.locationURL = ""
 	f.evalReply = testSnapshotJSON
 	run("snapshot normal page", `{"action":"snapshot","wait_ms":0}`, false)
 	f.evalReply = `{"ok":true,"tag":"button","text":"Save changes","selector":"#save"}`
-	run("click by selector", `{"action":"click","selector":"#save","wait_ms":0}`, false)
+	run("click by selector", `{"action":"click","selector":"#save","expect_origin":"https://example.com","wait_ms":0}`, false)
 	f.evalReply = `{"title":"Long","url":"https://example.com/long","text":"` +
 		strings.Repeat("word ", 4000) + `","elements":[]}`
 	run("snapshot long page capped", `{"action":"snapshot","wait_ms":0,"max_chars":500}`, false)

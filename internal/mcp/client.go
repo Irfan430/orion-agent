@@ -56,8 +56,8 @@
 // internal/permissions): a server is an external process with
 // unknown capabilities — a filesystem server's write tool is as
 // destructive as a network call — so every mcp__ tool needs approval
-// when a gate is installed (Telegram turns). Local CLI runs are
-// ungated, as for every other tool.
+// when a gate is installed (Telegram turns, and CLI run/chat
+// since F-03).
 //
 // # Scope
 //

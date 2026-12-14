@@ -221,8 +221,8 @@ func (a *Agent) checkTurnUsageLimit(usage model.Usage) error {
 // (P1-O2) the agent consults before executing a tool call. A nil
 // gate removes it (ungated, as before). It is safe for concurrent
 // use with a running turn: the next tool call sees the new gate.
-// The daemon installs one gate per app; local CLI runs install
-// none, so the gate applies to Telegram-driven turns only.
+// The daemon installs one gate per app (Telegram cards); the CLI
+// entrypoints install the terminal gate (F-03).
 func (a *Agent) SetPermissionGate(g *permissions.Gate) {
 	a.gateMu.Lock()
 	defer a.gateMu.Unlock()

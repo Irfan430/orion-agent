@@ -183,7 +183,7 @@ func (a *Agent) prepareToolCall(ctx context.Context, tc model.ToolCall) *prepare
 	// registry runs anything. A denial is returned as error text
 	// for the model — the loop continues, the model is told not to
 	// retry the same call (system prompt), and nothing crashes.
-	// The gate never runs for ungated agents (nil gate: CLI), and
+	// The gate never runs for ungated agents (nil gate), and
 	// it can never approve a denylisted command (the gate checks
 	// the denylist itself, and the registry enforces it again
 	// underneath).

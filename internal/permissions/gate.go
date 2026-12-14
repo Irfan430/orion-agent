@@ -47,12 +47,12 @@
 // and the tool layer still enforces the denylist underneath as a
 // second line of defence.
 //
-// Scope: the gate applies to Telegram-driven turns (remote, higher
-// risk), where the daemon installs it on the app. Local CLI runs
-// (orion run / orion chat) never install a gate: the operator is
-// present at the terminal and the denylist is the only check there.
-// A nil *Gate means "no gate" — core.Agent runs ungated, exactly as
-// before — so the CLI path needs no code at all.
+// Scope: the gate applies to Telegram-driven turns (approval
+// cards) and to local CLI runs (`orion run` / `orion chat`, audit
+// F-03: terminal prompt, --yes auto-approve for scripts, non-TTY
+// stdin fail-closed). A nil *Gate means "no gate installed" —
+// core.Agent runs ungated; that is now only a hand-built/test
+// configuration, not an entrypoint's.
 package permissions
 
 import (
@@ -431,9 +431,42 @@ type ApprovalRequest struct {
 // truncated and secret-redacted, never the raw JSON.
 func (r ApprovalRequest) Summary() string {
 	if r.StoredSummary != "" {
-		return r.StoredSummary
+		// Sanitise on the way out too: a summary persisted
+		// before sanitisation existed must not reach a
+		// terminal raw (CLI gate review P2-3).
+		return sanitizeSummaryText(r.StoredSummary)
 	}
 	return RequestSummary(r.Tool, r.Arguments)
+}
+
+// sanitizeSummaryText neutralises terminal/bidi controls in a
+// summary before it is printed (CLI prompt, --yes log, approval
+// card). The detail is model-controlled: a raw ESC sequence
+// could clear or rewrite the prompt the operator is answering,
+// a newline could fake a second "Approve? [y/N]" line, and bidi
+// controls could visually reorder the command being approved
+// (CLI gate review P2-3). Whitespace controls become a space
+// (the summary is one line); other C0/C1 controls, DEL and bidi
+// controls become U+FFFD so the tampering stays visible.
+// Invalid UTF-8 bytes likewise become U+FFFD.
+func sanitizeSummaryText(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r == '\t' || r == '\n' || r == '\r' || r == '\u2028' || r == '\u2029':
+			b.WriteRune(' ')
+		case r < 0x20 || (r >= 0x7f && r <= 0x9f):
+			b.WriteRune('\ufffd')
+		case r == '\u061c' || r == '\u200e' || r == '\u200f' ||
+			(r >= '\u202a' && r <= '\u202e') ||
+			(r >= '\u2066' && r <= '\u2069'):
+			b.WriteRune('\ufffd')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // maxSummaryRunes caps the argument shown in an approval prompt.
@@ -455,6 +488,13 @@ func RequestSummary(tool, argsJSON string) string {
 		// action decoded differently from the tool's reading.
 		// The parser caps every shown field, so a larger budget
 		// shows the whole target instead of truncating it away.
+		// browserSummary redacts segment-wise itself: every
+		// model/page-controlled segment is secret-redacted,
+		// EXCEPT the canonical expect_origin, which must be
+		// shown whole — it is the site being approved, and a
+		// secret-shaped host label (sk-ant-...) redacted to
+		// [REDACTED] would hide the decision (N-01 P3). So the
+		// whole-detail RedactSecrets below must not re-run here.
 		detail = browserSummary(argsJSON)
 		budget = maxBrowserSummaryRunes
 	} else if NormalizeToolName(tool) == "launch" {
@@ -473,15 +513,17 @@ func RequestSummary(tool, argsJSON string) string {
 			detail = strings.TrimSpace(argsJSON)
 		}
 	}
-	detail = security.RedactSecrets(detail)
+	if NormalizeToolName(tool) != "browser" {
+		detail = security.RedactSecrets(detail)
+	}
 	if r := []rune(detail); len(r) > budget {
 		detail = string(r[:budget]) + "…"
 	}
 	detail = strings.TrimSpace(detail)
 	if detail == "" {
-		return fmt.Sprintf("%s (%s)", tool, class)
+		return sanitizeSummaryText(fmt.Sprintf("%s (%s)", tool, class))
 	}
-	return fmt.Sprintf("%s (%s): %s", tool, class, detail)
+	return sanitizeSummaryText(fmt.Sprintf("%s (%s): %s", tool, class, detail))
 }
 
 // persistedSummary is the summary written to the pending-card
@@ -540,8 +582,13 @@ func summaryArg(tool string, raw map[string]json.RawMessage) string {
 
 // maxBrowserSummaryRunes: browserargs caps selector/text at 192
 // bytes and hosts at DNS length, so this budget always shows
-// the whole decision-relevant target.
-const maxBrowserSummaryRunes = 640
+// the whole decision-relevant target. Worst click card: fixed
+// wording ~120 runes + canonical origin <=267 (https:// +
+// 253-byte host + :port) + quoted target <=578 (192 bytes,
+// %q escaping a 2-byte non-printable rune to \uXXXX is the
+// widest expansion) — under 1024, so truncation never cuts
+// the origin, the target tail or its closing delimiter.
+const maxBrowserSummaryRunes = 1024
 
 // browserSessionAction reports whether a browser call drives the
 // operator's logged-in existing session (vs one-shot headless
@@ -630,11 +677,23 @@ func sessionSensitiveCall(tool, argsJSON string) bool {
 // browserSummary renders the canonical browser call for the
 // approval prompt: action + target, never URL
 // userinfo/query/fragment (session tokens live there).
-// Snapshot/click act on the current (first) Firefox tab, whose
-// host the gate cannot know — the card says so explicitly
-// instead of implying a known site. Invalid args render as an
-// explicit marker, never raw JSON and never a guessed benign
-// action.
+// Snapshot acts on the current (first) Firefox tab, whose host
+// the gate cannot know — the card says so explicitly instead
+// of implying a known site. Click instead names the canonical
+// expect_origin the operator is approving (N-01) FIRST, before
+// the target, and the target is quoted with escapes visible:
+// target text is page/model-controlled and can embed a fake
+// "on https://evil.example (current Firefox tab...)" tail, so
+// the real origin must be the first one read and the fake one
+// must read as quoted text (N-01 P3). The tool re-checks the
+// tab is still that origin immediately before clicking, so
+// approving one site can never click another. Redaction is
+// segment-wise here (RequestSummary does not re-redact browser
+// detail): URL/target segments are secret-redacted, the
+// canonical expect_origin is exempt and shown whole — a
+// secret-shaped host label is still the site being approved.
+// Invalid args render as an explicit marker, never raw JSON
+// and never a guessed benign action.
 func browserSummary(argsJSON string) string {
 	a, err := browserargs.Parse([]byte(argsJSON))
 	if err != nil {
@@ -657,20 +716,24 @@ func browserSummary(argsJSON string) string {
 			if r := []rune(u.Path); len(r) > 120 {
 				u.Path = string(r[:120]) + "…"
 			}
-			detail += " " + u.String()
+			detail += " " + security.RedactSecrets(u.String())
 			if hidden {
 				detail += " (query/fragment hidden)"
 			}
 		} else {
-			detail += " " + clean(a.URL)
+			detail += " " + security.RedactSecrets(clean(a.URL))
 		}
 	case "click":
+		// Origin first, target quoted after it (see doc above).
+		// %q escapes embedded quotes/backslashes, so the target
+		// cannot break out of its delimiters and pose as card
+		// wording; redaction runs on the target segment only.
+		detail += " on " + a.ExpectOrigin + " (current Firefox tab; refused if the tab has moved to another origin);"
 		if a.Selector != "" {
-			detail += " selector=" + clean(a.Selector)
+			detail += fmt.Sprintf(" selector=%q", security.RedactSecrets(clean(a.Selector)))
 		} else {
-			detail += " text=" + clean(a.Text)
+			detail += fmt.Sprintf(" text=%q", security.RedactSecrets(clean(a.Text)))
 		}
-		detail += " on current Firefox tab"
 	case "snapshot":
 		detail += " of current Firefox tab"
 	}
@@ -741,7 +804,7 @@ const DefaultTimeout = 90 * time.Second
 type Prompter func(ctx context.Context, req ApprovalRequest) error
 
 // Gate is the permission/confirmation gate. A nil *Gate means "no
-// gate installed" (local CLI). A Gate with a nil Prompter denies
+// gate installed". A Gate with a nil Prompter denies
 // every gated call: approval was requested but nobody can ask the
 // user, so failing closed is the only safe answer.
 //
@@ -793,11 +856,13 @@ type Gate struct {
 	// release the gate mutex.
 	decisionRecorder func(DecisionRecord)
 	recorderMu       sync.RWMutex
-	// sourcePrefix, when set (NewChildGate: "child-"), is prepended
-	// to every recorded decision's Source so subagent child-gate
-	// decisions are distinguishable in the audit log from the
-	// parent gate's (M-G5 fix round 1, P2-2). Fixed at
-	// construction; read without a lock like rules/prompter.
+	// sourcePrefix, when set (NewChildGate: "child-"; the CLI
+	// approver: "cli-"/"cli-yes-"), is prepended to every
+	// recorded decision's Source so decisions from different
+	// surfaces are distinguishable in the audit log (M-G5 fix
+	// round 1, P2-2; CLI gate review P3). Set at construction /
+	// bind time, before the gate serves checks; read without a
+	// lock like rules/prompter.
 	sourcePrefix string
 }
 
@@ -813,7 +878,9 @@ type DecisionRecord struct {
 	// restored-always, restored-never, restored-expired, rule,
 	// denylist, unclassified, unattended, no-approver,
 	// prompt-failed, timeout, cancelled. Child-gate decisions
-	// carry the same sources with a "child-" prefix.
+	// carry the same sources with a "child-" prefix, CLI
+	// decisions with "cli-" (terminal/fail-closed) or "cli-yes-"
+	// (--yes auto-approval).
 	Source string
 }
 
@@ -961,6 +1028,17 @@ func NewGate(rules *RuleStore, prompter Prompter) *Gate {
 		pending:  map[string]*pendingRequest{},
 		logger:   log.New(os.Stderr, "orion/permissions: ", log.LstdFlags),
 	}
+}
+
+// SetSourcePrefix sets the audit-source prefix prepended to
+// every recorded decision (see sourcePrefix). Call it at
+// construction/bind time, before the gate serves checks — it is
+// read without a lock on the recording path. Nil-safe.
+func (g *Gate) SetSourcePrefix(prefix string) {
+	if g == nil {
+		return
+	}
+	g.sourcePrefix = prefix
 }
 
 // NewChildGate builds the non-interactive, deny-by-default gate for
@@ -1168,8 +1246,8 @@ func (g *Gate) Timeout() time.Duration {
 //  6. the prompter + the user's answer (or the timeout / turn
 //     cancellation, which deny) — interactive turns only.
 //
-// A nil gate allows everything: "no gate installed" is the CLI
-// configuration, not a denial.
+// A nil gate allows everything: "no gate installed" is a
+// hand-built configuration, not a denial.
 //
 // Check also records the outcome with the decision recorder
 // (M-G5), except a plain safe-tool pass, which is not an approval
@@ -1236,8 +1314,8 @@ func (g *Gate) check(ctx context.Context, tool, args string) (bool, string, stri
 	// turn handler from the Telegram update). The rule lookup is
 	// per-chat: another chat's "always allow" must never approve
 	// a call here (F-A16-3). A turn with no chat in its context
-	// (a local run, which never installs a gate anyway) falls
-	// back to the global rules only.
+	// (a local CLI run: chat 0, and its gate carries no rules
+	// anyway) falls back to the global rules only.
 	//
 	// Unattended turns (F-C3): a scheduled turn runs with nobody
 	// present, so a persisted "always allow" rule must never

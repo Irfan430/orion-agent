@@ -307,7 +307,7 @@ func TestBrowserSessionClick(t *testing.T) {
 	f.evalReply = `{"ok":true,"tag":"button","text":"Save changes","selector":"#save"}`
 	tool := sessionTool(f.port(t))
 	out, err := tool.Execute(context.Background(),
-		json.RawMessage(`{"action":"click","text":"Save changes","wait_ms":0}`))
+		json.RawMessage(`{"action":"click","text":"Save changes","expect_origin":"https://example.com","wait_ms":0}`))
 	if err != nil {
 		t.Fatalf("click by text: %v", err)
 	}
@@ -391,16 +391,31 @@ func TestBrowserSessionPrivateCurrentPageRefused(t *testing.T) {
 	f := newFakeBiDi(t)
 	f.pageURL = "http://127.0.0.1:6060/debug/pprof/"
 	tool := sessionTool(f.port(t))
-	for _, args := range []string{
-		`{"action":"snapshot"}`,
-		`{"action":"click","selector":"#x","wait_ms":0}`,
-	} {
-		if _, err := tool.ExecuteResult(context.Background(), json.RawMessage(args)); err == nil {
-			t.Errorf("args %s on private page: want refusal", args)
-		}
+	if _, err := tool.ExecuteResult(context.Background(),
+		json.RawMessage(`{"action":"snapshot"}`)); err == nil {
+		t.Errorf("snapshot on private page: want refusal")
 	}
 	if strings.Contains(f.joined(), "script.evaluate") {
-		t.Fatalf("private page content was read: calls=%q", f.joined())
+		t.Fatalf("private page content was read by snapshot: calls=%q", f.joined())
+	}
+	// Click compares origin first (N-01 P2): the only evaluate
+	// allowed on the private page is the location.href probe —
+	// no click/snapshot script — and the refusal leaks neither
+	// the private host nor its path.
+	_, err := tool.ExecuteResult(context.Background(),
+		json.RawMessage(`{"action":"click","selector":"#x","expect_origin":"https://example.com","wait_ms":0}`))
+	if err == nil {
+		t.Fatalf("click on private page: want refusal")
+	}
+	for _, banned := range []string{"127.0.0.1", "6060", "pprof"} {
+		if strings.Contains(err.Error(), banned) {
+			t.Errorf("click refusal leaks %q: %v", banned, err)
+		}
+	}
+	for _, p := range strings.Split(f.allParams(), "\n") {
+		if strings.Contains(p, "scrollIntoView") || strings.Contains(p, "passwordGuard") {
+			t.Fatalf("click script ran on private page: %s", p)
+		}
 	}
 	// Navigating AWAY to a public page is allowed.
 	f.evalReply = testSnapshotJSON

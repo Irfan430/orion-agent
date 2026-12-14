@@ -6,7 +6,6 @@
 package messaging
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -55,11 +54,25 @@ const maxLineBytes = 64 * 1024
 //   - Any other line is passed to handler and its reply is printed.
 //     A handler error is printed as "error: <err>" and the loop continues.
 //
-// Lines are read with a bufio.Scanner capped at 64KB per line. ctx
-// cancellation is checked between lines and returns ctx.Err(); a scanner
-// error is returned wrapped. in, out and handler must be non-nil.
+// Lines are read with a bufio.Scanner capped at 64KB per line (see
+// CLILines). ctx cancellation interrupts the wait for input and
+// returns ctx.Err(); a scanner error is returned wrapped. in, out
+// and handler must be non-nil.
 func RunCLI(ctx context.Context, in io.Reader, out io.Writer, handler HandlerFunc) error {
 	if in == nil {
+		return errors.New("messaging: cli: input must not be nil")
+	}
+	return RunCLIWithLines(ctx, NewCLILines(in), out, handler)
+}
+
+// RunCLIWithLines is RunCLI over a caller-owned CLILines, so the
+// REPL and the terminal approval prompt share one stdin scanner
+// (audit F-03): while a turn runs, an approval claim routes the
+// operator's answer line to the gate instead of the REPL, and
+// every other line queues here in order. lines, out and handler
+// must be non-nil.
+func RunCLIWithLines(ctx context.Context, lines *CLILines, out io.Writer, handler HandlerFunc) error {
+	if lines == nil {
 		return errors.New("messaging: cli: input must not be nil")
 	}
 	if out == nil {
@@ -71,78 +84,46 @@ func RunCLI(ctx context.Context, in io.Reader, out io.Writer, handler HandlerFun
 	if ctx == nil {
 		ctx = context.Background()
 	}
-
-	scanner := bufio.NewScanner(in)
-	scanner.Buffer(make([]byte, 0, 4096), maxLineBytes)
-
-	// Lines are read in a goroutine so ctx cancellation (Ctrl-C) can
-	// interrupt the loop even while it is waiting for input: the old
-	// blocking scanner.Scan() ignored ctx until a line arrived or EOF.
-	// The reader goroutine may stay blocked on stdin after cancellation
-	// until input arrives; the loop itself returns promptly.
-	type lineResult struct {
-		text string
-		err  error
-	}
-	lines := make(chan lineResult)
-	go func() {
-		defer close(lines)
-		for scanner.Scan() {
-			select {
-			case lines <- lineResult{text: scanner.Text()}:
-			case <-ctx.Done():
-				return
-			}
-		}
-		if err := scanner.Err(); err != nil {
-			select {
-			case lines <- lineResult{err: err}:
-			case <-ctx.Done():
-			}
-		}
-	}()
-
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case res, ok := <-lines:
-			if !ok {
-				// EOF: the session ends without a trailing prompt.
-				return nil
+		res, ok, err := lines.next(ctx)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			// EOF: the session ends without a trailing prompt.
+			return nil
+		}
+		if res.err != nil {
+			return fmt.Errorf("messaging: cli: read input: %w", res.err)
+		}
+		// The prompt is printed only once a line is known to be
+		// available, so EOF ends the session without a trailing
+		// "orion> ". (In an interactive terminal this means the
+		// prompt appears as each line is processed, rather than
+		// while it is being typed; the output is otherwise
+		// identical.)
+		if _, err := fmt.Fprint(out, "orion> "); err != nil {
+			return fmt.Errorf("messaging: cli: write prompt: %w", err)
+		}
+		line := strings.TrimSpace(res.text)
+		if line == "" {
+			continue
+		}
+		if line == "/quit" || line == "/exit" {
+			return nil
+		}
+		reply, err := handler(ctx, line)
+		if err != nil {
+			if _, werr := fmt.Fprintf(out, "error: %v\n", err); werr != nil {
+				return fmt.Errorf("messaging: cli: write error: %w", werr)
 			}
-			if res.err != nil {
-				return fmt.Errorf("messaging: cli: read input: %w", res.err)
-			}
-			// The prompt is printed only once a line is known to be
-			// available, so EOF ends the session without a trailing
-			// "orion> ". (In an interactive terminal this means the
-			// prompt appears as each line is processed, rather than
-			// while it is being typed; the output is otherwise
-			// identical.)
-			if _, err := fmt.Fprint(out, "orion> "); err != nil {
-				return fmt.Errorf("messaging: cli: write prompt: %w", err)
-			}
-			line := strings.TrimSpace(res.text)
-			if line == "" {
-				continue
-			}
-			if line == "/quit" || line == "/exit" {
-				return nil
-			}
-			reply, err := handler(ctx, line)
-			if err != nil {
-				if _, werr := fmt.Fprintf(out, "error: %v\n", err); werr != nil {
-					return fmt.Errorf("messaging: cli: write error: %w", werr)
-				}
-				continue
-			}
-			if _, err := fmt.Fprintln(out, reply); err != nil {
-				return fmt.Errorf("messaging: cli: write reply: %w", err)
-			}
+			continue
+		}
+		if _, err := fmt.Fprintln(out, reply); err != nil {
+			return fmt.Errorf("messaging: cli: write reply: %w", err)
 		}
 	}
 }

@@ -58,10 +58,10 @@ func TestGateBrowserParserMismatchFailsClosed(t *testing.T) {
 
 func TestGateBrowserSummaryCanonical(t *testing.T) {
 	// Firefox-only, first tab only: engine/context_id args are
-	// deleted surface (invalid), and the card names the current
-	// Firefox tab explicitly (host opacity is visible).
-	sum := RequestSummary("browser", `{"action":"click","selector":"#go"}`)
-	for _, want := range []string{"click", "firefox", "#go", "current Firefox tab"} {
+	// deleted surface (invalid), and the card names the origin
+	// being approved plus the current Firefox tab (N-01).
+	sum := RequestSummary("browser", `{"action":"click","selector":"#go","expect_origin":"https://example.com"}`)
+	for _, want := range []string{"click", "firefox", "#go", "https://example.com", "current Firefox tab"} {
 		if !strings.Contains(sum, want) {
 			t.Errorf("summary %q missing %q", sum, want)
 		}
@@ -69,7 +69,7 @@ func TestGateBrowserSummaryCanonical(t *testing.T) {
 	// Long selector must not be silently truncated away in the
 	// card: either shown whole or rejected by the shared parser.
 	long := strings.Repeat("a", 300)
-	sum = RequestSummary("browser", `{"action":"click","selector":"#`+long+`"}`)
+	sum = RequestSummary("browser", `{"action":"click","selector":"#`+long+`","expect_origin":"https://example.com"}`)
 	if !strings.Contains(sum, long) && !strings.Contains(sum, "invalid") {
 		t.Errorf("long selector summary truncates the target: %q", sum)
 	}

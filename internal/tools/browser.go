@@ -69,6 +69,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -194,7 +195,7 @@ func (t *browserTool) Name() string { return "browser" }
 func (t *browserTool) RiskClass() permissions.Class { return permissions.ClassDestructive }
 
 func (t *browserTool) Description() string {
-	return "Browser control, DOM-first. Default (no action, or action=\"extract\"): open a public page in a one-shot headless Chromium and return title, visible text and links — no login state. Existing-session actions (navigate, snapshot, click) drive the operator's already-running Firefox — WebDriver BiDi loopback 9222, first tab only — and need browser.session.enabled in config; snapshot returns visible text plus interactive elements with CSS selectors (detectable field values, cookies and storage are never returned; clicking on a page with a detectable password/OTP/payment field is refused; navigate/click requests are intercepted and loopback/private targets failed in-browser; every session action prompts for approval — an always-allow rule never covers it). Search by navigating to a search URL, then snapshot+click. Approval-gated. Session navigate is public https only."
+	return "Browser control, DOM-first. Default (no action, or action=\"extract\"): open a public page in a one-shot headless Chromium and return title, visible text and links — no login state. Existing-session actions (navigate, snapshot, click) drive the operator's already-running Firefox — WebDriver BiDi loopback 9222, first tab only — and need browser.session.enabled in config; snapshot returns the page Origin line plus visible text and interactive elements with CSS selectors; click REQUIRES expect_origin copied exactly from that Origin line — the approval card names that site and the tool refuses if the tab has moved to another origin (detectable field values, cookies and storage are never returned; clicking on a page with a detectable password/OTP/payment field is refused; navigate/click requests are intercepted and loopback/private targets failed in-browser; every session action prompts for approval — an always-allow rule never covers it). Search by navigating to a search URL, then snapshot, then click with expect_origin from the snapshot. Approval-gated. Session navigate is public https only."
 }
 
 func (t *browserTool) Definition() model.ToolDefinition {
@@ -205,10 +206,11 @@ func (t *browserTool) Definition() model.ToolDefinition {
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"action":   str("extract (default, one-shot headless) | auto (headless → Firefox session → real browser window, with fallbacks) | navigate | snapshot | click (existing Firefox session)."),
-				"url":      str("Public https URL for navigate; public http/https for extract (inline data:text/html extract only)."),
-				"selector": str("CSS selector of the element to click (from snapshot). Exactly one of selector/text."),
-				"text":     str("Visible text (or label/placeholder) of the element to click. Exactly one of selector/text."),
+				"action":        str("extract (default, one-shot headless) | auto (headless → Firefox session → real browser window, with fallbacks) | navigate | snapshot | click (existing Firefox session)."),
+				"url":           str("Public https URL for navigate; public http/https for extract (inline data:text/html extract only)."),
+				"selector":      str("CSS selector of the element to click (from snapshot). Exactly one of selector/text."),
+				"text":          str("Visible text (or label/placeholder) of the element to click. Exactly one of selector/text."),
+				"expect_origin": str("Click only, required: the Origin line snapshot returned for the page the target was seen on, copied exactly (e.g. https://www.youtube.com). The approval card names this site; the click is refused if the tab has moved to another origin."),
 				"max_chars": map[string]any{
 					"type":        "integer",
 					"description": "Max characters of page text to return (default 8000, max 32000).",
@@ -439,19 +441,107 @@ func reapBrowser(cmd *exec.Cmd) error {
 	}
 }
 
-// browserChildEnv is the browser's environment: the daemon's,
-// minus display variables (headless guarantee) — everything else
-// (PATH, HOME, proxy variables the operator set) passes through.
+// browserChildEnv is the browser's environment (audit
+// P1-3/P2-5). It used to be the daemon's whole environment minus
+// display variables, so every credential the daemon held reached
+// a process rendering untrusted web content. Now the base is
+// scrubEnv() — the one choke-point shell_exec, code_exec, TTS,
+// hooks and MCP children already go through (secret-named vars,
+// secret-shaped values, credential-bearing proxy/URL userinfo
+// all dropped there) — with two browser-only tightenings:
+//
+//   - DISPLAY / WAYLAND_DISPLAY are stripped (headless
+//     guarantee: no screen the child could appear on). The
+//     desktop helpers keep them; the browser must not.
+//   - High-entropy single-token values are dropped
+//     (valueIsHighEntropyToken). scrubEnv deliberately has no
+//     generic entropy leg — a shell child may legitimately need
+//     a long base64 config blob — but Chromium never needs an
+//     opaque token from the daemon's env, and it is the one
+//     child running attacker-controlled code, so the trade
+//     flips here.
+//
+// What Chromium legitimately needs, and why it survives: HOME
+// (profile/cache fallback), PATH (helper binaries), TMPDIR,
+// LANG/LANGUAGE/LC_* and TZ (locale), USER/LOGNAME, XDG_*
+// (cache/config/runtime dirs), FONTCONFIG_* and SSL_CERT_*
+// (fonts / custom CA on some distros), and credential-less
+// proxy variables (egress). DBUS_SESSION_BUS_ADDRESS and
+// XDG_RUNTIME_DIR are kept deliberately, not by oversight: the
+// bus address is a socket path plus a guid (the guid identifies
+// the bus, it does not authenticate — the bus checks peer
+// credentials / a same-user cookie), Chromium needs the bus
+// for portals, notifications and the file picker, and the
+// runtime dir holds its single-instance and IPC sockets.
+// Stripping either breaks those subtly, while keeping them
+// grants a same-user child nothing it could not already reach
+// through the runtime directory itself. None of those is
+// secret-named,
+// secret-shaped, a password URL, or a high-entropy token, so
+// the scrub keeps them. This is a denylist-via-choke-point, not
+// a strict allowlist, on purpose: the full set Chromium and
+// its distro wrappers (snap/flatpak shims, fontconfig, NSS)
+// consult varies by install, and an allowlist that misses one
+// breaks rendering/egress subtly on the owner's machine, while
+// the choke-point already removes every credential class we
+// know how to name.
 func browserChildEnv() []string {
-	env := os.Environ()
+	env := scrubEnv()
 	out := env[:0]
 	for _, kv := range env {
 		if strings.HasPrefix(kv, "DISPLAY=") || strings.HasPrefix(kv, "WAYLAND_DISPLAY=") {
 			continue
 		}
+		if _, value, ok := strings.Cut(kv, "="); ok && valueIsHighEntropyToken(value) {
+			continue
+		}
 		out = append(out, kv)
 	}
 	return out
+}
+
+// valueIsHighEntropyToken reports whether value is a single
+// opaque token that looks like a credential: at least 32 chars,
+// token charset only (letters, digits, '+', '=', '_', '-': hex,
+// base64 and urlsafe-base64 shapes), at least one letter and one
+// digit, and Shannon entropy at least 3.5 bits/char. The charset
+// excludes '/', ':' and '.', so paths (HOME, SSL_CERT_FILE),
+// PATH lists, URLs, DBUS addresses and LS_COLORS-style values
+// can never match; the entropy floor excludes repeated or
+// word-like long values. What matches is exactly the shape of
+// an API token/session id under an innocuous name.
+func valueIsHighEntropyToken(value string) bool {
+	if len(value) < 32 {
+		return false
+	}
+	var counts [256]int
+	hasLetter, hasDigit := false, false
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		switch {
+		case c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z':
+			hasLetter = true
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		case c == '+' || c == '=' || c == '_' || c == '-':
+		default:
+			return false
+		}
+		counts[c]++
+	}
+	if !hasLetter || !hasDigit {
+		return false
+	}
+	entropy := 0.0
+	n := float64(len(value))
+	for _, count := range counts {
+		if count == 0 {
+			continue
+		}
+		p := float64(count) / n
+		entropy -= p * math.Log2(p)
+	}
+	return entropy >= 3.5
 }
 
 // cappedBuffer keeps only the last cap bytes (browser stderr for

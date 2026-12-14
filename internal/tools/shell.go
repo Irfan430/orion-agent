@@ -76,12 +76,39 @@ const (
 // old scrub kept is newly kept, and a dropped variable is gone
 // entirely — no partial secret can leak through a surrounding
 // value.
+//
+// One more value shape is a secret by construction (audit
+// P1-3/P2-5): a URL whose userinfo carries a password
+// (scheme://user:password@host), under ANY variable name —
+// SERVICE_URL / DATABASE_URL leaked through the old proxy-only
+// check, which only fired when the name contained PROXY. A
+// user-only userinfo (https://user@host) or a credential-less
+// URL is kept: no password, no credential.
+//
+// Two AUTH-named variables get a conscious decision, not the
+// substring rule's accident. XAUTHORITY is preserved: it is a
+// path to the X cookie file, not a credential, and a GUI child
+// (launched app, desktop helper) cannot open the display when
+// the path is non-default (GDM's /run/user/<uid>/xauth_*) if it
+// is dropped — the cookie file itself is same-user readable at
+// the default path anyway. The exception is name-leg only: the
+// value legs below still apply. SSH_AUTH_SOCK is dropped (and
+// GPG_AGENT_INFO with it): the socket path is not itself a
+// credential, but it is live access to an agent signing oracle
+// for every loaded key, and no child Orion starts — least of
+// all a browser rendering untrusted content — needs to sign as
+// the owner. A launched terminal losing agent access is the
+// accepted cost of that secure default; the owner's own desktop
+// terminal keeps its agent untouched.
 func scrubEnv() []string {
 	out := make([]string, 0, len(os.Environ()))
 	for _, kv := range os.Environ() {
 		key, value, _ := strings.Cut(kv, "=")
 		upper := strings.ToUpper(key)
-		if strings.HasPrefix(upper, "ORION_") ||
+		if upper == "SSH_AUTH_SOCK" || upper == "GPG_AGENT_INFO" {
+			continue
+		}
+		if upper != "XAUTHORITY" && (strings.HasPrefix(upper, "ORION_") ||
 			strings.Contains(upper, "API_KEY") ||
 			strings.Contains(upper, "TOKEN") ||
 			strings.Contains(upper, "SECRET") ||
@@ -90,10 +117,13 @@ func scrubEnv() []string {
 			strings.Contains(upper, "KEY") ||
 			strings.Contains(upper, "CREDENTIAL") ||
 			strings.Contains(upper, "AUTH") ||
-			strings.Contains(upper, "BEARER") {
+			strings.Contains(upper, "BEARER")) {
 			continue
 		}
 		if strings.Contains(upper, "PROXY") && proxyCarriesCredentials(upper, value) {
+			continue
+		}
+		if valueCarriesURLPassword(value) {
 			continue
 		}
 		if valueLooksLikeSecret(value) {
@@ -110,9 +140,14 @@ func scrubEnv() []string {
 // identifies a credential by construction, mirroring the
 // detectors in security/scanner.go: OpenAI/Anthropic API keys,
 // Stripe keys, GitHub tokens, AWS access keys, Slack tokens,
-// Telegram bot tokens, JWTs, and private-key blocks. The match is
-// a substring match — a secret embedded in a longer value (a note
-// containing a pasted key) still drops the variable.
+// Telegram bot tokens, JWTs, private-key blocks, and Bearer /
+// Basic authorization values. The Bearer/Basic shapes mirror the
+// scanner's bearerRe/basicRe with the token floor raised to 12 —
+// the scanner's looksLikeToken guard makes 12 its effective
+// minimum too — so prose ("Basic training starts…") survives
+// while a real credential drops. The match is a substring match —
+// a secret embedded in a longer value (a note containing a pasted
+// key) still drops the variable.
 var secretValuePatterns = []*regexp.Regexp{
 	regexp.MustCompile(`sk-ant-[A-Za-z0-9_-]{8,}`),
 	regexp.MustCompile(`sk-[A-Za-z0-9_-]{8,}`),
@@ -124,6 +159,8 @@ var secretValuePatterns = []*regexp.Regexp{
 	regexp.MustCompile(`\b\d{8,10}:[A-Za-z0-9_-]{30,}\b`),
 	regexp.MustCompile(`eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`),
 	regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----`),
+	regexp.MustCompile(`(?i)Bearer\s+[A-Za-z0-9._~-]{12,}`),
+	regexp.MustCompile(`(?i)Basic\s+[A-Za-z0-9+/]{12,}={0,2}`),
 }
 
 // valueLooksLikeSecret reports whether an environment variable
@@ -164,6 +201,38 @@ func proxyCarriesCredentials(upperKey, value string) bool {
 		rest = rest[:i]
 	}
 	return strings.Contains(rest, "@")
+}
+
+// valueCarriesURLPassword reports whether value contains a URL
+// whose userinfo carries a password: scheme://user:password@host,
+// anywhere in the value (a bare URL, or one embedded in a longer
+// string). The authority ends at the first '/', '?' or '#'; the
+// userinfo is the part before the LAST '@' in the authority (a
+// password may itself contain an encoded or literal '@' in
+// sloppy configs, and the host follows the last one). A ':'
+// inside the userinfo means a password is present — including
+// an empty one (user:@host is still a credential slot, and
+// dropping is the safe direction). User-only userinfo and
+// credential-less URLs return false.
+func valueCarriesURLPassword(value string) bool {
+	for {
+		i := strings.Index(value, "://")
+		if i < 0 {
+			return false
+		}
+		rest := value[i+3:]
+		authority := rest
+		if j := strings.IndexAny(authority, "/?# \t"); j >= 0 {
+			authority = authority[:j]
+		}
+		if at := strings.LastIndex(authority, "@"); at >= 0 &&
+			strings.Contains(authority[:at], ":") {
+			return true
+		}
+		// No password in this URL; keep scanning past it — a
+		// later URL in the same value may still carry one.
+		value = rest
+	}
 }
 
 // cappedWriter collects output up to limit bytes and discards the

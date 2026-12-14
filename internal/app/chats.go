@@ -27,8 +27,9 @@
 // per chat.
 //
 // The global agent (App.Agent, used by the local CLI) is untouched:
-// orion run / orion chat keep running on the shared store, ungated,
-// exactly as before. Telegram turns go through HandleStreamForChat.
+// orion run / orion chat keep running on the shared store (gated by
+// the CLI terminal approver since F-03). Telegram turns go through
+// HandleStreamForChat.
 //
 // Concurrency: chat sessions are created lazily under chatsMu; a run
 // in flight keeps the agent it started with, and a provider switch
@@ -514,9 +515,8 @@ func (a *App) ModelInfoForChat(chatID int64) (provider, modelName string, provid
 
 // SetPermissionGate installs the permission gate on the app: future
 // per-chat agents get it at build time, and the global agent gets
-// it now (it never runs in the daemon, but if it ever did the gate
-// would apply there too — fail closed). A nil gate removes it. The
-// CLI never installs a gate, so local runs stay ungated.
+// it now (the CLI's terminal gate, F-03, applies through exactly
+// this path). A nil gate removes it.
 func (a *App) SetPermissionGate(g *permissions.Gate) {
 	if a == nil {
 		return

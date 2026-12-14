@@ -182,8 +182,9 @@ type App struct {
 	turnMu    sync.Mutex
 	turnLocks map[int64]*sync.Mutex
 	// gate is the permission/confirmation gate (P1-O2), installed
-	// by the daemon via SetPermissionGate; nil means ungated (the
-	// CLI never installs one). gateMu guards it.
+	// by the daemon (Telegram cards) or the CLI entrypoints
+	// (terminal prompt, F-03) via SetPermissionGate; nil means
+	// ungated. gateMu guards it.
 	gate   *permissions.Gate
 	gateMu sync.RWMutex
 	// budgetAlertNotifier sends the daily budget threshold alert
@@ -1214,18 +1215,59 @@ func auditDecisionRecorder(audit *security.AuditLog, logger *log.Logger) func(pe
 // (fail closed). Callers must still install their callback
 // handler on the gateway, or approvals can never be answered.
 func (a *App) NewPermissionGate(prompter permissions.Prompter) (*permissions.Gate, error) {
+	return a.newPermissionGate(prompter, true)
+}
+
+// NewCLIPermissionGate builds the permission gate for the local
+// CLI entrypoints (`orion run`, `orion chat` — audit F-03). It
+// shares the Telegram constructor's audit recorder, logger and
+// install step, but deliberately carries NO rule store and NO
+// pending-card store:
+//
+//   - No rules: every destructive/network call prompts (or is
+//     auto-approved only by an explicit --yes, or denied on a
+//     non-TTY stdin — the caller's prompter decides). A standing
+//     "always allow" tapped on Telegram, including a legacy
+//     global rule, must never silently auto-approve a local CLI
+//     call the operator did not just approve, and the terminal
+//     approver persists no rule of its own.
+//   - No card store: a CLI run must never restore, expire or
+//     forget Telegram approval cards, and a terminal prompt is
+//     answered in-process or not at all — persisting it for a
+//     later daemon restart would only record a decision for a
+//     turn that no longer exists.
+//
+// Tool classes are installed here from the registry: the Telegram
+// path installs them in messaging.WireTelegram, which the CLI
+// never calls.
+func (a *App) NewCLIPermissionGate(prompter permissions.Prompter) (*permissions.Gate, error) {
+	return a.newPermissionGate(prompter, false)
+}
+
+// newPermissionGate is the shared gate constructor. telegram=true
+// is the daemon shape (persisted per-chat rules, pending-card
+// store, cron rule warning); telegram=false is the CLI shape
+// above. The decision recorder and logger wiring are identical,
+// so CLI decisions land in the same hash-chained audit log.
+func (a *App) newPermissionGate(prompter permissions.Prompter, telegram bool) (*permissions.Gate, error) {
 	if a == nil || a.Config == nil {
 		return nil, errors.New("app: NewPermissionGate called on uninitialised App (nil Config)")
 	}
-	rulePath := ""
-	if a.Config.DataDir != "" {
-		rulePath = filepath.Join(a.Config.DataDir, "permissions.json")
-	}
-	ruleStore := permissions.NewRuleStore(rulePath)
-	if err := ruleStore.LoadError(); err != nil && a.Logger != nil {
-		a.Logger.Printf("permissions: file unusable, starting with no rules: %v", err)
+	var ruleStore *permissions.RuleStore
+	if telegram {
+		rulePath := ""
+		if a.Config.DataDir != "" {
+			rulePath = filepath.Join(a.Config.DataDir, "permissions.json")
+		}
+		ruleStore = permissions.NewRuleStore(rulePath)
+		if err := ruleStore.LoadError(); err != nil && a.Logger != nil {
+			a.Logger.Printf("permissions: file unusable, starting with no rules: %v", err)
+		}
 	}
 	gate := permissions.NewGate(ruleStore, prompter)
+	if !telegram && a.Tools != nil {
+		gate.SetToolClasses(a.Tools.ToolClasses())
+	}
 	// M-G5: every approval decision lands in the hash-chained
 	// audit log (tool, decision, source, chat — never arguments),
 	// so `orion audit approvals` can list recent decisions and
@@ -1240,7 +1282,7 @@ func (a *App) NewPermissionGate(prompter permissions.Prompter) (*permissions.Gat
 	// M-F9: pending approval/question cards persist across restart
 	// in one signed 0600 store under the data dir; restore/resolve
 	// entries go to the hash-chained audit log when one is open.
-	if a.Config.DataDir != "" {
+	if telegram && a.Config.DataDir != "" {
 		cardStore := permissions.NewPendingCardStore(filepath.Join(a.Config.DataDir, "pending-cards.json"))
 		if a.Audit != nil {
 			cardStore.SetAudit(func(action, detail string) {
@@ -1257,7 +1299,9 @@ func (a *App) NewPermissionGate(prompter permissions.Prompter) (*permissions.Gat
 	// builds a gate (oriond, `orion daemon`, `orion telegram
 	// poll`) warns from the same live store. A nil registry (a
 	// hand-built App) is a no-op inside the setter.
-	tools.SetCronScheduleRuleStore(a.Tools, ruleStore)
+	if telegram {
+		tools.SetCronScheduleRuleStore(a.Tools, ruleStore)
+	}
 	return gate, nil
 }
 

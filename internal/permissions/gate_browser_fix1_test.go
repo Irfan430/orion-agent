@@ -17,8 +17,8 @@ func TestGateBrowserSummaryHidesSecrets(t *testing.T) {
 	if strings.Contains(typ, "hunter2secret") || !strings.Contains(typ, "invalid") {
 		t.Fatalf("deleted type summary must be invalid marker without value: %q", typ)
 	}
-	clk := RequestSummary("browser", `{"action":"click","selector":"#q"}`)
-	for _, want := range []string{"click", "#q", "current Firefox tab"} {
+	clk := RequestSummary("browser", `{"action":"click","selector":"#q","expect_origin":"https://example.com"}`)
+	for _, want := range []string{"click", "#q", "https://example.com", "current Firefox tab"} {
 		if !strings.Contains(clk, want) {
 			t.Errorf("click summary %q missing %q", clk, want)
 		}

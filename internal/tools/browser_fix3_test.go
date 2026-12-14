@@ -85,7 +85,7 @@ func TestBrowserScriptsIsolatedRealm(t *testing.T) {
 	}
 }
 func TestBrowserGuardSecretEscapeFix3Scripts(t *testing.T) {
-	click := browserClickScript("#x", "")
+	click := browserClickScript("#x", "", "https://example.com")
 	snap := browserSnapshotScript
 	for name, script := range map[string]string{"click": click} {
 		for _, want := range []string{

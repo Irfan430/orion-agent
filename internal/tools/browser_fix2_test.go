@@ -178,7 +178,7 @@ func TestCDPClientQuiesceDeterministic(t *testing.T) {
 // must be refused like target=_blank; javascript:/ping anchors
 // escape interception scope too.
 func TestBrowserClickNewContextEscapesRefused(t *testing.T) {
-	click := browserClickScript("#x", "")
+	click := browserClickScript("#x", "", "https://example.com")
 	for _, want := range []string{
 		"base[target]", "formtarget", "area[href]", "ping",
 		"javascript:", "_self", "_top", "_parent",
@@ -208,7 +208,7 @@ func TestBrowserSnapshotSecretRedactionWholeClass(t *testing.T) {
 // nest past; credential presence is decided document-wide,
 // bounded and fail-closed.
 func TestBrowserPasswordGuardNoDepthBypass(t *testing.T) {
-	click := browserClickScript("#x", "")
+	click := browserClickScript("#x", "", "https://example.com")
 	if strings.Contains(click, "depth < 6") {
 		t.Error("passwordGuard still stops at ancestor depth 6")
 	}
@@ -224,7 +224,7 @@ func TestBrowserPasswordGuardNoDepthBypass(t *testing.T) {
 func TestBrowserScriptsDOMBounded(t *testing.T) {
 	for name, script := range map[string]string{
 		"snapshot": browserSnapshotScript,
-		"click":    browserClickScript("#x", ""),
+		"click":    browserClickScript("#x", "", "https://example.com"),
 	} {
 		if strings.Contains(script, `querySelectorAll("*")`) {
 			t.Errorf("%s script has unbounded querySelectorAll(\"*\")", name)

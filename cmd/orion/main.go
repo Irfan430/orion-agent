@@ -217,8 +217,10 @@ func usageTo(w io.Writer) {
 	fmt.Fprintf(w, `orion — model-agnostic OS agent (v%s)
 
 Usage:
-  orion run [--config <path>] "prompt"   run one prompt through the agent
-  orion chat                  interactive CLI chat (same agent, same memory)
+  orion run [--config <path>] [--yes] "prompt"   run one prompt through the agent
+  orion chat [--yes]          interactive CLI chat (same agent, same memory)
+                              (destructive/network tools prompt for approval;
+                               --yes auto-approves, non-TTY stdin denies)
   orion config show           show config (secrets masked)
   orion sandbox on|off|status shell_exec sandbox toggle (default on when bwrap is available)
   orion config set-provider <openai|anthropic|ollama|deepseek|openrouter|or-free|custom>
@@ -330,42 +332,24 @@ func providerKey(cfg *config.Config, name string) (string, bool) {
 
 func cmdRun(ctx context.Context, args []string) error {
 	if len(args) > 0 && isHelpArg(args[0]) {
-		fmt.Print(`Usage: orion run [--config <path>] "prompt"
+		fmt.Print(`Usage: orion run [--config <path>] [--yes] "prompt"
 
 Run one prompt through the agent and print the reply. All arguments
 after the flags are joined with spaces into a single prompt.
   --config <path>   load config from <path> instead of ~/.orion/config.json
+  --yes             auto-approve destructive/network tool calls (for
+                    scripts; each approval is logged to stderr). Without
+                    --yes, gated calls prompt on the terminal, and are
+                    denied when stdin is not a terminal. Safe tools
+                    never prompt. The shell denylist always applies.
 `)
 		return nil
 	}
-	// --config flag (Audit 10 W4 observation i): the config loads
-	// only via $HOME/.orion/config.json by default, so a scratch
-	// config needed a scratch HOME. --config makes scratch-config
-	// runs work as written. Only leading flags are parsed; the
-	// prompt is everything after them. A missing value is a usage
-	// error, not a silent default.
-	configPath := ""
-	for len(args) > 0 {
-		if args[0] == "--config" {
-			if len(args) < 2 {
-				return fmt.Errorf("run: --config needs a path, e.g. orion run --config /tmp/orion-test.json \"prompt\"")
-			}
-			configPath = args[1]
-			args = args[2:]
-			continue
-		}
-		if strings.HasPrefix(args[0], "--config=") {
-			configPath = strings.TrimPrefix(args[0], "--config=")
-			if configPath == "" {
-				return fmt.Errorf("run: --config needs a path, e.g. orion run --config=/tmp/orion-test.json \"prompt\"")
-			}
-			args = args[1:]
-			continue
-		}
-		break
-	}
-	if len(args) == 0 {
-		return fmt.Errorf("run: provide a prompt, e.g. orion run \"what time is it?\"")
+	// Leading flags only (--config, Audit 10 W4 observation i;
+	// --yes, audit F-03): the prompt is everything after them.
+	configPath, yes, prompt, err := parseRunArgs(args)
+	if err != nil {
+		return err
 	}
 	// An explicitly named config file must exist: config.Load
 	// treats a missing file as "use the defaults", which is the
@@ -390,7 +374,15 @@ after the flags are joined with spaces into a single prompt.
 	if w := a.Config.SandboxDisabledWarning(); w != "" {
 		fmt.Fprintf(os.Stderr, "orion: %s\n", w)
 	}
-	out, err := a.Handle(ctx, strings.Join(args, " "))
+	// F-03: install the CLI approval gate before the turn runs.
+	gateOpts := cliGateOptions{yes: yes, terminal: cliGateIsTerminal(), stdin: cliGateStdin, stderr: os.Stderr}
+	if _, err := wireCLIGate(a, gateOpts, nil); err != nil {
+		return err
+	}
+	if notice := cliGateNotice(gateOpts); notice != "" {
+		fmt.Fprint(os.Stderr, notice)
+	}
+	out, err := a.Handle(ctx, strings.Join(prompt, " "))
 	if err != nil {
 		return err
 	}
@@ -400,15 +392,19 @@ after the flags are joined with spaces into a single prompt.
 
 func cmdChat(ctx context.Context, args []string) error {
 	if len(args) > 0 && isHelpArg(args[0]) {
-		fmt.Print(`Usage: orion chat
+		fmt.Print(`Usage: orion chat [--yes]
 
 Interactive CLI chat (same agent, same memory as Telegram).
-Type /quit to exit. Takes no arguments.
+Type /quit to exit. Destructive/network tool calls prompt for
+approval on the terminal ([y/N]); --yes auto-approves them
+(logged to stderr), and without --yes they are denied when
+stdin is not a terminal. Safe tools never prompt.
 `)
 		return nil
 	}
-	if len(args) > 0 {
-		return fmt.Errorf("chat: takes no arguments (got %q)", strings.Join(args, " "))
+	yes, err := parseChatArgs(args)
+	if err != nil {
+		return err
 	}
 	a, err := buildApp()
 	if err != nil {
@@ -422,8 +418,19 @@ Type /quit to exit. Takes no arguments.
 	if w := a.Config.SandboxDisabledWarning(); w != "" {
 		fmt.Fprintf(os.Stderr, "orion: %s\n", w)
 	}
+	// F-03: one shared stdin scanner for the REPL and the
+	// approval prompt, so an answer line can never be eaten as
+	// chat (or a chat line as an answer).
+	lines := messaging.NewCLILines(cliGateStdin)
+	gateOpts := cliGateOptions{yes: yes, terminal: cliGateIsTerminal(), stdin: cliGateStdin, stderr: os.Stderr}
+	if _, err := wireCLIGate(a, gateOpts, lines); err != nil {
+		return err
+	}
+	if notice := cliGateNotice(gateOpts); notice != "" {
+		fmt.Fprint(os.Stderr, notice)
+	}
 	fmt.Println("Orion chat — type /quit to exit.")
-	return messaging.RunCLI(ctx, os.Stdin, os.Stdout, func(c context.Context, input string) (string, error) {
+	return messaging.RunCLIWithLines(ctx, lines, os.Stdout, func(c context.Context, input string) (string, error) {
 		return a.Handle(c, input)
 	})
 }

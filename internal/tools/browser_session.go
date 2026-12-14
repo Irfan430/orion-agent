@@ -57,8 +57,15 @@ package tools
 //   - Click on a public page can trigger logged-in actions on
 //     that site, and delayed page JS after teardown is outside
 //     interception — inherent to session control; the bound is
-//     per-click approval showing selector/text on the current
-//     Firefox tab (the gate cannot know the tab's host).
+//     per-click approval showing selector/text AND the origin
+//     being approved (expect_origin, copied from snapshot's
+//     Origin line): the tool re-checks the tab is still that
+//     origin immediately before clicking — Go-side before the
+//     click script and in-page after scrolling, in the same JS
+//     turn as the click — so approving one site/account context
+//     can never click another the tab has since moved to
+//     (N-01). Origin binds scheme/host/port, not the account:
+//     two accounts on one origin are indistinguishable here.
 //   - BiDi port 9222, while Firefox runs with it open, is
 //     drivable by any local process.
 //   - Poisoned teardown blanks the tab rather than releasing
@@ -169,26 +176,49 @@ func (t *browserTool) executeSession(ctx context.Context, a browserargs.Args) (T
 			"cannot reach Firefox BiDi on 127.0.0.1:%d (%v): start Firefox with --remote-debugging-port %d", bidiPort, err, bidiPort)
 	}
 	defer conn.close()
-	// Reading/acting on a loopback/private/internal page is refused
-	// (a click could have landed there; the daemon's own services
-	// must stay unreadable through the session). Navigate is exempt:
-	// leaving such a page for a public one is always allowed, and
-	// the snapshot after it re-checks where it landed.
-	if a.Action != "navigate" {
+	// Reading a loopback/private/internal page is refused (the
+	// daemon's own services must stay unreadable through the
+	// session). Navigate is exempt: leaving such a page for a
+	// public one is always allowed, and the snapshot after it
+	// re-checks where it landed. Click is exempt HERE too, by
+	// design (N-01 P2): the connect-time URL may be a page the
+	// tab moved to after approval, and checkReadablePage echoes
+	// host+path — running it before the origin comparison would
+	// leak that never-approved page in the refusal. Click
+	// therefore compares origin FIRST (below) and only then
+	// runs the readable check, with a generic error.
+	if a.Action == "snapshot" {
 		if err := t.checkReadablePage(runCtx, conn.pageURL()); err != nil {
 			return ToolResult{}, t.sessionError("denied", "%v", err)
 		}
 	}
 	// The connect-time URL can be stale (the tab moved since the
 	// tree was read): click re-reads the in-page location and
-	// re-checks it before acting.
+	// re-checks it before acting — FIRST still the origin the
+	// operator approved (N-01), THEN readable (public). Order
+	// is the leak boundary: a mismatch (including a moved-to
+	// private/unresolvable/internal page, whose readable-check
+	// error would echo its host+path) gets only the generic
+	// mismatch refusal naming the APPROVED origin, never the
+	// actual one. The readable refusal after a match is generic
+	// too: the approved origin is known, the page path and the
+	// resolved addresses are not approved for disclosure. The
+	// in-page originGuard re-checks again immediately before
+	// the click itself, for the race between this probe and
+	// the click script.
 	if a.Action == "click" {
 		loc, err := conn.currentURL(runCtx)
 		if err != nil {
-			return ToolResult{}, t.sessionError("execution", "read current page URL via %s: %v", conn.engine(), err)
+			return ToolResult{}, t.sessionError("execution", "read current page URL via %s failed; snapshot again", conn.engine())
+		}
+		origin, err := browserargs.OriginOf(loc)
+		if err != nil || origin != a.ExpectOrigin {
+			return ToolResult{}, t.sessionError("denied",
+				"click refused: the Firefox tab is no longer on the approved origin %s (it moved since snapshot); snapshot again and approve the new origin", a.ExpectOrigin)
 		}
 		if err := t.checkReadablePage(runCtx, loc); err != nil {
-			return ToolResult{}, t.sessionError("denied", "%v", err)
+			return ToolResult{}, t.sessionError("denied",
+				"click refused: the page on the approved origin %s is not a readable public page; snapshot again after navigating to a public page", a.ExpectOrigin)
 		}
 	}
 	settle := func() error {
@@ -228,7 +258,7 @@ func (t *browserTool) executeSession(ctx context.Context, a browserargs.Args) (T
 		}
 		return ToolResult{Text: fmt.Sprintf("Browser session (%s) snapshot:\n%s", conn.engine(), snap)}, nil
 	case "click":
-		raw, err := conn.evaluate(runCtx, browserClickScript(a.Selector, a.Text))
+		raw, err := conn.evaluate(runCtx, browserClickScript(a.Selector, a.Text, a.ExpectOrigin))
 		if err != nil {
 			return ToolResult{}, t.sessionError("execution", "click via %s: %v", conn.engine(), err)
 		}
@@ -249,10 +279,16 @@ func (t *browserTool) executeSession(ctx context.Context, a browserargs.Args) (T
 			return ToolResult{}, t.sessionError("execution", "%v", err)
 		}
 		// Where did the click land? A navigation to a
-		// non-public page is reported, never read.
+		// non-public page is reported, never read. The landing
+		// origin is returned so a follow-up click can bind to
+		// it (still snapshot first to see the new page).
+		landed := ""
 		if loc, err := conn.currentURL(runCtx); err == nil {
 			if err := t.checkReadablePage(runCtx, loc); err != nil {
 				return ToolResult{}, t.sessionError("denied", "click landed on a non-public page; refusing to read it (snapshot after navigating back to a public page)")
+			}
+			if origin, err := browserargs.OriginOf(loc); err == nil {
+				landed = fmt.Sprintf(" Origin: %s.", origin)
 			}
 		}
 		label := sanitizeSessionField(res.Text, 120)
@@ -260,8 +296,8 @@ func (t *browserTool) executeSession(ctx context.Context, a browserargs.Args) (T
 		if label == "" {
 			label = selector
 		}
-		return ToolResult{Text: fmt.Sprintf("Browser session (%s): clicked <%s> %s (%s). Snapshot again to see the result.",
-			conn.engine(), sanitizeSessionField(res.Tag, 32), label, selector)}, nil
+		return ToolResult{Text: fmt.Sprintf("Browser session (%s): clicked <%s> %s (%s).%s Snapshot again to see the result.",
+			conn.engine(), sanitizeSessionField(res.Tag, 32), label, selector, landed)}, nil
 	}
 	return ToolResult{}, t.sessionError("invalid_args", "unknown action %q", a.Action)
 }
@@ -739,8 +775,16 @@ func (t *browserTool) sessionSnapshot(ctx context.Context, conn browserSessionCo
 	if err := t.checkReadablePage(ctx, snap.URL); err != nil {
 		return "", t.sessionError("denied", "%v", err)
 	}
+	origin, err := browserargs.OriginOf(snap.URL)
+	if err != nil {
+		// No origin, no click binding: refuse rather than
+		// return a snapshot whose clicks cannot be approved
+		// for a named site.
+		return "", t.sessionError("denied", "refusing to read page with no derivable origin in the existing session")
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Page: %s\n", stripURLSecrets(snap.URL))
+	fmt.Fprintf(&b, "Origin: %s (pass exactly this as expect_origin when clicking an element below)\n", origin)
 	if title := sanitizeSessionField(snap.Title, 200); title != "" {
 		fmt.Fprintf(&b, "Title: %s\n", title)
 	}
@@ -837,6 +881,23 @@ const browserPageGuardScript = `
     return true;
   };
   const esc = id => (window.CSS && CSS.escape ? CSS.escape(id) : id);
+  // N-01 origin binding, canonicalised exactly as
+  // browserargs.OriginOf: scheme/host lowercased, trailing host
+  // dot dropped, default port omitted (location.port is ""
+  // then), IPv6 hostname already bracketed, about:blank exact.
+  // The verdict names no actual origin (never approved for
+  // disclosure); it only says the tab moved.
+  const originGuard = expected => {
+    const moved = "refusing to click: the tab is no longer on the approved origin (it moved since snapshot); snapshot again";
+    if (expected === "about:blank")
+      return location.href === "about:blank" ? "" : moved;
+    if (location.protocol !== "http:" && location.protocol !== "https:")
+      return moved;
+    const host = String(location.hostname || "").toLowerCase().replace(/\.$/, "");
+    const current = location.protocol + "//" + host +
+      (location.port ? ":" + location.port : "");
+    return current === expected ? "" : moved;
+  };
 `
 
 const browserSnapshotScript = `(() => {` + browserPageGuardScript + browserCollectSecretsScript + `
@@ -1040,8 +1101,13 @@ func jsLiteral(s string) string {
 	return string(b)
 }
 
-func browserClickScript(selector, text string) string {
+func browserClickScript(selector, text, expectOrigin string) string {
 	return `(() => {` + browserFindScript + `
+  // Origin first, before the element search reads anything on
+  // a page the operator did not approve; validate() re-checks
+  // it after scrolling, immediately before the click.
+  const originErr = originGuard(` + jsLiteral(expectOrigin) + `);
+  if (originErr) return JSON.stringify({ok: false, error: originErr});
   const found = find(` + jsLiteral(selector) + `, ` + jsLiteral(text) + `);
   if (found.error) return JSON.stringify({ok: false, error: found.error});
   // New-context / escape guard, whole class: effective target
@@ -1091,6 +1157,8 @@ func browserClickScript(selector, text string) string {
     return "";
   };
   const validate = () => {
+    const originErr = originGuard(` + jsLiteral(expectOrigin) + `);
+    if (originErr) return originErr;
     const guard = passwordGuard(found.el);
     if (guard) return guard;
     if (!found.el.isConnected || !vis(found.el)) return "element is no longer visible";

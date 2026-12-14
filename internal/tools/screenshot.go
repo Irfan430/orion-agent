@@ -339,6 +339,11 @@ func newScreenshotToolWithBudget(budget *CaptureBudget, owner bool) *screenshotT
 // WaitDelay bounds the pipe wait regardless.
 func defaultExecCmd(ctx context.Context, name string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
+	// Scrubbed env (audit P1-3/P2-5): capture backends need
+	// the desktop session (DISPLAY/WAYLAND_DISPLAY/
+	// XDG_RUNTIME_DIR/DBUS_SESSION_BUS_ADDRESS survive
+	// scrubEnv) but never the daemon's credentials.
+	cmd.Env = scrubEnv()
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		if cmd.Process != nil {

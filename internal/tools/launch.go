@@ -22,10 +22,14 @@
 // path, a different target spelling) or report it missing.
 //
 // Detached start: setsid, stdio to /dev/null, wait reaped in a
-// goroutine. The environment is the daemon's own (DISPLAY /
-// WAYLAND_DISPLAY / DBUS_SESSION_BUS_ADDRESS are what makes a GUI
-// app appear on the owner's screen); nothing is launched with a
-// model-supplied environment.
+// goroutine. The environment is the daemon's own through the
+// scrubEnv choke-point (DISPLAY / WAYLAND_DISPLAY /
+// DBUS_SESSION_BUS_ADDRESS / XAUTHORITY survive scrubbing and
+// are what makes a GUI app appear on the owner's screen; the
+// daemon's credentials do not — the browser auto fallback
+// reaches a real chrome/firefox through this path, so an
+// unscrubbed env here reopens audit P1-3); nothing is launched
+// with a model-supplied environment.
 //
 // Verification: "process" when the started pid is alive or a new
 // process matching the candidate name shows up in /proc within
@@ -816,6 +820,7 @@ func launchShellScript(cmd string, args []string) string {
 // then returns; the started program is not waited on.
 func launchStartShell(ctx context.Context, script string) (int, error) {
 	c := exec.CommandContext(ctx, "/bin/sh", "-c", script)
+	c.Env = scrubEnv() // audit P1-3: no daemon credentials in the launched app (or its shell)
 	out, err := c.Output()
 	if err != nil {
 		var ee *exec.ExitError
@@ -858,9 +863,11 @@ func launchStartDetached(cmd string, args []string, extraEnv []string) (int, err
 	c := exec.Command(cmd, args...)
 	c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	c.Stdin, c.Stdout, c.Stderr = nil, nil, nil
-	if len(extraEnv) > 0 {
-		c.Env = append(os.Environ(), extraEnv...)
-	}
+	// Base is always the scrubbed env (audit P1-3) — never nil
+	// (full inheritance) and never os.Environ(). extraEnv is
+	// internal-only and appended after, so an explicit override
+	// wins over the scrubbed base.
+	c.Env = append(scrubEnv(), extraEnv...)
 	if err := c.Start(); err != nil {
 		return 0, err
 	}
@@ -915,6 +922,7 @@ func launchRunQuery(ctx context.Context, name string, args ...string) (string, e
 		return "", err
 	}
 	c := exec.CommandContext(ctx, path, args...)
+	c.Env = scrubEnv() // audit P1-3: query helpers get no daemon credentials either
 	out, err := c.Output()
 	return string(out), err
 }

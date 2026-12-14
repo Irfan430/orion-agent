@@ -742,8 +742,24 @@ per-chat-isolated. (Fixed in rc12, Audit 7 F-A7-P2-2: oriond now
 uses the same shared gate constructor — the prompter, expiry hook,
 and callback handler live in `internal/messaging` and are shared by
 all three entrypoints, so the wirings cannot drift apart again.)
-CLI runs (`orion run`, `orion chat`) stay ungated by design
-(denylist only).
+CLI runs (`orion run`, `orion chat`) install the same gate with a
+terminal approver (audit F-03): destructive/network tools prompt
+`[y/N]` on stderr and the answer is read from the same stdin
+scanner the chat REPL uses, so prompt and REPL never steal each
+other's lines; only `y`/`yes` approves, and no standing rule is
+persisted from the terminal. `--yes` auto-approves gated calls
+for scripts (each approval logged; the denylist, unclassified
+tools and unattended turns still deny before the approver).
+Without `--yes`, a non-TTY stdin fails closed: gated calls are
+denied promptly with a reason naming `--yes`, safe tools still
+run. The CLI gate carries no rule store and no pending-card
+store, so a Telegram "always allow" (including a legacy global
+rule) never silently auto-approves a CLI call and a CLI run
+never restores or expires Telegram approval cards. Decisions
+land in the same hash-chained audit log. Residuals: `orion tools
+exec` is the operator invoking a named tool directly (not a
+model call) and stays ungated; `orion subagent run` children
+already run under the deny-by-default child gate.
 
 ### Per-chat isolation (`internal/app`, `internal/messaging`)
 

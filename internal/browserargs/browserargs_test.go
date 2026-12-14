@@ -11,7 +11,7 @@ func TestParseCanonical(t *testing.T) {
 		a.MaxChars != DefaultMaxChars || a.WaitMs != DefaultWaitMs || a.IsSession() {
 		t.Fatalf("extract = %+v, %v", a, err)
 	}
-	a, err = Parse([]byte(`{"action":" Click ","text":"Search","wait_ms":0}`))
+	a, err = Parse([]byte(`{"action":" Click ","text":"Search","expect_origin":"https://example.com","wait_ms":0}`))
 	if err != nil || a.Action != "click" || !a.IsSession() || a.WaitMs != 0 {
 		t.Fatalf("click = %+v, %v", a, err)
 	}

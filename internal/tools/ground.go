@@ -1991,6 +1991,11 @@ func runHelperProcess(ctx context.Context, name string, args []string, timeout t
 	hctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.Command(name, args...)
+	// Scrubbed env (audit P1-3/P2-5): the helper needs the
+	// desktop session (DISPLAY/WAYLAND_DISPLAY/XDG_RUNTIME_DIR/
+	// DBUS_SESSION_BUS_ADDRESS all survive scrubEnv) but never
+	// the daemon's credentials.
+	cmd.Env = scrubEnv()
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	var stdout bytes.Buffer
 	// Stderr rides inside the error the model reads; cap its

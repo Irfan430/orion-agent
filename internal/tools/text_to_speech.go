@@ -211,9 +211,9 @@ func (t *textToSpeechTool) Name() string { return "text_to_speech" }
 // not network (the local backend sends nothing off-machine;
 // if an operator configures a network synthesizer as the
 // command, that is their explicit config, and the approval
-// prompt still applies). Telegram turns prompt for approval,
-// plan mode refuses it, and the child registry excludes it
-// entirely. CLI runs are ungated, as with every tool.
+// prompt still applies). Gated turns (Telegram, CLI run/chat)
+// prompt for approval, plan mode refuses it, and the child
+// registry excludes it entirely.
 func (t *textToSpeechTool) RiskClass() permissions.Class { return permissions.ClassDestructive }
 
 func (t *textToSpeechTool) Description() string {

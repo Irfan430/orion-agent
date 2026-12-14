@@ -7,8 +7,8 @@
 
 | Command | What it does |
 |---|---|
-| `orion run "prompt"` | One agent run, print the reply |
-| `orion chat` | Interactive CLI chat |
+| `orion run [--yes] "prompt"` | One agent run, print the reply. Destructive/network tools prompt for approval; `--yes` auto-approves (logged), non-TTY stdin denies gated calls |
+| `orion chat [--yes]` | Interactive CLI chat (same approval gate as `run`) |
 | `orion config show / set-provider / set-model` | Inspect and change config |
 | `orion sandbox on|off|status` | Show or set the shell_exec sandbox (default on when bwrap is available, warn-and-run off when missing; explicit choice saved to config, restart oriond to apply) |
 | `orion status` | Provider, tools, memory, skills, Telegram status |

@@ -118,7 +118,7 @@ func TestBrowserSessionStalePageURLRechecked(t *testing.T) {
 	f.evalReply = `{"ok":true,"tag":"button","text":"Go","selector":"#go"}`
 	tool := sessionTool(f.port(t))
 	for _, args := range []string{
-		`{"action":"click","selector":"#go","wait_ms":0}`,
+		`{"action":"click","selector":"#go","expect_origin":"https://example.com","wait_ms":0}`,
 	} {
 		if _, err := tool.ExecuteResult(context.Background(), json.RawMessage(args)); err == nil {
 			t.Errorf("args %s on stale-private page succeeded, want refusal", args)
@@ -147,7 +147,7 @@ func TestBrowserSessionScriptsCredentialAndDOMGuards(t *testing.T) {
 			t.Errorf("snapshot script contains banned %q", banned)
 		}
 	}
-	click := browserClickScript("#x", "")
+	click := browserClickScript("#x", "", "https://example.com")
 	for _, want := range []string{
 		"one-time-code", "cc-number", "current-password", // autocomplete credentials
 		"closest", "shadowRoot", // container + shadow password search

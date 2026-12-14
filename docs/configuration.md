@@ -115,9 +115,15 @@
   // chain; it is a session-class action (prompts every time) and
   // names every mode it tried in its failure. Loopback only; Orion never launches, closes or
   // kills Firefox. Every session action prompts for approval
-  // (an "always allow" rule never covers it; snapshot/click cards
-  // name the current Firefox tab, whose host the gate cannot
-  // know), session navigate is public https only, and
+  // (an "always allow" rule never covers it; the snapshot card
+  // names the current Firefox tab, whose host the gate cannot
+  // know, while the click card names the origin being approved:
+  // snapshot returns an Origin line, click requires it back as
+  // expect_origin, and the tool re-checks the tab is still that
+  // origin immediately before clicking, so a tab that has moved
+  // to another site is refused — origin binds scheme/host/port,
+  // not which account on that origin is signed in), session
+  // navigate is public https only, and
   // navigate/click requests are intercepted so redirects or form
   // posts to loopback/private targets fail in-browser.
   // Residual risk, stated plainly: DNS rebinding (the browser

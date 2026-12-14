@@ -224,9 +224,9 @@ type Agent struct {
 	handoffMu     sync.Mutex
 	handoffDigest func() string
 	// gate is the permission/confirmation gate (P1-O2), installed
-	// by the daemon via SetPermissionGate. Nil means no gate: the
-	// agent runs ungated, exactly as before (local CLI runs never
-	// install one). Subagent children are never ungated: the child
+	// via SetPermissionGate (daemon cards, or the CLI terminal
+	// approver since F-03). Nil means no gate: the agent runs
+	// ungated. Subagent children are never ungated: the child
 	// factory installs the non-interactive deny-by-default child
 	// gate (permissions.NewChildGate) — see newSubagentExecutor —
 	// so a nil gate here means a CLI/parent agent, never a child.

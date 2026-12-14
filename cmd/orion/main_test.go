@@ -132,9 +132,11 @@ func TestCmdRunConfigFlag(t *testing.T) {
 	if err := os.WriteFile(cfgPath, []byte(cfgJSON), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// --config <path> form.
+	// --config <path> form. --yes (F-03): the turn's shell_exec
+	// is gated now; auto-approve it so this test keeps proving
+	// config loading + tool execution, not the approval prompt.
 	out, err := capture(func() error {
-		return cmdRun(ctx, []string{"--config", cfgPath, "please run echo proof-hi"})
+		return cmdRun(ctx, []string{"--config", cfgPath, "--yes", "please run echo proof-hi"})
 	})
 	if err != nil {
 		t.Fatalf("--config path form: %v", err)
@@ -148,7 +150,7 @@ func TestCmdRunConfigFlag(t *testing.T) {
 	// --config=<path> form.
 	callsBefore := provider.Calls()
 	out, err = capture(func() error {
-		return cmdRun(ctx, []string{"--config=" + cfgPath, "please run echo proof-hi"})
+		return cmdRun(ctx, []string{"--config=" + cfgPath, "--yes", "please run echo proof-hi"})
 	})
 	if err != nil {
 		t.Fatalf("--config=path form: %v", err)

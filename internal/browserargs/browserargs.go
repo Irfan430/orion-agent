@@ -40,6 +40,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"strconv"
 	"strings"
@@ -68,8 +69,16 @@ type Args struct {
 	URL      string // extract/navigate, trimmed
 	Selector string // click target (exactly one of Selector/Text)
 	Text     string
-	MaxChars int
-	WaitMs   int
+	// ExpectOrigin is required for click: the canonical origin
+	// (scheme://host[:port], or about:blank) snapshot returned
+	// for the page the target was seen on. The approval card
+	// shows it, so the operator approves a named site/account
+	// context, not "the current tab, whatever it now is"; the
+	// tool re-checks the tab still is that origin immediately
+	// before clicking (N-01).
+	ExpectOrigin string
+	MaxChars     int
+	WaitMs       int
 }
 
 // IsSession reports whether the call drives the operator's
@@ -83,12 +92,12 @@ var allowed = map[string]map[string]bool{
 	"auto":     {"action": true, "url": true, "max_chars": true, "wait_ms": true},
 	"navigate": {"action": true, "url": true, "max_chars": true, "wait_ms": true},
 	"snapshot": {"action": true, "max_chars": true, "wait_ms": true},
-	"click":    {"action": true, "selector": true, "text": true, "wait_ms": true},
+	"click":    {"action": true, "selector": true, "text": true, "expect_origin": true, "wait_ms": true},
 }
 
 var knownKeys = map[string]bool{
 	"action": true, "url": true, "selector": true,
-	"text": true, "max_chars": true, "wait_ms": true,
+	"text": true, "expect_origin": true, "max_chars": true, "wait_ms": true,
 }
 
 // Parse strictly decodes and validates one browser call. Errors
@@ -115,7 +124,7 @@ func Parse(raw []byte) (Args, error) {
 		}
 		key, ok := ktok.(string)
 		if !ok || !knownKeys[key] {
-			return Args{}, fmt.Errorf("unknown browser arg field (use exact lowercase field names: action, url, selector, text, max_chars, wait_ms)")
+			return Args{}, fmt.Errorf("unknown browser arg field (use exact lowercase field names: action, url, selector, text, expect_origin, max_chars, wait_ms)")
 		}
 		if seen[key] {
 			return Args{}, fmt.Errorf("duplicate browser arg field %q", key)
@@ -212,6 +221,11 @@ func Parse(raw []byte) (Args, error) {
 			hasAmbiguousFormat(a.Selector) || hasAmbiguousFormat(a.Text) {
 			return Args{}, fmt.Errorf("selector/text contains control/format characters the approval card cannot show unambiguously")
 		}
+		origin, err := parseExpectOrigin(strs["expect_origin"])
+		if err != nil {
+			return Args{}, err
+		}
+		a.ExpectOrigin = origin
 	}
 	return a, nil
 }
@@ -269,6 +283,12 @@ func validateURL(action, raw string) error {
 	if u.User != nil {
 		return fmt.Errorf("refusing url with embedded credentials")
 	}
+	return validateHostPort(u)
+}
+
+// validateHostPort: host the card can show whole (DNS-length
+// caps, no empty labels) and a valid, non-empty port.
+func validateHostPort(u *url.URL) error {
 	host := u.Hostname()
 	if len(host) == 0 || len(host) > 253 {
 		return fmt.Errorf("url host is over the 253-byte DNS cap the approval card can show whole")
@@ -289,6 +309,139 @@ func validateURL(action, raw string) error {
 		return fmt.Errorf("url port is empty")
 	}
 	return nil
+}
+
+// OriginOf returns the canonical origin of a page URL:
+// scheme://host[:port] with scheme/host lowercased, a trailing
+// host dot dropped, IPv6 literals compressed to the browser
+// spelling and the scheme's default port omitted —
+// or about:blank. Snapshot returns it, click requires it back
+// as expect_origin, the approval card shows it and the tool
+// re-derives it from the tab immediately before clicking, all
+// through this one function so the four can never disagree on
+// spelling. Errors name no values.
+func OriginOf(raw string) (string, error) {
+	if raw == "about:blank" {
+		return raw, nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u == nil || u.Opaque != "" || u.Host == "" {
+		return "", fmt.Errorf("page URL has no origin")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("page URL scheme has no http(s) origin")
+	}
+	if u.User != nil {
+		return "", fmt.Errorf("refusing page URL with embedded credentials")
+	}
+	if err := validateHostPort(u); err != nil {
+		return "", err
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	// Percent-encoded / non-ASCII hosts are canonicalised by
+	// browsers (percent-decode + IDNA) in ways this parser does
+	// not reproduce: refuse rather than mint an origin the card
+	// and the browser could read as different sites.
+	for _, r := range host {
+		if r > 127 || r == '%' {
+			return "", fmt.Errorf("refusing host with percent-encoding or non-ASCII characters")
+		}
+	}
+	if strings.Contains(host, ":") { // IPv6 literal
+		// Canonicalise to the compressed form browsers report
+		// (location.hostname): an expanded/leading-zero spelling
+		// must equal the snapshot origin and the in-page guard
+		// string, not merely name the same address in a form
+		// nothing else produces (N-01 P3). IPv4-mapped forms
+		// keep the bracketed ::ffff:xxxx:xxxx browser spelling:
+		// net.IP.String() would render a bare dotted quad the
+		// in-page guard can never match. Zone IDs carry '%'
+		// and were refused above; unparseable literals refuse.
+		ip := net.ParseIP(host)
+		if ip == nil {
+			return "", fmt.Errorf("refusing unparseable IP host")
+		}
+		if ip4 := ip.To4(); ip4 != nil {
+			host = fmt.Sprintf("[::ffff:%x:%x]",
+				uint16(ip4[0])<<8|uint16(ip4[1]),
+				uint16(ip4[2])<<8|uint16(ip4[3]))
+		} else {
+			host = "[" + ip.String() + "]"
+		}
+	} else if err := validateNumericHost(host); err != nil {
+		return "", err
+	}
+	origin := scheme + "://" + host
+	if port := u.Port(); port != "" {
+		n, _ := strconv.Atoi(port) // range-checked above
+		if !(scheme == "https" && n == 443) && !(scheme == "http" && n == 80) {
+			origin += ":" + strconv.Itoa(n)
+		}
+	}
+	return origin, nil
+}
+
+// validateNumericHost refuses inet_aton host forms browsers
+// canonicalise to a dotted quad (2130706433, 0x7f000001, 127.1,
+// 0177.0.0.1): an origin the card shows in that spelling does
+// not name a site the operator can recognise, and it would
+// never equal the canonical origin snapshot returns. A plain
+// dotted quad (8.8.8.8) stays allowed; any host with a
+// non-numeric label is a DNS name, not this class.
+func validateNumericHost(host string) error {
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		numeric := label != ""
+		for _, r := range label {
+			if r < '0' || r > '9' {
+				numeric = false
+				break
+			}
+		}
+		if !numeric && !strings.HasPrefix(label, "0x") {
+			return nil // DNS name
+		}
+	}
+	if len(labels) != 4 {
+		return fmt.Errorf("refusing non-canonical numeric host")
+	}
+	for _, label := range labels {
+		n, err := strconv.Atoi(label)
+		if err != nil || n > 255 || (len(label) > 1 && label[0] == '0') {
+			return fmt.Errorf("refusing non-canonical numeric host")
+		}
+	}
+	return nil
+}
+
+// parseExpectOrigin validates the click origin binding: an
+// origin exactly (no path/query/fragment/userinfo — nothing
+// rides along unshown, and no secret carrier), canonicalised
+// by OriginOf so the card shows what the tool will compare.
+func parseExpectOrigin(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", fmt.Errorf("click needs expect_origin: copy the Origin line snapshot returned for the page the target was seen on")
+	}
+	if raw == "about:blank" {
+		return raw, nil
+	}
+	if strings.ContainsAny(raw, " \\") || hasControl(raw) || hasAmbiguousFormat(raw) {
+		return "", fmt.Errorf("expect_origin contains spaces, controls or backslashes, which browsers canonicalise differently; copy the Origin line from snapshot")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u == nil {
+		return "", fmt.Errorf("expect_origin does not parse; copy the Origin line from snapshot")
+	}
+	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return "", fmt.Errorf("expect_origin must be an origin only (scheme://host[:port], no path/query/fragment); copy the Origin line from snapshot")
+	}
+	origin, err := OriginOf(raw)
+	if err != nil {
+		return "", fmt.Errorf("expect_origin is not a valid http(s) origin; copy the Origin line from snapshot")
+	}
+	return origin, nil
 }
 
 // hasAmbiguousFormat reports bidi/format characters that can
