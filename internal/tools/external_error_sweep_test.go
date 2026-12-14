@@ -392,7 +392,7 @@ func TestExternalErrorSweepClassificationExactSets(t *testing.T) {
 			"ask_user_question", "cron_cancel", "cron_enable", "cron_list", "cron_once",
 			"cron_schedule", "enter_plan_mode", "exit_plan_mode", "file_edit", "file_list",
 			"file_write", "glob", "ground", "image_generate", "input", "process_list",
-			"screenshot", "skill", "subagent_list", "subagent_result", "subagent_spawn",
+			"screenshot", "self_setup", "skill", "subagent_list", "subagent_result", "subagent_spawn",
 			"subagent_stop", "task_create", "task_get", "task_list", "task_update",
 			"text_to_speech", "todo_write",
 		},

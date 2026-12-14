@@ -62,7 +62,7 @@ cron_enable re-enables a disabled recurring job), `screenshot` (capture the
 desktop and return the image to the model; read-only, no input;
 refuses on sensitive windows and in unattended turns; backend chain
 spectacle/grim/gnome-screenshot/scrot detected per session —
-`docs/screenshot-wayland.md`), `ground` (ground the screen: numbered-marker
+`docs/screenshot-wayland.md`), `self_setup` (probe machine capabilities — screenshot backend, /dev/uinput, ydotoold socket — and propose owner-run setup commands for anything missing, plus a sudoers rule only where one can be genuinely scoped to a single exact command (uinput is owner-command only); read-only, never asks for a sudo password), `ground` (ground the screen: numbered-marker
 screenshot plus the exact name/role/bounding box of every interactive element; read-only; stale
 snapshots are refused), `input` (move the cursor, click, type or press a key on the desktop; gated as
 destructive; refuses on sensitive windows and in unattended turns), `image_generate`

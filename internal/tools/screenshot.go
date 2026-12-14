@@ -821,10 +821,16 @@ var captureBackends = []captureBackend{
 // must not capture its root), else "x11" when DISPLAY is set,
 // else "" (no graphical session).
 func (t *screenshotTool) sessionKind() string {
-	if t.getenv("WAYLAND_DISPLAY") != "" {
+	return sessionKindFrom(t.getenv)
+}
+
+// sessionKindFrom is sessionKind over an injected getenv, shared
+// with the self_setup probe so detection mirrors the real chain.
+func sessionKindFrom(getenv func(string) string) string {
+	if getenv("WAYLAND_DISPLAY") != "" {
 		return "wayland"
 	}
-	if t.getenv("DISPLAY") != "" {
+	if getenv("DISPLAY") != "" {
 		return "x11"
 	}
 	return ""
@@ -1028,7 +1034,7 @@ func (t *screenshotTool) noBackendError(session string, tried []string) (ToolRes
 	}
 	return ToolResult{}, &ToolError{
 		Tool: t.Name(), Kind: "invalid_args",
-		Err: fmt.Errorf("no screenshot backend is available on this %s session (%s): tried %s. Install your desktop's capture tool — %s — and ask again. The portal ScreenCast/PipeWire backend is not supported yet: the PipeWire consumer was proven by the M1 probe but is not vendored into Orion (it needs a native consumer in a zero-dependency repo), and every ScreenCast session costs a portal dialog click because grants do not persist, so routine screenshots use the desktop's own tool instead (docs/screenshot-wayland.md)",
+		Err: fmt.Errorf("no screenshot backend is available on this %s session (%s): tried %s. Install your desktop's capture tool — %s — and ask again, or call self_setup for a setup proposal to present to the owner (never ask for a sudo password). The portal ScreenCast/PipeWire backend is not supported yet: the PipeWire consumer was proven by the M1 probe but is not vendored into Orion (it needs a native consumer in a zero-dependency repo), and every ScreenCast session costs a portal dialog click because grants do not persist, so routine screenshots use the desktop's own tool instead (docs/screenshot-wayland.md)",
 			session, desktop, strings.Join(tried, ", "), strings.Join(installs, ", ")),
 	}
 }

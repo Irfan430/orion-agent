@@ -182,6 +182,7 @@ var safeTools = map[string]bool{
 	"glob":              true,
 	"grep":              true,
 	"process_list":      true,
+	"self_setup":        true,
 	"skill":             true,
 	"subagent_list":     true,
 	"subagent_result":   true,

@@ -1006,14 +1006,14 @@ func (t *inputTool) validatePoint(x, y int) error {
 // running: a clear error with the remedy, never a daemon start.
 func (t *inputTool) checkDaemon() error {
 	if _, err := t.lookPath("ydotool"); err != nil {
-		return fmt.Errorf("ydotool is not installed (no ydotool binary on PATH): the input tool needs the ydotool client and a running ydotoold daemon")
+		return fmt.Errorf("ydotool is not installed (no ydotool binary on PATH): the input tool needs the ydotool client and a running ydotoold daemon — call self_setup for a setup proposal to present to the owner (never ask for a sudo password)")
 	}
 	sock, err := t.socketPath()
 	if err != nil {
 		return fmt.Errorf("cannot resolve the ydotool socket: %v", err)
 	}
 	if _, err := os.Stat(sock); err != nil {
-		return fmt.Errorf("the ydotool daemon is not running (no socket at %s): start it (systemctl --user start ydotoold) — the input tool never starts the daemon itself", sock)
+		return fmt.Errorf("the ydotool daemon is not running (no socket at %s): start it (systemctl --user start ydotoold) — the input tool never starts the daemon itself; call self_setup for a setup proposal to present to the owner", sock)
 	}
 	return nil
 }

@@ -264,6 +264,7 @@ var deferredCatalogPurpose = map[string]string{
 	"image_generate":    "generate an image from a text prompt (needs image provider config)",
 	"input":             "move, click, scroll, drag, type, or press keys on the desktop",
 	"screenshot":        "take a desktop screenshot the model can see",
+	"self_setup":        "check missing machine capabilities and propose owner-run setup",
 	"subagent_list":     "list subagent tasks and their status",
 	"subagent_result":   "fetch a subagent task's result by id",
 	"subagent_spawn":    "delegate independent work to a background subagent",
