@@ -57,6 +57,7 @@ import (
 	"github.com/irfan/orion/internal/memory"
 	"github.com/irfan/orion/internal/model"
 	"github.com/irfan/orion/internal/permissions"
+	"github.com/irfan/orion/internal/runs"
 	"github.com/irfan/orion/internal/security"
 	"github.com/irfan/orion/internal/session"
 	"github.com/irfan/orion/internal/subagent"
@@ -714,8 +715,48 @@ func (a *App) runChatTurnWithImages(ctx context.Context, chatID int64, input str
 	// a model that cannot see images instead of returning an
 	// image the model can never read.
 	ctx = tools.WithVisionInfo(ctx, providerName, modelName)
+	// Multitask S1 (design 2330): register this run for /status —
+	// what runs, since when, current step/tool, last activity. A
+	// hand-built App has a nil registry (the /status block is then
+	// simply absent).
+	runID := ""
+	if a.Runs != nil {
+		runID = a.Runs.Begin(chatID, runs.KindMain, "").ID
+		defer func() {
+			// A run still open at return (early error, cancel) is
+			// closed here; an End in the TurnFinished handler has
+			// already removed the entry, making this a no-op.
+			st := runs.StatusFailed
+			if ctx.Err() != nil {
+				st = runs.StatusCancelled
+			}
+			a.Runs.End(runID, st)
+		}()
+	}
 	var stats *core.TurnStats
 	wrapped := func(ev core.ProgressEvent) {
+		if runID != "" {
+			// ev.Usage is the accumulated usage so far (not a
+			// delta), so the live token count is an absolute set —
+			// visible in /status before the turn ends.
+			if ev.Usage.TotalTokens > 0 {
+				a.Runs.SetTokens(runID, ev.Usage.TotalTokens)
+			}
+			switch ev.Kind {
+			case core.EventStepStarted:
+				a.Runs.Update(runID, ev.Step, "")
+			case core.EventToolCallStarted:
+				a.Runs.Update(runID, ev.Step, ev.ToolName)
+			case core.EventToolCallFinished:
+				a.Runs.Update(runID, ev.Step, "")
+			case core.EventTurnFinished:
+				st := runs.StatusDone
+				if ev.Err != nil {
+					st = runs.StatusFailed
+				}
+				a.Runs.End(runID, st)
+			}
+		}
 		if ev.Kind == core.EventTurnFinished {
 			// The SERVING provider names the turn, not the
 			// provider the turn started on: a turn that fell
@@ -1976,6 +2017,11 @@ func (a *App) StatusLineForChat(chatID int64) string {
 		}
 		if st.DroppedWithoutSummary > 0 {
 			fmt.Fprintf(&b, "\nCompaction: %d turn(s) dropped without summary; full turns are in the session transcript", st.DroppedWithoutSummary)
+		}
+	}
+	if a.Runs != nil {
+		if blk := a.Runs.Format(chatID); blk != "" {
+			fmt.Fprintf(&b, "\n\n%s", blk)
 		}
 	}
 	if !a.StartedAt.IsZero() {

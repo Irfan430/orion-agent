@@ -26,6 +26,7 @@ import (
 	"github.com/irfan/orion/internal/memory"
 	"github.com/irfan/orion/internal/model"
 	"github.com/irfan/orion/internal/permissions"
+	"github.com/irfan/orion/internal/runs"
 	"github.com/irfan/orion/internal/sandbox"
 	"github.com/irfan/orion/internal/security"
 	"github.com/irfan/orion/internal/session"
@@ -48,6 +49,10 @@ type App struct {
 	// config.PerChatDailyTokenBudget in Build; nil for hand-built
 	// Apps, which are then unbudgeted.
 	Budget *budget.Budget
+	// Runs is the live run registry (multitask S1): what is running
+	// per chat, since when, last activity — the /status Runs block.
+	// Nil for hand-built Apps (the block is then omitted).
+	Runs *runs.Registry
 	// fallbackChain is the daemon-wide provider failover chain
 	// (opt-in via config.fallback_providers), built in Build and
 	// shared by every agent the App creates: global, per-chat and
@@ -495,6 +500,7 @@ func Build(path string) (built *App, buildErr error) {
 		Config: cfg, Provider: provider, Tools: registry, Memory: mem,
 		Agent: agent, Subagents: mgr, Skills: skillReg, SkillStats: skillStats, Audit: audit, Logger: logger,
 		Budget:        budget.New(cfg.PerChatDailyTokenBudget),
+		Runs:          runs.New(),
 		Hooks:         hookBus,
 		MCP:           mcpMgr,
 		planningStore: planningStore,

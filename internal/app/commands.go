@@ -629,6 +629,11 @@ func (a *App) StatusLine() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Provider: %s\nModel: %s\nMax steps: %d\nTimeout: %ds\nMessages: %d\nFacts: %d\nData dir: %s",
 		providerName, modelName, maxSteps, timeout, msgs, facts, dataDir)
+	if a.Runs != nil {
+		if blk := a.Runs.FormatAll(); blk != "" {
+			fmt.Fprintf(&b, "\n\n%s", blk)
+		}
+	}
 	if !a.StartedAt.IsZero() {
 		fmt.Fprintf(&b, "\nUptime: %s", time.Since(a.StartedAt).Round(time.Second))
 	}
