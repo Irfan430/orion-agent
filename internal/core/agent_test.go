@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -311,6 +312,10 @@ func newTestAgent(t *testing.T, cfg *config.Config, p model.Provider, reg *tools
 	// themselves (personality_test.go) keep their own file.
 	if cfg == nil || cfg.DataDir == "" || cfg.DataDir == config.Default().DataDir {
 		a.personality = defaultPersonality
+		// Same hermeticity for the P1 tool-result store: a
+		// big-result test must never persist into the live
+		// ~/.orion/tool-results.
+		a.toolResultDir = filepath.Join(t.TempDir(), "tool-results")
 	}
 	a.SetLogger(log.New(io.Discard, "", 0))
 	return a

@@ -103,13 +103,26 @@ type preparedToolCall struct {
 	// this flag, never sniff result text for an "Error" prefix:
 	// success content can start with "Error" and in-band
 	// failures do not.
-	failed     bool
-	done       bool
-	executed   bool
-	journal    *ToolJournal
-	journalUID int64
-	journalArg string
-	journalOcc int
+	failed bool
+	// loopRefused marks a P2 fail-loop refusal: typed failed,
+	// never executed, and not itself recorded as another
+	// identical failure.
+	loopRefused bool
+	// loopCounted marks a graceful refusal that is NOT a tool
+	// failure for outcome counting (failed stays false, no
+	// tool_errors increment) but must still count toward the
+	// P2 fail-loop guard: the web_fetch budget refusal. Without
+	// it finalisation recorded the refusal as a success, which
+	// deleted the identical-failure count — an identical fetch
+	// repeated after the budget was exhausted looped to
+	// max_steps, and a refusal reset an already-armed count.
+	loopCounted bool
+	done        bool
+	executed    bool
+	journal     *ToolJournal
+	journalUID  int64
+	journalArg  string
+	journalOcc  int
 }
 
 // prepareToolCall is the decision phase of a tool call: argument

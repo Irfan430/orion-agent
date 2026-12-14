@@ -1,0 +1,467 @@
+package core
+
+// P1 tool-result budget + P2 fail-loop guard (prompt/token fix
+// plan P1-P6, muse-notes 874bd77).
+//
+// Root cause these close: the registry caps each result on its
+// own (per-tool 8-32 KiB, 256 KiB otherwise), but nothing capped
+// the AGGREGATE. One step could append 8 results (~256 KiB,
+// ~64k tokens) and every later step re-sent all of them, so the
+// prompt grew quadratically across a tool-heavy turn; and a tool
+// failing identically was retried step after step, re-sending
+// the whole prompt each time, until max_steps.
+//
+// P1: a per-step and a per-turn aggregate budget over
+// model-visible tool-result text, applied at the single append
+// seam (executeToolWave finalisation, call order) before the
+// result enters history — so it bounds every later provider
+// call, not only ingestion. Over-budget text is persisted in
+// full under <DataDir>/tool-results/ and the model gets a
+// head+tail preview plus the path and how to read more, instead
+// of a re-dump. Truncation is the typed
+// tools.ToolResult.Truncated flag, never text-sniffed, and the
+// bytes kept out of the prompt are counted for the turn log
+// (bytes_saved=).
+//
+// P2: the same tool with the same canonical arguments failing
+// twice in a turn arms the guard; a further identical attempt
+// is refused without executing (no approval card, no side
+// effects) and the turn stops with a typed FailLoopError that
+// names the tool and carries the last failure — outcome is
+// never ok on that path (the failures already counted as tool
+// errors, and Run returns the error). Different arguments are
+// a new attempt; a success with identical arguments resets
+// the count. The graceful web_fetch budget refusal is not a
+// tool error, but it is loopCounted: repeating the identical
+// over-budget fetch arms/trips the guard instead of looping
+// to max_steps (or resetting an armed count as a success
+// would).
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
+
+	"github.com/irfan/orion/internal/permissions"
+	"github.com/irfan/orion/internal/tools"
+)
+
+// Aggregate budgets at the default per-result cap
+// (tools.DefaultMaxToolResultBytes, 256 KiB). They scale with
+// the configured cap exactly like the per-tool caps
+// (tools.CapForTool): an owner who raised max_tool_result_bytes
+// asked for bigger dumps and gets proportionally bigger
+// aggregates; a lowered cap tightens them, subject to floors
+// that keep a turn usable (a notice-only result is ~200 bytes,
+// so the floors still admit real previews).
+const (
+	toolStepBudgetBytes = 64 * 1024  // ~16k tokens of new tool text per step
+	toolTurnBudgetBytes = 192 * 1024 // ~48k tokens of tool text per turn, worst case
+	toolStepBudgetFloor = 8 * 1024
+	toolTurnBudgetFloor = 16 * 1024
+	// minBudgetPreview is the smallest admitted text worth
+	// carrying: below it the result is the budget notice alone
+	// (path + how to read), still bounded and counted.
+	minBudgetPreview = 512
+	// Retention for persisted results (P2-4): they are a
+	// debugging aid for the current conversation, not an
+	// archive. Every persist sweeps our own files older than
+	// the age cap and beyond the newest count cap, so the
+	// store cannot grow without bound across turns.
+	toolResultRetentionAge   = 7 * 24 * time.Hour
+	toolResultRetentionCount = 200
+)
+
+// toolTurnState is the per-turn P1+P2 state threaded through
+// executeToolBatch across steps. It is only touched from the
+// run loop's sequential phases (decision and finalisation), so
+// it needs no lock.
+type toolTurnState struct {
+	stepBudget int
+	turnBudget int
+	stepUsed   int
+	turnUsed   int
+	bytesSaved int
+	storeDir   string // <DataDir>/tool-results; "" disables persistence
+	logf       func(format string, args ...any)
+
+	// P2: identical-failure counts keyed by folded tool name +
+	// canonical arguments, and the last failure text per key
+	// (for the honest stop report). tripped is set when a
+	// refused repeat ends the turn.
+	failures map[string]int
+	lastFail map[string]string
+	tripped  *FailLoopError
+}
+
+// FailLoopError stops a turn whose model kept retrying an
+// identical failing tool call. It is returned by Run (and
+// carried on TurnFinished.Err) so the caller reports it to the
+// owner instead of the loop burning further steps.
+type FailLoopError struct {
+	Tool string
+	// Attempts is how many identical attempts failed before
+	// the refused repeat.
+	Attempts int
+	// LastError is the bounded text of the last failure.
+	LastError string
+}
+
+func (e *FailLoopError) Error() string {
+	return fmt.Sprintf("core: stopped a fail loop: tool %q failed %d times with identical arguments and was about to be retried unchanged; last failure: %s — change the approach or ask the owner how to proceed",
+		e.Tool, e.Attempts, e.LastError)
+}
+
+// newToolTurnState sizes the budgets from the configured
+// per-result cap (the registry's effective cap, so config and
+// registry can never disagree here).
+func (a *Agent) newToolTurnState() *toolTurnState {
+	configured := tools.DefaultMaxToolResultBytes
+	if a.tools != nil {
+		configured = a.tools.MaxResultBytes()
+	}
+	scale := func(base, floor int) int {
+		scaled := int(int64(base) * int64(configured) / int64(tools.DefaultMaxToolResultBytes))
+		if scaled < floor {
+			return floor
+		}
+		return scaled
+	}
+	s := &toolTurnState{
+		stepBudget: scale(toolStepBudgetBytes, toolStepBudgetFloor),
+		turnBudget: scale(toolTurnBudgetBytes, toolTurnBudgetFloor),
+		failures:   map[string]int{},
+		lastFail:   map[string]string{},
+		logf:       a.logf,
+	}
+	if a.toolResultDir != "" {
+		s.storeDir = a.toolResultDir
+	} else if a.cfg != nil && strings.TrimSpace(a.cfg.DataDir) != "" {
+		s.storeDir = filepath.Join(a.cfg.DataDir, "tool-results")
+	}
+	return s
+}
+
+// beginStep resets the per-step aggregate; the turn aggregate
+// and the fail-loop counts persist across steps.
+func (s *toolTurnState) beginStep() { s.stepUsed = 0 }
+
+// admit applies the aggregate budgets to one result about to
+// enter history and returns the text the model will see.
+// Under-budget text is returned byte-identical. Over-budget
+// text is persisted in full (best-effort) and replaced by a
+// bounded preview + notice; truncated reports that via the
+// typed flag the caller folds into the result. Every admitted
+// byte — notice included — counts against both budgets, so
+// the bound is on what is actually re-sent.
+func (s *toolTurnState) admit(toolName, text string) (admitted string, truncated bool) {
+	allowance := s.stepBudget - s.stepUsed
+	if turnLeft := s.turnBudget - s.turnUsed; turnLeft < allowance {
+		allowance = turnLeft
+	}
+	if len(text) <= allowance {
+		s.stepUsed += len(text)
+		s.turnUsed += len(text)
+		return text, false
+	}
+	path, persistErr := s.persist(toolName, text)
+	if persistErr != nil && s.logf != nil {
+		s.logf("tool %q: persisting over-budget result failed: %v (preview only, full text not saved)", tools.BoundEchoedName(toolName), persistErr)
+	}
+	notice := budgetNotice(toolName, len(text), path)
+	previewBudget := allowance - len(notice)
+	if previewBudget < minBudgetPreview {
+		// Allowance spent (or nearly): the notice alone is
+		// the result. It slightly overruns a spent allowance
+		// by design — bounded (~200 bytes), counted below,
+		// and the model still learns where the data is.
+		admitted = notice
+	} else {
+		admitted = tools.TruncateToolResult(text, previewBudget) + notice
+	}
+	s.stepUsed += len(admitted)
+	s.turnUsed += len(admitted)
+	if saved := len(text) - len(admitted); saved > 0 {
+		s.bytesSaved += saved
+	}
+	return admitted, true
+}
+
+// budgetNotice is the model-facing explanation appended to an
+// over-budget preview. It never claims a path that was not
+// written (path == "" when persistence failed or is disabled).
+// The tool name is model-controlled, so it is echoed only
+// through tools.BoundEchoedName: an unbounded name in the
+// notice would itself break the aggregate bound (P2-1).
+func budgetNotice(toolName string, totalBytes int, path string) string {
+	name := tools.BoundEchoedName(toolName)
+	if path != "" {
+		return fmt.Sprintf("\n[tool-result budget: full %s result (%d bytes) saved to %s — read a specific range with file_read or search it with grep instead of re-running the tool or re-reading the whole output]\n",
+			name, totalBytes, path)
+	}
+	return fmt.Sprintf("\n[tool-result budget: %s result (%d bytes) exceeded the per-step/per-turn tool-result budget and was truncated; narrow the request (specific range, tighter search) instead of re-running it whole]\n",
+		name, totalBytes)
+}
+
+var toolResultSeq atomic.Int64
+
+// sanitiseToolNameForFile maps a model-controlled tool name to
+// a plain filename component: lower-case letters, digits, '-' and
+// '_' survive, everything else (path separators, dots, controls,
+// non-ASCII) becomes '_', bounded to 64 bytes, edge '_'/'-'
+// trimmed. A name like "../../evil" therefore persists as plain
+// "evil": inside the store, never a traversal (P1-1).
+func sanitiseToolNameForFile(toolName string) string {
+	name := permissions.NormalizeToolName(toolName)
+	var b strings.Builder
+	for _, r := range name {
+		if b.Len() >= 64 {
+			break
+		}
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '-', r == '_':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	out := strings.Trim(b.String(), "_-")
+	if out == "" {
+		return "tool"
+	}
+	return out
+}
+
+// persist writes the full result under storeDir (0700 dir,
+// 0600 file: tool output can carry anything the tool read).
+// The name is timestamp + pid + sequence + sanitised tool, so
+// concurrent turns and same-second results never collide.
+//
+// Containment is defence in depth (P1-1/P2-4): the tool name is
+// sanitised to a plain component, the final path is verified to
+// sit directly inside storeDir, the store dir itself is refused
+// when it is a symlink (never followed), and the file is created
+// with O_EXCL through an os.Root anchored at the store, so a
+// pre-planted symlink at the target name cannot redirect the
+// write either. Any failure is fail-open for the caller: preview
+// plus a notice without a path.
+func (s *toolTurnState) persist(toolName, text string) (string, error) {
+	if s.storeDir == "" {
+		return "", nil
+	}
+	if info, err := os.Lstat(s.storeDir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("tool-result store %q is a symlink; refusing to follow it", s.storeDir)
+		}
+		if !info.IsDir() {
+			return "", fmt.Errorf("tool-result store %q is not a directory", s.storeDir)
+		}
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	if err := os.MkdirAll(s.storeDir, 0o700); err != nil {
+		return "", err
+	}
+	// Re-check after MkdirAll (the dir may have appeared since
+	// the Lstat) and tighten a pre-existing loose directory.
+	info, err := os.Lstat(s.storeDir)
+	if err != nil {
+		return "", err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return "", fmt.Errorf("tool-result store %q is not a plain directory; refusing to write through it", s.storeDir)
+	}
+	if info.Mode().Perm() != 0o700 {
+		if err := os.Chmod(s.storeDir, 0o700); err != nil {
+			return "", err
+		}
+	}
+	name := fmt.Sprintf("%s-%d-%d-%s.txt",
+		time.Now().Format("20060102-150405"), os.Getpid(),
+		toolResultSeq.Add(1), sanitiseToolNameForFile(toolName))
+	path := filepath.Join(s.storeDir, name)
+	if filepath.Dir(path) != filepath.Clean(s.storeDir) {
+		return "", fmt.Errorf("persisted result path %q escapes the tool-result store", path)
+	}
+	root, err := os.OpenRoot(s.storeDir)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	f, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return "", err
+	}
+	if _, err := f.WriteString(text); err != nil {
+		f.Close()
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		return "", err
+	}
+	s.sweepStore(root)
+	return path, nil
+}
+
+// isPersistedResultName reports whether name matches the shape
+// persist writes (YYYYMMDD-HHMMSS-pid-seq-tool.txt). The
+// retention sweep only ever deletes files of this shape, so a
+// foreign file in the store dir is never touched.
+func isPersistedResultName(name string) bool {
+	if !strings.HasSuffix(name, ".txt") || len(name) < len("20060102-150405-1-1-t.txt") {
+		return false
+	}
+	digits := func(s string) bool {
+		for _, r := range s {
+			if r < '0' || r > '9' {
+				return false
+			}
+		}
+		return len(s) > 0
+	}
+	parts := strings.SplitN(name, "-", 5)
+	return len(parts) == 5 && len(parts[0]) == 8 && digits(parts[0]) &&
+		len(parts[1]) == 6 && digits(parts[1]) &&
+		digits(parts[2]) && digits(parts[3]) && parts[4] != ".txt"
+}
+
+// sweepStore enforces the retention policy (P2-4) after a
+// persist: our files older than toolResultRetentionAge are
+// deleted, and only the newest toolResultRetentionCount remain.
+// Best-effort: a sweep failure never fails the persist that
+// triggered it, and deletion goes through the anchored root so
+// it cannot leave the store.
+func (s *toolTurnState) sweepStore(root *os.Root) {
+	entries, err := os.ReadDir(s.storeDir)
+	if err != nil {
+		return
+	}
+	type candidate struct {
+		name string
+		mod  time.Time
+	}
+	var ours []candidate
+	cutoff := time.Now().Add(-toolResultRetentionAge)
+	for _, e := range entries {
+		if e.IsDir() || !isPersistedResultName(e.Name()) {
+			continue
+		}
+		info, err := root.Lstat(e.Name())
+		if err != nil {
+			continue
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			// A symlink wearing our filename shape is never
+			// followed; remove the link itself (root.Remove
+			// cannot touch its target).
+			_ = root.Remove(e.Name())
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		if info.ModTime().Before(cutoff) {
+			_ = root.Remove(e.Name())
+			continue
+		}
+		ours = append(ours, candidate{name: e.Name(), mod: info.ModTime()})
+	}
+	if len(ours) <= toolResultRetentionCount {
+		return
+	}
+	slices.SortFunc(ours, func(a, b candidate) int {
+		if c := b.mod.Compare(a.mod); c != 0 {
+			return c // newest first
+		}
+		return strings.Compare(b.name, a.name)
+	})
+	for _, c := range ours[toolResultRetentionCount:] {
+		_ = root.Remove(c.name)
+	}
+}
+
+// failKey identifies one exact call: folded tool name plus
+// canonical arguments (key order and whitespace do not make a
+// repeat a different call).
+func failKey(toolName, arguments string) string {
+	return permissions.NormalizeToolName(toolName) + "\x00" + CanonicalToolArguments(arguments)
+}
+
+// maxIdenticalFailures is the P2 threshold from the plan: the
+// same call failing twice arms the guard.
+const maxIdenticalFailures = 2
+
+// checkRepeat reports whether this call is an identical repeat
+// of a call that already failed maxIdenticalFailures times
+// this turn. When it is, the guard trips: the caller refuses
+// the call without executing it and ends the turn with the
+// returned error after the batch's results are appended.
+func (s *toolTurnState) checkRepeat(toolName, arguments string) *FailLoopError {
+	key := failKey(toolName, arguments)
+	if s.failures[key] < maxIdenticalFailures {
+		return nil
+	}
+	if s.tripped == nil {
+		s.tripped = &FailLoopError{
+			Tool:      tools.BoundEchoedName(permissions.NormalizeToolName(toolName)),
+			Attempts:  s.failures[key],
+			LastError: boundFailText(s.lastFail[key]),
+		}
+	}
+	return s.tripped
+}
+
+// identicalAllowance is how many more identical calls may be
+// decided before their outcomes are known: the guard threshold
+// minus failures already recorded this turn. Wave formation
+// caps identical calls per wave at this allowance (P2-2), so
+// intra-wave failures are recorded before further identical
+// calls are decided — serial equivalence inside a parallel
+// batch. Zero or negative means the next identical call is the
+// refused repeat that trips the guard.
+func (s *toolTurnState) identicalAllowance(toolName, arguments string) int {
+	return maxIdenticalFailures - s.failures[failKey(toolName, arguments)]
+}
+
+// recordOutcome folds one finished call into the guard: a
+// call counted as a loop failure (p.failed, a gate denial —
+// retrying a denied call unchanged only re-prompts — or a
+// loopCounted graceful refusal such as the fetch budget)
+// increments its identical-call count; a success clears it,
+// because the world changed. The stored last-failure text is
+// bounded here, at record time, so the map never holds a full
+// tool result per key for the rest of the turn.
+func (s *toolTurnState) recordOutcome(toolName, arguments string, countAsFailure bool, resultText string) {
+	key := failKey(toolName, arguments)
+	if countAsFailure {
+		s.failures[key]++
+		s.lastFail[key] = boundFailText(resultText)
+		return
+	}
+	delete(s.failures, key)
+	delete(s.lastFail, key)
+}
+
+// maxFailTextBytes bounds failure text stored for / carried in
+// the stop report, ellipsis included.
+const maxFailTextBytes = 512
+
+// boundFailText caps the failure text carried in the stop
+// report; the full text is already in history as the tool
+// result. The cut is UTF-8 safe: it never splits a rune.
+func boundFailText(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= maxFailTextBytes {
+		return s
+	}
+	cut := maxFailTextBytes - len("…")
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "…"
+}

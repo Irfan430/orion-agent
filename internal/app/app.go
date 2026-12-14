@@ -1145,6 +1145,7 @@ func (a *App) Handle(ctx context.Context, input string) (string, error) {
 				ToolResultBytes:    ev.ToolResultBytes,
 				ToolResultMaxBytes: ev.ToolResultMaxBytes,
 				ToolCapHits:        ev.ToolCapHits,
+				ToolBytesSaved:     ev.ToolBytesSaved,
 			}
 		}
 	})

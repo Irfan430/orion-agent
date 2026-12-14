@@ -252,7 +252,7 @@ func TestCancelRemainingCountsToolErrors(t *testing.T) {
 	err := a.executeToolBatch(ctx, 1, []model.ToolCall{
 		{ID: "c1", Name: "calculator", Arguments: `{}`},
 		{ID: "c2", Name: "calculator", Arguments: `{}`},
-	}, model.Usage{}, &fetchCount, &searchedUsable, &stats, func(model.Message) { appended++ })
+	}, model.Usage{}, &fetchCount, &searchedUsable, a.newToolTurnState(), &stats, func(model.Message) { appended++ })
 	if err == nil {
 		t.Fatal("executeToolBatch on cancelled ctx = nil error, want cancellation")
 	}

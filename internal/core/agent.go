@@ -115,9 +115,15 @@ type Agent struct {
 	// data dir (personality.md) or the built-in default. Set in
 	// NewAgent, read-only afterwards, so it needs no lock.
 	personality string
-	logger      *log.Logger
-	runMu       sync.Mutex   // serialises Run/RunStream
-	loggerMu    sync.RWMutex // guards logger
+	// toolResultDir overrides the P1 persisted-result store
+	// directory (<DataDir>/tool-results when empty). Tests pin
+	// it to a temp dir so a big-result test never writes into
+	// the machine's live data dir (hermeticity, like the
+	// personality pin in newTestAgent).
+	toolResultDir string
+	logger        *log.Logger
+	runMu         sync.Mutex   // serialises Run/RunStream
+	loggerMu      sync.RWMutex // guards logger
 	// eventHandler is read at each emission and set via
 	// SetEventHandler; it has its own lock like logger/loggerMu
 	// and never blocks on a running run.
@@ -599,6 +605,10 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 	// each tool batch; carried on TurnFinished only.
 	var historyTokens, recallItems int
 	var turnToolResultBytes, turnToolResultMaxBytes, turnToolCapHits int
+	// P1+P2 per-turn state: aggregate tool-result budget and
+	// the identical-failure guard, threaded through every
+	// tool batch this turn (see toolbudget.go).
+	turnState := a.newToolTurnState()
 	// plan is the M-H7 pre-turn cost plan, computed once the
 	// first request's messages exist (below) and carried on
 	// TurnFinished. A turn that fails before then reports the
@@ -700,6 +710,7 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 			ToolResultBytes:    turnToolResultBytes,
 			ToolResultMaxBytes: turnToolResultMaxBytes,
 			ToolCapHits:        turnToolCapHits,
+			ToolBytesSaved:     turnState.bytesSaved,
 		})
 		// Stop hooks (rc9, audit P0 #6): fire once per turn, after
 		// the outcome is known. They observe only — a Stop hook
@@ -1195,7 +1206,7 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 		a.recordMessage(assistantMsg)
 
 		batchStats := toolBatchStats{}
-		batchErr := a.executeToolBatch(ctx, step+1, toolCalls, usage, &fetchCount, &searchedUsable, &batchStats, func(toolMsg model.Message) {
+		batchErr := a.executeToolBatch(ctx, step+1, toolCalls, usage, &fetchCount, &searchedUsable, turnState, &batchStats, func(toolMsg model.Message) {
 			messages = append(messages, toolMsg)
 			a.recordMessage(toolMsg)
 		})

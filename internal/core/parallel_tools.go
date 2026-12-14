@@ -124,11 +124,13 @@ func (s *toolBatchStats) noteResult(text string, capHit bool) {
 // result appended, so the assistant message's calls always have
 // matching results in history, and the cancellation error is
 // returned for the caller to finish the turn with.
-func (a *Agent) executeToolBatch(ctx context.Context, step int, toolCalls []model.ToolCall, usage model.Usage, fetchCount *int, searchedUsable *bool, stats *toolBatchStats, appendResult func(model.Message)) error {
+func (a *Agent) executeToolBatch(ctx context.Context, step int, toolCalls []model.ToolCall, usage model.Usage, fetchCount *int, searchedUsable *bool, state *toolTurnState, stats *toolBatchStats, appendResult func(model.Message)) error {
+	state.beginStep()
 	appended := 0
 	cancelRemaining := func(err error) error {
 		for _, tc := range toolCalls[appended:] {
 			content := fmt.Sprintf("Error: tool call %q was not executed: the turn was cancelled", tools.BoundEchoedName(permissions.NormalizeToolName(tc.Name)))
+			content, _ = state.admit(permissions.NormalizeToolName(tc.Name), content)
 			stats.noteResult(content, false)
 			appendResult(model.Message{
 				Role:       "tool",
@@ -146,25 +148,76 @@ func (a *Agent) executeToolBatch(ctx context.Context, step int, toolCalls []mode
 		return fmt.Errorf("core: run cancelled during tool calls at step %d: %w", step, err)
 	}
 
+	// refuseRemaining appends a fail-loop refusal result for
+	// every not-yet-appended call and returns the typed error.
+	// Once the guard trips, no sibling in a later wave executes
+	// (P2-3): the turn is stopping, and running more of the
+	// batch would only add side effects after the stop decision.
+	// Linkage stays complete, exactly like cancelRemaining.
+	refuseRemaining := func() error {
+		for _, tc := range toolCalls[appended:] {
+			content := fmt.Sprintf("Error: tool %q was not executed: the turn was stopped by the fail-loop guard (tool %q already failed %d times this turn with identical arguments). Do not retry unchanged; report the failure to the owner or change the approach.",
+				tools.BoundEchoedName(permissions.NormalizeToolName(tc.Name)), state.tripped.Tool, state.tripped.Attempts)
+			content, _ = state.admit(permissions.NormalizeToolName(tc.Name), content)
+			stats.noteResult(content, false)
+			appendResult(model.Message{
+				Role:       "tool",
+				Content:    content,
+				ToolCallID: tc.ID,
+			})
+			stats.calls++
+			stats.toolErrors++
+			a.noteToolCallExecuted(permissions.NormalizeToolName(tc.Name))
+		}
+		return state.tripped
+	}
+
 	for start := 0; start < len(toolCalls); {
 		if err := ctx.Err(); err != nil {
 			return cancelRemaining(err)
 		}
+		if state.tripped != nil {
+			return refuseRemaining()
+		}
 		// Wave: a run of consecutive parallel-safe calls, or one
-		// serial-barrier call alone.
+		// serial-barrier call alone. Identical calls (same folded
+		// name + canonical arguments) are capped per wave at the
+		// fail-loop guard's remaining allowance (P2-2): outcomes
+		// are only recorded at finalisation, so without the cap
+		// eight identical failing calls in one wave would all
+		// execute before the guard could refuse any of them.
+		// Capping splits them into successive waves — failures
+		// recorded between waves arm/trip the guard exactly as
+		// serial steps would, while identical successes (which
+		// reset the count) proceed wave after wave unrefused.
 		end := start + 1
 		if parallelSafeTool(toolCalls[start].Name) {
+			inWave := map[string]int{
+				failKey(toolCalls[start].Name, toolCalls[start].Arguments): 1,
+			}
 			for end < len(toolCalls) && parallelSafeTool(toolCalls[end].Name) {
+				key := failKey(toolCalls[end].Name, toolCalls[end].Arguments)
+				if inWave[key] >= state.identicalAllowance(toolCalls[end].Name, toolCalls[end].Arguments) {
+					break
+				}
+				inWave[key]++
 				end++
 			}
 		}
 		wave := toolCalls[start:end]
-		if err := a.executeToolWave(ctx, step, wave, usage, fetchCount, searchedUsable, stats, appendResult); err != nil {
+		if err := a.executeToolWave(ctx, step, wave, usage, fetchCount, searchedUsable, state, stats, appendResult); err != nil {
 			appended = end
 			return cancelRemaining(err)
 		}
 		appended = end
 		start = end
+	}
+	// P2: a refused identical repeat ends the turn once every
+	// result is appended (linkage complete), with the typed
+	// fail-loop error — never another provider step re-sending
+	// the prompt to retry the same failing call.
+	if state.tripped != nil {
+		return state.tripped
 	}
 	return nil
 }
@@ -175,7 +228,7 @@ func (a *Agent) executeToolBatch(ctx context.Context, step int, toolCalls []mode
 // cancellation detected before execution started (results for the
 // wave are still appended first); tool failures are results, not
 // errors.
-func (a *Agent) executeToolWave(ctx context.Context, step int, wave []model.ToolCall, usage model.Usage, fetchCount *int, searchedUsable *bool, stats *toolBatchStats, appendResult func(model.Message)) error {
+func (a *Agent) executeToolWave(ctx context.Context, step int, wave []model.ToolCall, usage model.Usage, fetchCount *int, searchedUsable *bool, state *toolTurnState, stats *toolBatchStats, appendResult func(model.Message)) error {
 	prepared := make([]*preparedToolCall, len(wave))
 	started := make([]time.Time, len(wave))
 
@@ -214,6 +267,38 @@ func (a *Agent) executeToolWave(ctx context.Context, step int, wave []model.Tool
 			break
 		}
 		foldedName := permissions.NormalizeToolName(tc.Name)
+		// Guard already tripped earlier in this wave's decision
+		// phase: siblings after the refused repeat are refused
+		// too, without gate or execution (P2-3). Calls decided
+		// before the trip keep their normal execution.
+		if state.tripped != nil {
+			prepared[i] = &preparedToolCall{
+				tc: tc, eventName: tc.Name,
+				result:      tools.TextOnly(fmt.Sprintf("Error: tool %q was not executed: the turn was stopped by the fail-loop guard (tool %q already failed %d times this turn with identical arguments). Do not retry unchanged; report the failure to the owner or change the approach.", tools.BoundEchoedName(foldedName), state.tripped.Tool, state.tripped.Attempts)),
+				failed:      true,
+				done:        true,
+				loopRefused: true,
+			}
+			continue
+		}
+		// Fail-loop guard (P2): an identical call that already
+		// failed maxIdenticalFailures times this turn is refused
+		// here, in the decision phase — before the fetch budget,
+		// the gate (no repeat approval card) and execution (no
+		// repeated side effects). The refusal is a typed tool
+		// error result; the batch returns the FailLoopError
+		// after appending, stopping the turn honestly.
+		if loopErr := state.checkRepeat(tc.Name, tc.Arguments); loopErr != nil {
+			a.logf("step %d: fail-loop guard refused identical repeat of tool %q after %d identical failures", step, tools.BoundEchoedName(foldedName), loopErr.Attempts)
+			prepared[i] = &preparedToolCall{
+				tc: tc, eventName: tc.Name,
+				result:      tools.TextOnly(fmt.Sprintf("Error: tool %q was not executed: it already failed %d times this turn with identical arguments. Do not retry it unchanged; report the failure to the owner or change the approach.", tools.BoundEchoedName(foldedName), loopErr.Attempts)),
+				failed:      true,
+				done:        true,
+				loopRefused: true,
+			}
+			continue
+		}
 		// Fetch budget (P2-9): decided in call order, before the
 		// gate — a fetch over budget never prompts and never
 		// executes; the model gets the graceful budget result.
@@ -242,11 +327,18 @@ func (a *Agent) executeToolWave(ctx context.Context, step int, wave []model.Tool
 				// degraded is a pending semantics decision
 				// (no degraded mechanism exists yet); until
 				// then it counts neither as tool error nor
-				// gate denial, exactly as before.
+				// gate denial, exactly as before. It IS
+				// loopCounted, though: repeating the identical
+				// over-budget fetch unchanged is a fail loop,
+				// so the refusal arms the P2 guard (and never
+				// resets an armed count the way a recorded
+				// success would) without touching outcome
+				// counting.
 				prepared[i] = &preparedToolCall{
 					tc: tc, eventName: tc.Name,
-					result: tools.TextOnly(fetchBudgetResult(*fetchCount, afterSearch)),
-					done:   true,
+					result:      tools.TextOnly(fetchBudgetResult(*fetchCount, afterSearch)),
+					done:        true,
+					loopCounted: true,
 				}
 				continue
 			}
@@ -296,7 +388,7 @@ func (a *Agent) executeToolWave(ctx context.Context, step int, wave []model.Tool
 				// dispatch/journal code around it.
 				defer func() {
 					if rec := recover(); rec != nil {
-						a.logf("tool %q: execution panicked: %v", p.tc.Name, rec)
+						a.logf("tool %q: execution panicked: %v", tools.BoundEchoedName(p.tc.Name), rec)
 						p.result = tools.TextOnly(fmt.Sprintf("Error executing tool %q: tool panicked: %v", tools.BoundEchoedName(p.tc.Name), rec))
 						p.failed = true
 						p.executed = true
@@ -342,6 +434,22 @@ func (a *Agent) executeToolWave(ctx context.Context, step int, wave []model.Tool
 			}
 		}
 		a.emit(ProgressEvent{Kind: EventToolCallFinished, Step: step, ToolName: p.eventName, Arguments: p.tc.Arguments, Duration: time.Since(started[i]), Err: toolErr, Usage: usage})
+		// P2 guard bookkeeping on the typed outcome (never
+		// result text); a loop refusal itself is not a new
+		// failure of the call. loopCounted (the fetch-budget
+		// refusal) counts toward the guard only — toolErrors
+		// above stays driven by failed/gateDenied alone.
+		if !p.loopRefused {
+			state.recordOutcome(p.tc.Name, p.tc.Arguments, p.failed || p.gateDenied || p.loopCounted, p.result.Text)
+		}
+		// P1 aggregate budget at the append seam: the text
+		// admitted here is what every later step re-sends.
+		// Over-budget text is persisted and previewed; the
+		// typed Truncated flag carries the cut (cap_hits).
+		if admitted, budgetTruncated := state.admit(foldedName, p.result.Text); budgetTruncated {
+			p.result.Text = admitted
+			p.result.Truncated = true
+		}
 		stats.noteResult(p.result.Text, p.result.Truncated)
 		appendResult(model.Message{Role: "tool", Content: p.result.Text, ToolCallID: p.tc.ID, Images: p.result.Images})
 	}

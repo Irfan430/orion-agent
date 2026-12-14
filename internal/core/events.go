@@ -193,6 +193,11 @@ type ProgressEvent struct {
 	ToolResultBytes    int
 	ToolResultMaxBytes int
 	ToolCapHits        int
+	// ToolBytesSaved is the P1 aggregate-budget saving: full
+	// tool-result bytes kept out of the prompt this turn by
+	// the per-step/per-turn budget (persisted to disk and
+	// previewed instead). TurnFinished only.
+	ToolBytesSaved int
 }
 
 // EventHandler receives ProgressEvents from an Agent run.
@@ -299,8 +304,11 @@ type TurnStats struct {
 	ToolResultBytes    int
 	ToolResultMaxBytes int
 	ToolCapHits        int
-	TrustState         bool
-	SandboxOn          bool
+	// ToolBytesSaved copied from TurnFinished (P1 budget
+	// saving), logged as bytes_saved=.
+	ToolBytesSaved int
+	TrustState     bool
+	SandboxOn      bool
 	// SandboxUnavailable: sandbox enabled in config but the host
 	// probe failed (M-G5 fix round 1, P3) — the turn log must say
 	// sandbox=unavailable, not claim "on" for a mechanism that
