@@ -628,6 +628,35 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 		}
 		chatID := upd.Message.Chat.ID
 
+		// S2: /steer <text> — the explicit "join the running turn"
+		// override (design §3.1). Commands normally bypass the busy
+		// path and simply wait behind the run — useless for a steer
+		// — so it is handled here: no running turn → an honest
+		// reply; a running turn that accepts → the steer ack and no
+		// turn of its own.
+		if name, arg, _, ok := parseCommandToken(upd.Message.Text); ok && name == "steer" {
+			if strings.TrimSpace(arg) == "" {
+				if err := g.SendMessage(ctx, chatID, "Usage: /steer <text> — join the text into this chat's running turn."); err != nil {
+					g.logf("telegram poll: /steer usage reply to chat %d failed: %v", chatID, err)
+				}
+				return
+			}
+			if st, live := g.busyFor(chatID); live && st != nil {
+				if g.steerFor(chatID, arg, upd.UpdateID) {
+					g.sendBusyAck(ctx, chatID, st, BusyModeSteer, false)
+					return
+				}
+				if err := g.SendMessage(ctx, chatID, "⚠️ /steer: the running turn could not take it (it may be finishing) — send the text as a normal message."); err != nil {
+					g.logf("telegram poll: /steer refused reply to chat %d failed: %v", chatID, err)
+				}
+				return
+			}
+			if err := g.SendMessage(ctx, chatID, "ℹ️ /steer: no turn is running in this chat — send the text as a normal message."); err != nil {
+				g.logf("telegram poll: /steer idle reply to chat %d failed: %v", chatID, err)
+			}
+			return
+		}
+
 		// Busy-input handling (before the per-chat lock): a new
 		// message arriving while this chat's turn runs gets an
 		// immediate ack and its mode's action (see busy.go).
@@ -644,54 +673,8 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 		// still coalesced per state (see sendBusyAck).
 		if !isBusyExemptCommand(upd.Message.Text) {
 			if st := stamp.busy; st != nil {
-				mode := g.busyModeFor(chatID)
-				switch mode {
-				case BusyModeQueue:
-					g.sendBusyAck(ctx, chatID, st, mode, false)
-				case BusyModeSteer:
-					if g.steerFor(chatID, upd.Message.Text, upd.UpdateID) {
-						// Accepted into the running turn: no
-						// turn of its own. The defers above
-						// (markDecided, semaphore release) still
-						// run, so the update is confirmed
-						// exactly once.
-						g.sendBusyAck(ctx, chatID, st, mode, false)
-						return
-					}
-					// Not accepted: the message queues behind
-					// the lock like any other turn, so the ack
-					// it gets is the queue ack — never the
-					// steer ack, which would claim it joined
-					// the run when it did not.
-					g.sendBusyAck(ctx, chatID, st, BusyModeQueue, false)
-				default: // interrupt
-					if g.planPendingFor(chatID) {
-						// Degraded to queue: cancelling a turn
-						// that is waiting on a plan decision
-						// would orphan the plan card, so the
-						// message waits behind it instead.
-						g.sendBusyAck(ctx, chatID, st, mode, true)
-					} else {
-						// Cancel any pending question FIRST, with
-						// a visible card edit: the run is about
-						// to be cancelled, and the wait must be
-						// resolved by the card edit — not by the
-						// run's own ctx-cancellation cleanup,
-						// which would leave no edit behind.
-						g.cancelQuestionForChat(chatID)
-						// Cancel the run, then ack (F-A23W3-12):
-						// the ack must only claim a redirect
-						// when the actual running turn was
-						// cancelled. A stamped state can
-						// outlive its run (this handler started
-						// late, after the turn finished): the
-						// dead ctx cancels nothing, and the
-						// message simply runs as its own turn
-						// — no ack, never the redirect claim.
-						if st.cancelRun() {
-							g.sendBusyAck(ctx, chatID, st, mode, false)
-						}
-					}
+				if g.handleBusyArrival(ctx, chatID, st, upd, text, len(images) > 0) {
+					return
 				}
 			}
 		}
@@ -710,6 +693,15 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 		lock := chatLock(chatID)
 		lock.Lock()
 		defer lock.Unlock()
+
+		// S2: a queued message's inbox row is running from the moment
+		// its turn holds the per-chat lock until the turn returns
+		// (done + prune). An idle turn has no row, so this is a
+		// create-free no-op (no inbox file is written).
+		if g.inboxDir != "" && upd.UpdateID != 0 {
+			g.beginInboxRow(chatID, upd.UpdateID)
+			defer g.finishInboxRow(chatID, upd.UpdateID)
+		}
 
 		// --- terminal card state (this turn only) ---
 		// Reply streaming state (P2-3): mainStream carries the
@@ -760,6 +752,9 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 					return
 				}
 				cardMsgID = id
+				if busySt != nil {
+					busySt.noteMessageID(id)
+				}
 			} else if err := g.EditMessageText(ctx, chatID, cardMsgID, rendered); err != nil {
 				// The message may have been deleted: send a fresh
 				// card and keep editing that one instead.
@@ -768,6 +763,9 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 					return
 				}
 				cardMsgID = id
+				if busySt != nil {
+					busySt.noteMessageID(id)
+				}
 			}
 			lastSent = rendered
 			lastEdit = time.Now()
@@ -879,6 +877,9 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 		defer turnCancel()
 		busySt = g.registerBusy(chatID, turnCtx, turnCancel)
 		defer g.unregisterBusy(chatID, busySt)
+		// S2: the streamed reply message is the turn's own message —
+		// a reply to it is a follow-up (steer), not a new task.
+		mainStream.onMessageID = busySt.noteMessageID
 		reply, stats, herr := handler(turnCtx, chatID, text, images, emit)
 		stopTyping()
 
@@ -973,6 +974,7 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 				// call, finalise it, then restore the main
 				// turn's streamer.
 				lfStream := newReplyStreamer(g, ctx, chatID)
+				lfStream.onMessageID = busySt.noteMessageID
 				curStream = lfStream
 				panicStream = lfStream
 				lreply, lstats, lerr := handler(lfCtx, chatID, lf.Text, nil, emit)

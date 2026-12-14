@@ -1403,7 +1403,7 @@ func newRulesCommandEnv(a *app.App) *messaging.CommandEnv {
 		// CLI loops are turn-only — see daemonTurnHandler): the
 		// mode reads as the default, and setting it reports
 		// unavailability instead of pretending to persist.
-		BusyMode: func(chatID int64) messaging.BusyMode { return messaging.BusyModeInterrupt },
+		BusyMode: func(chatID int64) messaging.BusyMode { return messaging.BusyModeQueue },
 		SetBusyMode: func(chatID int64, mode messaging.BusyMode) error {
 			return errors.New("busy mode is unavailable in this entrypoint (use oriond)")
 		},
@@ -1585,6 +1585,10 @@ func newTelegramGateway(a *app.App) (*messaging.TelegramGateway, error) {
 		// Decided-watermark persistence, same as oriond: decided
 		// updates must not replay after a restart.
 		messaging.WithOffsetPersistence(a.Config.DataDir),
+		// S2 inbox: owner messages that arrive while a turn runs are
+		// queued in <data_dir>/chats/<chat>/inbox.json (durable,
+		// deduped by update_id) instead of lost or interrupting.
+		messaging.WithInboxPersistence(a.Config.DataDir),
 		// Media delivery: the agent's MEDIA: tags send files from
 		// anywhere on the machine (denylist-only by default, or
 		// media_allow_dirs when set) to the chat.

@@ -64,6 +64,7 @@ type queueFake struct {
 type queueSent struct {
 	ChatID   int64  `json:"chat_id"`
 	Text     string `json:"text"`
+	Silent   bool   `json:"disable_notification"`
 	Keyboard string // raw reply_markup JSON, "" when no keyboard
 	MsgID    int64
 }

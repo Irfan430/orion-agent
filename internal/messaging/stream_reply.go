@@ -83,17 +83,20 @@ type replyStreamer struct {
 	firstDelay time.Duration
 	tick       time.Duration
 
-	mu         sync.Mutex
-	buf        strings.Builder // current step's text
-	partial    string          // last non-empty step text (error finalisation)
-	firstAt    time.Time       // first delta of the current step
-	msgID      int64           // 0 until the streamed message exists
-	shown      string          // text last successfully shown
-	lastFlush  time.Time       // last successful send/edit
-	broken     bool            // a send/edit failed: stop streaming
-	done       bool            // finalised: no more flushes
-	tickerStop chan struct{}
-	tickerDone chan struct{}
+	mu      sync.Mutex
+	buf     strings.Builder // current step's text
+	partial string          // last non-empty step text (error finalisation)
+	firstAt time.Time       // first delta of the current step
+	msgID   int64           // 0 until the streamed message exists
+	// onMessageID, when set, is told the id of the streamed message
+	// as soon as it exists (S2: a reply to it steers the run).
+	onMessageID func(int64)
+	shown       string    // text last successfully shown
+	lastFlush   time.Time // last successful send/edit
+	broken      bool      // a send/edit failed: stop streaming
+	done        bool      // finalised: no more flushes
+	tickerStop  chan struct{}
+	tickerDone  chan struct{}
 }
 
 func newReplyStreamer(g *TelegramGateway, ctx context.Context, chatID int64) *replyStreamer {
@@ -206,6 +209,9 @@ func (s *replyStreamer) flush(force bool) {
 			return
 		}
 		s.msgID = id
+		if s.onMessageID != nil {
+			s.onMessageID(id)
+		}
 	} else {
 		if !force && now.Sub(s.lastFlush) < s.throttle {
 			return // coalesce; the ticker or a later delta catches up

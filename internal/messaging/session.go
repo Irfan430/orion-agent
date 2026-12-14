@@ -335,7 +335,8 @@ func (s *SessionStore) IsPaused(chatID int64) bool {
 // BusyMode reports a chat's busy-input mode: how a new message is
 // handled while a turn is already running for the chat. A chat
 // with no stored session, an empty value, or an unknown value
-// reads as the default (interrupt) — a corrupt or hand-edited
+// reads as the default (queue since S2; a related message still
+// steers — see telegram_stream.go) — a corrupt or hand-edited
 // sessions file must never crash the gateway or pick a surprising
 // mode.
 func (s *SessionStore) BusyMode(chatID int64) BusyMode {
@@ -346,7 +347,7 @@ func (s *SessionStore) BusyMode(chatID int64) BusyMode {
 			return mode
 		}
 	}
-	return BusyModeInterrupt
+	return BusyModeQueue
 }
 
 // SetBusyMode sets a chat's busy-input mode and persists it.

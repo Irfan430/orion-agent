@@ -155,8 +155,8 @@ type CommandEnv struct {
 	StopRun func(chatID int64) bool
 	// BusyMode reports a chat's busy-input mode: how a new message
 	// is handled while a turn is already running for the chat
-	// (interrupt, queue, or steer). Nil in hand-built envs, where
-	// /busy reports the default (interrupt) instead of guessing.
+	// (queue since S2, or interrupt/steer). Nil in hand-built envs,
+	// where /busy reports the default (queue) instead of guessing.
 	BusyMode func(chatID int64) BusyMode
 	// SetBusyMode persists a chat's busy-input mode (survives a
 	// daemon restart). Nil in hand-built envs, where /busy
@@ -834,7 +834,7 @@ func skillsReloadHandler(ctx context.Context, env *CommandEnv, args string) (str
 // SetBusyMode, so it survives restarts). Bad input is a reply, not
 // an error, per the file's convention.
 func busyHandler(ctx context.Context, env *CommandEnv, args string) (string, error) {
-	mode := BusyModeInterrupt
+	mode := BusyModeQueue
 	if env.BusyMode != nil {
 		mode = env.BusyMode(env.ChatID)
 	}
@@ -845,9 +845,9 @@ func busyHandler(ctx context.Context, env *CommandEnv, args string) (string, err
 	if arg == "" {
 		return fmt.Sprintf("📨 Busy input mode: %s\n\n"+
 			"While a turn runs, a new message from this chat is handled this way:\n"+
-			"• interrupt — redirect the current run to your new message (default)\n"+
-			"• queue — run your message after the current task finishes\n"+
-			"• steer — inject your message into the current run, after the next step\n\n"+
+			"• queue — run your message after the current task finishes (default; a reply to the running turn's message steers instead)\n"+
+			"• steer — inject every message into the current run, after the next step\n"+
+			"• interrupt — cancel the current run and run your new message now\n\n"+
 			"Change with /busy queue, /busy steer, or /busy interrupt.", mode), nil
 	}
 	newMode, err := ParseBusyMode(arg)

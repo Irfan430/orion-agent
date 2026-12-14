@@ -45,10 +45,13 @@ type BusyMode int
 const (
 	// BusyModeInterrupt redirects the running turn to the new
 	// message: the old turn is cancelled, the new message runs
-	// instead. The default.
+	// instead. Opt-in since S2 (/busy interrupt); no longer the
+	// default.
 	BusyModeInterrupt BusyMode = iota
 	// BusyModeQueue runs the new message as the next turn, after
-	// the running turn finishes.
+	// the running turn finishes. The default since S2, and the
+	// gateway still steers a message that replies to the running
+	// turn's own message instead of queueing it.
 	BusyModeQueue
 	// BusyModeSteer injects the new message into the running
 	// turn; it joins after the next step boundary.
@@ -60,7 +63,13 @@ const (
 // naming the valid modes.
 func ParseBusyMode(s string) (BusyMode, error) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "", "interrupt":
+	case "":
+		// S2 (multitask): the default is now queue — a new message
+		// waits for the running turn — with related messages (a
+		// reply to the running turn's own message) steered into it
+		// by the gateway (see telegram_stream.go).
+		return BusyModeQueue, nil
+	case "interrupt":
 		return BusyModeInterrupt, nil
 	case "queue":
 		return BusyModeQueue, nil
@@ -109,6 +118,21 @@ type busyState struct {
 	// ackSent is set once the single ack for this turn has gone
 	// out; later arrivals get their mode action but no second ack.
 	ackSent bool
+	// qAckID is the message id of this turn's single editable queue
+	// ack card (S2): the first queued message sends it silently
+	// (disable_notification), later ones edit it in place. qAckMu
+	// serialises the send/edit so two simultaneous arrivals cannot
+	// both see qAckID == 0 and send two cards. queued is the count of
+	// arrivals seen in queue mode — the ack's position fallback when
+	// no inbox store is configured (hand-built gateways/tests).
+	qAckID int64
+	qAckMu sync.Mutex
+	queued int
+	// sentIDs are the Telegram message ids this turn has produced
+	// so far (streamed reply, activity card). S2: an owner message
+	// that replies to one of them is "related" — it steers into
+	// this run instead of queueing.
+	sentIDs map[int64]struct{}
 	// interrupted is set when an arrival cancelled this run.
 	interrupted bool
 	// ctx is the context the running turn (main or leftover)
@@ -214,6 +238,134 @@ func (s *busyState) setCancel(ctx context.Context, cancel context.CancelFunc) {
 	s.cancel = cancel
 }
 
+// handleBusyArrival applies the busy-input policy (S2) to a message
+// that arrived while the chat's turn was running. consumed reports
+// that the arrival was taken by the running turn (steered) — the
+// caller then runs no turn of its own. A queue / degraded-queue /
+// interrupt arrival returns false: its own turn runs behind the lock.
+func (g *TelegramGateway) handleBusyArrival(ctx context.Context, chatID int64, st *busyState, upd Update, text string, hasImages bool) (consumed bool) {
+	if g == nil || st == nil {
+		return false
+	}
+	mode := g.busyModeFor(chatID)
+	// S2 fix round 1 (P1, Muse #1 review 0055): a steer carries the
+	// turn's own text — the photo caption or the voice transcript —
+	// never upd.Message.Text, which is empty for a photo and a voice
+	// note. Such an empty steer was accepted and dropped the content.
+	// Defence in depth: an empty/whitespace steer is refused outright,
+	// and an image-carrying turn is never steered (a text-only steer
+	// would lose the image) — it queues instead.
+	canSteer := !hasImages && strings.TrimSpace(text) != ""
+	// S2 (multitask design §3.1): related → steer. A reply to a
+	// message the running turn itself produced is a follow-up about
+	// that run, so it is steered into it (when the run still accepts)
+	// even in the default queue mode. No text markers: the
+	// reply-chain is the owner's own signal.
+	if mode == BusyModeQueue && st.isTurnMessage(upd.Message.ReplyToID()) && canSteer {
+		if g.steerFor(chatID, text, upd.UpdateID) {
+			g.sendBusyAck(ctx, chatID, st, BusyModeSteer, false)
+			return true
+		}
+	}
+	switch mode {
+	case BusyModeQueue:
+		// S2: persist the message in the chat's inbox BEFORE the
+		// update offset is confirmed past it (the confirm is a defer
+		// on the handler, so writing here precedes it), then one
+		// editable silent ack card naming the position. The message
+		// itself falls through to the FIFO ticket wait and runs right
+		// after the running turn — one dispatcher, arrival order.
+		pos, _ := g.queueOwnerMessage(chatID, upd, text)
+		g.sendQueueAck(ctx, chatID, st, pos)
+	case BusyModeSteer:
+		if canSteer && g.steerFor(chatID, text, upd.UpdateID) {
+			// Accepted into the running turn: no turn of its own. The
+			// handler's defers (markDecided, semaphore release) still
+			// run, so the update is confirmed exactly once.
+			g.sendBusyAck(ctx, chatID, st, mode, false)
+			return true
+		}
+		// Not accepted: the message queues behind the lock like any
+		// other turn, so the ack it gets is the queue ack — never the
+		// steer ack, which would claim it joined the run when it did not.
+		pos, _ := g.queueOwnerMessage(chatID, upd, text)
+		g.sendQueueAck(ctx, chatID, st, pos)
+	default: // interrupt
+		if g.planPendingFor(chatID) {
+			// Degraded to queue: cancelling a turn that is waiting on a
+			// plan decision would orphan the plan card, so the message
+			// waits behind it instead. S2: persist the row too (it runs
+			// via the same ticket wait).
+			_, _ = g.queueOwnerMessage(chatID, upd, text)
+			g.sendBusyAck(ctx, chatID, st, mode, true)
+		} else {
+			// Cancel any pending question FIRST, with a visible card
+			// edit: the run is about to be cancelled, and the wait must
+			// be resolved by the card edit — not by the run's own
+			// ctx-cancellation cleanup, which would leave no edit behind.
+			g.cancelQuestionForChat(chatID)
+			// Cancel the run, then ack (F-A23W3-12): the ack must only
+			// claim a redirect when the actual running turn was
+			// cancelled. A stamped state can outlive its run (this
+			// handler started late, after the turn finished): the dead
+			// ctx cancels nothing, and the message simply runs as its
+			// own turn — no ack, never the redirect claim.
+			if st.cancelRun() {
+				g.sendBusyAck(ctx, chatID, st, mode, false)
+			}
+		}
+	}
+	return false
+}
+
+// composeQueueAck builds the S2 queue ack card text: the message's
+// position in the queue (when known) plus the running turn's live
+// detail.
+func composeQueueAck(pos int, detail string) string {
+	head := "⏳ Queued — I'll get to this after the current task finishes."
+	if pos > 0 {
+		head = fmt.Sprintf("⏳ Queued #%d — I'll get to this after the current task finishes.", pos)
+	}
+	return head + detail
+}
+
+// sendQueueAck sends or updates this busy turn's single editable
+// queue ack card (S2, design §3.1): the first queued message sends it
+// silently (disable_notification, returning the id), later arrivals
+// edit the same message so a burst of queued messages never becomes a
+// stack of pings. Best-effort on the PollStream ctx, like sendBusyAck.
+func (g *TelegramGateway) sendQueueAck(ctx context.Context, chatID int64, st *busyState, pos int) {
+	if g == nil || st == nil {
+		return
+	}
+	st.qAckMu.Lock()
+	defer st.qAckMu.Unlock()
+	st.mu.Lock()
+	st.ackSent = true
+	if pos <= 0 {
+		st.queued++
+		pos = st.queued
+	}
+	text := composeQueueAck(pos, st.detailLocked())
+	id := st.qAckID
+	st.mu.Unlock()
+	if id != 0 {
+		if err := g.EditMessageTextPlain(ctx, chatID, id, text); err == nil {
+			return
+		}
+		// The card was deleted or is no longer editable: fall back to
+		// a fresh silent message and keep editing that one.
+	}
+	newID, err := g.SendMessageSilentReturningID(ctx, chatID, text)
+	if err != nil {
+		g.logf("telegram poll: queue ack to chat %d failed: %v", chatID, err)
+		return
+	}
+	st.mu.Lock()
+	st.qAckID = newID
+	st.mu.Unlock()
+}
+
 // composeBusyAck builds the ack text for a mode. degraded is the
 // interrupt-degraded-to-queue case (a plan decision is pending, so
 // the run cannot be interrupted). The wording is Orion's own —
@@ -241,8 +393,8 @@ func isBusyExemptCommand(text string) bool {
 }
 
 // SetBusyModeFor installs the hook the gateway calls to read a
-// chat's busy mode. A nil hook means the default (interrupt) for
-// every chat. Set before PollStream starts; it must not race
+// chat's busy mode. A nil hook means the default (queue since S2)
+// for every chat. Set before PollStream starts; it must not race
 // polling. The daemon wires it to the session store.
 func (g *TelegramGateway) SetBusyModeFor(fn func(chatID int64) BusyMode) {
 	if g == nil {
@@ -298,16 +450,16 @@ func (g *TelegramGateway) SetSteerLeftoversFor(fn func(chatID int64) []core.Stee
 }
 
 // busyModeFor reads a chat's busy mode through the installed hook
-// (default interrupt when none is installed).
+// (default queue — the S2 default — when none is installed).
 func (g *TelegramGateway) busyModeFor(chatID int64) BusyMode {
 	if g == nil {
-		return BusyModeInterrupt
+		return BusyModeQueue
 	}
 	g.mu.Lock()
 	fn := g.busyModeHook
 	g.mu.Unlock()
 	if fn == nil {
-		return BusyModeInterrupt
+		return BusyModeQueue
 	}
 	return fn(chatID)
 }
@@ -331,6 +483,12 @@ func (g *TelegramGateway) planPendingFor(chatID int64) bool {
 // installed hook (false when none is installed).
 func (g *TelegramGateway) steerFor(chatID int64, text string, updateID int64) bool {
 	if g == nil {
+		return false
+	}
+	// S2 fix round 1 (P1): an empty or whitespace-only steer is
+	// refused — accepting it claims the message joined the run while
+	// carrying nothing (the photo/voice empty-text drop).
+	if strings.TrimSpace(text) == "" {
 		return false
 	}
 	g.mu.Lock()
@@ -562,4 +720,31 @@ func (g *TelegramGateway) cancelQuestionForChat(chatID int64) bool {
 		return false
 	}
 	return q.CancelForChat(chatID)
+}
+
+// noteMessageID records a Telegram message id produced by this run
+// (streamed reply, activity card) so a reply to it counts as a
+// follow-up about the running turn.
+func (s *busyState) noteMessageID(id int64) {
+	if s == nil || id == 0 {
+		return
+	}
+	s.mu.Lock()
+	if s.sentIDs == nil {
+		s.sentIDs = map[int64]struct{}{}
+	}
+	s.sentIDs[id] = struct{}{}
+	s.mu.Unlock()
+}
+
+// isTurnMessage reports whether id is one of this turn's own
+// messages (the reply-chain "this is about that" signal).
+func (s *busyState) isTurnMessage(id int64) bool {
+	if s == nil || id == 0 {
+		return false
+	}
+	s.mu.Lock()
+	_, ok := s.sentIDs[id]
+	s.mu.Unlock()
+	return ok
 }

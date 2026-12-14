@@ -53,10 +53,18 @@ type busyHarness struct {
 
 func newBusyHarness(t *testing.T) *busyHarness {
 	t.Helper()
+	return newBusyHarnessOpts(t)
+}
+
+// newBusyHarnessOpts is newBusyHarness with extra gateway options
+// (S2: WithInboxPersistence for the queue-durability tests).
+func newBusyHarnessOpts(t *testing.T, extra ...GatewayOption) *busyHarness {
+	t.Helper()
 	fake := newQueueFake()
 	srv := httptest.NewServer(fake)
 	t.Cleanup(srv.Close)
-	gw, err := NewTelegramGateway(testToken, WithBaseURL(srv.URL), WithAllowedChats(77))
+	opts := append([]GatewayOption{WithBaseURL(srv.URL), WithAllowedChats(77)}, extra...)
+	gw, err := NewTelegramGateway(testToken, opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,7 +279,7 @@ func TestParseBusyMode(t *testing.T) {
 		in   string
 		want BusyMode
 	}{
-		{"", BusyModeInterrupt},
+		{"", BusyModeQueue},
 		{"interrupt", BusyModeInterrupt},
 		{"INTERRUPT", BusyModeInterrupt},
 		{"  interrupt  ", BusyModeInterrupt},
@@ -552,21 +560,32 @@ func TestBusyAckCoalescingAndQueueOrdering(t *testing.T) {
 	case <-time.After(scaledTimeout(5 * time.Second)):
 		t.Fatal("first turn did not start")
 	}
-	// Two arrivals while the same run is busy: exactly one ack.
+	// Two arrivals while the same run is busy: exactly one ack card.
 	// Both are enqueued together, so the poll loop observes them
 	// in one batch while the first turn is still blocked; the
 	// dispatch-time stamp pins them both to that run even if a
 	// handler goroutine starts late (see stampDispatch).
 	h.fake.enqueue(busyMsg(2, "second"))
 	h.fake.enqueue(busyMsg(3, "third"))
-	h.waitSent("Queued — I'll get to this after the current task finishes")
+	h.waitSent("Queued #1 — I'll get to this after the current task finishes")
 	// Both arrivals' busy paths have run by now (the ack proves
 	// one did, the stamp pins the other to the same run): a
-	// moment more must not produce a second ack.
+	// moment more must not produce a second card — the later
+	// arrival edits the first one in place (Queued #2).
 	time.Sleep(300 * time.Millisecond)
 	if got := h.countSentContaining("Queued"); got != 1 {
-		t.Errorf("queued acks sent = %d, want exactly 1 (coalesced)", got)
+		t.Errorf("queued ack cards sent = %d, want exactly 1 (edited in place)", got)
 	}
+	waitFor(t, "queue ack card edit to #2", func() bool {
+		h.fake.mu.Lock()
+		defer h.fake.mu.Unlock()
+		for _, e := range h.fake.edits {
+			if strings.Contains(e.Text, "Queued #2") {
+				return true
+			}
+		}
+		return false
+	})
 	select {
 	case <-cancelled:
 		t.Fatal("queue mode must not cancel the running turn")
@@ -749,7 +768,7 @@ func TestBusySteerNotAcceptedRunsNormalTurn(t *testing.T) {
 	// Declined: the message queues behind the lock, so it gets the
 	// queue ack — never the steer ack, which would claim it joined
 	// the run.
-	h.waitSent("Queued — I'll get to this after the current task finishes")
+	h.waitSent("Queued #1 — I'll get to this after the current task finishes")
 	if got := h.countSentContaining("Steered"); got != 0 {
 		t.Errorf("steer acks sent = %d, want 0 (steer was not accepted)", got)
 	}
@@ -861,7 +880,7 @@ func TestBusyCommand(t *testing.T) {
 	// Status: current mode + one line per mode + the change hint.
 	env, _, _, _ := newEnv()
 	reply := dispatch(t, env, "/busy")
-	for _, want := range []string{"Busy input mode: interrupt", "interrupt", "queue", "steer", "Change with /busy queue, /busy steer, or /busy interrupt."} {
+	for _, want := range []string{"Busy input mode: queue", "interrupt", "queue", "steer", "Change with /busy queue, /busy steer, or /busy interrupt."} {
 		if !strings.Contains(reply, want) {
 			t.Errorf("status reply missing %q:\n%s", want, reply)
 		}
@@ -912,4 +931,153 @@ func TestBusyCommand(t *testing.T) {
 	if !strings.Contains(reply, "Could not set the busy mode") {
 		t.Errorf("failing set reply = %q, want the failure text", reply)
 	}
+}
+
+// busyMsgReply builds a text update that replies to replyTo.
+func busyMsgReply(id int64, text string, replyTo int64) Update {
+	return Update{UpdateID: id, Message: &TGMessage{
+		MessageID: id, Chat: TGChat{ID: 77}, From: &TGUser{ID: 77}, Text: text,
+		ReplyToMessage: &TGReplyMessage{MessageID: replyTo},
+	}}
+}
+
+// waitSentMsgID waits for a sent message containing substr and
+// returns its Telegram message id (the fake assigns 1,2,3…).
+func (h *busyHarness) waitSentMsgID(substr string) int64 {
+	h.t.Helper()
+	var id int64
+	waitFor(h.t, "sent msg id for "+substr, func() bool {
+		h.fake.mu.Lock()
+		defer h.fake.mu.Unlock()
+		for _, s := range h.fake.sent {
+			if strings.Contains(s.Text, substr) {
+				id = s.MsgID
+				return true
+			}
+		}
+		return false
+	})
+	return id
+}
+
+// S2 (design §3.1): in the default queue mode, a reply to a message
+// the running turn itself produced steers into that run — it is not
+// queued as a new task.
+func TestBusyQueueReplyToTurnMessageSteers(t *testing.T) {
+	h := newBusyHarness(t)
+	h.setMode(BusyModeQueue)
+	h.setSteerAccept(true)
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	cancelled := make(chan struct{}, 1)
+	h.setHandler(firstTurnBlocker(h, started, release, cancelled))
+
+	h.fake.enqueue(busyMsg(1, "first"))
+	select {
+	case <-started:
+	case <-time.After(scaledTimeout(5 * time.Second)):
+		t.Fatal("first turn did not start")
+	}
+	// The turn's own message (the terminal card its tool event
+	// created) — a reply to it is "about that", so it steers.
+	cardID := h.waitSentMsgID("terminal")
+	h.fake.enqueue(busyMsgReply(2, "also do this", cardID))
+	h.waitSent("Steered into the current run")
+	time.Sleep(300 * time.Millisecond)
+	if got := h.turnsSnapshot(); len(got) != 1 {
+		t.Fatalf("turns = %v, want only [first] (a related reply runs no turn of its own)", got)
+	}
+	calls := h.steerCallsSnapshot()
+	if len(calls) != 1 || calls[0].text != "also do this" || calls[0].updateID != 2 {
+		t.Errorf("steer calls = %v, want one (77, also do this, 2)", calls)
+	}
+	if got := h.countSentContaining("Queued"); got != 0 {
+		t.Errorf("queue acks = %d, want 0 for a related reply", got)
+	}
+	select {
+	case <-cancelled:
+		t.Fatal("a reply must not cancel the running turn")
+	default:
+	}
+	close(release)
+	h.waitSent("first-done")
+	h.waitOffset(3)
+}
+
+// A reply to a message the running turn did NOT produce is not
+// related — it queues like any other new task (no false steer).
+func TestBusyQueueReplyToOtherMessageQueues(t *testing.T) {
+	h := newBusyHarness(t)
+	h.setMode(BusyModeQueue)
+	h.setSteerAccept(true)
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	cancelled := make(chan struct{}, 1)
+	h.setHandler(firstTurnBlocker(h, started, release, cancelled))
+
+	h.fake.enqueue(busyMsg(1, "first"))
+	select {
+	case <-started:
+	case <-time.After(scaledTimeout(5 * time.Second)):
+		t.Fatal("first turn did not start")
+	}
+	_ = h.waitSentMsgID("terminal")
+	h.fake.enqueue(busyMsgReply(2, "new task", 987654))
+	h.waitSent("Queued #1 — I'll get to this after the current task finishes")
+	time.Sleep(200 * time.Millisecond)
+	if got := h.steerCallsSnapshot(); len(got) != 0 {
+		t.Errorf("steer calls = %v, want none for an unrelated reply", got)
+	}
+	close(release)
+	h.waitTurns(2)
+	if got := h.turnsSnapshot(); len(got) != 2 || got[1].text != "new task" {
+		t.Errorf("turns = %v, want [first new task]", got)
+	}
+}
+
+// S2: /steer <text> joins the running turn explicitly (no turn of
+// its own, steer ack once).
+func TestSteerCommandSteersRunningTurn(t *testing.T) {
+	h := newBusyHarness(t)
+	h.setSteerAccept(true)
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	cancelled := make(chan struct{}, 1)
+	h.setHandler(firstTurnBlocker(h, started, release, cancelled))
+
+	h.fake.enqueue(busyMsg(1, "first"))
+	select {
+	case <-started:
+	case <-time.After(scaledTimeout(5 * time.Second)):
+		t.Fatal("first turn did not start")
+	}
+	_ = h.waitSentMsgID("terminal")
+	h.fake.enqueue(busyMsg(2, "/steer focus on the tests"))
+	h.waitSent("Steered into the current run")
+	time.Sleep(250 * time.Millisecond)
+	if got := h.turnsSnapshot(); len(got) != 1 {
+		t.Fatalf("turns = %v, want only [first]", got)
+	}
+	calls := h.steerCallsSnapshot()
+	if len(calls) != 1 || calls[0].text != "focus on the tests" || calls[0].updateID != 2 {
+		t.Errorf("steer calls = %v, want one (77, focus on the tests, 2)", calls)
+	}
+	close(release)
+	h.waitSent("first-done")
+}
+
+// /steer with no running turn is an honest reply, not a turn.
+func TestSteerCommandNoRunningTurn(t *testing.T) {
+	h := newBusyHarness(t)
+	h.setSteerAccept(true)
+	h.fake.enqueue(busyMsg(1, "/steer do this"))
+	h.waitSent("no turn is running")
+	time.Sleep(200 * time.Millisecond)
+	if got := h.turnsSnapshot(); len(got) != 0 {
+		t.Errorf("turns = %v, want none", got)
+	}
+	if got := h.steerCallsSnapshot(); len(got) != 0 {
+		t.Errorf("steer calls = %v, want none", got)
+	}
+	h.waitOffset(2)
 }

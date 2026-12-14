@@ -3,6 +3,7 @@ package core
 import (
 	"log"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/irfan/orion/internal/config"
@@ -380,6 +381,12 @@ type SteeredMessage struct {
 // run: it holds steerMu only, never runMu.
 func (a *Agent) Steer(text string, updateID int64) bool {
 	if a == nil {
+		return false
+	}
+	// S2 fix round 1 (P1): an empty or whitespace-only steer carries
+	// nothing — refuse it instead of accepting a message that would
+	// vanish into the run.
+	if strings.TrimSpace(text) == "" {
 		return false
 	}
 	if a.runMu.TryLock() {

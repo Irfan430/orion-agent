@@ -22,6 +22,7 @@ import (
 
 	"github.com/irfan/orion/internal/config"
 	"github.com/irfan/orion/internal/core"
+	"github.com/irfan/orion/internal/inbox"
 )
 
 // DefaultBaseURL is the Telegram Bot API endpoint. It is read by
@@ -221,6 +222,12 @@ type TelegramGateway struct {
 	// nor the decided-ahead set changed since.
 	offsetPersistDirty bool
 	offsetLoadErr      error
+	// inboxDir, when set by WithInboxPersistence, is the data dir
+	// the owner-message inbox (multitask S2) lives under:
+	// <data_dir>/chats/<chat>/inbox.json (internal/inbox). Empty
+	// disables queue persistence — the queue still runs through the
+	// per-chat lock, but nothing survives a crash.
+	inboxDir string
 	// offsetAhead is the persisted decided-ahead set: update ids
 	// already decided but still behind an earlier in-flight
 	// update, so the watermark cannot pass them yet. It persists
@@ -337,6 +344,10 @@ type TelegramGateway struct {
 	planPendingHook    func(chatID int64) bool
 	steerHook          func(chatID int64, text string, updateID int64) (accepted bool)
 	steerLeftoversHook func(chatID int64) []core.SteeredMessage
+	// inboxHook, when set via SetInboxFor, maps a chat to its
+	// persisted owner-message inbox (S2 queue). nil (or a nil
+	// return) disables persistence. Guarded by mu.
+	inboxHook func(chatID int64) *inbox.Store
 	// busy tracks the running turn's busy state per chat (see
 	// busy.go): registered after the per-chat lock, removed
 	// when the turn's handler finishes. Guarded by busyMu.

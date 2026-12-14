@@ -500,10 +500,14 @@ func (g *TelegramGateway) GetMe(ctx context.Context) (string, error) {
 }
 
 // sendMessageRequest is the JSON body for sendMessage.
+// DisableNotification makes the send silent (no sound/vibration on the
+// owner's clients) — S2's queue progress card and the later activity
+// card use it so mid-run progress never pings.
 type sendMessageRequest struct {
-	ChatID    int64  `json:"chat_id"`
-	Text      string `json:"text"`
-	ParseMode string `json:"parse_mode,omitempty"`
+	ChatID              int64  `json:"chat_id"`
+	Text                string `json:"text"`
+	ParseMode           string `json:"parse_mode,omitempty"`
+	DisableNotification bool   `json:"disable_notification,omitempty"`
 }
 
 // sendMessageResult is the message object sendMessage returns.
@@ -515,7 +519,13 @@ type sendMessageResult struct {
 // message's id. parseMode is "" for plain text or "HTML" for the
 // terminal card.
 func (g *TelegramGateway) sendMessageRaw(ctx context.Context, chatID int64, text, parseMode string) (int64, error) {
-	result, err := g.call(ctx, "sendMessage", nil, sendMessageRequest{ChatID: chatID, Text: text, ParseMode: parseMode})
+	return g.sendMessageRawOpts(ctx, chatID, text, parseMode, false)
+}
+
+// sendMessageRawOpts is sendMessageRaw with the silent flag (S2: the
+// queue ack card is one editable silent card — disable_notification).
+func (g *TelegramGateway) sendMessageRawOpts(ctx context.Context, chatID int64, text, parseMode string, silent bool) (int64, error) {
+	result, err := g.call(ctx, "sendMessage", nil, sendMessageRequest{ChatID: chatID, Text: text, ParseMode: parseMode, DisableNotification: silent})
 	if err != nil {
 		return 0, err
 	}
@@ -524,6 +534,14 @@ func (g *TelegramGateway) sendMessageRaw(ctx context.Context, chatID int64, text
 		return 0, fmt.Errorf("messaging: telegram sendMessage: decode result: %w", err)
 	}
 	return msg.MessageID, nil
+}
+
+// SendMessageSilentReturningID sends one plain-text message with
+// disable_notification (no sound/vibration) and returns its id so the
+// caller can edit it in place. Used by the S2 queue ack card: one
+// silent message per busy turn, edited as further messages queue.
+func (g *TelegramGateway) SendMessageSilentReturningID(ctx context.Context, chatID int64, text string) (int64, error) {
+	return g.sendMessageRawOpts(ctx, chatID, text, "", true)
 }
 
 // sendMessageOnce sends a single message of at most MaxMessageLength runes.

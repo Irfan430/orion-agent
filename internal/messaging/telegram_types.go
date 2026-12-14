@@ -152,6 +152,11 @@ type TGMessage struct {
 	Chat      TGChat  `json:"chat"`
 	Text      string  `json:"text"`
 	From      *TGUser `json:"from,omitempty"`
+	// ReplyToMessage is the message this one replies to (Telegram
+	// reply-chain), when the owner used Reply. S2 reads its id to
+	// tell a follow-up about the running turn (steer) from a new
+	// task (queue).
+	ReplyToMessage *TGReplyMessage `json:"reply_to_message,omitempty"`
 	// Photo holds the size variants of an attached photo, if any
 	// (F-A17-9). A photo message carries its caption in "caption",
 	// not "text", so Text is empty for a photo even with a caption
@@ -349,3 +354,18 @@ type InlineKeyboardMarkup struct {
 // per-chat lock is held by that turn. A handler error is logged, it
 // never kills polling.
 type CallbackHandler func(ctx context.Context, q TGCallbackQuery) error
+
+// TGReplyMessage is the reply target reference of a message (S2:
+// only the id is needed).
+type TGReplyMessage struct {
+	MessageID int64 `json:"message_id"`
+}
+
+// ReplyToID returns the id of the message this one replies to, or 0
+// when it is not a reply.
+func (m *TGMessage) ReplyToID() int64 {
+	if m == nil || m.ReplyToMessage == nil {
+		return 0
+	}
+	return m.ReplyToMessage.MessageID
+}

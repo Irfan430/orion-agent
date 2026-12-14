@@ -402,6 +402,10 @@ func run(args []string) int {
 		// decided updates instead of replaying them (the
 		// /restart double-restart, live 2026-12-12).
 		messaging.WithOffsetPersistence(a.Config.DataDir),
+		// S2 inbox: owner messages that arrive while a turn runs are
+		// queued in <data_dir>/chats/<chat>/inbox.json (durable,
+		// deduped by update_id) instead of lost or interrupting.
+		messaging.WithInboxPersistence(a.Config.DataDir),
 		// Media delivery: the agent's MEDIA: tags send files from
 		// anywhere on the machine (denylist-only by default, or
 		// media_allow_dirs when set) to the chat.
