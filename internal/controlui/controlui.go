@@ -18,6 +18,16 @@
 //     UI's own (http scheme, no userinfo, loopback host, this
 //     server's port when present) is refused. Either token alone
 //     is useless.
+//   - Location sharing (owner order 2026-12-15): a button calls
+//     the browser's geolocation prompt; only an explicit grant
+//     POSTs coordinates to /location, gated by the same owner +
+//     CSRF tokens as restart, into the shared origin store with
+//     30-minute expiry for nearby searches. Declining stores
+//     nothing. The UI has no chat surface — the grant is spent
+//     only by the owner's own Telegram turns (never Discord or
+//     another sender; the CLI is a separate process with its own
+//     store and cannot spend it), which the section text
+//     discloses. /location status/clear cover the grant.
 //   - No config editing, no secret display: every status string
 //     and log line passes through security.RedactSecrets (plus a
 //     literal scrub of this boot's own tokens) and html/template
@@ -45,6 +55,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/irfan/orion/internal/origin"
 	"github.com/irfan/orion/internal/security"
 )
 
@@ -115,6 +126,10 @@ type Config struct {
 	Status  func() Status
 	Logs    func() []string
 	Restart func()
+	// Origins is the shared consented-location store the
+	// geolocation grant lands in (internal/origin). Nil hides
+	// the share section and refuses POST /location.
+	Origins *origin.Store
 }
 
 // Server is a running control UI. Addr is the actual listen
@@ -164,6 +179,7 @@ func Start(cfg Config) (*Server, error) {
 	mux.HandleFunc("/", s.handleIndex)
 	mux.HandleFunc("/logs", s.handleLogs)
 	mux.HandleFunc("/restart", s.handleRestart)
+	mux.HandleFunc("/location", s.handleLocation)
 	mux.HandleFunc("/static/style.css", serveAsset("text/css; charset=utf-8", styleCSS))
 	mux.HandleFunc("/static/app.js", serveAsset("text/javascript; charset=utf-8", appJS))
 	ln, err := net.Listen("tcp", net.JoinHostPort(LoopbackHost, strconv.Itoa(cfg.Port)))
@@ -216,7 +232,7 @@ func (s *Server) guard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("Content-Security-Policy",
-			"default-src 'none'; style-src 'self'; script-src 'self'; "+
+			"default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; "+
 				"base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("X-Frame-Options", "DENY")
@@ -292,6 +308,7 @@ type indexData struct {
 	RecentUsage                                                    []string
 	CSRFToken                                                      string
 	CanRestart                                                     bool
+	CanShareLocation                                               bool
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -316,9 +333,10 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		Model: s.scrub(st.Model), Version: s.scrub(st.Version),
 		Uptime: uptime, PollHealth: s.scrub(st.PollHealth),
 		BudgetToday: s.scrub(st.BudgetToday), SkillsCount: st.SkillsCount,
-		RecentUsage: s.scrubLines(st.RecentUsage, maxUsageLines),
-		CSRFToken:   s.csrfToken,
-		CanRestart:  s.cfg.Restart != nil,
+		RecentUsage:      s.scrubLines(st.RecentUsage, maxUsageLines),
+		CSRFToken:        s.csrfToken,
+		CanRestart:       s.cfg.Restart != nil,
+		CanShareLocation: s.cfg.Origins != nil,
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_ = indexTmpl.Execute(w, data)
@@ -478,4 +496,61 @@ func (r *LogRing) RecentUsage(n int) []string {
 		out = out[len(out)-n:]
 	}
 	return out
+}
+
+// handleLocation accepts one browser-geolocation grant. It is a
+// mutating route with restart's exact gate: POST, same-origin,
+// CSRF token, per-boot owner token, shared failure lockout. The
+// coordinates go into the origin store under the control-UI key
+// with DefaultTTL expiry — memory only, spent by nearby/route
+// searches the owner asks for, never logged here.
+func (s *Server) handleLocation(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.cfg.Origins == nil {
+		http.Error(w, "location sharing is not wired", http.StatusNotImplemented)
+		return
+	}
+	if originHdr := r.Header.Get("Origin"); originHdr != "" && !s.validOrigin(originHdr) {
+		http.Error(w, "forbidden: cross-origin", http.StatusForbidden)
+		return
+	}
+	s.mu.Lock()
+	locked := s.failedRestart >= maxFailedRestarts
+	s.mu.Unlock()
+	if locked {
+		http.Error(w, "forbidden: too many failed attempts this boot", http.StatusTooManyRequests)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	if err := r.ParseForm(); err != nil {
+		s.noteFailure()
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	csrfOK := subtle.ConstantTimeCompare([]byte(r.PostFormValue("csrf_token")), []byte(s.csrfToken)) == 1
+	gotHash := sha256.Sum256([]byte(r.PostFormValue("owner_token")))
+	tokenOK := subtle.ConstantTimeCompare(gotHash[:], s.tokenHash[:]) == 1
+	if !csrfOK || !tokenOK {
+		s.noteFailure()
+		http.Error(w, "forbidden: location sharing requires the per-boot owner token", http.StatusForbidden)
+		return
+	}
+	lat, errLat := strconv.ParseFloat(r.PostFormValue("lat"), 64)
+	lon, errLon := strconv.ParseFloat(r.PostFormValue("lon"), 64)
+	if errLat != nil || errLon != nil {
+		http.Error(w, "bad coordinates", http.StatusBadRequest)
+		return
+	}
+	o := origin.Origin{Lat: lat, Lon: lon, HasCoords: true, Source: origin.SourceBrowserGeolocation}
+	if err := s.cfg.Origins.Put(origin.ControlUIOwnerKey(), o, 0); err != nil {
+		http.Error(w, "bad coordinates", http.StatusBadRequest)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusAccepted)
+	_, _ = w.Write([]byte("Location shared for 30 minutes for nearby searches. Ask Orion on Telegram, e.g. \"nearby mosque?\". Clear it with /location clear.\n"))
 }

@@ -80,6 +80,14 @@ var parallelSafeTools = map[string]bool{
 	"task_list":       true,
 	"web_fetch":       true,
 	"web_search":      true,
+	// Location tools are read-only; the shared cache/limiters
+	// lock internally and the limiter spaces provider calls
+	// even when sibling calls overlap.
+	"place_search":    true,
+	"place_nearby":    true,
+	"geocode":         true,
+	"reverse_geocode": true,
+	"route":           true,
 }
 
 // parallelSafeTool reports whether name (folded) may overlap with

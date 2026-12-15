@@ -836,7 +836,7 @@ func TestPlanModeBlocksDestructiveOnly(t *testing.T) {
 			t.Errorf("PlanModeBlocks(%s) = false, want true (destructive)", tool)
 		}
 	}
-	for _, tool := range []string{"file_read", "ask_user_question", "web_search", "enter_plan_mode", "exit_plan_mode"} {
+	for _, tool := range []string{"file_read", "ask_user_question", "web_search", "enter_plan_mode", "exit_plan_mode", "place_search", "place_nearby", "geocode", "reverse_geocode", "route"} {
 		if blocked, _ := env.enter.PlanModeBlocks(ctx, tool); blocked {
 			t.Errorf("PlanModeBlocks(%s) = true, want false (safe/network, or the plan tools themselves)", tool)
 		}

@@ -572,6 +572,22 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 		g.sendFinalReply(ctx, upd.Message.Chat.ID, "cannot-process reply", cannotProcessMediaMessage(kind))
 	}
 
+	// handleLocation stores a shared location/venue as the chat's
+	// consented origin and acks it (telegram_location.go): no
+	// turn, no model call, coordinates in no log or history. Same
+	// confirmation discipline and per-chat lock as handleMedia, so
+	// the ack cannot overtake a turn and a crash mid-ack
+	// re-delivers the share instead of confirming and losing it.
+	handleLocation := func(upd Update) {
+		defer handlers.Done()
+		defer markDecided(upd.UpdateID)
+		defer func() { <-sem }()
+		lock := chatLock(upd.Message.Chat.ID)
+		lock.Lock()
+		defer lock.Unlock()
+		g.storeLocationShare(ctx, upd)
+	}
+
 	// handleTurn runs one turn for an update: the body shared by the
 	// text path (handle) and the photo path (handlePhoto, when the
 	// chat's model supports vision). text is the user text — the
@@ -837,7 +853,12 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 		if upd.Message.From != nil {
 			senderID = upd.Message.From.ID
 		}
-		handlerCtx := WithSenderID(ctx, senderID)
+		handlerCtx := WithSurface(WithSenderID(ctx, senderID), SurfaceTelegram)
+		// Consented location (telegram_location.go): the sender's
+		// live share rides the turn ctx, with a coordinate-free
+		// note on non-command text so the model can spend it via
+		// origin:"shared". No share, no note — the model asks.
+		handlerCtx, text = injectOrigin(handlerCtx, g.OriginStore(), SurfaceTelegram, chatID, senderID, g.ownerID, text)
 		// The update id travels with the turn (F-A9-1): the
 		// agent loop reads it from the context and replays
 		// recorded tool results from the durable tool journal
@@ -1782,8 +1803,7 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 
 		// Pass 2 — messages, in batch order. A message with no
 		// text and no photo is skipped (decided: there is nothing
-		// to deliver — a sticker, voice note or location, none of
-		// which Orion handles); a message WITH a photo is answered
+		// to deliver); a message WITH a photo is answered
 		// with the honest cannot-see reply (F-A17-9, see
 		// handlePhoto), never silently dropped and never run as a
 		// turn on its caption. Anything else needs a turn slot,
@@ -1816,10 +1836,11 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 			// (caption as the text), anything else gets the
 			// honest Bengali cannot-see reply. Non-photo media
 			// (F-A18-9) is the same: a voice note, video,
-			// document, sticker or location the model never
-			// received must be answered honestly, never run as
-			// a turn on its (empty) text and never dropped
-			// silently. Both branches below run after the
+			// document or sticker the model never received must
+			// be answered honestly, never run as a turn on its
+			// (empty) text and never dropped silently; a shared
+			// location/venue is stored as consented origin and
+			// acked instead. Both branches below run after the
 			// allowlist/sender checks, so a stranger's media
 			// gets no reply.
 			hasPhoto := upd.Message.HasPhoto()
@@ -1918,7 +1939,12 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 				// and voice/audio while the toggle is off —
 				// keeps the honest cannot-process reply with
 				// zero requests.
-				if (mediaKind == "voice" || mediaKind == "audio") && g.speechToTextEnabled() {
+				if mediaKind == "location" || mediaKind == "venue" {
+					// A shared location is consent, not content:
+					// stored per (chat, sender) with expiry and acked, never
+					// a turn (telegram_location.go).
+					go handleLocation(upd)
+				} else if (mediaKind == "voice" || mediaKind == "audio") && g.speechToTextEnabled() {
 					go handleVoice(upd, mediaKind)
 				} else if mediaKind == "document" {
 					// Stamp like a text dispatch (fix round 1
@@ -2043,9 +2069,10 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 // incoming message with non-empty text to handler and sending the
 // handler's reply back to the same chat. A photo message from a
 // chat whose model has no vision support is answered with the
-// cannot-see reply, and a non-photo media message (sticker, voice,
-// video, document, location) with its cannot-process reply, inside
-// PollStream; neither reaches the handler. But a photo from a
+// cannot-see reply, a non-photo media message (sticker, voice,
+// video, document) with its cannot-process reply, and a shared
+// location/venue stored as the chat's consented origin with an
+// ack, inside PollStream; none reaches the handler. But a photo from a
 // vision-capable chat DOES reach PollStream's handler with its
 // image — and Poll's handler is text-only, so Poll FAILS CLOSED on
 // it: the turn is rejected with CannotSeeImagesMessage and the

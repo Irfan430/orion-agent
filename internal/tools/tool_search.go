@@ -278,6 +278,11 @@ var deferredCatalogPurpose = map[string]string{
 	"task_list":         "list this session's planning tasks",
 	"task_update":       "update a planning task's fields or status",
 	"todo_write":        "set or read the session plan checklist",
+	"place_search":      "search a named place near a location",
+	"place_nearby":      "nearest mosque/ATM/food around a location",
+	"geocode":           "address/place name to coordinates",
+	"reverse_geocode":   "coordinates to nearest address",
+	"route":             "directions and travel time between places",
 }
 
 // catalogPurpose returns the one-line purpose for a deferred tool:

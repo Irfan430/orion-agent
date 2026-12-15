@@ -25,6 +25,7 @@ import (
 	"github.com/irfan/orion/internal/mcp"
 	"github.com/irfan/orion/internal/memory"
 	"github.com/irfan/orion/internal/model"
+	"github.com/irfan/orion/internal/origin"
 	"github.com/irfan/orion/internal/permissions"
 	"github.com/irfan/orion/internal/runs"
 	"github.com/irfan/orion/internal/sandbox"
@@ -49,6 +50,13 @@ type App struct {
 	// config.PerChatDailyTokenBudget in Build; nil for hand-built
 	// Apps, which are then unbudgeted.
 	Budget *budget.Budget
+	// Origins is the shared consented-location store
+	// (internal/origin): Telegram shares, /location manual
+	// entries, the control UI geolocation grant and CLI --origin
+	// all land here under surface-scoped keys, memory only with
+	// expiry. Built in Build; nil for hand-built Apps (adapters
+	// then keep their own store or report unavailability).
+	Origins *origin.Store
 	// Runs is the live run registry (multitask S1): what is running
 	// per chat, since when, last activity — the /status Runs block.
 	// Nil for hand-built Apps (the block is then omitted).
@@ -501,6 +509,7 @@ func Build(path string) (built *App, buildErr error) {
 		Config: cfg, Provider: provider, Tools: registry, Memory: mem,
 		Agent: agent, Subagents: mgr, Skills: skillReg, SkillStats: skillStats, Audit: audit, Logger: logger,
 		Budget:        budget.New(cfg.PerChatDailyTokenBudget),
+		Origins:       origin.NewStore(nil),
 		Runs:          runs.New(),
 		Hooks:         hookBus,
 		MCP:           mcpMgr,

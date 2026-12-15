@@ -64,6 +64,7 @@ import (
 	"time"
 
 	"github.com/irfan/orion/internal/core"
+	"github.com/irfan/orion/internal/origin"
 	"github.com/irfan/orion/internal/permissions"
 )
 
@@ -125,6 +126,11 @@ type DiscordGateway struct {
 	locks     map[int64]*sync.Mutex
 	turnsWG   sync.WaitGroup
 	sem       chan struct{}
+	// origins is the shared consented-location store: Discord has
+	// no native location share, so /location <place> manual entry
+	// is its consent path (telegram_location.go). Nil = no manual
+	// origin injection.
+	origins *origin.Store
 }
 
 // DiscordOption configures a DiscordGateway.
@@ -149,6 +155,17 @@ func WithDiscordGatewayURL(url string) DiscordOption {
 
 // WithDiscordLogger sets the lifecycle logger. It only ever
 // receives token-redacted lines.
+// WithDiscordOriginStore installs the shared consented-location
+// store so a /location <place> manual origin rides Discord turns
+// (surface-scoped: never a Telegram chat's share).
+func WithDiscordOriginStore(store *origin.Store) DiscordOption {
+	return func(g *DiscordGateway) {
+		if store != nil {
+			g.origins = store
+		}
+	}
+}
+
 func WithDiscordLogger(logf func(format string, args ...any)) DiscordOption {
 	return func(g *DiscordGateway) { g.logger = logf }
 }
@@ -634,7 +651,8 @@ func (g *DiscordGateway) maybeHandle(ctx context.Context, handler TurnFunc, msg 
 		defer lock.Unlock()
 
 		_ = g.sendTyping(ctx, msg.ChannelID) // best-effort indicator; a failure is cosmetic
-		turnCtx := WithSenderID(ctx, senderID)
+		turnCtx := WithSurface(WithSenderID(ctx, senderID), SurfaceDiscord)
+		turnCtx, text = injectOrigin(turnCtx, g.origins, SurfaceDiscord, sessionID, senderID, 0, text) // ownerID 0: the control-UI grant never falls back to Discord
 		// The Discord message snowflake is the turn's update id
 		// for the durable tool journal (core.WithUpdateID), the
 		// same exactly-once discipline Telegram update ids get:

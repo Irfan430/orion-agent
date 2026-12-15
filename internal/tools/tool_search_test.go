@@ -83,14 +83,16 @@ func TestToolSearchCoreDefinitions(t *testing.T) {
 			t.Fatalf("CoreDefinitions() must not contain deferred tool %q", name)
 		}
 	}
-	// The deferred set is everything else registered: 27 tools
+	// The deferred set is everything else registered: 33 tools
 	// (image_generate joined it in M-C9a, P2-8a; text_to_speech
 	// in M-C9b, P2-8b; browser in M-C9c, P2-8c; code_exec in
 	// M-C9d, P2-8d; cron_once in M-F4, P3-5; ask_user_question,
-	// glob and process_list in token-cut slice A).
+	// glob and process_list in token-cut slice A; the five
+	// location tools place_search/place_nearby/geocode/
+	// reverse_geocode/route in the location milestone).
 	def := reg.DeferredDefinitions()
-	if len(def) != 28 {
-		t.Fatalf("DeferredDefinitions() = %d tools, want 28", len(def))
+	if len(def) != 33 {
+		t.Fatalf("DeferredDefinitions() = %d tools, want 33", len(def))
 	}
 }
 

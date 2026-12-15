@@ -42,7 +42,13 @@ available, warn-and-run off when bwrap is missing, toggle with
 `file_write`, `file_edit`, `file_list`, `grep` (confined content
 search — use instead of shell grep, which bypasses confinement),
 `glob` (recursive glob patterns), `web_fetch`, `web_search`
-(real DuckDuckGo search), `calculator` (full expression parser),
+(real DuckDuckGo search), `place_search` / `place_nearby` /
+`geocode` / `reverse_geocode` / `route` (location tools on free
+keyless OpenStreetMap — Nominatim search/geocode, Overpass nearby
+POIs by category, OSRM walk/drive/bike directions; provider-
+abstracted, cached, rate-limited to provider policy, fixed
+provider hosts only, approval-gated as network tools, deferred
+via tool_search), `calculator` (full expression parser),
 `datetime`, `process_list`, `skill` (invoke a skill from the user
 data dir; lazy body load; allowed-tools enforced),
 `ask_user_question` (ask the user a question mid-turn and wait for

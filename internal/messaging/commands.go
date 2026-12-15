@@ -34,6 +34,7 @@ import (
 
 	"github.com/irfan/orion/internal/core"
 	"github.com/irfan/orion/internal/memory"
+	"github.com/irfan/orion/internal/origin"
 	"github.com/irfan/orion/internal/permissions"
 	"github.com/irfan/orion/internal/tools"
 )
@@ -179,6 +180,17 @@ type CommandEnv struct {
 	WatcherList    func(chatID int64) ([]tools.CronJob, error)
 	WatcherEnable  func(ctx context.Context, chatID, senderID int64, spec tools.WatcherSpec) (tools.CronJob, error)
 	WatcherDisable func(ctx context.Context, chatID int64, preset string) (bool, error)
+	// Origins is the shared consented-location store (/location,
+	// telegram_location.go): the daemon wires the App's store, the
+	// same one the gateway and control UI use. Nil in hand-built
+	// envs, where /location reports unavailability.
+	Origins *origin.Store
+	// RequestLocation sends the native request-location keyboard
+	// to chatID (Telegram only; the daemon wires
+	// TelegramGateway.SendLocationRequest). Nil in hand-built
+	// envs, where /location with no args explains the manual
+	// alternative instead of pretending a button was sent.
+	RequestLocation func(ctx context.Context, chatID int64) error
 	// VoiceTTSStatus reports the config text_to_speech toggle
 	// and resolved backend/voice for /voice: the per-chat
 	// toggle can only turn on while synthesis is enabled in
@@ -902,7 +914,7 @@ func autoRouteNote(route string) string {
 	return "\nAuto: the model is picked server-side per call (or-free aggregator cascade when or-free is the default/fallback, else openrouter/auto) — the turn log names the model that actually served each turn."
 }
 
-// DefaultRegistry returns a registry with the 26 core commands. env
+// DefaultRegistry returns a registry with the 27 core commands. env
 // is captured by the handlers; /help closes over the registry itself
 // so its list can never go stale.
 func DefaultRegistry(env *CommandEnv) *Registry {
@@ -1245,6 +1257,15 @@ func DefaultRegistry(env *CommandEnv) *Registry {
 		Name:        "watch",
 		Description: "Proactive watchers (owner-only, off by default): /watch list, /watch morning|news|price on ..., /watch <preset> off",
 		Handler:     watchHandler,
+	})
+
+	// /location is the location-consent command: share via the
+	// native keyboard, set a manual place, status, clear. See
+	// telegram_location.go.
+	r.Register(Command{
+		Name:        "location",
+		Description: "Share location for nearby searches (30 min), or /location <place>|status|clear",
+		Handler:     locationHandler,
 	})
 
 	r.Register(Command{

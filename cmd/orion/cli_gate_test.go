@@ -40,7 +40,7 @@ func TestParseRunArgsYesFlag(t *testing.T) {
 		{[]string{"--config"}, "", false, "", "--config needs a path"},
 	}
 	for _, tc := range cases {
-		cfg, yes, prompt, err := parseRunArgs(tc.args)
+		cfg, yes, _, prompt, err := parseRunArgs(tc.args)
 		if tc.wantErr != "" {
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Errorf("parseRunArgs(%q) err = %v, want %q", tc.args, err, tc.wantErr)
@@ -60,16 +60,16 @@ func TestParseRunArgsYesFlag(t *testing.T) {
 
 // TestParseChatArgsYesFlag: chat takes only the optional --yes.
 func TestParseChatArgsYesFlag(t *testing.T) {
-	if yes, err := parseChatArgs(nil); err != nil || yes {
+	if yes, _, err := parseChatArgs(nil); err != nil || yes {
 		t.Errorf("parseChatArgs(nil) = (%v, %v), want (false, nil)", yes, err)
 	}
-	if yes, err := parseChatArgs([]string{"--yes"}); err != nil || !yes {
+	if yes, _, err := parseChatArgs([]string{"--yes"}); err != nil || !yes {
 		t.Errorf("parseChatArgs(--yes) = (%v, %v), want (true, nil)", yes, err)
 	}
-	if _, err := parseChatArgs([]string{"extra"}); err == nil || !strings.Contains(err.Error(), "takes no arguments") {
+	if _, _, err := parseChatArgs([]string{"extra"}); err == nil || !strings.Contains(err.Error(), "takes no arguments") {
 		t.Errorf("parseChatArgs(extra) err = %v, want takes-no-arguments", err)
 	}
-	if _, err := parseChatArgs([]string{"--yes", "extra"}); err == nil {
+	if _, _, err := parseChatArgs([]string{"--yes", "extra"}); err == nil {
 		t.Error("parseChatArgs(--yes extra) succeeded, want error")
 	}
 }

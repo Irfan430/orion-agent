@@ -89,6 +89,9 @@ func TestTGMessageRemainingMediaJSONDecodes(t *testing.T) {
 
 func TestCannotProcessMediaMessageRemainingKinds(t *testing.T) {
 	for _, kind := range remainingMediaKinds {
+		if kind == "venue" {
+			continue // venues are stored+acked now, like locations
+		}
 		reply := cannotProcessMediaMessage(kind)
 		if !strings.Contains(reply, "can't process") {
 			t.Errorf("cannotProcessMediaMessage(%q) = %q, want an honest cannot-process reply", kind, reply)
@@ -112,6 +115,9 @@ func TestRemainingMediaGetsHonestReply(t *testing.T) {
 			defer stopPollStream(t, cancel, errCh)
 
 			want := cannotProcessMediaMessage(kind)
+			if kind == "venue" {
+				want = locationSharedAck("Marina Bay")
+			}
 			waitFor(t, kind+" honest reply", func() bool {
 				sent, _, _ := fake.snapshot()
 				for _, m := range sent {

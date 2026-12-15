@@ -71,8 +71,10 @@ type TGDocument struct {
 	FileSize int64  `json:"file_size,omitempty"`
 }
 
-// TGLocation is a location attached to a message (F-A18-9). Orion
-// has no maps support.
+// TGLocation is a location attached to a message: the owner's
+// explicit share (request-location keyboard or attachment menu).
+// PollStream stores it as the chat's consented origin with
+// expiry (telegram_location.go) — it is consent, not content.
 type TGLocation struct {
 	Longitude float64 `json:"longitude"`
 	Latitude  float64 `json:"latitude"`
@@ -129,8 +131,8 @@ type TGPoll struct {
 	IsClosed        bool   `json:"is_closed"`
 }
 
-// TGVenue is a venue shared in a message (F-A19-1). Orion has no
-// maps support.
+// TGVenue is a venue shared in a message: stored like a location
+// share, with its title as the origin label.
 type TGVenue struct {
 	Location TGLocation `json:"location"`
 	Title    string     `json:"title"`
@@ -268,7 +270,9 @@ func cannotProcessMediaMessage(kind string) string {
 		// fallback form.
 		return "📄 I can't process that document type yet — Orion reads .md, .txt, .json, .csv and .log files (up to 2 MiB). Please send one of those, or paste the text and I'll help from that."
 	case "location":
-		return "📍 I can't process locations yet — Orion has no maps support, so please type the place name or address in words and I'll help from that."
+		// Fallback only: PollStream stores shares as consented
+		// origins (telegram_location.go) and never routes them here.
+		return "📍 লোকেশনটা নিতে পারলাম না — আবার শেয়ার করুন, অথবা এলাকার নাম লিখুন।"
 	case "animation":
 		return "🎞️ I can't process animations yet — Orion can't see GIFs or video clips sent here, so please describe what's in it in words and I'll help from that."
 	case "audio":
@@ -280,7 +284,8 @@ func cannotProcessMediaMessage(kind string) string {
 	case "poll":
 		return "📊 I can't process polls yet — Orion can't see the question, options or votes, so please type the question and options in words and I'll help from that."
 	case "venue":
-		return "🏢 I can't process shared venues yet — Orion has no maps support, so please type the venue name and address in words and I'll help from that."
+		// Fallback only, like "location" above.
+		return "📍 জায়গাটা নিতে পারলাম না — আবার শেয়ার করুন, অথবা নামটা লিখুন।"
 	case "dice":
 		return "🎲 I can't process dice rolls yet — Orion can't see the result, so please type the result in words and I'll help from that."
 	case "game":
@@ -353,6 +358,29 @@ type InlineKeyboardButton struct {
 // keyboards: rows of buttons.
 type InlineKeyboardMarkup struct {
 	InlineKeyboard [][]InlineKeyboardButton `json:"inline_keyboard"`
+}
+
+// KeyboardButton is one button in a reply keyboard.
+// RequestLocation makes Telegram show its native share-location
+// consent sheet on tap and deliver a location message — the only
+// way Orion ever receives the owner's coordinates.
+type KeyboardButton struct {
+	Text            string `json:"text"`
+	RequestLocation bool   `json:"request_location,omitempty"`
+}
+
+// ReplyKeyboardMarkup is Telegram's reply_markup for reply
+// keyboards (the custom keyboard under the message box), as
+// opposed to inline keyboards attached to a message.
+type ReplyKeyboardMarkup struct {
+	Keyboard        [][]KeyboardButton `json:"keyboard"`
+	ResizeKeyboard  bool               `json:"resize_keyboard,omitempty"`
+	OneTimeKeyboard bool               `json:"one_time_keyboard,omitempty"`
+}
+
+// ReplyKeyboardRemove removes a reply keyboard previously sent.
+type ReplyKeyboardRemove struct {
+	RemoveKeyboard bool `json:"remove_keyboard"`
 }
 
 // CallbackHandler handles a callback query (an inline-keyboard tap).

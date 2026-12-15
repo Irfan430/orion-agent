@@ -26,6 +26,15 @@
 {{if .RecentUsage}}<pre aria-label="Recent turn usage lines">{{range .RecentUsage}}{{.}}
 {{end}}</pre>{{else}}<p>No turns yet this boot.</p>{{end}}
 <p><a href="/logs">Log tail (redacted)</a></p>
+{{if .CanShareLocation}}
+<h2>Share location</h2>
+<p class="note">For nearby searches (mosque, ATM, food). Your browser will ask permission first; only if you allow it are coordinates sent here, kept in memory for 30 minutes, and used only for the nearby/route searches you ask Orion for on Telegram (your own chats). The CLI runs as a separate process and cannot use this grant — set /location <place> there instead. Clear it any time with /location clear on Telegram. Declining stores nothing — you can always name a place in chat instead.</p>
+<input type="hidden" id="location-csrf" name="csrf_token" value="{{.CSRFToken}}">
+<label for="location-owner-token">Owner token (per boot, from the daemon log)</label>
+<input id="location-owner-token" type="password" autocomplete="off">
+<button type="button" id="share-location">Share my location</button>
+<p id="location-status" role="status"></p>
+{{end}}
 {{if .CanRestart}}
 <h2>Restart</h2>
 <form method="post" action="/restart" id="restart-form">

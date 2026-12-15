@@ -87,6 +87,13 @@ var toolResultCaps = map[string]int{
 	"glob":         8 * 1024,
 	"file_list":    8 * 1024,
 	"process_list": 8 * 1024,
+	// Location results are short lists by construction (max 10
+	// places, truncated fields); 8 KiB is the compact budget.
+	"place_search":    8 * 1024,
+	"place_nearby":    8 * 1024,
+	"geocode":         8 * 1024,
+	"reverse_geocode": 8 * 1024,
+	"route":           8 * 1024,
 }
 
 // CapForTool returns the effective model-visible cap for one

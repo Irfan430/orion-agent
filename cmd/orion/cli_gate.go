@@ -101,10 +101,12 @@ func cliGateNotice(opts cliGateOptions) string {
 }
 
 // parseRunArgs parses `orion run` leading flags (--config, --yes,
-// -- terminator) and returns the prompt words. Only leading flags
-// are parsed; the prompt is everything after them, so a prompt
-// that itself starts with --yes goes after --.
-func parseRunArgs(args []string) (configPath string, yes bool, prompt []string, err error) {
+// --origin, -- terminator) and returns the prompt words. Only
+// leading flags are parsed; the prompt is everything after them,
+// so a prompt that itself starts with --yes goes after --.
+// --origin is the CLI location consent: a place name or lat,lon
+// the owner explicitly gives for nearby searches.
+func parseRunArgs(args []string) (configPath string, yes bool, originText string, prompt []string, err error) {
 	for len(args) > 0 {
 		switch {
 		case args[0] == "--":
@@ -115,14 +117,26 @@ func parseRunArgs(args []string) (configPath string, yes bool, prompt []string, 
 			args = args[1:]
 		case args[0] == "--config":
 			if len(args) < 2 {
-				return "", false, nil, fmt.Errorf("run: --config needs a path, e.g. orion run --config /tmp/orion-test.json \"prompt\"")
+				return "", false, "", nil, fmt.Errorf("run: --config needs a path, e.g. orion run --config /tmp/orion-test.json \"prompt\"")
 			}
 			configPath = args[1]
 			args = args[2:]
 		case strings.HasPrefix(args[0], "--config="):
 			configPath = strings.TrimPrefix(args[0], "--config=")
 			if configPath == "" {
-				return "", false, nil, fmt.Errorf("run: --config needs a path, e.g. orion run --config=/tmp/orion-test.json \"prompt\"")
+				return "", false, "", nil, fmt.Errorf("run: --config needs a path, e.g. orion run --config=/tmp/orion-test.json \"prompt\"")
+			}
+			args = args[1:]
+		case args[0] == "--origin":
+			if len(args) < 2 {
+				return "", false, "", nil, fmt.Errorf("run: --origin needs a place or lat,lon, e.g. orion run --origin \"Kaki Bukit Singapore\" \"nearby mosque?\"")
+			}
+			originText = args[1]
+			args = args[2:]
+		case strings.HasPrefix(args[0], "--origin="):
+			originText = strings.TrimPrefix(args[0], "--origin=")
+			if originText == "" {
+				return "", false, "", nil, fmt.Errorf("run: --origin needs a place or lat,lon, e.g. orion run --origin=\"Kaki Bukit Singapore\" \"nearby mosque?\"")
 			}
 			args = args[1:]
 		default:
@@ -131,19 +145,33 @@ func parseRunArgs(args []string) (configPath string, yes bool, prompt []string, 
 	}
 done:
 	if len(args) == 0 {
-		return "", false, nil, fmt.Errorf("run: provide a prompt, e.g. orion run \"what time is it?\"")
+		return "", false, "", nil, fmt.Errorf("run: provide a prompt, e.g. orion run \"what time is it?\"")
 	}
-	return configPath, yes, args, nil
+	return configPath, yes, originText, args, nil
 }
 
-// parseChatArgs parses `orion chat` arguments: only --yes.
-func parseChatArgs(args []string) (yes bool, err error) {
-	for _, arg := range args {
-		if arg == "--yes" && !yes {
+// parseChatArgs parses `orion chat` arguments: --yes and
+// --origin <place|lat,lon> (the CLI location consent; /location
+// inside the REPL does the same mid-session).
+func parseChatArgs(args []string) (yes bool, originText string, err error) {
+	for i := 0; i < len(args); i++ {
+		switch {
+		case args[i] == "--yes" && !yes:
 			yes = true
-			continue
+		case args[i] == "--origin" && originText == "":
+			if i+1 >= len(args) {
+				return false, "", fmt.Errorf("chat: --origin needs a place or lat,lon, e.g. orion chat --origin \"Kaki Bukit Singapore\"")
+			}
+			originText = args[i+1]
+			i++
+		case strings.HasPrefix(args[i], "--origin=") && originText == "":
+			originText = strings.TrimPrefix(args[i], "--origin=")
+			if originText == "" {
+				return false, "", fmt.Errorf("chat: --origin needs a place or lat,lon, e.g. orion chat --origin=\"Kaki Bukit Singapore\"")
+			}
+		default:
+			return false, "", fmt.Errorf("chat: takes no arguments except --yes and --origin (got %q)", strings.Join(args, " "))
 		}
-		return false, fmt.Errorf("chat: takes no arguments except --yes (got %q)", strings.Join(args, " "))
 	}
-	return yes, nil
+	return yes, originText, nil
 }

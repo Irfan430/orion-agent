@@ -208,7 +208,7 @@ func TestTGMessageMediaJSONDecodes(t *testing.T) {
 }
 
 func TestCannotProcessMediaMessage(t *testing.T) {
-	for _, kind := range []string{"sticker", "voice", "video", "document", "location"} {
+	for _, kind := range []string{"sticker", "voice", "video", "document"} {
 		reply := cannotProcessMediaMessage(kind)
 		if !strings.Contains(reply, "can't process") {
 			t.Errorf("cannotProcessMediaMessage(%q) = %q, want an honest cannot-process reply", kind, reply)
@@ -235,6 +235,12 @@ func TestNonPhotoMediaGetsHonestReply(t *testing.T) {
 			defer stopPollStream(t, cancel, errCh)
 
 			want := cannotProcessMediaMessage(kind)
+			if kind == "location" {
+				// Location shares are stored as consented origins
+				// and acked now (owner order 2026-12-15), not
+				// cannot-processed.
+				want = locationSharedAck("")
+			}
 			if kind == "document" {
 				// Documents route to handleDocument now: the
 				// fixture is notes.pdf, so the honest reply names

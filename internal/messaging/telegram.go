@@ -23,6 +23,7 @@ import (
 	"github.com/irfan/orion/internal/config"
 	"github.com/irfan/orion/internal/core"
 	"github.com/irfan/orion/internal/inbox"
+	"github.com/irfan/orion/internal/origin"
 )
 
 // DefaultBaseURL is the Telegram Bot API endpoint. It is read by
@@ -417,6 +418,12 @@ type TelegramGateway struct {
 	// be sent from anywhere after passing the denylist. A
 	// non-empty list restricts delivery to those dirs.
 	mediaAllow []string
+	// origins is the consented-location store (see
+	// telegram_location.go): shared locations per chat, memory
+	// only, expiring. WithOriginStore installs the App's shared
+	// store; nil means the gateway-local default is created on
+	// first use. Guarded by mu.
+	origins *origin.Store
 }
 
 // Gateway is an alias for TelegramGateway.

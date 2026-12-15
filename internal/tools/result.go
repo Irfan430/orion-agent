@@ -78,6 +78,14 @@ var externalContentTools = map[string]bool{
 	"web_search": true,
 	"browser":    true,
 	"code_exec":  true,
+	// Location results carry provider-supplied place names and
+	// addresses (anyone can edit OpenStreetMap): untrusted data,
+	// delimited like web results.
+	"place_search":    true,
+	"place_nearby":    true,
+	"geocode":         true,
+	"reverse_geocode": true,
+	"route":           true,
 }
 
 // externalErrorTools are the tools whose ERROR text can carry

@@ -63,6 +63,7 @@ import (
 	"net/url"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -148,14 +149,28 @@ var destructiveTools = map[string]bool{
 // machine and the call spends the operator's provider balance, so
 // it needs approval like any other network tool (and the child
 // registry excludes it entirely — a subagent must never spend).
+// The location tools (place_search, place_nearby, geocode,
+// reverse_geocode, route) are here too: the query — and for
+// nearby/reverse/route the user's own coordinates — leave the
+// machine to the location provider, so the owner approves like
+// web_search (an always-allow rule makes repeat use one tap for
+// place-name/explicit calls; a shared-origin call prompts every
+// time — see sharedOriginCall).
+// They stay in the child registry like web_search, where the
+// child gate denies every network tool.
 var networkTools = map[string]bool{
-	"cron_once":      true,
-	"cron_schedule":  true,
-	"web_fetch":      true,
-	"web_search":     true,
-	"ground":         true,
-	"screenshot":     true,
-	"image_generate": true,
+	"cron_once":       true,
+	"cron_schedule":   true,
+	"web_fetch":       true,
+	"web_search":      true,
+	"ground":          true,
+	"screenshot":      true,
+	"image_generate":  true,
+	"place_search":    true,
+	"place_nearby":    true,
+	"geocode":         true,
+	"reverse_geocode": true,
+	"route":           true,
 }
 
 // safeTools are the tools that run without approval. This is an
@@ -512,6 +527,12 @@ func RequestSummary(tool, argsJSON string) string {
 		if detail == "" {
 			detail = strings.TrimSpace(argsJSON)
 		}
+		if isLocationTool(tool) {
+			// Location cards carry every egress field (P2-2);
+			// the budget covers the tool's own per-field caps
+			// so truncation never cuts the centre/destination.
+			budget = maxLocationSummaryRunes
+		}
 	}
 	if NormalizeToolName(tool) != "browser" {
 		detail = security.RedactSecrets(detail)
@@ -565,6 +586,12 @@ func summaryArg(tool string, raw map[string]json.RawMessage) string {
 		key = "url"
 	case "web_search":
 		key = "query"
+	case "geocode", "place_search", "place_nearby", "route", "reverse_geocode":
+		// P2-2: every egress argument on the card, not just the
+		// first field — coordinates/near/radius and route
+		// destination+mode leave the machine exactly like
+		// web_fetch's URL does.
+		return locationSummary(tool, raw)
 	case "launch":
 		key = "target"
 	default:
@@ -578,6 +605,115 @@ func summaryArg(tool string, raw map[string]json.RawMessage) string {
 		return string(v)
 	}
 	return ""
+}
+
+// maxLocationSummaryRunes: location tools cap text fields at 200
+// runes; worst card is route (from+to+mode+labels ~450 runes).
+// 640 shows every egress field whole.
+const maxLocationSummaryRunes = 640
+
+func isLocationTool(tool string) bool {
+	switch NormalizeToolName(tool) {
+	case "geocode", "place_search", "place_nearby", "route", "reverse_geocode":
+		return true
+	}
+	return false
+}
+
+// locationSummary renders all egress arguments of a location tool
+// call: query/category/address, centre (near name and/or lat,lon),
+// radius, and for route both endpoints + mode. Fields are capped
+// per-field (the tool itself refuses text over 200 runes) so one
+// long field can never push another egress field off the card.
+// Non-string/non-number values render as an explicit marker
+// rather than raw JSON.
+func locationSummary(tool string, raw map[string]json.RawMessage) string {
+	text := func(key string) (string, bool) {
+		v, ok := raw[key]
+		if !ok {
+			return "", false
+		}
+		var str string
+		if err := json.Unmarshal(v, &str); err != nil {
+			return key + "=<invalid>", true
+		}
+		str = cleanSummaryText(str)
+		if r := []rune(str); len(r) > 210 {
+			str = string(r[:210]) + "…"
+		}
+		return str, true
+	}
+	num := func(key string) (string, bool) {
+		v, ok := raw[key]
+		if !ok {
+			return "", false
+		}
+		var f float64
+		if err := json.Unmarshal(v, &f); err != nil {
+			return key + "=<invalid>", true
+		}
+		return strconv.FormatFloat(f, 'f', -1, 64), true
+	}
+	var parts []string
+	addText := func(label, key string) {
+		if v, ok := text(key); ok && v != "" {
+			if label != "" {
+				parts = append(parts, label+" "+v)
+			} else {
+				parts = append(parts, v)
+			}
+		}
+	}
+	centre := func() {
+		// origin:"shared" sends the owner's consented coordinates
+		// to the provider; they are deliberately not in the args,
+		// so the card names the egress in words.
+		if v, ok := text("origin"); ok && v != "" {
+			if strings.EqualFold(v, "shared") {
+				parts = append(parts, "at your shared location")
+			} else {
+				parts = append(parts, "origin "+v)
+			}
+		}
+		addText("near", "near")
+		lat, hasLat := num("lat")
+		lon, hasLon := num("lon")
+		switch {
+		case hasLat && hasLon:
+			parts = append(parts, "at "+lat+", "+lon)
+		case hasLat:
+			parts = append(parts, "lat "+lat)
+		case hasLon:
+			parts = append(parts, "lon "+lon)
+		}
+	}
+	switch tool {
+	case "geocode":
+		addText("", "address")
+	case "place_search":
+		addText("", "query")
+		centre()
+	case "place_nearby":
+		addText("", "category")
+		centre()
+		if v, ok := num("radius_m"); ok {
+			parts = append(parts, "radius "+v+" m")
+		}
+	case "route":
+		// from/to "shared" is the consented origin endpoint:
+		// name the egress, like origin:"shared" above.
+		for _, field := range []string{"from", "to"} {
+			if v, ok := text(field); ok && strings.EqualFold(v, "shared") {
+				parts = append(parts, field+" your shared location")
+			} else {
+				addText(field, field)
+			}
+		}
+		addText("mode", "mode")
+	case "reverse_geocode":
+		centre()
+	}
+	return strings.Join(parts, " · ")
 }
 
 // maxBrowserSummaryRunes: browserargs caps selector/text at 192
@@ -668,10 +804,51 @@ func launchRestrictedCall(tool, argsJSON string) bool {
 	return len(a.Args) > 0 || a.Kind == "binary"
 }
 
+// sharedOriginCall reports whether a location call spends the
+// owner's consented shared location (origin:"shared" on
+// place_search/place_nearby, from/to:"shared" on route). Such
+// calls prompt every time and never honour or persist an "always
+// allow" rule — the browser-session precedent: consent to share a
+// location for nearby searches is not standing approval to send
+// those coordinates to a provider whenever the model asks, and an
+// always-allow earned on a place-name search must not silently
+// cover the owner's own coordinates. Unparseable args on a tool
+// that can carry "shared" fail closed as shared.
+func sharedOriginCall(tool, argsJSON string) bool {
+	var fields []string
+	switch NormalizeToolName(tool) {
+	case "place_search", "place_nearby":
+		fields = []string{"origin"}
+	case "route":
+		fields = []string{"from", "to"}
+	default:
+		return false
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(argsJSON), &raw); err != nil {
+		return true
+	}
+	for _, field := range fields {
+		v, ok := raw[field]
+		if !ok {
+			continue
+		}
+		var str string
+		if err := json.Unmarshal(v, &str); err != nil {
+			return true // cannot prove it is not "shared"
+		}
+		if strings.EqualFold(strings.TrimSpace(str), "shared") {
+			return true
+		}
+	}
+	return false
+}
+
 // sessionSensitiveCall is the union of the "prompt every time"
-// calls: browser session actions and arg-bearing/binary launches.
+// calls: browser session actions, arg-bearing/binary launches and
+// shared-origin location calls.
 func sessionSensitiveCall(tool, argsJSON string) bool {
-	return browserSessionAction(tool, argsJSON) || launchRestrictedCall(tool, argsJSON)
+	return browserSessionAction(tool, argsJSON) || launchRestrictedCall(tool, argsJSON) || sharedOriginCall(tool, argsJSON)
 }
 
 // browserSummary renders the canonical browser call for the
@@ -1332,7 +1509,8 @@ func (g *Gate) check(ctx context.Context, tool, args string) (bool, string, stri
 				if !unattended && !sessionSensitiveCall(tool, args) {
 					return true, "", "rule"
 				}
-				// Browser session actions fall through to the
+				// Session-sensitive calls (browser session,
+				// shared-origin location) fall through to the
 				// prompt even with an allow rule (see
 				// browserSessionAction); unattended turns are
 				// denied promptly below as before.
@@ -1492,10 +1670,12 @@ func (g *Gate) applyResult(tool, args string, chatID int64, res pendingResult) (
 		if *res.persist == ActionAllow && ((tool == "shell_exec" && isDenylistedCommand(args)) || (tool == "code_exec" && isDenylistedCode(args))) {
 			return false, "denied: command is blocked by the shell denylist and cannot be approved", "denylist"
 		}
-		// An "always allow" tapped on a browser session action
-		// approves this call only: persisting it would extend
-		// standing approval to the logged-in browser (and
-		// mislead — session actions ignore allow rules anyway).
+		// An "always allow" tapped on a session-sensitive call
+		// (browser session, shared-origin location) approves
+		// this call only: persisting it would extend standing
+		// approval to the logged-in browser / the owner's
+		// coordinates (and mislead — such calls ignore allow
+		// rules anyway).
 		if *res.persist == ActionAllow && sessionSensitiveCall(tool, args) {
 			res.persist = nil
 		} else if chatID != 0 {

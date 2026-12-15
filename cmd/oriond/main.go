@@ -431,6 +431,10 @@ func run(args []string) int {
 		// one turn; ORION_MESSAGE_DEBOUNCE_MS overrides (0
 		// disables). Commands/callbacks/media never wait.
 		messaging.WithMessageDebounce(messaging.MessageDebounceFromEnv()),
+		// Consented location (owner order 2026-12-15): shared
+		// locations land in the App's origin store, shared with
+		// /location and the control UI under surface-scoped keys.
+		messaging.WithOriginStore(a.Origins),
 	}
 	// M-G3: operator/proof tuning for the poll watchdog interval.
 	if raw := os.Getenv("ORION_POLL_WATCHDOG_MS"); raw != "" {
@@ -672,6 +676,7 @@ func run(args []string) int {
 			},
 			Logs:    ring.Lines,
 			Restart: restart,
+			Origins: a.Origins,
 		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "oriond: warning: control UI unavailable: %v (continuing without it)\n", err)
@@ -837,6 +842,10 @@ func run(args []string) int {
 		fmt.Fprintf(os.Stderr, "oriond: %v\n", err)
 		return 1
 	}
+	// /location: the shared origin store + the native
+	// request-location keyboard (telegram_location.go).
+	env.Origins = a.Origins
+	env.RequestLocation = gw.SendLocationRequest
 	env.ShowModelPicker = func(ctx context.Context, chatID int64) error {
 		senderID, _ := messaging.SenderIDFromContext(ctx)
 		return picker.Show(ctx, gw, chatID, senderID)
@@ -895,6 +904,7 @@ func run(args []string) int {
 			// Through the app logger: stderr/journald plus the
 			// error-log tee (M-F8 review P2-2).
 			messaging.WithDiscordLogger(a.Logf),
+			messaging.WithDiscordOriginStore(a.Origins),
 		}
 		if base := os.Getenv("ORION_DISCORD_API_BASE_URL"); base != "" {
 			discordOpts = append(discordOpts, messaging.WithDiscordRESTBaseURL(base))

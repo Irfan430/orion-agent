@@ -332,11 +332,13 @@ func providerKey(cfg *config.Config, name string) (string, bool) {
 
 func cmdRun(ctx context.Context, args []string) error {
 	if len(args) > 0 && isHelpArg(args[0]) {
-		fmt.Print(`Usage: orion run [--config <path>] [--yes] "prompt"
+		fmt.Print(`Usage: orion run [--config <path>] [--yes] [--origin <place|lat,lon>] "prompt"
 
 Run one prompt through the agent and print the reply. All arguments
 after the flags are joined with spaces into a single prompt.
   --config <path>   load config from <path> instead of ~/.orion/config.json
+  --origin <place>  your location for nearby/route searches (place name
+                    or lat,lon; kept in memory 30 minutes, this run only)
   --yes             auto-approve destructive/network tool calls (for
                     scripts; each approval is logged to stderr). Without
                     --yes, gated calls prompt on the terminal, and are
@@ -347,7 +349,7 @@ after the flags are joined with spaces into a single prompt.
 	}
 	// Leading flags only (--config, Audit 10 W4 observation i;
 	// --yes, audit F-03): the prompt is everything after them.
-	configPath, yes, prompt, err := parseRunArgs(args)
+	configPath, yes, originText, prompt, err := parseRunArgs(args)
 	if err != nil {
 		return err
 	}
@@ -382,7 +384,13 @@ after the flags are joined with spaces into a single prompt.
 	if notice := cliGateNotice(gateOpts); notice != "" {
 		fmt.Fprint(os.Stderr, notice)
 	}
-	out, err := a.Handle(ctx, strings.Join(prompt, " "))
+	if originText != "" {
+		if err := setCLIOrigin(a.Origins, originText); err != nil {
+			return fmt.Errorf("run: --origin: %w", err)
+		}
+	}
+	ctx, promptText := injectCLIOrigin(ctx, a.Origins, strings.Join(prompt, " "))
+	out, err := a.Handle(ctx, promptText)
 	if err != nil {
 		return err
 	}
@@ -392,17 +400,19 @@ after the flags are joined with spaces into a single prompt.
 
 func cmdChat(ctx context.Context, args []string) error {
 	if len(args) > 0 && isHelpArg(args[0]) {
-		fmt.Print(`Usage: orion chat [--yes]
+		fmt.Print(`Usage: orion chat [--yes] [--origin <place|lat,lon>]
 
 Interactive CLI chat (same agent, same memory as Telegram).
-Type /quit to exit. Destructive/network tool calls prompt for
+Type /quit to exit. /location <place> sets your location for
+nearby searches (30 minutes, memory only); /location clear
+forgets it. Destructive/network tool calls prompt for
 approval on the terminal ([y/N]); --yes auto-approves them
 (logged to stderr), and without --yes they are denied when
 stdin is not a terminal. Safe tools never prompt.
 `)
 		return nil
 	}
-	yes, err := parseChatArgs(args)
+	yes, originText, err := parseChatArgs(args)
 	if err != nil {
 		return err
 	}
@@ -429,8 +439,17 @@ stdin is not a terminal. Safe tools never prompt.
 	if notice := cliGateNotice(gateOpts); notice != "" {
 		fmt.Fprint(os.Stderr, notice)
 	}
+	if originText != "" {
+		if err := setCLIOrigin(a.Origins, originText); err != nil {
+			return fmt.Errorf("chat: --origin: %w", err)
+		}
+	}
 	fmt.Println("Orion chat — type /quit to exit.")
 	return messaging.RunCLIWithLines(ctx, lines, os.Stdout, func(c context.Context, input string) (string, error) {
+		if reply, handled := handleCLILocation(a.Origins, input); handled {
+			return reply, nil
+		}
+		c, input = injectCLIOrigin(c, a.Origins, input)
 		return a.Handle(c, input)
 	})
 }
@@ -1379,9 +1398,21 @@ func startDebugEndpoint(a *app.App) *debug.Server {
 // owner is ResolveOwnerID (explicit telegram_owner_id, else
 // first positive allowlisted chat), as in wireGate.
 func newRulesCommandEnv(a *app.App) *messaging.CommandEnv {
+	return newRulesCommandEnvWithGateway(a, nil)
+}
+
+// newRulesCommandEnvWithGateway is newRulesCommandEnv plus the
+// Telegram gateway when the entrypoint has one (pollTelegram):
+// /location with no args then sends the native request-location
+// keyboard, exactly like oriond, instead of falling back to
+// manual-entry guidance (consent fix round 1, P3 parity).
+func newRulesCommandEnvWithGateway(a *app.App, gw *messaging.TelegramGateway) *messaging.CommandEnv {
 	ownerID := messaging.ResolveOwnerID(a.Config.TelegramOwnerID, a.Config.TelegramAllowedChats)
-	return &messaging.CommandEnv{
+	env := &messaging.CommandEnv{
 		OwnerID: ownerID,
+		// /location manual/status/clear ride the same env: they
+		// need only the origin store.
+		Origins: a.Origins,
 		IsOwner: func(chatID int64) bool {
 			return ownerID != 0 && chatID == ownerID
 		},
@@ -1415,6 +1446,10 @@ func newRulesCommandEnv(a *app.App) *messaging.CommandEnv {
 			return errors.New("busy mode is unavailable in this entrypoint (use oriond)")
 		},
 	}
+	if gw != nil {
+		env.RequestLocation = gw.SendLocationRequest
+	}
+	return env
 }
 
 // daemonTurnHandler is the turn function for `orion daemon` AND
@@ -1477,13 +1512,17 @@ func newRulesCommandEnv(a *app.App) *messaging.CommandEnv {
 // returns, so the command does not exit while a turn is still
 // writing its transcript/memory into the data dir.
 func daemonTurnHandler(a *app.App) messaging.TurnFunc {
+	return daemonTurnHandlerWithGateway(a, nil)
+}
+
+func daemonTurnHandlerWithGateway(a *app.App, gw *messaging.TelegramGateway) messaging.TurnFunc {
 	// /rules (F-A18-10): the one slash command this binary
 	// dispatches — see newRulesCommandEnv. The registry is the
 	// shared DefaultRegistry, so the handler is oriond's handler;
-	// only /rules is ever dispatched here, and only when the text
+	// only /rules and /location are ever dispatched here, and only when the text
 	// actually parses as /rules (Parse also strips an @botname
 	// suffix, so /rules@bot in a group works).
-	rulesEnv := newRulesCommandEnv(a)
+	rulesEnv := newRulesCommandEnvWithGateway(a, gw)
 	rulesRegistry := messaging.DefaultRegistry(rulesEnv)
 	return func(c context.Context, chatID int64, text string, images []model.ImageContent, emit func(core.ProgressEvent)) (string, *core.TurnStats, error) {
 		runCtx, cancel := context.WithCancel(c)
@@ -1508,7 +1547,7 @@ func daemonTurnHandler(a *app.App) messaging.TurnFunc {
 			// second dispatched command — oriond owns /voice.
 			return "🎙️ Voice replies are unavailable in this entrypoint (not wired — use oriond).", nil, nil
 		}
-		if name, _, ok := messaging.Parse(text); ok && name == "rules" {
+		if name, _, ok := messaging.Parse(text); ok && (name == "rules" || name == "location") {
 			// Per-turn copy of the env with this chat's ID:
 			// the shared env must never carry mutable
 			// per-chat state (PollStream handles chats
@@ -1564,7 +1603,7 @@ func pollTelegram(a *app.App, gw *messaging.TelegramGateway, ctx context.Context
 	// deliberate.
 	signal.Ignore(syscall.SIGHUP)
 	fmt.Fprintln(os.Stderr, "orion: ignoring SIGHUP (terminal close will not stop polling; use SIGTERM/Ctrl+C to stop)")
-	err := gw.PollStream(ctx, daemonTurnHandler(a))
+	err := gw.PollStream(ctx, daemonTurnHandlerWithGateway(a, gw))
 	if !a.Drain(drainTimeout) {
 		fmt.Fprintf(os.Stderr, "orion: poll stopped; cancelled turns had not wound down after %s; exiting anyway (their replies are lost)\n", drainTimeout)
 	}
@@ -1623,6 +1662,9 @@ func newTelegramGateway(a *app.App) (*messaging.TelegramGateway, error) {
 		// one turn; ORION_MESSAGE_DEBOUNCE_MS overrides (0
 		// disables). Commands/callbacks/media never wait.
 		messaging.WithMessageDebounce(messaging.MessageDebounceFromEnv()),
+		// Consented location: shares land in the App's origin
+		// store, same as oriond.
+		messaging.WithOriginStore(a.Origins),
 	}
 	if a.Config.AllowAllTelegramChats {
 		// P2-O5 / F-A17-4: the opt-in is time-boxed — IsChatAllowed
