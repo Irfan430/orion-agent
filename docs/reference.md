@@ -123,6 +123,40 @@ other tools are deferred, not absent). MCP servers configured in the data dir ad
 `max_tool_result_bytes` (default 256 KiB) before it reaches the model;
 see "Size caps" under [Configuration](configuration.md).
 
+### Subagent roles (S6)
+
+`subagent_spawn` takes a required `role` when a role store is
+configured (the daemon's data dir): a role is a markdown file
+`<data_dir>/roles/<name>.md` with front matter `tools` (an allowlist,
+validated against the child-eligible tools), `write_scopes` (absolute
+paths; canonical, symlink-safe, segment-aware; a scope overlapping
+`<data_dir>` is rejected at load), `budget_tokens` (default 30000,
+hard cap 150000 — above 30000 must be passed explicitly on the spawn),
+`max_steps` (default 20, cap 60) and an optional `model` pin (a
+configured provider route; an unresolvable pin is a loud refusal at
+spawn). Presets `research`, `coding`, `engineer` and `developer` are
+written on first use (existing files are never overwritten); a role
+naming an unknown or non-child-eligible tool fails to load loudly.
+
+A role child's registry is filtered to the role's tools (plus the
+planning tools `task_create`/`task_get`/`task_list`/`task_update`/
+`todo_write` and `tool_search` — planning lands in the parent chat's
+store) and its gate is the role allowlist intersected with: safe
+tools; `file_write`/`file_edit` only when the canonical target is
+inside the effective write scopes; `shell_exec` only when the sandbox
+is active AND its writable `<sandbox.root>/work` dir is inside those
+scopes (sandbox off, or a root outside the scopes — including the
+default `<data_dir>` root, which no role may name — means no shell;
+nothing is narrowed implicitly). The spawn's optional `scope` may only
+narrow the role's `write_scopes` (a widening or a prefix-lookalike is
+refused). The spawn approval card shows the resolved role: tools,
+scopes, budget, model, `shell=allowed|denied(<reason>)`,
+`sandbox_network=on|off`, `planning=parent-chat` and the brief preview;
+a role that names a destructive tool is prompted every time and never
+honours or persists an "always allow" rule. Residuals: a symlink swap
+between the gate's canonical check and the write is a TOCTOU window
+(the same class as the sandbox), and `/tmp` inside the sandbox is an
+ephemeral tmpfs that is not part of any declared scope.
 
 ## Layout
 

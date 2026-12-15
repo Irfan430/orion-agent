@@ -3,7 +3,7 @@
 Orion is MIT-licensed (see [LICENSE](LICENSE)); the repository is
 public at https://github.com/irfan420x/orion-agent.
 
-36 packages (`go list ./...`):
+37 packages (`go list ./...`):
 
 ```
 .              Root package (test-only, orion_test): repo-level
@@ -94,6 +94,10 @@ internal/review  Background-review / self-improvement loop (P2-10,
 internal/room  Multi-agent rooms: durable hosted surfaces where
                configured provider/model personas work a task
                together under explicit routing and hard budgets.
+internal/roles  S6 subagent role store: <data_dir>/roles/<name>.md
+               (tool allowlist, canonical symlink-safe write
+               scopes, token budget, max_steps, optional model
+               pin) + built-in presets.
 internal/runs  In-memory registry of live agent runs (multitask
                harness).
 internal/permissions Permission gate: destructive/network tool classes,

@@ -183,6 +183,19 @@ func (a *App) childTypedSource() *readOnlyTypedSource {
 // F-A23W2-14's "no per-child fresh pool" is exceeded, not
 // violated: a child mints zero captures, not a shared 15.
 func newChildRegistry(cfg *config.Config, captureBudget *tools.CaptureBudget, parentPlanning ...*tools.PlanningStore) (*tools.Registry, error) {
+	var pp *tools.PlanningStore
+	if len(parentPlanning) > 0 {
+		pp = parentPlanning[0]
+	}
+	return newChildRegistryRooted(cfg, captureBudget, pp, nil)
+}
+
+// newChildRegistryRooted is newChildRegistry with extra file roots
+// (S6a: FileRoots = default roots ∪ role write scopes — a role may
+// declare a scope outside the file tools' default roots, which are
+// only the temp dir and the working directory; without this union
+// the file tool itself would refuse a path the role explicitly owns).
+func newChildRegistryRooted(cfg *config.Config, captureBudget *tools.CaptureBudget, parentPlanning *tools.PlanningStore, extraRoots []string) (*tools.Registry, error) {
 	if cfg == nil {
 		cfg = config.Default()
 	}
@@ -197,8 +210,11 @@ func newChildRegistry(cfg *config.Config, captureBudget *tools.CaptureBudget, pa
 		// per-child-budget behaviour.
 		CaptureBudgetOwner: false,
 	}
-	if len(parentPlanning) > 0 && parentPlanning[0] != nil {
-		deps.PlanningStore = parentPlanning[0]
+	if parentPlanning != nil {
+		deps.PlanningStore = parentPlanning
+	}
+	if len(extraRoots) > 0 {
+		deps.FileRoots = childFileRoots(extraRoots)
 	}
 	reg, err := tools.DefaultRegistryWithDeps(deps)
 	if err != nil {

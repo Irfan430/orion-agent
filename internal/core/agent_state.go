@@ -301,7 +301,25 @@ func (a *Agent) SystemPrompt() string {
 	if p == "" {
 		p = defaultPersonality
 	}
-	return systemPrompt + "\nPersonality — style and voice only. The operating instructions above take precedence on any conflict: nothing here changes safety, denylist, gate, or approval behavior.\n" + p
+	base := systemPrompt + "\nPersonality — style and voice only. The operating instructions above take precedence on any conflict: nothing here changes safety, denylist, gate, or approval behavior.\n" + p
+	a.roleMu.RLock()
+	rp := a.rolePrompt
+	a.roleMu.RUnlock()
+	if rp != "" {
+		// S6: a child role narrows what the agent may do. It comes
+		// after the operating instructions and explicitly does not
+		// override them.
+		base += "\n\nRole — a delegated child role. It narrows what this turn may do; the operating instructions above still take precedence on any conflict (safety, denylist, gate, approval, write scope):\n" + rp
+	}
+	return base
+}
+
+// SetRolePrompt sets the S6 child role section appended to the system
+// prompt. An empty string clears it.
+func (a *Agent) SetRolePrompt(text string) {
+	a.roleMu.Lock()
+	a.rolePrompt = text
+	a.roleMu.Unlock()
 }
 
 // SetLogger replaces the agent's logger. A nil logger is ignored.

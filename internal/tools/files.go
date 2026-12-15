@@ -471,6 +471,11 @@ func absClean(p string) (string, error) {
 // defaultFileRoots are the directories file tools may touch: the process
 // working directory and the OS temp directory. Everything else — /etc,
 // $HOME, other users' files — is out of bounds.
+// DefaultFileRoots is the exported view of defaultFileRoots for
+// callers (the S6a role executor) that build a child registry whose
+// FileRoots must be the defaults plus the role's write scopes.
+func DefaultFileRoots() []string { return defaultFileRoots() }
+
 func defaultFileRoots() []string {
 	roots := []string{os.TempDir()}
 	if wd, err := os.Getwd(); err == nil {

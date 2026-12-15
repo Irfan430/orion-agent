@@ -1,0 +1,348 @@
+// Package roles is the S6 role store for subagent children: a role is
+// a role prompt + a restricted tool allowlist + declared write scopes +
+// a per-child token budget (+ optional max_steps and model pin), read
+// from <data_dir>/roles/<name>.md front matter (multitask S6, design
+// muse-notes/hermes/2026-12-14-2330-hermes-multitask-roles-design.md
+// and the S6/S6a notes).
+//
+// Validation is loud: an unknown/disallowed tool name, a bad write
+// scope (relative, "/", or overlapping the data dir), an out-of-range
+// budget or max_steps fails the load with the offending value named —
+// a role is never silently emptied or widened.
+package roles
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+// Bounds (design + Muse #1 review conditions).
+const (
+	// DefaultBudgetTokens is the per-child budget when a role (and the
+	// spawn call) does not name one.
+	DefaultBudgetTokens = 30000
+	// ExplicitBudgetThreshold: a budget above this must be explicit at
+	// spawn and is shown on the spawn card.
+	ExplicitBudgetThreshold = 30000
+	// HardCapBudgetTokens is the absolute maximum a role/spawn may set.
+	HardCapBudgetTokens = 150000
+	// DefaultMaxSteps is the child step bound when a role does not set one.
+	DefaultMaxSteps = 20
+	// MaxStepsCap is the absolute maximum max_steps.
+	MaxStepsCap = 60
+	// RolesDir is the roles directory name under the data dir.
+	RolesDir = "roles"
+)
+
+// Role is one loaded role definition.
+type Role struct {
+	Name   string
+	Prompt string
+	Tools  []string
+	// WriteScopes are canonical absolute path prefixes (symlinks
+	// resolved) — see CanonicalScopes. Empty means the role may not write.
+	WriteScopes  []string
+	BudgetTokens int
+	MaxSteps     int
+	// Model optionally pins a model (an already-configured provider
+	// only — resolved by the caller at spawn time).
+	Model string
+}
+
+// RolesDirFor returns <dataDir>/roles.
+func RolesDirFor(dataDir string) string { return filepath.Join(dataDir, RolesDir) }
+
+// Presets are the built-in role files written on first use (a preset
+// is just a role file the owner can edit or delete). Only child-eligible
+// tools appear here; a role naming an excluded tool fails loudly instead.
+var Presets = map[string]string{
+	"research": `---
+name: research
+tools: [file_read, grep, glob, web_fetch, calculator]
+write_scopes: []
+budget_tokens: 30000
+max_steps: 20
+---
+You are a focused research child. Read and search, cite the exact file:line
+or URL for every claim, and say plainly when something could not be found.
+Do not guess: if you could not verify it, report it as unverified.
+`,
+	"coding": `---
+name: coding
+tools: [file_read, grep, glob, file_write, file_edit, calculator]
+write_scopes: []
+budget_tokens: 30000
+max_steps: 30
+---
+You are a coding child. Read before you write, keep edits inside the declared
+write scope, and report exactly which files you changed and why.
+`,
+	"engineer": `---
+name: engineer
+tools: [file_read, grep, glob, file_write, file_edit, shell_exec, calculator]
+write_scopes: []
+budget_tokens: 60000
+max_steps: 40
+---
+You are an engineering child. You may run sandboxed shell commands and write
+only inside the declared write scope. Run the tests you name, and report the
+real command output — never a summary you did not observe.
+`,
+	"developer": `---
+name: developer
+tools: [file_read, grep, glob, file_write, file_edit, shell_exec, calculator]
+write_scopes: []
+budget_tokens: 60000
+max_steps: 40
+---
+You are a development child. Smaller than the engineer role: implement the
+brief, verify it with the cheapest real check you can run, and report the
+evidence.
+`,
+}
+
+// EnsurePresets writes the built-in preset role files into
+// <dataDir>/roles when they do not exist yet. Existing files are never
+// overwritten (the owner may have edited them). It returns the names
+// it created.
+func EnsurePresets(dataDir string) ([]string, error) {
+	dir := RolesDirFor(dataDir)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("roles: create %s: %w", dir, err)
+	}
+	var created []string
+	for _, name := range sortedPresetNames() {
+		path := filepath.Join(dir, name+".md")
+		if _, err := os.Stat(path); err == nil {
+			continue
+		}
+		if err := os.WriteFile(path, []byte(Presets[name]), 0o600); err != nil {
+			return created, fmt.Errorf("roles: write preset %s: %w", name, err)
+		}
+		created = append(created, name)
+	}
+	return created, nil
+}
+
+func sortedPresetNames() []string {
+	out := make([]string, 0, len(Presets))
+	for name := range Presets {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// LoadDir loads every <name>.md role file in <dataDir>/roles. A
+// missing directory is an empty set (presets may not have been
+// written yet). allowedTools is the set of tool names a child may
+// ever see (the child registry's names); an unknown name in a role
+// fails the load loudly.
+func LoadDir(dataDir string, allowedTools map[string]bool) (map[string]Role, error) {
+	dir := RolesDirFor(dataDir)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return map[string]Role{}, nil
+		}
+		return nil, fmt.Errorf("roles: read %s: %w", dir, err)
+	}
+	out := map[string]Role{}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") {
+			continue
+		}
+		r, err := LoadFile(filepath.Join(dir, e.Name()), dataDir, allowedTools)
+		if err != nil {
+			return nil, err
+		}
+		out[r.Name] = r
+	}
+	return out, nil
+}
+
+// LoadFile parses and validates one role file. path may be relative to
+// nothing (the caller passes an absolute path); dataDir is the
+// canonical data directory (write scopes inside it are rejected —
+// condition 2: a role must never be able to edit itself or config).
+func LoadFile(path, dataDir string, allowedTools map[string]bool) (Role, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return Role{}, fmt.Errorf("roles: read %s: %w", path, err)
+	}
+	fm, body, err := splitFrontMatter(string(raw))
+	if err != nil {
+		return Role{}, fmt.Errorf("roles: %s: %w", path, err)
+	}
+	r := Role{
+		Name:         strings.TrimSuffix(filepath.Base(path), ".md"),
+		Prompt:       strings.TrimSpace(body),
+		BudgetTokens: DefaultBudgetTokens,
+		MaxSteps:     DefaultMaxSteps,
+	}
+	if v := strings.TrimSpace(fm["name"]); v != "" {
+		r.Name = v
+	}
+	if err := validateName(r.Name, filepath.Base(path)); err != nil {
+		return Role{}, fmt.Errorf("roles: %s: %w", path, err)
+	}
+	// tools
+	for _, t := range splitList(fm["tools"]) {
+		if !allowedTools[t] {
+			return Role{}, fmt.Errorf("roles: %s: tool %q is not a child-eligible tool (role %q)", path, t, r.Name)
+		}
+		r.Tools = append(r.Tools, t)
+	}
+	// write scopes (canonicalised, then the data_dir and root rejections)
+	if v := strings.TrimSpace(fm["write_scopes"]); v != "" {
+		scopes, err := CanonicalScopes(splitList(v), "")
+		if err != nil {
+			return Role{}, fmt.Errorf("roles: %s: write_scopes: %w", path, err)
+		}
+		canonData, _ := Canonical(dataDir, "")
+		for _, sc := range scopes {
+			if sc == string(filepath.Separator) {
+				return Role{}, fmt.Errorf("roles: %s: write scope %q is the filesystem root: refused", path, sc)
+			}
+			if canonData != "" && scopesOverlapDataDir(sc, canonData) {
+				return Role{}, fmt.Errorf("roles: %s: write scope %q overlaps the data dir %q (a role must never be able to edit its own role or config): refused", path, sc, canonData)
+			}
+		}
+		r.WriteScopes = scopes
+	}
+	// budget
+	if v := strings.TrimSpace(fm["budget_tokens"]); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return Role{}, fmt.Errorf("roles: %s: budget_tokens %q is not an integer", path, v)
+		}
+		if err := ValidateBudget(n); err != nil {
+			return Role{}, fmt.Errorf("roles: %s: %w", path, err)
+		}
+		r.BudgetTokens = n
+	}
+	// max_steps
+	if v := strings.TrimSpace(fm["max_steps"]); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return Role{}, fmt.Errorf("roles: %s: max_steps %q is not an integer", path, v)
+		}
+		if n < 1 || n > MaxStepsCap {
+			return Role{}, fmt.Errorf("roles: %s: max_steps %d out of range 1..%d", path, n, MaxStepsCap)
+		}
+		r.MaxSteps = n
+	}
+	r.Model = strings.TrimSpace(fm["model"])
+	return r, nil
+}
+
+// ValidateBudget checks a per-child budget value.
+func ValidateBudget(n int) error {
+	if n < 1 {
+		return fmt.Errorf("budget_tokens %d must be >= 1", n)
+	}
+	if n > HardCapBudgetTokens {
+		return fmt.Errorf("budget_tokens %d exceeds the hard cap %d", n, HardCapBudgetTokens)
+	}
+	return nil
+}
+
+func validateName(name, file string) error {
+	if name == "" || strings.ContainsAny(name, `/\`) || strings.HasPrefix(name, ".") {
+		return fmt.Errorf("role name %q is invalid (file %s)", name, file)
+	}
+	return nil
+}
+
+// splitFrontMatter splits a leading "---\n…\n---\n" front matter block
+// from the markdown body and parses the simple "key: value" lines the
+// role format uses (lists are "[a, b]" or comma-separated).
+func splitFrontMatter(s string) (map[string]string, string, error) {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	if !strings.HasPrefix(s, "---\n") {
+		return nil, "", fmt.Errorf("missing front matter (the file must start with ---)")
+	}
+	rest := s[len("---\n"):]
+	end := strings.Index(rest, "\n---")
+	if end < 0 {
+		return nil, "", fmt.Errorf("front matter is not closed with ---")
+	}
+	head := rest[:end]
+	body := rest[end+len("\n---"):]
+	body = strings.TrimPrefix(body, "\n")
+	fm := map[string]string{}
+	for _, line := range strings.Split(head, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, ":")
+		if !ok {
+			return nil, "", fmt.Errorf("front matter line %q is not key: value", line)
+		}
+		fm[strings.TrimSpace(k)] = strings.TrimSpace(v)
+	}
+	return fm, body, nil
+}
+
+// splitList parses "[a, b]" or "a, b" into trimmed non-empty words.
+func splitList(v string) []string {
+	v = strings.TrimSpace(v)
+	v = strings.TrimPrefix(v, "[")
+	v = strings.TrimSuffix(v, "]")
+	var out []string
+	for _, part := range strings.Split(v, ",") {
+		p := strings.TrimSpace(strings.Trim(part, `"'`))
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// LoadNamed loads one role by name from <dataDir>/roles/<name>.md —
+// the spawn-time lookup. The name is validated (no separators, no
+// leading dot) so a spawn argument can never escape the roles dir; a
+// missing role is a loud error naming the roles that do exist.
+func LoadNamed(dataDir, name string, allowedTools map[string]bool) (Role, error) {
+	name = strings.TrimSpace(name)
+	if err := validateName(name, name+".md"); err != nil {
+		return Role{}, fmt.Errorf("roles: %w", err)
+	}
+	path := filepath.Join(RolesDirFor(dataDir), name+".md")
+	if _, err := os.Stat(path); err != nil {
+		if os.IsNotExist(err) {
+			return Role{}, fmt.Errorf("roles: unknown role %q (available: %s)", name, strings.Join(availableNames(dataDir), ", "))
+		}
+		return Role{}, fmt.Errorf("roles: %s: %w", path, err)
+	}
+	return LoadFile(path, dataDir, allowedTools)
+}
+
+// Names lists the role names present in <dataDir>/roles (sorted).
+func Names(dataDir string) []string { return availableNames(dataDir) }
+
+// availableNames lists the role names present in <dataDir>/roles
+// (sorted) for the "unknown role" error message.
+func availableNames(dataDir string) []string {
+	entries, err := os.ReadDir(RolesDirFor(dataDir))
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") {
+			continue
+		}
+		out = append(out, strings.TrimSuffix(e.Name(), ".md"))
+	}
+	sort.Strings(out)
+	if len(out) == 0 {
+		return []string{"none configured"}
+	}
+	return out
+}

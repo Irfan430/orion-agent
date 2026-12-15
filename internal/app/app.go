@@ -27,6 +27,7 @@ import (
 	"github.com/irfan/orion/internal/model"
 	"github.com/irfan/orion/internal/origin"
 	"github.com/irfan/orion/internal/permissions"
+	"github.com/irfan/orion/internal/roles"
 	"github.com/irfan/orion/internal/runs"
 	"github.com/irfan/orion/internal/sandbox"
 	"github.com/irfan/orion/internal/security"
@@ -447,7 +448,32 @@ func Build(path string) (built *App, buildErr error) {
 			ag.AddSubagentUsage(n)
 		}
 	})
-	subagentTools, err := tools.NewSubagentTools(mgr, sink)
+	subagentTools, err := tools.NewSubagentTools(mgr, sink, tools.RoleSupport{
+		Resolve: func(name string) (roles.Role, error) {
+			if app == nil {
+				return roles.Role{}, fmt.Errorf("app: not built")
+			}
+			return app.resolveRole(name)
+		},
+		ResolveModel: func(pin string) error {
+			if app == nil {
+				return fmt.Errorf("app: not built")
+			}
+			return app.resolveRoleModel(pin)
+		},
+		Names: func() []string {
+			if app == nil || app.Config == nil || strings.TrimSpace(app.Config.DataDir) == "" {
+				return nil
+			}
+			return roles.Names(app.Config.DataDir)
+		},
+		DataDir: func() string {
+			if app == nil || app.Config == nil {
+				return ""
+			}
+			return app.Config.DataDir
+		},
+	})
 	if err != nil {
 		return nil, fmt.Errorf("app: subagent tools: %w", err)
 	}
@@ -519,6 +545,13 @@ func Build(path string) (built *App, buildErr error) {
 		typedStore:    typedStore, sessionLog: sessionLog, typedAdapter: typedAdapter, driftRoot: driftRoot,
 		mistakeRecorder: mistakeRecorder, errLog: el,
 	}
+	// S6a: the role executor for role-spec subagent spawns, and the
+	// built-in preset role files on first use. The executor resolves
+	// the App through the closure and builds a role-scoped child per
+	// spawn (see roles.go); the presets are written once and never
+	// overwrite an owner-edited role.
+	mgr.SetRoleExecutor(app.newRoleExecutor())
+	app.ensureRoles()
 	// Provider fallback chain (opt-in via config): the factory
 	// resolves each chain entry through the App, so entries use
 	// their configured models and keys and unconfigured entries
@@ -1276,6 +1309,13 @@ func (a *App) newPermissionGate(prompter permissions.Prompter, telegram bool) (*
 	gate := permissions.NewGate(ruleStore, prompter)
 	if !telegram && a.Tools != nil {
 		gate.SetToolClasses(a.Tools.ToolClasses())
+	}
+	// S6a: a subagent_spawn that names a role gets the resolved role
+	// card (tools, scopes, budget, model, shell/sandbox flags) and —
+	// when the role can do destructive work — prompts every time and
+	// never honours/persists an "always allow" rule.
+	if a != nil {
+		gate.SetSpawnCarder(a.spawnCard)
 	}
 	// M-G5: every approval decision lands in the hash-chained
 	// audit log (tool, decision, source, chat — never arguments),

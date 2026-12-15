@@ -439,12 +439,18 @@ type ApprovalRequest struct {
 	// does not run the tool (the waiting turn is gone).
 	Restored      bool
 	StoredSummary string
+	// Card is the S6a role-aware spawn card when one applies
+	// (subagent_spawn with a role); empty for every other call.
+	Card string
 }
 
 // Summary renders the call for the approval prompt: the tool class
 // plus the human-meaningful argument (command, path, URL, query),
 // truncated and secret-redacted, never the raw JSON.
 func (r ApprovalRequest) Summary() string {
+	if r.Card != "" {
+		return r.Card
+	}
 	if r.StoredSummary != "" {
 		// Sanitise on the way out too: a summary persisted
 		// before sanitisation existed must not reach a
@@ -1041,6 +1047,16 @@ type Gate struct {
 	// bind time, before the gate serves checks; read without a
 	// lock like rules/prompter.
 	sourcePrefix string
+	// spawnCarder, when set via SetSpawnCarder (S6a), renders the
+	// role-aware subagent_spawn approval card and flags a spawn that
+	// must be approved fresh every time. Guarded by mu.
+	spawnCarder SpawnCarder
+	// childPolicy, when set via SetChildPolicy (S6a), is the child
+	// role's allowlist + write-scope + shell policy. check consults it
+	// right after the denylist / classification gates and before any
+	// rule lookup or prompt: a child never prompts and never honours a
+	// persisted rule. Guarded by mu.
+	childPolicy *ChildPolicy
 }
 
 // DecisionRecord is one permission-gate decision (M-G5): the tool,
@@ -1487,6 +1503,13 @@ func (g *Gate) check(ctx context.Context, tool, args string) (bool, string, stri
 	if _, ok := ClassifyKnown(tool); !ok {
 		return false, fmt.Sprintf("denied: tool %q is not in the permission-gate classification; add it to the classification maps in internal/permissions/gate.go before it can run", tool), "unclassified"
 	}
+	// S6a child policy: a child gate's role allowlist ∩ (ClassSafe +
+	// in-scope file_write/file_edit + scope-bounded shell_exec). It sits
+	// after the absolute denylist and before any rule or prompt — a
+	// child never prompts and never honours an allow rule.
+	if p := g.childPolicyFor(); p != nil {
+		return g.childDecide(p, tool, args)
+	}
 	// The chat comes from the turn's context (set by the daemon's
 	// turn handler from the Telegram update). The rule lookup is
 	// per-chat: another chat's "always allow" must never approve
@@ -1506,7 +1529,7 @@ func (g *Gate) check(ctx context.Context, tool, args string) (bool, string, stri
 	if g.rules != nil {
 		if action, ok := g.rules.LookupForChat(chatID, tool); ok {
 			if action == ActionAllow {
-				if !unattended && !sessionSensitiveCall(tool, args) {
+				if !unattended && !g.callNeedsFreshApproval(tool, args) {
 					return true, "", "rule"
 				}
 				// Session-sensitive calls (browser session,
@@ -1546,6 +1569,13 @@ func (g *Gate) check(ctx context.Context, tool, args string) (bool, string, stri
 		Tool:      tool,
 		Arguments: args,
 	}
+	// S6a: a subagent_spawn that names a role carries the resolved
+	// role card (tools, scopes, budget, model, shell/sandbox flags).
+	if NormalizeToolName(tool) == "subagent_spawn" {
+		if card, _ := g.spawnCard(args); card != "" {
+			req.Card = card
+		}
+	}
 	g.mu.Lock()
 	if g.pending == nil {
 		g.pending = map[string]*pendingRequest{}
@@ -1563,8 +1593,12 @@ func (g *Gate) check(ctx context.Context, tool, args string) (bool, string, stri
 		// arguments) so it survives a restart (M-F9). A store
 		// failure is logged, not fatal: persistence is an
 		// availability feature, the gate itself still holds.
+		summary := persistedSummary(tool, args)
+		if req.Card != "" {
+			summary = req.Card
+		}
 		card := PendingCard{Kind: "approval", ID: req.ID, ChatID: req.ChatID, SenderID: req.SenderID,
-			Tool: tool, Summary: persistedSummary(tool, args), CreatedAt: time.Now(), ExpiresAt: pr.expiresAt}
+			Tool: tool, Summary: summary, CreatedAt: time.Now(), ExpiresAt: pr.expiresAt}
 		if err := store.Put(card); err != nil {
 			g.logf("approval request %s: persist pending card failed: %v", req.ID, err)
 		}
@@ -1676,7 +1710,7 @@ func (g *Gate) applyResult(tool, args string, chatID int64, res pendingResult) (
 		// approval to the logged-in browser / the owner's
 		// coordinates (and mislead — such calls ignore allow
 		// rules anyway).
-		if *res.persist == ActionAllow && sessionSensitiveCall(tool, args) {
+		if *res.persist == ActionAllow && g.callNeedsFreshApproval(tool, args) {
 			res.persist = nil
 		} else if chatID != 0 {
 			_ = g.rules.SetForChat(chatID, tool, *res.persist)

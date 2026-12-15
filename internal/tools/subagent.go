@@ -22,6 +22,7 @@ import (
 
 	"github.com/irfan/orion/internal/model"
 	"github.com/irfan/orion/internal/permissions"
+	"github.com/irfan/orion/internal/roles"
 	"github.com/irfan/orion/internal/subagent"
 )
 
@@ -77,13 +78,37 @@ type subagentTools struct {
 	sink      SubagentUsageSink
 	mu        sync.Mutex
 	delivered map[string]bool
+	// roleSupport (S6) resolves a role name for a spawn and validates
+	// a role's model pin. nil = this daemon has no role store wired:
+	// a spawn naming a role is refused loudly (never silently run
+	// without the role's restrictions).
+	roleSupport *RoleSupport
+}
+
+// RoleSupport is the S6a role hook the spawn tool consults.
+type RoleSupport struct {
+	// Resolve returns the loaded role for a name (loud error when
+	// the role is unknown or its file is invalid).
+	Resolve func(name string) (roles.Role, error)
+	// ResolveModel validates a role's model pin ("provider" or
+	// "provider/model"; only a configured provider resolves). nil
+	// means a pin can never be resolved — a role that pins a model
+	// is then refused loudly at spawn.
+	ResolveModel func(pin string) error
+	// Names lists the configured role names (shown in the tool
+	// description so the model can pick one without guessing).
+	Names func() []string
+	// DataDir returns the daemon data dir ("" when none): a spawn
+	// scope overlapping it is refused (S6a: a role/child must never
+	// reach its own role files or config).
+	DataDir func() string
 }
 
 // NewSubagentTools builds the four subagent tools backed by mgr, with
 // usage reported to sink. A nil manager or nil sink is a constructor
 // error — the tools must fail at wiring time, never panic later on a
 // nil dereference mid-turn.
-func NewSubagentTools(mgr *subagent.Manager, sink SubagentUsageSink) ([]Tool, error) {
+func NewSubagentTools(mgr *subagent.Manager, sink SubagentUsageSink, roleSupport ...RoleSupport) ([]Tool, error) {
 	if mgr == nil {
 		return nil, fmt.Errorf("tools: subagent tools require a non-nil manager")
 	}
@@ -94,6 +119,9 @@ func NewSubagentTools(mgr *subagent.Manager, sink SubagentUsageSink) ([]Tool, er
 		mgr:       mgr,
 		sink:      sink,
 		delivered: make(map[string]bool),
+	}
+	if len(roleSupport) > 0 {
+		set.roleSupport = &roleSupport[0]
 	}
 	return []Tool{
 		&subagentSpawnTool{set: set},
@@ -146,7 +174,9 @@ func (t *subagentSpawnTool) Description() string {
 		"Delegate when the work is independent research, parallel work, or a long-running job that does not need the parent's conversation context. " +
 		"Do the work directly instead for quick lookups, work that needs the parent's conversation, or anything needing a user confirmation. " +
 		"The subagent shares the same provider, tools, denylist, and sandbox rules as the parent, but it CANNOT spawn further subagents. " +
-		"Spawn returns immediately with a task id; the task runs in the background. Do NOT poll it: end your turn after spawning — if the child finishes without being fetched, its result arrives as a handoff digest on your next turn (verify its evidence with a tool before reporting it). You may fetch it earlier with subagent_result (which never blocks) or check subagent_list."
+		"Spawn returns immediately with a task id; the task runs in the background. Do NOT poll it: end your turn after spawning — if the child finishes without being fetched, its result arrives as a handoff digest on your next turn (verify its evidence with a tool before reporting it). You may fetch it earlier with subagent_result (which never blocks) or check subagent_list. " +
+		"A role is required: it fixes the child's tool allowlist, write scopes and token budget (shown on the spawn approval card). scope may only narrow the role's write scopes; a budget above 30000 tokens must be passed explicitly." +
+		t.roleListSentence()
 }
 
 func (t *subagentSpawnTool) Definition() model.ToolDefinition {
@@ -164,6 +194,19 @@ func (t *subagentSpawnTool) Definition() model.ToolDefinition {
 					"type":        "integer",
 					"description": "Maximum time the subagent may run before it is timed out. Default 300. Clamped to 10–3600.",
 				},
+				"role": map[string]any{
+					"type":        "string",
+					"description": "Role name (required): a role controls the child's tool allowlist, write scopes and token budget. Loaded from <data_dir>/roles/<name>.md.",
+				},
+				"scope": map[string]any{
+					"type":        "array",
+					"items":       map[string]any{"type": "string"},
+					"description": "Optional write scopes for this spawn. May only NARROW the role's write_scopes (a subset, canonical symlink-safe compare); widening is refused. Relative paths resolve against the current directory.",
+				},
+				"budget_tokens": map[string]any{
+					"type":        "integer",
+					"description": "Optional token budget for the child. Defaults to the role's budget_tokens; a budget above 30000 must be passed explicitly here. Hard cap 150000.",
+				},
 			},
 			"required": []string{"brief"},
 		},
@@ -171,8 +214,11 @@ func (t *subagentSpawnTool) Definition() model.ToolDefinition {
 }
 
 type subagentSpawnArgs struct {
-	Brief          string `json:"brief"`
-	TimeoutSeconds *int   `json:"timeout_seconds,omitempty"`
+	Brief          string   `json:"brief"`
+	TimeoutSeconds *int     `json:"timeout_seconds,omitempty"`
+	Role           string   `json:"role,omitempty"`
+	Scope          []string `json:"scope,omitempty"`
+	BudgetTokens   *int     `json:"budget_tokens,omitempty"`
 }
 
 func (t *subagentSpawnTool) Execute(ctx context.Context, args json.RawMessage) (string, error) {
@@ -205,15 +251,35 @@ func (t *subagentSpawnTool) Execute(ctx context.Context, args json.RawMessage) (
 	// Card-UX fix: forward the parent turn's progress sink (when
 	// the channel installed one, e.g. Telegram) so child tool
 	// activity folds into the parent's terminal card.
-	id, err := t.set.mgr.SpawnForChatWithProgress(chatID, brief, time.Duration(timeoutSeconds)*time.Second, subagent.ProgressFromContext(ctx))
+	progress := subagent.ProgressFromContext(ctx)
+	spec, err := t.resolveRoleSpawn(a.Role, a.Scope, a.BudgetTokens)
+	if err != nil {
+		return "", err
+	}
+	var id string
+	if spec != nil {
+		id, err = t.set.mgr.SpawnRoleForChatProgress(chatID, brief, time.Duration(timeoutSeconds)*time.Second, progress, spec)
+	} else {
+		id, err = t.set.mgr.SpawnForChatWithProgress(chatID, brief, time.Duration(timeoutSeconds)*time.Second, progress)
+	}
 	if err != nil {
 		return "", mapManagerError(t.Name(), err)
 	}
-	out, err := json.Marshal(map[string]any{
+	res := map[string]any{
 		"id":              id,
 		"status":          string(subagent.StatusRunning),
 		"timeout_seconds": timeoutSeconds,
-	})
+	}
+	if spec != nil {
+		res["role"] = spec.Role
+		res["tools"] = spec.Tools
+		res["write_scopes"] = spec.WriteScopes
+		res["budget_tokens"] = spec.BudgetTokens
+		if spec.Model != "" {
+			res["model"] = spec.Model
+		}
+	}
+	out, err := json.Marshal(res)
 	if err != nil {
 		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: fmt.Errorf("encoding spawn result: %w", err)}
 	}
@@ -512,4 +578,17 @@ func (t *subagentStopTool) Execute(ctx context.Context, args json.RawMessage) (s
 		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: fmt.Errorf("encoding stop result: %w", err)}
 	}
 	return string(out), nil
+}
+
+// roleListSentence names the configured roles in the tool description
+// (empty when the daemon has no role store or no roles).
+func (t *subagentSpawnTool) roleListSentence() string {
+	if t.set == nil || t.set.roleSupport == nil || t.set.roleSupport.Names == nil {
+		return ""
+	}
+	names := t.set.roleSupport.Names()
+	if len(names) == 0 {
+		return ""
+	}
+	return " Available roles: " + strings.Join(names, ", ") + "."
 }

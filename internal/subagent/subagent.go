@@ -67,6 +67,11 @@ type Task struct {
 	// finished tasks be charged to another chat whose sweep
 	// window they happen to fall in.
 	ChatID int64
+	// Role is the S6 role spec the task was spawned with (nil for a
+	// plain Spawn/SpawnForChat). It is metadata for the task card and
+	// the persisted snapshot; the role's effect lives in the executor
+	// the Manager wraps at spawn time (role.go).
+	Role *RoleSpec `json:"role,omitempty"`
 }
 
 // Result is the outcome of a finished subagent task. Err is non-nil
@@ -175,10 +180,13 @@ type Manager struct {
 	mu            sync.Mutex
 	maxConcurrent int
 	executor      Executor
-	entries       map[string]*taskEntry
-	sem           chan struct{}
-	wg            sync.WaitGroup
-	shutdown      bool
+	// roleExecutor (S6) runs a task spawned with a RoleSpec; the
+	// Manager wraps it into the entry's Executor at spawn time.
+	roleExecutor RoleExecutor
+	entries      map[string]*taskEntry
+	sem          chan struct{}
+	wg           sync.WaitGroup
+	shutdown     bool
 	// onFinish, when set via SetOnFinish, is called (synchronously,
 	// so it must be quick and non-blocking) when a task reaches a
 	// terminal status — the S3c idle-handoff trigger.
@@ -286,6 +294,26 @@ func (m *Manager) SpawnForChat(chatID int64, brief string, timeout time.Duration
 // the sink func crosses, and the sink owner drops events once the
 // parent's final reply is sent.
 func (m *Manager) SpawnForChatWithProgress(chatID int64, brief string, timeout time.Duration, progress ProgressFunc) (string, error) {
+	return m.SpawnRoleForChatProgress(chatID, brief, timeout, progress, nil)
+}
+
+// SpawnRoleForChat (S6) is SpawnForChat with a role spec: the role's
+// tool allowlist, role prompt, write scopes, budget and max_steps are
+// carried on the task and handed to the role executor. A role spec
+// requires a role executor (SetRoleExecutor); without one the spawn is
+// refused loudly instead of running the plain executor without the
+// role's restrictions.
+func (m *Manager) SpawnRoleForChat(chatID int64, brief string, timeout time.Duration, role *RoleSpec) (string, error) {
+	return m.SpawnRoleForChatProgress(chatID, brief, timeout, nil, role)
+}
+
+// SpawnRoleForChatProgress is SpawnForChatWithProgress with an
+// optional role spec (S6): the progress sink and the role spec are
+// both carried on the task entry.
+func (m *Manager) SpawnRoleForChatProgress(chatID int64, brief string, timeout time.Duration, progress ProgressFunc, role *RoleSpec) (string, error) {
+	if role != nil && strings.TrimSpace(role.Role) == "" {
+		return "", errors.New("subagent: role spec must name a role")
+	}
 	if strings.TrimSpace(brief) == "" {
 		return "", errors.New("subagent: brief must not be empty")
 	}
@@ -304,6 +332,18 @@ func (m *Manager) SpawnForChatWithProgress(chatID int64, brief string, timeout t
 		return "", errors.New("subagent: manager shut down")
 	}
 	exec := m.executor
+	if role != nil {
+		re := m.roleExecutor
+		if re != nil {
+			spec := role
+			exec = func(ctx context.Context, brief string) (string, Usage, error) {
+				return re(ctx, brief, spec)
+			}
+		} else if exec == nil {
+			m.mu.Unlock()
+			return "", errors.New("subagent: no role executor configured")
+		}
+	}
 	if exec == nil {
 		m.mu.Unlock()
 		return "", errors.New("subagent: no executor configured")
@@ -319,7 +359,7 @@ func (m *Manager) SpawnForChatWithProgress(chatID int64, brief string, timeout t
 	now := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	entry := &taskEntry{
-		task:      Task{ID: id, Brief: brief, Timeout: timeout, CreatedAt: now, ChatID: chatID},
+		task:      Task{ID: id, Brief: brief, Timeout: timeout, CreatedAt: now, ChatID: chatID, Role: role},
 		exec:      exec,
 		progress:  progress,
 		status:    StatusRunning,

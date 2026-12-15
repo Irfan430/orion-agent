@@ -1,0 +1,94 @@
+// S6a child-gate policy: a subagent child's gate is an explicit
+// role allowlist intersected with what a child may actually do —
+//
+//	allowlist ∩ (ClassSafe + in-scope file_write/file_edit + shell_exec
+//	             only when the sandbox is active and its writable view
+//	             is inside the effective write scopes)
+//
+// Everything else is denied outright (no rule lookup, no prompt, no
+// always-allow): a role naming a network or destructive tool other
+// than file_write/file_edit/shell_exec can load (the spawn card flags
+// it) but the call is denied here. `denied` is terminal for the tool
+// layer — there is no fallback to a less-guarded mode.
+package permissions
+
+import "fmt"
+
+// ChildPolicy is the S6a child allowlist + scope policy.
+type ChildPolicy struct {
+	// AllowTools is the role's tool allowlist (normalised names).
+	AllowTools map[string]bool
+	// WriteCheck decides file_write / file_edit (args is the raw model
+	// arguments JSON). It returns allowed + the denial reason. Nil
+	// means no writes are allowed.
+	WriteCheck func(tool, args string) (bool, string)
+	// ShellCheck decides shell_exec (sandbox active AND its writable
+	// view inside the effective scopes). Nil means no shell.
+	ShellCheck func() (bool, string)
+}
+
+// SetChildPolicy installs the child policy on a child gate. Only
+// meaningful on a gate built by NewChildGate (a parent gate has no
+// policy). Passing nil clears it.
+func (g *Gate) SetChildPolicy(p *ChildPolicy) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.childPolicy = p
+	g.mu.Unlock()
+}
+
+func (g *Gate) childPolicyFor() *ChildPolicy {
+	if g == nil {
+		return nil
+	}
+	g.mu.Lock()
+	p := g.childPolicy
+	g.mu.Unlock()
+	return p
+}
+
+// childDecide is the policy decision body: (approved, reason, source).
+func (g *Gate) childDecide(p *ChildPolicy, tool, args string) (bool, string, string) {
+	if !p.AllowTools[tool] {
+		return false, fmt.Sprintf("denied: tool %q is not in this child role's allowlist", tool), "child-allowlist"
+	}
+	switch tool {
+	case "file_write", "file_edit":
+		if p.WriteCheck == nil {
+			return false, fmt.Sprintf("denied: %q has no declared write scope for this child role", tool), "child-scope"
+		}
+		ok, reason := p.WriteCheck(tool, args)
+		if ok {
+			return true, "", "child-scope"
+		}
+		if reason == "" {
+			reason = fmt.Sprintf("denied: %q target is outside this child role's write scope", tool)
+		}
+		return false, reason, "child-scope"
+	case "shell_exec":
+		if p.ShellCheck == nil {
+			return false, "denied: shell_exec is not allowed for this child role", "child-shell"
+		}
+		ok, reason := p.ShellCheck()
+		if ok {
+			return true, "", "child-shell"
+		}
+		if reason == "" {
+			reason = "denied: shell_exec needs the sandbox active with its writable view inside the role's scopes"
+		}
+		return false, reason, "child-shell"
+	}
+	// Any other tool: safe tools only. destructive/network tools stay
+	// denied even when the role named them (the allowlist does not
+	// widen what a child may do).
+	class, known := ClassifyKnown(tool)
+	if !known {
+		return false, fmt.Sprintf("denied: tool %q is not in the permission-gate classification", tool), "child-unclassified"
+	}
+	if class != ClassSafe {
+		return false, fmt.Sprintf("denied: tool %q is not allowed in a child role (only safe tools, in-scope file_write/file_edit, and a scope-bounded shell_exec)", tool), "child-class"
+	}
+	return true, "", "child-safe"
+}

@@ -122,9 +122,13 @@ type Agent struct {
 	// the machine's live data dir (hermeticity, like the
 	// personality pin in newTestAgent).
 	toolResultDir string
-	logger        *log.Logger
-	runMu         sync.Mutex   // serialises Run/RunStream
-	loggerMu      sync.RWMutex // guards logger
+	// rolePrompt is the S6 child role section appended to the system
+	// prompt; set via SetRolePrompt (empty for a parent turn).
+	roleMu     sync.RWMutex
+	rolePrompt string
+	logger     *log.Logger
+	runMu      sync.Mutex   // serialises Run/RunStream
+	loggerMu   sync.RWMutex // guards logger
 	// eventHandler is read at each emission and set via
 	// SetEventHandler; it has its own lock like logger/loggerMu
 	// and never blocks on a running run.
