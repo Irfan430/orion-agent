@@ -49,6 +49,32 @@ func (f *autoFake) deps() autoHandoffDeps {
 	}
 }
 
+// busyWaitDeps returns deps for the busy-then-clear tests. The shared
+// deps bound the busy wait at 60ms, but those tests clear busy from the
+// test goroutine: under CPU load that goroutine can be descheduled past
+// the 60ms deadline, the runner (correctly) gives up, and the test
+// flakes. A generous bound cannot expire while the test is descheduled
+// and costs nothing on the happy path (the wait ends when busy clears);
+// the give-up bound itself stays covered by
+// TestIdleHandoffBusyStaysBusyGivesUp on the shared 60ms deps. The
+// returned channel closes once the runner is inside its busy-wait loop
+// (second busy check: the initial check, then the loop condition), so
+// tests wait on a condition instead of sleeping.
+func busyWaitDeps(f *autoFake) (autoHandoffDeps, <-chan struct{}) {
+	d := f.deps()
+	d.busyRecheckMax = 30 * time.Second
+	entered := make(chan struct{})
+	var checks atomic.Int32
+	inner := d.busy
+	d.busy = func(chatID int64) bool {
+		if checks.Add(1) == 2 {
+			close(entered)
+		}
+		return inner(chatID)
+	}
+	return d, entered
+}
+
 func waitForCond(t *testing.T, what string, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -94,11 +120,16 @@ func TestIdleHandoffBusyThenIdleRunsOneTurn(t *testing.T) {
 	f := &autoFake{}
 	f.pending.Store(true)
 	f.busy.Store(true)
-	r := newAutoHandoffRunner(f.deps())
+	deps, enteredWait := busyWaitDeps(f)
+	r := newAutoHandoffRunner(deps)
 	done := make(chan struct{})
 	go func() { defer close(done); r.maybeRun(78) }()
+	select {
+	case <-enteredWait:
+	case <-time.After(5 * time.Second):
+		t.Fatal("runner did not enter the busy wait")
+	}
 	// While busy: no collect, no turn.
-	time.Sleep(20 * time.Millisecond)
 	if f.turns.Load() != 0 || f.collected.Load() != 0 {
 		t.Fatalf("while busy: turns=%d collect=%d, want 0/0", f.turns.Load(), f.collected.Load())
 	}
@@ -118,10 +149,15 @@ func TestIdleHandoffBusyThenDrainedNoTurn(t *testing.T) {
 	f := &autoFake{}
 	f.pending.Store(true)
 	f.busy.Store(true)
-	r := newAutoHandoffRunner(f.deps())
+	deps, enteredWait := busyWaitDeps(f)
+	r := newAutoHandoffRunner(deps)
 	done := make(chan struct{})
 	go func() { defer close(done); r.maybeRun(83) }()
-	time.Sleep(20 * time.Millisecond)
+	select {
+	case <-enteredWait:
+	case <-time.After(5 * time.Second):
+		t.Fatal("runner did not enter the busy wait")
+	}
 	// The owner's turn ended and it drained the digest.
 	f.pending.Store(false)
 	f.busy.Store(false)
