@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -19,14 +20,31 @@ func TestAdoptInheritedLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Simulate the re-exec handover: same fd, named in the env.
-	t.Setenv(reexecLockFDEnv, fmt.Sprint(held.Fd()))
+	// Simulate the re-exec handover with a dup of the lock fd,
+	// named in the env. The dup is essential: naming held's own
+	// fd would give two os.File wrappers ownership of one fd
+	// number — closing the adopted wrapper frees the number,
+	// and the held wrapper's GC finalizer later closes whatever
+	// unrelated file (a test server listener, a TempDir dir fd)
+	// reused it. That stray close flaked later tests in this
+	// package (watcher send connection-refused; TempDir
+	// RemoveAll unlinkat EBADF in CI). Across a real exec the
+	// old image is gone, so exactly one wrapper owns the fd;
+	// the dup reproduces that ownership here.
+	inherited, err := syscall.Dup(int(held.Fd()))
+	if err != nil {
+		_ = held.Close()
+		t.Fatal(err)
+	}
+	t.Setenv(reexecLockFDEnv, fmt.Sprint(inherited))
 	adopted, ok := adoptInheritedLock(dir)
 	if !ok || adopted == nil {
+		_ = syscall.Close(inherited)
+		_ = held.Close()
 		t.Fatal("inherited lock fd not adopted")
 	}
-	if adopted.Fd() != held.Fd() {
-		t.Errorf("adopted fd %d, want inherited fd %d", adopted.Fd(), held.Fd())
+	if adopted.Fd() != uintptr(inherited) {
+		t.Errorf("adopted fd %d, want inherited fd %d", adopted.Fd(), inherited)
 	}
 	if os.Getenv(reexecLockFDEnv) != "" {
 		t.Error("reexec env marker not cleared after adoption")
@@ -35,7 +53,10 @@ func TestAdoptInheritedLock(t *testing.T) {
 	if _, err := acquireInstanceLock(dir); err == nil {
 		t.Error("second acquire succeeded while inherited lock held")
 	}
+	// Release both descriptions exactly once: adopted is the
+	// new image's lock, held is the old image's.
 	_ = adopted.Close()
+	_ = held.Close()
 	// After release the lock can be taken again.
 	again, err := acquireInstanceLock(dir)
 	if err != nil {
