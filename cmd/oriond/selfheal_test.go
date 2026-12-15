@@ -10,27 +10,28 @@ import (
 	"testing"
 )
 
-// M-G3: the flock handover across re-exec. The inherited fd must be
-// adopted as the instance lock (a second acquire still refuses),
-// and a bogus inherited fd must be refused so the caller acquires
-// the real lock normally.
-func TestAdoptInheritedLock(t *testing.T) {
-	dir := t.TempDir()
+// simulateReexecHandover acquires the instance lock in dir and
+// adopts it back through the re-exec env marker, returning the
+// adopted (new image) and held (old image) wrappers.
+//
+// The handover names a dup of the lock fd in the env. The dup is
+// essential: naming held's own fd would give two os.File wrappers
+// ownership of one fd number — closing the adopted wrapper frees
+// the number, and the held wrapper's GC finalizer later closes
+// whatever unrelated file (a test server listener, a TempDir dir
+// fd) reused it. That stray close flaked later tests in this
+// package (watcher send connection-refused; TempDir RemoveAll
+// unlinkat EBADF in CI). Across a real exec the old image is
+// gone, so exactly one wrapper owns the fd; the dup reproduces
+// that ownership here. TestWatcherSnippetSendSurvivesHandoverGC
+// pins the cross-test interaction: it fails deterministically if
+// the dup is removed.
+func simulateReexecHandover(t *testing.T, dir string) (adopted, held *os.File) {
+	t.Helper()
 	held, err := acquireInstanceLock(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Simulate the re-exec handover with a dup of the lock fd,
-	// named in the env. The dup is essential: naming held's own
-	// fd would give two os.File wrappers ownership of one fd
-	// number — closing the adopted wrapper frees the number,
-	// and the held wrapper's GC finalizer later closes whatever
-	// unrelated file (a test server listener, a TempDir dir fd)
-	// reused it. That stray close flaked later tests in this
-	// package (watcher send connection-refused; TempDir
-	// RemoveAll unlinkat EBADF in CI). Across a real exec the
-	// old image is gone, so exactly one wrapper owns the fd;
-	// the dup reproduces that ownership here.
 	inherited, err := syscall.Dup(int(held.Fd()))
 	if err != nil {
 		_ = held.Close()
@@ -46,6 +47,16 @@ func TestAdoptInheritedLock(t *testing.T) {
 	if adopted.Fd() != uintptr(inherited) {
 		t.Errorf("adopted fd %d, want inherited fd %d", adopted.Fd(), inherited)
 	}
+	return adopted, held
+}
+
+// M-G3: the flock handover across re-exec. The inherited fd must be
+// adopted as the instance lock (a second acquire still refuses),
+// and a bogus inherited fd must be refused so the caller acquires
+// the real lock normally.
+func TestAdoptInheritedLock(t *testing.T) {
+	dir := t.TempDir()
+	adopted, held := simulateReexecHandover(t, dir)
 	if os.Getenv(reexecLockFDEnv) != "" {
 		t.Error("reexec env marker not cleared after adoption")
 	}
