@@ -14,6 +14,14 @@
 //	file  : xdg-open → gio open → nohup (file must exist)
 //	binary: the binary in PATH (or an absolute path) → nohup
 //
+// Snap apps (desktop entry under the snapd applications dir, an
+// Exec/binary under /snap/, or `snap run`) are started through
+// `systemd-run --user --scope` — the path proven manually on the
+// owner's laptop 2026-12-15, after a direct snap launch died
+// while reporting a live pid. When systemd-run is unavailable the
+// direct launch is still tried, labelled as such, and held to
+// the same verification; it never reports fake success.
+//
 // Every candidate in the chain is tried at most ONCE per call and
 // the result names what was attempted, what failed and why — the
 // model gets an actionable next step instead of an opaque error.
@@ -31,10 +39,17 @@
 // unscrubbed env here reopens audit P1-3); nothing is launched
 // with a model-supplied environment.
 //
-// Verification: "process" when the started pid is alive or a new
-// process matching the candidate name shows up in /proc within
-// wait_ms; otherwise the result says "unverified" and points at
-// screenshot/ground rather than claiming success.
+// Verification: a pid alive at the first instant proves nothing
+// (snap wrappers and xdg-open exit immediately — 2026-12-15 the
+// result said "pid running" with no firefox process at all).
+// "process" requires the started pid, or a new /proc process
+// matching the candidate, still present after a settle period
+// inside wait_ms. A candidate whose pid exited with no matching
+// process by the deadline is a failure and the chain falls
+// through to the next method. A new window title (wmctrl, when
+// available) is reported separately; tab/media playback is
+// never verified here. Every result carries a claim limit: what
+// the model may and may not claim from it.
 //
 // RiskClass: destructive (execs local programs). Plan mode
 // refuses it and the child registry excludes it like the other
@@ -91,6 +106,12 @@ type launchTool struct {
 	readFile   func(string) ([]byte, error)
 	stat       func(string) (os.FileInfo, error)
 	procScan   func() []launchProc
+	// pidAlive and windowScan are the verification seams.
+	// windowScan returns current window titles and whether a
+	// window list could be read at all (false = not checked,
+	// e.g. Wayland without wmctrl — reported honestly).
+	pidAlive   func(int) bool
+	windowScan func() ([]string, bool)
 	now        func() time.Time
 	runQuery   func(ctx context.Context, name string, args ...string) (string, error)
 	getenv     func(string) string
@@ -102,7 +123,7 @@ type launchProc struct {
 }
 
 func newLaunchTool() *launchTool {
-	return &launchTool{
+	lt := &launchTool{
 		start:      launchStartDetached,
 		startShell: launchStartShell,
 		lookPath:   exec.LookPath,
@@ -110,10 +131,38 @@ func newLaunchTool() *launchTool {
 		readFile:   os.ReadFile,
 		stat:       os.Stat,
 		procScan:   launchScanProcs,
+		pidAlive:   launchPIDAlive,
 		now:        time.Now,
 		runQuery:   launchRunQuery,
 		getenv:     os.Getenv,
 	}
+	lt.windowScan = lt.scanWindowTitles
+	return lt
+}
+
+// scanWindowTitles lists window titles via wmctrl -l (X11 /
+// XWayland). No wmctrl, or it failing, means "not checked" —
+// never an invented empty desktop.
+func (t *launchTool) scanWindowTitles() ([]string, bool) {
+	p, err := t.lookPath("wmctrl")
+	if err != nil {
+		return nil, false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), launchQueryTimeout)
+	defer cancel()
+	out, err := t.runQuery(ctx, p, "-l")
+	if err != nil {
+		return nil, false
+	}
+	var titles []string
+	for _, line := range strings.Split(out, "\n") {
+		// wmctrl -l: <id> <desktop> <host> <title...>
+		f := strings.Fields(line)
+		if len(f) >= 4 {
+			titles = append(titles, strings.Join(f[3:], " "))
+		}
+	}
+	return titles, true
 }
 
 func (t *launchTool) Name() string { return "launch" }
@@ -121,7 +170,7 @@ func (t *launchTool) Name() string { return "launch" }
 func (t *launchTool) RiskClass() permissions.Class { return permissions.ClassDestructive }
 
 func (t *launchTool) Description() string {
-	return "Open an app, file or URL on the desktop with fallbacks: app name or .desktop id (desktop entry → gtk-launch → flatpak → snap → binary → nohup), file or URL (xdg-open → gio open → browser/nohup). Returns the method that started it, the pid, and whether a process/window was confirmed; on failure lists what was tried and the next action. Do not use input clicks on icons to launch."
+	return "Open an app, file or URL on the desktop with fallbacks: app name or .desktop id (desktop entry → gtk-launch → flatpak → snap → binary → nohup; snap apps run via systemd-run --user --scope), file or URL (xdg-open → gio open → browser/nohup). Returns the method that started it, the pid, and exactly what was verified (sustained process, window title) versus not verified (tab/media playback is never verified by launch). The result's claim limit is binding: never claim an app/window/tab is open or media is playing beyond the verified line — verify with screenshot/ground first. On failure lists what was tried and the next action. Do not use input clicks on icons to launch."
 }
 
 func (t *launchTool) Definition() model.ToolDefinition {
@@ -196,6 +245,7 @@ func (t *launchTool) launchTarget(ctx context.Context, kind, target string, extr
 	}
 
 	baseline := t.procScan()
+	baseWindows, baseWindowsOK := t.windowScan()
 	var fails []launchFail
 	for _, c := range attempts {
 		if err := ctx.Err(); err != nil {
@@ -209,21 +259,51 @@ func (t *launchTool) launchTarget(ctx context.Context, kind, target string, extr
 		} else {
 			pid, err = t.start(c.cmd, c.args, c.env)
 		}
+		if err != nil && c.directCmd != "" {
+			// systemd-run itself failed to start: name it and
+			// try the direct snap launch under the same
+			// verification instead of silently losing the method.
+			fails = append(fails, launchFail{c.mode, "systemd-run failed to start: " + err.Error()})
+			pid, err = t.start(c.directCmd, c.directArgs, c.env)
+			if err == nil {
+				c.mode = strings.Replace(c.mode, " via systemd-run --user --scope", " (systemd-run failed: direct launch)", 1)
+			}
+		}
 		if err != nil {
 			fails = append(fails, launchFail{c.mode, err.Error()})
 			continue
 		}
-		verified, who := t.verify(pid, c.expect, baseline, time.Duration(waitMs)*time.Millisecond)
+		bind := c.bind
+		if len(bind) == 0 {
+			bind = c.expect
+		}
+		if c.note != "" {
+			bind = append(append([]string{}, bind...), c.note)
+		}
+		v := t.verify(pid, c.expect, bind, baseline, baseWindows, baseWindowsOK, time.Duration(waitMs)*time.Millisecond)
+		if v.state == launchDied && v.windowTitle == "" {
+			// Started, then exited with no matching process and
+			// no new bound window: that method failed (the
+			// 2026-12-15 snap death). Fall through instead of
+			// reporting a launch. A bound window means the app
+			// opened (hand-off) — retrying would double-launch.
+			why := fmt.Sprintf("started pid %d exited, no matching process within %dms", pid, waitMs)
+			if v.windowUnbound != "" {
+				why += fmt.Sprintf("; new window %q seen but not bound to this app", v.windowUnbound)
+			}
+			fails = append(fails, launchFail{c.mode, why})
+			continue
+		}
 		var b strings.Builder
-		fmt.Fprintf(&b, "launched %q via %s: pid %d", target, c.mode, pid)
+		headline := "started"
+		if v.state == launchVerified || v.windowTitle != "" {
+			headline = "launched"
+		}
+		fmt.Fprintf(&b, "%s %q via %s: pid %d", headline, target, c.mode, pid)
 		if c.note != "" {
 			fmt.Fprintf(&b, " (%s)", c.note)
 		}
-		if verified {
-			fmt.Fprintf(&b, "; verification: process %s running", who)
-		} else {
-			fmt.Fprintf(&b, "; verification: unverified — no process/window confirmation within %dms. Do NOT relaunch the same target and do NOT claim success; check once with screenshot/ground, then tell the user it could not be confirmed", waitMs)
-		}
+		b.WriteString(launchVerifyReport(v, waitMs))
 		if len(fails) > 0 {
 			fmt.Fprintf(&b, "; skipped: %s", launchFormatFails(fails))
 		}
@@ -286,7 +366,17 @@ type launchCandidate struct {
 	args   []string
 	env    []string
 	expect []string // process name tokens that confirm it started
-	note   string
+	// bind tokens a new window title must contain to count as
+	// this app's window; defaults to expect (+ note) when empty.
+	bind []string
+	note string
+	// directCmd/directArgs: the unscoped form of a snap
+	// candidate, retried (labelled) if systemd-run fails to start.
+	directCmd  string
+	directArgs []string
+	// snap marks a snap app: maybeScope wraps it in
+	// systemd-run --user --scope before it is tried.
+	snap bool
 	// script is the nohup fallback: a POSIX-sh script that checks
 	// the command exists (command -v), starts it with nohup in the
 	// background and echoes the pid. cmd/args are unused then.
@@ -309,6 +399,111 @@ func (t *launchTool) candidates(ctx context.Context, kind, target string, extra 
 	return nil
 }
 
+// launchEffectiveProgram returns the program an Exec/command
+// line actually runs, skipping an `env` prefix (options and
+// VAR=value assignments — the real snapd form is
+// `env BAMF_DESKTOP_FILE_HINT=... /snap/bin/firefox %u`, where
+// Exec[0]="env" is not the app). Returns the remaining argv.
+func launchEffectiveProgram(argv []string) []string {
+	if len(argv) == 0 || filepath.Base(argv[0]) != "env" {
+		return argv
+	}
+	rest := argv[1:]
+	for len(rest) > 0 {
+		tok := rest[0]
+		switch {
+		case tok == "--":
+			return rest[1:]
+		case tok == "-u" || tok == "--unset":
+			if len(rest) < 2 {
+				return nil
+			}
+			rest = rest[2:]
+		case strings.HasPrefix(tok, "-"):
+			rest = rest[1:] // -i, -0, --ignore-environment, --unset=X, …
+		case launchIsEnvAssignment(tok):
+			rest = rest[1:]
+		default:
+			return rest
+		}
+	}
+	return nil
+}
+
+func launchIsEnvAssignment(tok string) bool {
+	name, _, ok := strings.Cut(tok, "=")
+	if !ok || name == "" {
+		return false
+	}
+	for i, r := range name {
+		if r == '_' || ('a' <= r && r <= 'z') || ('A' <= r && r <= 'Z') || (i > 0 && '0' <= r && r <= '9') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// launchExpectForExec derives the process token that confirms an
+// Exec line started, from its effective program: `env …
+// /snap/bin/firefox` → "firefox" (never "env"), `snap run
+// firefox` → "firefox", `flatpak run org.mozilla.firefox` →
+// "firefox".
+func launchExpectForExec(argv []string) []string {
+	prog := launchEffectiveProgram(argv)
+	if len(prog) == 0 {
+		return nil
+	}
+	base := filepath.Base(prog[0])
+	if (base == "snap" || base == "flatpak") && len(prog) > 2 && prog[1] == "run" {
+		return []string{strings.ToLower(lastSegment(prog[2]))}
+	}
+	return []string{base}
+}
+
+// launchIsSnapCmd reports whether a command line is a snap app:
+// a binary under /snap/, `snap run …`, or either behind an
+// `env VAR=…` desktop Exec prefix. Detection is by the actual
+// command, never by the app's friendly name.
+func launchIsSnapCmd(cmd string, args []string) bool {
+	prog := launchEffectiveProgram(append([]string{cmd}, args...))
+	if len(prog) == 0 {
+		return false
+	}
+	if strings.HasPrefix(prog[0], "/snap/") {
+		return true
+	}
+	return filepath.Base(prog[0]) == "snap" && len(prog) > 1 && prog[1] == "run"
+}
+
+// maybeScope wraps a snap candidate in `systemd-run --user
+// --scope` (the manual launch proven on the owner's laptop).
+// Without systemd-run the candidate stays direct but is labelled
+// honestly; strict verification then decides success, so an
+// unavailable scope can never become a fake "launched".
+func (t *launchTool) maybeScope(c launchCandidate) launchCandidate {
+	if c.script != "" || (!c.snap && !launchIsSnapCmd(c.cmd, c.args)) {
+		return c
+	}
+	p, err := t.lookPath("systemd-run")
+	if err != nil {
+		c.mode += " (snap; systemd-run unavailable: direct launch)"
+		return c
+	}
+	c.mode += " via systemd-run --user --scope"
+	c.directCmd, c.directArgs = c.cmd, c.args
+	c.args = append([]string{"--user", "--scope", "--", c.cmd}, c.args...)
+	c.cmd = p
+	return c
+}
+
+// Held (fix round 1): xdg-open/gio delegate to the default
+// handler unscoped — if that handler is a snap app it bypasses
+// the systemd scope, and an already-running handler makes the
+// result unverified (honestly reported, claim-gated). Scoping it
+// needs default-handler resolution (xdg-settings/mimeapps →
+// desktop entry → snap?) before reordering the chain; not done
+// here rather than guessing the handler.
 func (t *launchTool) urlCandidates(raw string) []launchCandidate {
 	var out []launchCandidate
 	if p, err := t.lookPath("xdg-open"); err == nil {
@@ -319,7 +514,7 @@ func (t *launchTool) urlCandidates(raw string) []launchCandidate {
 	}
 	for _, name := range []string{"google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "firefox"} {
 		if p, err := t.lookPath(name); err == nil {
-			out = append(out, launchCandidate{mode: "browser " + name, cmd: p, args: []string{raw}, expect: []string{name}})
+			out = append(out, t.maybeScope(launchCandidate{mode: "browser " + name, cmd: p, args: []string{raw}, expect: []string{name}}))
 		}
 	}
 	out = append(out, launchCandidate{
@@ -348,16 +543,22 @@ func launchResolveFile(path string) string {
 
 func (t *launchTool) fileCandidates(path string) []launchCandidate {
 	resolved := launchResolveFile(path)
+	// No expect tokens: the handler app is unknown (see the held
+	// note on urlCandidates), so process verification cannot
+	// confirm or refute it. A new window titled with the file
+	// name still binds as window evidence.
+	bind := []string{filepath.Base(resolved)}
 	var out []launchCandidate
 	if p, err := t.lookPath("xdg-open"); err == nil {
-		out = append(out, launchCandidate{mode: "xdg-open", cmd: p, args: []string{resolved}})
+		out = append(out, launchCandidate{mode: "xdg-open", cmd: p, args: []string{resolved}, bind: bind})
 	}
 	if p, err := t.lookPath("gio"); err == nil {
-		out = append(out, launchCandidate{mode: "gio open", cmd: p, args: []string{"open", resolved}})
+		out = append(out, launchCandidate{mode: "gio open", cmd: p, args: []string{"open", resolved}, bind: bind})
 	}
 	out = append(out, launchCandidate{
 		mode:   "shell nohup",
 		script: launchShellScript("xdg-open", []string{resolved}),
+		bind:   bind,
 	})
 	return out
 }
@@ -365,7 +566,7 @@ func (t *launchTool) fileCandidates(path string) []launchCandidate {
 func (t *launchTool) binaryCandidates(target string, extra []string) []launchCandidate {
 	var out []launchCandidate
 	if p, err := t.lookPath(target); err == nil {
-		out = append(out, launchCandidate{mode: "binary", cmd: p, args: extra, expect: []string{filepath.Base(p)}})
+		out = append(out, t.maybeScope(launchCandidate{mode: "binary", cmd: p, args: extra, expect: []string{filepath.Base(p)}}))
 	}
 	if strings.HasPrefix(target, "/") || strings.HasPrefix(target, "~/") {
 		p := target
@@ -375,7 +576,7 @@ func (t *launchTool) binaryCandidates(target string, extra []string) []launchCan
 			}
 		}
 		if fi, err := t.stat(p); err == nil && !fi.IsDir() {
-			out = append(out, launchCandidate{mode: "binary", cmd: p, args: extra, expect: []string{filepath.Base(p)}})
+			out = append(out, t.maybeScope(launchCandidate{mode: "binary", cmd: p, args: extra, expect: []string{filepath.Base(p)}}))
 		}
 	}
 	out = append(out, launchCandidate{
@@ -407,11 +608,11 @@ func (t *launchTool) appCandidates(ctx context.Context, target string, extra []s
 			}
 		}
 		args := append(append([]string{}, e.Exec[1:]...), extra...)
-		out = append(out, launchCandidate{mode: "desktop entry " + e.ID, cmd: cmd, args: args, expect: []string{filepath.Base(e.Exec[0])}, note: e.Name})
+		out = append(out, t.maybeScope(launchCandidate{mode: "desktop entry " + e.ID, cmd: cmd, args: args, expect: launchExpectForExec(e.Exec), note: e.Name, snap: e.Snap}))
 	}
 	if len(entries) > 0 {
 		if p, err := t.lookPath("gtk-launch"); err == nil {
-			out = append(out, launchCandidate{mode: "gtk-launch", cmd: p, args: []string{entries[0].ID}, expect: []string{filepath.Base(entries[0].Exec[0])}})
+			out = append(out, t.maybeScope(launchCandidate{mode: "gtk-launch", cmd: p, args: []string{entries[0].ID}, expect: launchExpectForExec(entries[0].Exec), note: entries[0].Name, snap: entries[0].Snap}))
 		}
 	}
 	if p, err := t.lookPath("flatpak"); err == nil {
@@ -421,11 +622,11 @@ func (t *launchTool) appCandidates(ctx context.Context, target string, extra []s
 	}
 	if p, err := t.lookPath("snap"); err == nil {
 		if name := t.snapName(ctx, target); name != "" {
-			out = append(out, launchCandidate{mode: "snap run " + name, cmd: p, args: append([]string{"run", name}, extra...), expect: []string{name}})
+			out = append(out, t.maybeScope(launchCandidate{mode: "snap run " + name, cmd: p, args: append([]string{"run", name}, extra...), expect: []string{name}, snap: true}))
 		}
 	}
 	if p, err := t.lookPath(target); err == nil {
-		out = append(out, launchCandidate{mode: "binary", cmd: p, args: extra, expect: []string{filepath.Base(p)}})
+		out = append(out, t.maybeScope(launchCandidate{mode: "binary", cmd: p, args: extra, expect: []string{filepath.Base(p)}}))
 	}
 	out = append(out, launchCandidate{
 		mode:   "shell nohup",
@@ -435,37 +636,233 @@ func (t *launchTool) appCandidates(ctx context.Context, target string, extra []s
 	return out
 }
 
-// verify polls /proc and the started pid for up to wait: "process"
-// when the pid is alive or a new process matching one of the
-// expected name tokens appeared. wait == 0 returns unverified.
-func (t *launchTool) verify(pid int, expect []string, baseline []launchProc, wait time.Duration) (bool, string) {
+type launchVerifyState int
+
+const (
+	launchVerified launchVerifyState = iota
+	// launchUnverified: started, but nothing observable proves
+	// it opened (no expect tokens, or a matching process was
+	// already running). Reported plainly, never as success.
+	launchUnverified
+	// launchDied: the started pid exited and no new matching
+	// process appeared by the deadline. The chain falls through.
+	launchDied
+)
+
+type launchVerifyResult struct {
+	state         launchVerifyState
+	who           string // process evidence, when verified
+	windowChecked bool
+	windowNote    string // why the window was not checked
+	windowTitle   string // a new window title bound to this app
+	windowUnbound string // a new title that does not bind to this app
+}
+
+// verify polls the started pid and /proc for up to wait. Process
+// evidence (pid alive, or a new process matching an expect
+// token) must still hold after a settle period — half the wait,
+// capped at 600ms — so a wrapper that exits immediately (snap,
+// xdg-open) is not "running". Evidence first seen at the
+// deadline edge is not sustained: polling extends up to one
+// settle period past the deadline to prove it, or it does not
+// count. A matching process that was already in the baseline is
+// "already running": unverified, not died, and not proof this
+// launch opened anything new.
+//
+// Window evidence needs a successful baseline scan AND a new
+// title bound to this app (bind tokens); an unbound new title
+// is reported as such and grants no claim. The window scan
+// grace-polls briefly past the process check, because a snap
+// window can appear after the process evidence settles.
+func (t *launchTool) verify(pid int, expect, bind []string, baseline []launchProc, baseWindows []string, baseWindowsOK bool, wait time.Duration) launchVerifyResult {
+	res := launchVerifyResult{state: launchUnverified}
 	if wait <= 0 {
-		return false, ""
+		return res
+	}
+	settle := wait / 2
+	if settle > 600*time.Millisecond {
+		settle = 600 * time.Millisecond
 	}
 	deadline := t.now().Add(wait)
+	hardDeadline := deadline.Add(settle)
 	basePIDs := make(map[int]bool, len(baseline))
+	baseMatch := false
 	for _, p := range baseline {
 		basePIDs[p.PID] = true
-	}
-	for {
-		if pid > 0 && launchPIDAlive(pid) {
-			return true, fmt.Sprintf("pid %d", pid)
+		if launchProcMatches(p, expect) {
+			baseMatch = true
 		}
-		for _, p := range t.procScan() {
-			if basePIDs[p.PID] {
-				continue
-			}
-			for _, tok := range expect {
-				if tok != "" && strings.Contains(strings.ToLower(p.Cmd), strings.ToLower(tok)) {
-					return true, fmt.Sprintf("%q (pid %d)", tok, p.PID)
+	}
+	var firstSeen time.Time
+	for {
+		who := ""
+		if pid > 0 && t.pidAlive(pid) {
+			who = fmt.Sprintf("pid %d", pid)
+		} else {
+			for _, p := range t.procScan() {
+				if basePIDs[p.PID] {
+					continue
+				}
+				if tok, ok := launchProcMatchToken(p, expect); ok {
+					who = fmt.Sprintf("%q (pid %d)", tok, p.PID)
+					break
 				}
 			}
 		}
-		if t.now().After(deadline) {
-			return false, ""
+		now := t.now()
+		if who != "" {
+			if firstSeen.IsZero() {
+				firstSeen = now
+			}
+			if now.Sub(firstSeen) >= settle {
+				res.state = launchVerified
+				res.who = who
+				break
+			}
+			if !now.Before(hardDeadline) {
+				break // seen, but never sustained: unverified
+			}
+		} else {
+			firstSeen = time.Time{}
+			if !now.Before(deadline) {
+				if len(expect) > 0 && !baseMatch {
+					res.state = launchDied
+				}
+				break
+			}
 		}
-		time.Sleep(80 * time.Millisecond)
+		time.Sleep(40 * time.Millisecond)
 	}
+	if !baseWindowsOK {
+		res.windowNote = "baseline window scan unavailable"
+		return res
+	}
+	graceEnd := t.now().Add(400 * time.Millisecond)
+	for scans := 0; ; scans++ {
+		titles, ok := t.windowScan()
+		if !ok {
+			res.windowNote = "no window-list tool in this session"
+			return res
+		}
+		res.windowChecked = true
+		for _, title := range launchNewWindowTitles(baseWindows, titles) {
+			if launchTitleBinds(title, bind) {
+				res.windowTitle = title
+				return res
+			}
+			if res.windowUnbound == "" {
+				res.windowUnbound = title
+			}
+		}
+		if scans >= 4 || !t.now().Before(graceEnd) {
+			return res
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// launchTitleBinds reports whether a window title names this
+// app: a bind token appears in the title, compared with case,
+// spaces and -/_/. separators removed ("google-chrome" binds
+// "… - Google Chrome", "firefox" binds "… — Mozilla Firefox").
+func launchTitleBinds(title string, bind []string) bool {
+	norm := func(s string) string {
+		return strings.NewReplacer(" ", "", "-", "", "_", "", ".", "").Replace(strings.ToLower(s))
+	}
+	nt := norm(title)
+	for _, tok := range bind {
+		if n := norm(tok); len(n) >= 3 && strings.Contains(nt, n) {
+			return true
+		}
+	}
+	return false
+}
+
+// launchProcMatchToken matches an expect token against a
+// process command line by token, not substring: the token is a
+// whole argv field, a field's basename, a path component, or a
+// dotted-id suffix ("gio" does not match "legion", "firefox"
+// does not match "firefox-helper" but matches the snap path
+// /snap/firefox/<rev>/usr/lib/firefox/firefox).
+func launchProcMatchToken(p launchProc, expect []string) (string, bool) {
+	for _, tok := range expect {
+		if tok == "" {
+			continue
+		}
+		lt := strings.ToLower(tok)
+		for _, field := range strings.Fields(p.Cmd) {
+			lf := strings.ToLower(field)
+			base := lf
+			if i := strings.LastIndex(lf, "/"); i >= 0 {
+				base = lf[i+1:]
+			}
+			if base == lt || strings.HasSuffix(base, "."+lt) || strings.Contains(lf, "/"+lt+"/") {
+				return tok, true
+			}
+		}
+	}
+	return "", false
+}
+
+func launchProcMatches(p launchProc, expect []string) bool {
+	_, ok := launchProcMatchToken(p, expect)
+	return ok
+}
+
+// launchNewWindowTitles returns titles not in the baseline
+// (multiset difference), in scan order.
+func launchNewWindowTitles(base, now []string) []string {
+	seen := make(map[string]int, len(base))
+	for _, title := range base {
+		seen[title]++
+	}
+	var out []string
+	for _, title := range now {
+		if seen[title] > 0 {
+			seen[title]--
+			continue
+		}
+		out = append(out, title)
+	}
+	return out
+}
+
+// launchVerifyReport renders what was verified, what was not,
+// and the claim limit the model must obey. Tab/media playback
+// is never verified by launch, so it is always in the not-claim
+// list; an unverified launch forbids the open claim outright.
+func launchVerifyReport(v launchVerifyResult, waitMs int) string {
+	var b strings.Builder
+	switch {
+	case v.state == launchVerified:
+		fmt.Fprintf(&b, "; verification: process %s running (sustained, not just started)", v.who)
+	default:
+		fmt.Fprintf(&b, "; verification: unverified — no sustained process confirmation within %dms", waitMs)
+	}
+	switch {
+	case !v.windowChecked:
+		note := v.windowNote
+		if note == "" {
+			note = "no window-list tool in this session"
+		}
+		fmt.Fprintf(&b, "; window: not checked (%s)", note)
+	case v.windowTitle != "":
+		fmt.Fprintf(&b, "; window: verified %q", v.windowTitle)
+	case v.windowUnbound != "":
+		fmt.Fprintf(&b, "; window: new window %q seen but not bound to this app (not verified)", v.windowUnbound)
+	default:
+		b.WriteString("; window: none seen")
+	}
+	b.WriteString("; tab/media playback: not verified")
+	switch {
+	case v.state != launchVerified && v.windowTitle == "":
+		b.WriteString("; claim limit: do NOT claim it opened and do NOT claim success — Do NOT relaunch the same target; check once with screenshot or ground first, then tell the user it could not be confirmed")
+	case v.windowTitle == "":
+		b.WriteString("; claim limit: you may say the process is running; do NOT claim a window/tab is open or media is playing — verify with screenshot or ground first")
+	default:
+		b.WriteString("; claim limit: you may say that window is open; do NOT claim media is playing — verify playback with screenshot or ground first")
+	}
+	return b.String()
 }
 
 // launchHint is the actionable next step on failure (owner order:
@@ -490,6 +887,9 @@ type launchDesktopEntry struct {
 	Name     string
 	Exec     []string
 	Terminal bool
+	// Snap: entry lives in the snapd applications dir or its
+	// Exec is a snap command — scope-launch it.
+	Snap bool
 }
 
 func launchDesktopDirs(t *launchTool) []string {
@@ -564,12 +964,14 @@ func (t *launchTool) findDesktopEntries(target string) []launchDesktopEntry {
 			if !ok {
 				continue
 			}
+			e.Snap = dir == "/var/lib/snapd/desktop/applications" ||
+				(len(e.Exec) > 0 && launchIsSnapCmd(e.Exec[0], e.Exec[1:]))
 			score := 0
 			lid := strings.ToLower(id)
 			lname := strings.ToLower(e.Name)
 			execBase := ""
-			if len(e.Exec) > 0 {
-				execBase = strings.ToLower(filepath.Base(e.Exec[0]))
+			if prog := launchEffectiveProgram(e.Exec); len(prog) > 0 {
+				execBase = strings.ToLower(filepath.Base(prog[0]))
 			}
 			switch {
 			case lid == want:

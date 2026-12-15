@@ -59,7 +59,7 @@ func (t *browserTool) executeAuto(ctx context.Context, a browserargs.Args) (Tool
 	msg, lerr := t.launchURL(ctx, a.URL)
 	if lerr == nil {
 		return ToolResult{Text: fmt.Sprintf(
-			"Browser auto: headless extract failed (%s); the Firefox session was not usable (%s); opened the URL in a real browser window instead: %s. Use screenshot or ground to see it; if Firefox BiDi is running, browser action=snapshot reads the tab.",
+			"Browser auto: headless extract failed (%s); the Firefox session was not usable (%s); handed the URL to the real-browser launch chain instead: %s. That result's verification and claim limit are binding — do not claim the URL/window/tab opened beyond them. Use screenshot or ground to see it; if Firefox BiDi is running, browser action=snapshot reads the tab.",
 			autoErrLine(err), sessionReason, msg)}, nil
 	}
 	attempts = append(attempts, "real browser window: "+autoErrLine(lerr))

@@ -53,7 +53,7 @@ func TestBrowserAutoOpensRealBrowserWhenHeadlessOff(t *testing.T) {
 	if err != nil {
 		t.Fatalf("auto: %v", err)
 	}
-	for _, want := range []string{"headless extract failed", "opened the URL in a real browser window", "via xdg-open"} {
+	for _, want := range []string{"headless extract failed", "handed the URL to the real-browser launch chain", "claim limit are binding", "via xdg-open"} {
 		if !strings.Contains(res.Text, want) {
 			t.Errorf("auto result %q missing %q", res.Text, want)
 		}
