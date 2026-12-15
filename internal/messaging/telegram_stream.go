@@ -15,6 +15,7 @@ import (
 	"github.com/irfan/orion/internal/core"
 	"github.com/irfan/orion/internal/model"
 	"github.com/irfan/orion/internal/security"
+	"github.com/irfan/orion/internal/subagent"
 )
 
 // PollStream loops on GetUpdates until ctx is cancelled, delivering
@@ -28,13 +29,26 @@ import (
 //     event and edited in place on later events, throttled to at most
 //     one edit per second (bursts coalesce; a final edit is always
 //     done when the handler returns, if the render changed since the
-//     last successful edit). A failed edit falls back to sending a
-//     fresh card message and editing that one instead. A turn with no
-//     tool calls sends no card at all.
+//     last successful edit). Card sync is async (card_sync.go): emit
+//     and the subagent sink never do network I/O, only the final
+//     flush before the reply waits. Creation attempts are capped, a
+//     failed edit falls back to ONE fresh card message, and further
+//     failures stop card updates instead of flooding the chat
+//     (card-UX fix). The card render is capped/collapsed (see
+//     render.go) and subagent child activity folds into this same
+//     card. A turn with no tool calls sends no card at all.
+//     Steered leftover turns run through the same card; their
+//     replies are sent after the main reply, newest last, with the
+//     child sink closed before any final reply.
 //   - Reply text streams (P2-3): EventTextDelta events feed a
 //     plain-text message edited in place as text arrives
 //     (throttled, short replies stay whole — see stream_reply.go).
-//     The final edit is the complete reply exactly as the
+//     When a terminal card exists the final reply is instead sent
+//     LAST as a fresh message after the card's final edit, and the
+//     early streamed message is retired to a pointer — an in-place
+//     final edit would bury the answer above the card and approval
+//     messages that landed after it (card-UX fix). With no card,
+//     the final edit is the complete reply exactly as the
 //     whole-message path sends it; any streaming failure degrades
 //     to that whole-message send.
 //   - A handler error is reported to the user as
@@ -104,7 +118,7 @@ func userErrorMessage(err error) string {
 	if isVisionError(err) {
 		return CannotSeeImagesMessage
 	}
-	return security.RedactSecrets(fmt.Sprintf("Sorry, I hit an error: %v", err))
+	return RedactDisplayText(fmt.Sprintf("Sorry, I hit an error: %v", err))
 }
 
 // visionSupported reports whether the chat's current provider/model
@@ -576,6 +590,13 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 		// apology instead of leaving a dangling half reply above
 		// a separate apology message (P2-3).
 		var panicStream *replyStreamer
+		// panicCardCreated reports whether the terminal card
+		// exists, set once the turn's card syncer is created: a
+		// panic apology with a card must land fresh-last after
+		// the card's final edit (the deferred stopTyping flushes
+		// it before this recover runs), never as an in-place edit
+		// of the buried streamed message (card-UX fix round 1).
+		var panicCardCreated func() bool
 		// A panic in the handler (the agent loop) must not kill the
 		// daemon: report it to the chat like any other handler error
 		// and keep polling.
@@ -587,11 +608,20 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 				} else {
 					msg = fmt.Sprintf("Sorry, I hit an error: %v", r)
 					// Redact before sending: a handler panic value
-					// could carry a provider/config error with a key.
-					msg = security.RedactSecrets(msg)
+					// could carry a provider/config error with a key
+					// or a credential header/path — full display
+					// redaction, not RedactSecrets alone (fix round 3).
+					msg = RedactDisplayText(msg)
 				}
 				// Best effort: a failed apology must not kill polling.
-				if panicStream == nil || !panicStream.finishError(msg) {
+				if panicCardCreated != nil && panicCardCreated() && panicStream != nil {
+					text := msg
+					if partial := panicStream.partialText(); partial != "" {
+						text = partial + "\n\n⚠️ " + msg
+					}
+					panicStream.retireToPointer()
+					g.sendFinalReply(ctx, upd.Message.Chat.ID, "panic apology", text)
+				} else if panicStream == nil || !panicStream.finishError(msg) {
 					g.sendFinalReply(ctx, upd.Message.Chat.ID, "panic apology", msg)
 				}
 			}
@@ -713,63 +743,25 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 		mainStream := newReplyStreamer(g, ctx, chatID)
 		curStream := mainStream
 		panicStream = mainStream
-		var cardMu sync.Mutex
 		// busySt is this turn's busy-input state, registered
 		// just before the handler runs (below). emit reads it
 		// for the ack detail; it is nil until registration.
 		var busySt *busyState
-		card := &TerminalCard{}
-		var cardMsgID int64 // 0 until the card is created
-		var lastSent string // last rendered text successfully shown
-		var lastEdit time.Time
-		// syncCard renders the card and, when it changed since the
-		// last successful show, pushes it to Telegram: creating the
-		// card on first use, editing it in place otherwise, and
-		// sending a fresh card when an edit fails. force ignores the
-		// throttle (used for the final edit when the handler
-		// returns). It is best-effort: every failure is swallowed
-		// so a card problem never fails the turn.
-		syncCard := func(force bool) {
-			cardMu.Lock()
-			defer cardMu.Unlock()
-			rendered := card.Render()
-			if rendered == lastSent {
-				return
-			}
-			// Never create a card for a turn with no tool calls:
-			// the final sync after the handler returns would
-			// otherwise send a bare header (lastSent starts as ""
-			// and differs from the header).
-			if cardMsgID == 0 && card.IsEmpty() {
-				return
-			}
-			if !force && !lastEdit.IsZero() && time.Since(lastEdit) < cardEditThrottle {
-				return // coalesce bursts; the final edit catches up
-			}
-			if cardMsgID == 0 {
-				id, err := g.SendMessageHTML(ctx, chatID, rendered)
-				if err != nil {
-					return
-				}
-				cardMsgID = id
-				if busySt != nil {
-					busySt.noteMessageID(id)
-				}
-			} else if err := g.EditMessageText(ctx, chatID, cardMsgID, rendered); err != nil {
-				// The message may have been deleted: send a fresh
-				// card and keep editing that one instead.
-				id, err2 := g.SendMessageHTML(ctx, chatID, rendered)
-				if err2 != nil {
-					return
-				}
-				cardMsgID = id
-				if busySt != nil {
-					busySt.noteMessageID(id)
-				}
-			}
-			lastSent = rendered
-			lastEdit = time.Now()
-		}
+		// Terminal card sync is async (card-UX fix round 1):
+		// emit and the child sink only fold events into the
+		// syncer (brief mutex, non-blocking wake); a dedicated
+		// worker goroutine performs the Telegram create/edit
+		// with no lock held, so a slow Bot API call can no
+		// longer stall the parent, a child, or the final reply.
+		// Only the final Flush (stopTyping, after the sink
+		// closes) waits on card network I/O.
+		cardSync := newCardSyncer(
+			func(text string) (int64, error) { return g.SendMessageHTML(ctx, chatID, text) },
+			func(msgID int64, text string) error { return g.EditMessageText(ctx, chatID, msgID, text) },
+			cardEditThrottle,
+		)
+		cardCreated := cardSync.Created
+		panicCardCreated = cardSync.Created
 		emit := func(ev core.ProgressEvent) {
 			// Streamed reply text (P2-3) goes to the current
 			// turn's reply streamer; step boundaries reset its
@@ -777,32 +769,21 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 			if ev.Kind == core.EventTextDelta || ev.Kind == core.EventStepStarted {
 				curStream.onEvent(ev)
 			}
-			// The Add is wrapped so a panic inside it still
-			// releases cardMu (F-A9-P2-7): the deferred final
-			// card edit must be able to take the lock on the
-			// panic path. The unlock stays before syncCard —
-			// syncCard takes cardMu itself.
-			func() {
-				cardMu.Lock()
-				defer cardMu.Unlock()
-				card.Add(ev)
-			}()
 			// The busy ack's live detail (current tool, step)
 			// comes from the same events: a later arrival's ack
 			// names what the run is doing right now.
 			if busySt != nil {
 				busySt.noteEvent(ev)
 			}
-			// Tool-call and compaction events can change the card;
-			// other kinds (step/turn) are ignored by
-			// TerminalCard.Add anyway. A compaction event alone
-			// creates the card: a turn that auto-compacts (or
-			// warns) with no tool calls still shows the user what
-			// happened, via the final syncCard(true) below at the
-			// latest.
+			// Tool-call and compaction events fold into the
+			// card. A compaction event alone creates the card:
+			// a turn that auto-compacts (or warns) with no tool
+			// calls still shows the user what happened, via the
+			// final Flush at the latest. Add never blocks on
+			// the network and drops events after Close.
 			if ev.Kind == core.EventToolCallStarted || ev.Kind == core.EventToolCallFinished ||
 				ev.Kind == core.EventCompactionWarning || ev.Kind == core.EventAutoCompacted {
-				syncCard(false)
+				cardSync.Add(ev)
 			}
 		}
 
@@ -823,12 +804,15 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 		typingDone := make(chan struct{})
 		stopTyping := sync.OnceFunc(func() {
 			close(typingDone)
-			// Final card edit: show the finished state
-			// (including any failed tool call) even if the
-			// last event was inside the throttle window.
-			// syncCard is a no-op when the card was never
-			// created or nothing changed.
-			syncCard(true)
+			// Final card edit: close ingestion first (a late
+			// child event drops instead of creating/editing a
+			// card after the final reply), then Flush waits
+			// for the forced final sync showing the finished
+			// state even if the last event was inside the
+			// throttle window. Flush is a no-op sync when the
+			// card was never created or nothing changed.
+			cardSync.Close()
+			cardSync.Flush()
 		})
 		defer stopTyping()
 		go func() {
@@ -862,6 +846,58 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 		// each tool exactly once. Callbacks carry no turn and
 		// get no update id.
 		handlerCtx = core.WithUpdateID(handlerCtx, upd.UpdateID)
+		// Subagent progress sink (card-UX fix): a spawn during
+		// this turn picks the sink up from ctx (tools/subagent.go)
+		// and the child forwards its tool activity here, folding
+		// into THIS turn's one card as Child events — never a
+		// per-child card. The sink is lifetime-guarded: closeSink
+		// runs after the leftover loop, before the card's final
+		// edit and the final reply, and the mutex makes the close
+		// atomic against an in-flight child event — a child still
+		// running after the parent answered can never post after
+		// (or bury) the final reply. The deferred close covers
+		// the panic path.
+		var sinkMu sync.Mutex
+		sinkClosed := false
+		closeSink := func() {
+			sinkMu.Lock()
+			sinkClosed = true
+			sinkMu.Unlock()
+			// Also close card ingestion: an event that passed
+			// the sink check just before close must not create
+			// or edit the card after finalisation begins.
+			cardSync.Close()
+		}
+		defer closeSink()
+		handlerCtx = subagent.WithProgress(handlerCtx, func(ev subagent.ProgressEvent) {
+			// Brief check only — never hold the sink lock
+			// across emit (card-UX fix round 1: synchronous
+			// network I/O under the read lock stalled
+			// closeSink and the final reply). emit itself is
+			// non-blocking now, and cardSync.Add drops events
+			// after Close, so the check-then-emit race is safe.
+			sinkMu.Lock()
+			closed := sinkClosed
+			sinkMu.Unlock()
+			if closed {
+				return
+			}
+			kind := core.EventToolCallStarted
+			var evErr error
+			if ev.Finished {
+				kind = core.EventToolCallFinished
+				if ev.Failed {
+					evErr = errors.New("subagent tool call failed")
+				}
+			}
+			emit(core.ProgressEvent{
+				Kind:      kind,
+				ToolName:  ev.ToolName,
+				Arguments: ev.Arguments,
+				Err:       evErr,
+				Child:     true,
+			})
+		})
 		// The turn runs on its own cancellable context: a later
 		// arrival in interrupt mode cancels exactly this turn
 		// (the provider call aborts via the step ctx), and the
@@ -878,10 +914,22 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 		busySt = g.registerBusy(chatID, turnCtx, turnCancel)
 		defer g.unregisterBusy(chatID, busySt)
 		// S2: the streamed reply message is the turn's own message —
-		// a reply to it is a follow-up (steer), not a new task.
+		// a reply to it is a follow-up (steer), not a new task. The
+		// activity card is likewise the turn's own message; the
+		// async cardSyncer reports each card id it produces
+		// (creation and fresh fallback) through the hook
+		// (merge-reconcile: main noted ids in its synchronous
+		// syncCard, card-UX moved card I/O to the worker).
 		mainStream.onMessageID = busySt.noteMessageID
+		cardSync.setOnMessageID(busySt.noteMessageID)
 		reply, stats, herr := handler(turnCtx, chatID, text, images, emit)
-		stopTyping()
+		// NOTE: stopTyping is deliberately NOT called here. It
+		// does the card's final edit, and steered leftover turns
+		// below still run tools through the same card — the final
+		// edit (and the typing indicator) must cover them too.
+		// stopTyping runs after the leftover loop, immediately
+		// before the main reply is sent last; the deferred
+		// stopTyping covers the panic path.
 
 		// sendTurnResult is the reply tail shared by the main
 		// turn and every leftover turn below: an error becomes
@@ -899,9 +947,58 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 		// sendTurnResult returns whether MEDIA actually
 		// delivered audio with this reply (P2-2): the
 		// voice-reply guard keys on delivery, not tag presence.
+		//
+		// forceFresh makes every final land as a fresh message
+		// even without a card. It is set after the leftover
+		// loop when leftover results exist (card-UX fix round
+		// 2, P2-A): fresh-last used to be gated on cardCreated
+		// alone, so without a card the finals edited streamed
+		// messages in place — and edits do not move a message.
+		// A leftover that streamed past the first-flush gate
+		// while the main turn did not left its final ABOVE the
+		// main final sent fresh after it: send order right,
+		// visual order wrong. With leftovers, main and
+		// leftover finals all go fresh, in order.
+		forceFresh := false
 		sendTurnResult := func(reply string, stats *core.TurnStats, herr error, stream *replyStreamer) bool {
 			if herr != nil {
+				// Max-steps wrap-up (card-UX fix): deliver the
+				// partial findings as the last fresh message
+				// instead of a bare "max steps exceeded" that
+				// throws the turn's work away. The error itself
+				// already reached the turn log/stats upstream —
+				// outcome honesty is unchanged, only the user
+				// message carries the findings.
+				var maxErr *core.MaxStepsError
+				if errors.As(herr, &maxErr) {
+					if summary := maxErr.PartialSummary(); summary != "" {
+						text := "⏱ Step budget শেষ — partial findings:\n\n" + summary +
+							"\n\n⚠️ Turn stopped at max steps. 'continue' বললে এখান থেকে আবার শুরু করব।"
+						if stats != nil {
+							text += "\n\n" + FormatFooter(stats)
+						}
+						stream.retireToPointer()
+						g.sendFinalReply(ctx, chatID, "max-steps partial findings", text)
+						return false
+					}
+				}
 				msg := userErrorMessage(herr)
+				if cardCreated() || forceFresh {
+					// Final message LAST, fresh (card-UX fix):
+					// the card (and any approval cards) landed
+					// after the early streamed message, so an
+					// in-place final edit would bury the
+					// outcome. Partial text rides along in the
+					// fresh message; the early message becomes
+					// a pointer.
+					text := msg
+					if partial := stream.partialText(); partial != "" {
+						text = partial + "\n\n⚠️ " + msg
+					}
+					stream.retireToPointer()
+					g.sendFinalReply(ctx, chatID, "error reply", text)
+					return false
+				}
 				// Mid-stream failure: the streamed message's
 				// final state is partial text + this note
 				// (finishError); with no partial it declines
@@ -915,7 +1012,23 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 			if reply == "" {
 				// Suppressed reply (owner cancel): mark any
 				// already-visible partial stopped; nothing
-				// shown means nothing sent, as before.
+				// shown means nothing sent, as before. With a
+				// card, the stopped note lands fresh-last
+				// after the card (card-UX fix round 1), not as
+				// an in-place edit buried above it. forceFresh
+				// alone (leftovers exist, no card, no partial)
+				// must not conjure a stopped note for a turn
+				// that showed nothing (fix round 3, P3).
+				partial := stream.partialText()
+				if cardCreated() || (forceFresh && strings.TrimSpace(partial) != "") {
+					text := "⏹ (stopped)"
+					if partial != "" {
+						text = partial + "\n\n" + text
+					}
+					stream.retireToPointer()
+					g.sendFinalReply(ctx, chatID, "stopped reply", text)
+					return false
+				}
 				stream.finishStopped()
 				return false
 			}
@@ -926,8 +1039,19 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 			if report != "" {
 				reply += "\n\n" + report
 			}
-			// Final edit of the streamed message when one
-			// exists (chunk 1; later chunks as new messages —
+			if cardCreated() || forceFresh {
+				// Final reply LAST as a fresh message (card-UX
+				// fix): stopTyping already did the card's
+				// final edit, so this send is the last thing
+				// in the chat — never buried above the card
+				// or approval messages. The early streamed
+				// message (if any) retires to a pointer.
+				stream.retireToPointer()
+				g.sendFinalReply(ctx, chatID, "final reply", reply)
+				return audioDelivered
+			}
+			// No card: final edit of the streamed message when
+			// one exists (chunk 1; later chunks as new messages —
 			// the whole-path split); otherwise, or when the
 			// final edit failed, the whole reply as a new
 			// message, exactly as before streaming (P2-3).
@@ -957,6 +1081,22 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 		// redirect ack is only honest when that cancel lands.
 		// The hook drains (returns and clears), so a
 		// well-behaved hook can never make this loop spin.
+		//
+		// Leftover results are COLLECTED, not sent inside the
+		// loop (card-UX fix round 1, P2-3): sending a leftover
+		// final here buried it under the main reply sent after,
+		// and the still-open child sink could create/edit the
+		// card after that leftover final. Instead: run every
+		// leftover, close the sink, flush the card's final edit,
+		// send the MAIN reply, then the leftover replies in
+		// order — newest last, nothing after the last final.
+		type leftoverResult struct {
+			reply  string
+			stats  *core.TurnStats
+			err    error
+			stream *replyStreamer
+		}
+		var leftoverResults []leftoverResult
 		for {
 			leftovers := g.steerLeftoversFor(chatID)
 			if len(leftovers) == 0 {
@@ -977,14 +1117,42 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 				lfStream.onMessageID = busySt.noteMessageID
 				curStream = lfStream
 				panicStream = lfStream
-				lreply, lstats, lerr := handler(lfCtx, chatID, lf.Text, nil, emit)
-				lfCancel()
+				// A panic inside a leftover handler becomes
+				// that leftover's error result (card-UX fix
+				// round 2): unwinding to handleTurn's recover
+				// lost the main reply and every earlier
+				// leftover reply — only the apology went out —
+				// and left the main streamer's ticker running.
+				// Collected results still deliver in order,
+				// this leftover's apology last among them, and
+				// sendTurnResult finalises every streamer.
+				lreply, lstats, lerr := func() (lr string, ls *core.TurnStats, le error) {
+					defer lfCancel()
+					defer func() {
+						if r := recover(); r != nil {
+							g.logf("telegram poll: leftover handler panic for chat %d: %v", chatID, r)
+							lr, ls = "", nil
+							if rerr, ok := r.(error); ok {
+								le = rerr
+							} else {
+								le = fmt.Errorf("%v", r)
+							}
+						}
+					}()
+					return handler(lfCtx, chatID, lf.Text, nil, emit)
+				}()
 				curStream = mainStream
 				panicStream = mainStream
-				sendTurnResult(lreply, lstats, lerr, lfStream)
+				leftoverResults = append(leftoverResults, leftoverResult{lreply, lstats, lerr, lfStream})
 			}
 		}
+		// Close the child sink before the card's final edit and
+		// ANY final reply: nothing a still-running child does
+		// from here can create/edit the card after an answer
+		// (card-UX fix round 1).
+		closeSink()
 		stopTyping()
+		forceFresh = len(leftoverResults) > 0
 		audioDelivered := sendTurnResult(reply, stats, herr, mainStream)
 		// Voice-origin turn (M-J2): with /voice on for this chat
 		// and a synthesizer wired, the reply is also spoken
@@ -992,9 +1160,13 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 		// and never loses the text on failure. It runs under
 		// turnCtx so a busy interrupt cancels synthesis too,
 		// and under the per-chat lock so the audio cannot be
-		// overtaken by the next turn's reply.
+		// overtaken by the next turn's reply. It goes before
+		// the leftover finals so the newest text stays last.
 		if voiceOrigin && herr == nil && reply != "" {
 			g.sendVoiceReply(turnCtx, chatID, reply, audioDelivered)
+		}
+		for _, lr := range leftoverResults {
+			sendTurnResult(lr.reply, lr.stats, lr.err, lr.stream)
 		}
 	}
 

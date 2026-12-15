@@ -826,7 +826,10 @@ func TestBusySteerLeftoversRunAsTurns(t *testing.T) {
 	h.fake.enqueue(busyMsg(1, "first"))
 	h.waitTurns(2)
 	// The leftover runs through the same handler (with its own
-	// update id in ctx) and its reply lands before the main reply.
+	// update id in ctx); replies land main first, leftover last
+	// (card-UX fix round 1: newest final last, sink closed before
+	// any final — the old leftover-before-main order buried the
+	// leftover reply under the main one).
 	h.waitSent("reply-leftover text")
 	h.waitSent("reply-first")
 	h.waitOffset(2)
@@ -836,8 +839,8 @@ func TestBusySteerLeftoversRunAsTurns(t *testing.T) {
 	if got := h.turnIDsSnapshot(); len(got) != 2 || got[0] != 1 || got[1] != 99 {
 		t.Errorf("turn update ids = %v, want [1 99]", got)
 	}
-	if got := h.sentTexts(); len(got) != 2 || got[0] != "reply-leftover text" || got[1] != "reply-first" {
-		t.Errorf("sent = %q, want [reply-leftover text reply-first] (leftover reply before the main reply)", got)
+	if got := h.sentTexts(); len(got) != 2 || got[0] != "reply-first" || got[1] != "reply-leftover text" {
+		t.Errorf("sent = %q, want [reply-first reply-leftover text] (main reply first, leftover last)", got)
 	}
 }
 

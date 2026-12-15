@@ -330,3 +330,23 @@ func (s *replyStreamer) finishStopped() {
 		s.g.sendFinalReply(s.ctx, s.chatID, "stopped reply", text)
 	}
 }
+
+// retireToPointer ends streaming and, when a streamed message is
+// visible, edits it down to a short pointer. It is the card-UX
+// final-reply-last path: when a terminal card exists, the final
+// reply is sent as a FRESH message after the card's final edit —
+// editing the early streamed message in place would leave the
+// answer buried above the card/approval messages that landed after
+// it. The pointer keeps the early message honest (it was a partial)
+// without duplicating the full answer above the card.
+func (s *replyStreamer) retireToPointer() {
+	s.mu.Lock()
+	s.stopLocked()
+	msgID, broken, shown := s.msgID, s.broken, s.shown
+	s.mu.Unlock()
+	const pointer = "⬇️ Final answer below."
+	if msgID == 0 || broken || shown == pointer {
+		return
+	}
+	_ = s.g.EditMessageTextPlain(s.ctx, s.chatID, msgID, pointer) // best-effort; the fresh final reply follows regardless
+}

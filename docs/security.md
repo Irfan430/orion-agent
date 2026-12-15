@@ -331,6 +331,48 @@ the owner gate — the exact proposal preview the owner signs,
 the audit log, and forget. Only the refusal category is ever
 recorded, never the content.
 
+## Display redaction (terminal card / partials) — documented residual
+
+Model/tool-derived text shown to the user (Telegram terminal
+card, max-steps partial findings, Discord replies) passes
+`security.RedactDisplayText` on top of `RedactSecrets`:
+credential-file paths and credential assignments are redacted
+even when the value itself is not secret-shaped. The assignment
+scanner is structural (card-UX fix rounds 5–6): an identifier
+whose **final** segment — after digit/version-suffix stripping,
+boundary-less fused suffixes included (`encryptionkey`,
+`githubtoken`) — is a credential word (`token`, `key`,
+`secret`, `cookie`, `password`, `authorization`), followed by
+an assignment separator (wrappers, bracket indexes and
+whitespace between name and separator included), has its value
+redacted. A non-final credential segment is prose and passes
+through (`auth_tokens: 5`, `access_token_expiry:`).
+
+**Documented residual (freeze line, 2026-12-15):** spellings
+outside that shape can still leak a value that is not itself
+secret-shaped (`RedactSecrets` still catches API-key-shaped
+values wherever they appear):
+
+- a credential word that is not the final segment
+  (`token_value:`, `secret_data:`, `password_hash:`);
+- a synonym outside the credential-segment set (`pwd:`,
+  `credential:`, `auth:`, `bearer:`, `otp:`, `dsn:`);
+- prose with no assignment separator (`the token is …`,
+  `token -> …`);
+- split/obfuscated spellings of the name itself (`tok en:`,
+  `t.o.k.e.n:`).
+
+Six card-UX fix rounds each found new leak spellings under
+adversarial re-review — the same unbounded free-form pattern as
+the M-I1/J4/C freezes. The structural scanner is the accepted
+shape; chasing further spellings is enumeration and is frozen.
+No further spelling round without a genuinely new mechanism.
+The mitigation is layered: secret-shaped values are caught by
+`RedactSecrets` regardless of label, credential paths are
+redacted, and the card/partials are a display surface — the
+underlying tool gates (denylist, sandbox, owner approval) do
+not depend on display redaction.
+
 ## Safety
 
 See [SECURITY.md](../SECURITY.md). The short version: one canonical

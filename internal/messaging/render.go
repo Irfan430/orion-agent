@@ -1,9 +1,13 @@
-// Package messaging — the Hermes-style Telegram "terminal" card.
+// Package messaging — the Telegram "terminal" card.
 //
-// One card message per agent turn. Each tool call is an entry; the
-// gateway creates the card lazily on the first ToolCallStarted event
-// and edits it in place as the turn progresses. This file is pure
-// rendering: no network, no token.
+// One card message per agent turn — subagent child activity folds
+// into the parent card, never a per-child card. The gateway creates
+// the card lazily on the first ToolCallStarted event and edits it in
+// place as the turn progresses. Rendering is capped/collapsed
+// (card-UX fix, owner FAILED row 2026-12-14): header counts, an
+// "earlier calls" line, only the last few tools, one line per tool —
+// no raw Shell blockquote blocks, however tool-heavy the turn. This
+// file is pure rendering: no network, no token.
 //
 // Safety: every model/tool-derived string is passed through
 // RedactDisplayText (secrets + credential-file paths) and then HTML
@@ -13,6 +17,8 @@ package messaging
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -20,6 +26,7 @@ import (
 
 	"github.com/irfan/orion/internal/core"
 	"github.com/irfan/orion/internal/model"
+	"github.com/irfan/orion/internal/tools"
 )
 
 // TurnFunc runs one user turn. images carries any photo attached to
@@ -96,8 +103,21 @@ const (
 	maxSummaryRunes = 60
 )
 
-// cardHeader is the first line of every card.
+// maxStoredDisplayRunes caps a display string at ingestion: render
+// never shows more than 200 runes of it, so storing an unbounded
+// model-supplied command/path only wastes memory and group-compare
+// time (card-UX fix round 1).
+const maxStoredDisplayRunes = 512
+
+// cardHeader is the first line of every card; a card with tool
+// entries appends its counts ("· 59 tools · 1 failed · 3 subagent").
 const cardHeader = "💻 <b>terminal</b>"
+
+// maxCardGroups caps how many tool groups a card shows: the last
+// maxCardGroups, with everything older collapsed into one
+// "… N earlier tool calls" line. A 59-tool turn is a short card,
+// not a wall (card-UX fix).
+const maxCardGroups = 8
 
 // cardEntry is one tool call in a turn.
 type cardEntry struct {
@@ -109,10 +129,17 @@ type cardEntry struct {
 	// failed reports whether it carried an error.
 	finished bool
 	failed   bool
-	// rawArgs is the raw JSON arguments string, used to match a
-	// ToolCallFinished event to the entry its ToolCallStarted event
-	// created.
-	rawArgs string
+	// argsHash is a bounded fingerprint (SHA-256 hex) of the raw
+	// JSON arguments, used to match a ToolCallFinished event to
+	// the entry its ToolCallStarted event created. The raw string
+	// itself is model-supplied and unbounded — storing it per
+	// entry held megabytes for a huge-argument turn (card-UX fix
+	// round 2); the fingerprint still distinguishes calls whose
+	// arguments differ only far into a huge string.
+	argsHash string
+	// child marks a subagent child's tool call, forwarded into the
+	// parent card (rendered with a ↳ prefix, counted separately).
+	child bool
 }
 
 // TerminalCard accumulates the entries for one turn and renders the
@@ -141,7 +168,7 @@ func (c *TerminalCard) Add(ev core.ProgressEvent) {
 		display := "history nearly full — auto-compaction approaching"
 		failed := false
 		if ev.Err != nil {
-			display = RedactDisplayText(ev.Err.Error())
+			display = singleLineDisplay(RedactDisplayText(ev.Err.Error()))
 			failed = true
 		}
 		c.entries = append(c.entries, cardEntry{
@@ -158,15 +185,25 @@ func (c *TerminalCard) Add(ev core.ProgressEvent) {
 		})
 	case core.EventToolCallStarted:
 		c.entries = append(c.entries, cardEntry{
-			toolName: ev.ToolName,
+			// Bound the echoed name at ingestion (card-UX fix
+			// round 1): a model-supplied 5,000-rune tool name
+			// rendered a 5,032-rune card past the 4000 budget
+			// because only the display text was truncated.
+			// BoundEchoedName also redacts and replaces
+			// non-printables (newline fake-line injection via
+			// the name). Started/finished bound identically,
+			// so matching below still pairs them.
+			toolName: tools.BoundEchoedName(ev.ToolName),
 			display:  entryDisplay(ev.ToolName, ev.Arguments),
-			rawArgs:  ev.Arguments,
+			argsHash: argsFingerprint(ev.Arguments),
+			child:    ev.Child,
 		})
 	case core.EventToolCallFinished:
 		// Match the most recent unfinished entry for this tool call.
+		boundedName := tools.BoundEchoedName(ev.ToolName)
 		for i := len(c.entries) - 1; i >= 0; i-- {
 			e := &c.entries[i]
-			if !e.finished && e.toolName == ev.ToolName && e.rawArgs == ev.Arguments {
+			if !e.finished && e.toolName == boundedName && e.argsHash == argsFingerprint(ev.Arguments) && e.child == ev.Child {
 				e.finished = true
 				e.failed = ev.Err != nil
 				return
@@ -176,19 +213,40 @@ func (c *TerminalCard) Add(ev core.ProgressEvent) {
 		// mid-turn): record the call so the failure is still visible.
 		if ev.Err != nil {
 			c.entries = append(c.entries, cardEntry{
-				toolName: ev.ToolName,
+				toolName: boundedName,
 				display:  entryDisplay(ev.ToolName, ev.Arguments),
-				rawArgs:  ev.Arguments,
+				argsHash: argsFingerprint(ev.Arguments),
 				finished: true,
 				failed:   true,
+				child:    ev.Child,
 			})
 		}
 	}
 }
 
+// argsFingerprint returns the bounded match key for a raw
+// arguments string (see cardEntry.argsHash).
+func argsFingerprint(args string) string {
+	sum := sha256.Sum256([]byte(args))
+	return hex.EncodeToString(sum[:])
+}
+
+// singleLineDisplay collapses all whitespace runs (newlines
+// included) to single spaces and caps the stored length: a
+// display string must never inject fake card lines (a query
+// containing "\n💻 terminal · 0 tools" rendered as a second
+// header — card-UX fix round 1).
+func singleLineDisplay(s string) string {
+	return truncateRunes(strings.Join(strings.Fields(s), " "), maxStoredDisplayRunes)
+}
+
 // entryDisplay extracts the human-readable summary for a tool call
 // from its JSON arguments and redacts it for display.
 func entryDisplay(toolName, argsJSON string) string {
+	return singleLineDisplay(entryDisplayRaw(toolName, argsJSON))
+}
+
+func entryDisplayRaw(toolName, argsJSON string) string {
 	args := parseArgs(argsJSON)
 	switch {
 	case isShellTool(toolName):
@@ -250,13 +308,19 @@ func argSummary(argsJSON string) string {
 }
 
 // truncateRunes shortens s to at most n runes, appending "…" when it
-// truncates. Rune-based, so multi-byte text is never split mid-rune.
+// truncates. The ellipsis counts inside the budget (keeping n
+// runes and appending it returned n+1 — same bug class as core's
+// capRunes, card-UX fix round 2; toast callers cap at Telegram's
+// 200). Rune-based, so multi-byte text is never split mid-rune.
 func truncateRunes(s string, n int) string {
 	r := []rune(s)
 	if len(r) <= n {
 		return s
 	}
-	return string(r[:n]) + "…"
+	if n <= 0 {
+		return ""
+	}
+	return string(r[:n-1]) + "…"
 }
 
 // escapeHTML escapes &, <, > in model/tool-derived text before it is
@@ -291,8 +355,12 @@ func renderEntry(e cardEntry, maxDisplay int) string {
 	}
 	switch {
 	case isShellTool(e.toolName):
+		// One line, never a blockquote block: a tool-heavy turn
+		// rendered as stacked Shell blocks flooded the chat and
+		// buried the answer (card-UX fix). The command itself is
+		// still shown, redacted and truncated, inline.
 		cmd := trunc(e.display, maxCommandRunes)
-		return "<blockquote><b>Shell</b>  &lt;/&gt;\n<code>" + escapeHTML(cmd) + "</code></blockquote>"
+		return "🖥 <code>" + escapeHTML(cmd) + "</code>"
 	case e.toolName == "file_write":
 		return "✍️ Writing " + escapeHTML(trunc(e.display, maxPathRunes))
 	case e.toolName == "file_edit":
@@ -334,7 +402,7 @@ func (c *TerminalCard) groupEntries() []cardGroup {
 	for _, e := range c.entries {
 		if n := len(groups); n > 0 {
 			last := &groups[n-1]
-			if last.entry.toolName == e.toolName && last.entry.display == e.display && last.entry.failed == e.failed {
+			if last.entry.toolName == e.toolName && last.entry.display == e.display && last.entry.failed == e.failed && last.entry.child == e.child {
 				last.count++
 				continue
 			}
@@ -348,39 +416,90 @@ func (c *TerminalCard) groupEntries() []cardGroup {
 // the call failed, and a "(×N)" line when N > 1.
 func renderGroup(g cardGroup, maxDisplay int) string {
 	s := renderEntry(g.entry, maxDisplay)
+	if g.entry.child {
+		s = "↳ " + s
+	}
 	if g.entry.failed {
 		s += " — failed"
 	}
 	if g.count > 1 {
-		s += fmt.Sprintf("\n(×%d)", g.count)
+		s += fmt.Sprintf(" (×%d)", g.count)
 	}
 	return s
+}
+
+// header renders the card's first line: the bare header for an
+// empty/compaction-only card, else header + counts (total tools,
+// failed, subagent child calls) so a collapsed card still says how
+// much work happened.
+func (c *TerminalCard) header() string {
+	tools, failed, child := 0, 0, 0
+	for _, e := range c.entries {
+		if e.toolName == "compaction" {
+			continue
+		}
+		tools++
+		if e.failed {
+			failed++
+		}
+		if e.child {
+			child++
+		}
+	}
+	if tools == 0 {
+		return cardHeader
+	}
+	h := fmt.Sprintf("%s · %d tools", cardHeader, tools)
+	if failed > 0 {
+		h += fmt.Sprintf(" · %d failed", failed)
+	}
+	if child > 0 {
+		h += fmt.Sprintf(" · %d subagent", child)
+	}
+	return h
 }
 
 // IsEmpty reports whether the card has no entries yet.
 func (c *TerminalCard) IsEmpty() bool { return len(c.entries) == 0 }
 
 // Render returns the full card HTML. An empty card renders just the
-// header. Output is capped at 4000 runes (Telegram's limit is 4096):
-// the oldest entries are dropped first so the newest entries survive,
-// and a single entry that alone exceeds the budget gets its display
-// text truncated further. Work is rune-based throughout, so multi-byte
-// text is never split.
+// header. At most the last maxCardGroups tool groups show; older
+// calls collapse into one "… N earlier tool calls" line under the
+// counted header (card-UX fix). Output is also capped at 4000 runes
+// (Telegram's limit is 4096): shown groups drop oldest-first into
+// the earlier count, and a single entry that alone exceeds the
+// budget gets its display text truncated further. Work is
+// rune-based throughout, so multi-byte text is never split.
 func (c *TerminalCard) Render() string {
 	groups := c.groupEntries()
-	renderAll := func(gs []cardGroup, maxDisplay int) string {
-		parts := make([]string, 0, len(gs)+1)
-		parts = append(parts, cardHeader)
+	earlier := 0
+	if len(groups) > maxCardGroups {
+		for _, g := range groups[:len(groups)-maxCardGroups] {
+			earlier += g.count
+		}
+		groups = groups[len(groups)-maxCardGroups:]
+	}
+	renderAll := func(gs []cardGroup, earlier int, maxDisplay int) string {
+		parts := make([]string, 0, len(gs)+2)
+		parts = append(parts, c.header())
+		if earlier > 0 {
+			noun := "tool calls"
+			if earlier == 1 {
+				noun = "tool call"
+			}
+			parts = append(parts, fmt.Sprintf("… %d earlier %s", earlier, noun))
+		}
 		for _, g := range gs {
 			parts = append(parts, renderGroup(g, maxDisplay))
 		}
 		return strings.Join(parts, "\n")
 	}
-	out := renderAll(groups, -1)
-	// Drop the oldest groups until the card fits.
+	out := renderAll(groups, earlier, -1)
+	// Drop the oldest shown groups until the card fits.
 	for len([]rune(out)) > maxCardRunes && len(groups) > 1 {
+		earlier += groups[0].count
 		groups = groups[1:]
-		out = renderAll(groups, -1)
+		out = renderAll(groups, earlier, -1)
 	}
 	// One group left and still over budget: shrink its display text.
 	if len([]rune(out)) > maxCardRunes && len(groups) == 1 {
@@ -388,13 +507,13 @@ func (c *TerminalCard) Render() string {
 		lo, hi := 0, len([]rune(groups[0].entry.display))
 		for lo < hi {
 			mid := (lo + hi + 1) / 2
-			if len([]rune(renderAll(groups, mid))) <= maxCardRunes {
+			if len([]rune(renderAll(groups, earlier, mid))) <= maxCardRunes {
 				lo = mid
 			} else {
 				hi = mid - 1
 			}
 		}
-		out = renderAll(groups, lo)
+		out = renderAll(groups, earlier, lo)
 	}
 	return out
 }

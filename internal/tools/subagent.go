@@ -202,7 +202,10 @@ func (t *subagentSpawnTool) Execute(ctx context.Context, args json.RawMessage) (
 	// chat that spawned it. No approval context (CLI-driven
 	// use) means chatID 0 — unattributed, never swept.
 	chatID, _, _ := permissions.ApprovalContextFrom(ctx)
-	id, err := t.set.mgr.SpawnForChat(chatID, brief, time.Duration(timeoutSeconds)*time.Second)
+	// Card-UX fix: forward the parent turn's progress sink (when
+	// the channel installed one, e.g. Telegram) so child tool
+	// activity folds into the parent's terminal card.
+	id, err := t.set.mgr.SpawnForChatWithProgress(chatID, brief, time.Duration(timeoutSeconds)*time.Second, subagent.ProgressFromContext(ctx))
 	if err != nil {
 		return "", mapManagerError(t.Name(), err)
 	}

@@ -138,8 +138,12 @@ type outcome struct {
 // waiter then folds the late usage into the dead-letter ledger
 // instead of writing onto an entry no reader can reach (F-A8-P2-1).
 type taskEntry struct {
-	task      Task
-	exec      Executor
+	task Task
+	exec Executor
+	// progress is the parent turn's child-activity sink (card-UX
+	// fix), nil when the spawn carried none. Installed on the
+	// executor ctx by runTask.
+	progress  ProgressFunc
 	status    Status
 	startedAt time.Time
 	cancel    context.CancelFunc
@@ -271,6 +275,17 @@ func (m *Manager) Spawn(brief string, timeout time.Duration) (string, error) {
 // (Audit 5 F-A5-7 attribution): the per-chat sweep charges a
 // finished task only to the chat that spawned it.
 func (m *Manager) SpawnForChat(chatID int64, brief string, timeout time.Duration) (string, error) {
+	return m.SpawnForChatWithProgress(chatID, brief, timeout, nil)
+}
+
+// SpawnForChatWithProgress is SpawnForChat plus the parent turn's
+// progress sink (card-UX fix): the executor receives it on the task
+// context (ProgressFromContext) and forwards child tool activity
+// into the parent's terminal card. The task context stays detached
+// from the parent turn (Background + timeout, as before) — only
+// the sink func crosses, and the sink owner drops events once the
+// parent's final reply is sent.
+func (m *Manager) SpawnForChatWithProgress(chatID int64, brief string, timeout time.Duration, progress ProgressFunc) (string, error) {
 	if strings.TrimSpace(brief) == "" {
 		return "", errors.New("subagent: brief must not be empty")
 	}
@@ -306,6 +321,7 @@ func (m *Manager) SpawnForChat(chatID int64, brief string, timeout time.Duration
 	entry := &taskEntry{
 		task:      Task{ID: id, Brief: brief, Timeout: timeout, CreatedAt: now, ChatID: chatID},
 		exec:      exec,
+		progress:  progress,
 		status:    StatusRunning,
 		startedAt: now,
 		cancel:    cancel,
@@ -608,6 +624,9 @@ func (m *Manager) runTask(entry *taskEntry, ctx context.Context, cancel context.
 		defer cancel()
 	}
 
+	if entry.progress != nil {
+		ctx = WithProgress(ctx, entry.progress)
+	}
 	ch := make(chan outcome, 1)
 	go func() {
 		defer func() {

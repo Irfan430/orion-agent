@@ -106,7 +106,8 @@ func TestSubagentExecutorRealChildLoop(t *testing.T) {
 
 // TestSubagentExecutorPropagatesMaxStepsError: when the child exhausts
 // its step budget, the executor returns the MaxStepsError as the
-// error — never as output.
+// error (status stays failed) and the child's partial findings as
+// output (card-UX fix) — the parent must not lose the child's work.
 func TestSubagentExecutorPropagatesMaxStepsError(t *testing.T) {
 	childProv := &scriptedProvider{
 		name: "child",
@@ -124,8 +125,8 @@ func TestSubagentExecutorPropagatesMaxStepsError(t *testing.T) {
 	}
 	exec := newSubagentExecutor(childProv, testSubagentConfig(2), nil, nil, nil, nil, nil, nil, nil)
 	out, _, err := exec(context.Background(), "loop forever")
-	if out != "" {
-		t.Fatalf("output = %q, want empty when the child errors", out)
+	if !strings.Contains(out, "Partial findings") || !strings.Contains(out, "calculator") {
+		t.Fatalf("output = %q, want partial findings naming the tools run", out)
 	}
 	if err == nil {
 		t.Fatal("executor error = nil, want MaxStepsError")

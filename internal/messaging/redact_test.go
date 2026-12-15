@@ -83,6 +83,38 @@ func TestRedactDisplayTextSecrets(t *testing.T) {
 	}
 }
 
+// TestRedactDisplayTextHeaderForms pins the header spellings the
+// card-UX re-review found leaking (fix round 2, P2-B): X-Api-Key:
+// colon form and Authorization= equals form, quoted and JSON
+// variants included. The shared leaf (internal/security) serves
+// the card, PartialSummary and Discord, so one pin here plus the
+// core pin cover every surface.
+func TestRedactDisplayTextHeaderForms(t *testing.T) {
+	const secret = "abcdefgh1234secret"
+	for _, in := range []string{
+		"X-Api-Key: " + secret,
+		"x-api-key: " + secret,
+		`curl -H "X-Api-Key: ` + secret + `" https://example.com`,
+		`{"X-Api-Key": "` + secret + `"}`,
+		"Authorization=Token " + secret,
+		"Authorization = Bearer " + secret,
+		"X-Api-Key=" + secret,
+	} {
+		got := RedactDisplayText(in)
+		if strings.Contains(got, secret) {
+			t.Errorf("RedactDisplayText(%q) = %q, header value leaked", in, got)
+		}
+		if !strings.Contains(got, "[redacted]") {
+			t.Errorf("RedactDisplayText(%q) = %q, want [redacted]", in, got)
+		}
+	}
+	// Prose naming a header without a value assignment is not a
+	// credential and passes through.
+	if in := "Authorization is required for this endpoint"; RedactDisplayText(in) != in {
+		t.Errorf("RedactDisplayText(%q) = %q, want unchanged", in, RedactDisplayText(in))
+	}
+}
+
 // TestRedactDisplayTextCardIntegration verifies the renderer never
 // shows the Hermes leak even when the model emits it as a command.
 func TestRedactDisplayTextCardIntegration(t *testing.T) {

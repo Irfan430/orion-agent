@@ -45,11 +45,12 @@ func TestTerminalCardEmptyRendersHeader(t *testing.T) {
 	}
 }
 
-// TestTerminalCardShellEntry verifies the Shell block shape.
+// TestTerminalCardShellEntry verifies the one-line shell shape
+// (card-UX fix: no blockquote Shell blocks).
 func TestTerminalCardShellEntry(t *testing.T) {
 	var c TerminalCard
 	c.Add(started("shell_exec", mustJSONArgs(t, "command", "echo hello")))
-	want := cardHeader + "\n<blockquote><b>Shell</b>  &lt;/&gt;\n<code>echo hello</code></blockquote>"
+	want := cardHeader + " · 1 tools\n🖥 <code>echo hello</code>"
 	if got := c.Render(); got != want {
 		t.Fatalf("card = %q, want %q", got, want)
 	}
@@ -79,24 +80,25 @@ func TestTerminalCardEscaping(t *testing.T) {
 	}
 }
 
-// TestTerminalCardCommandTruncation verifies a long command is cut to
-// 60 runes plus "…".
+// TestTerminalCardCommandTruncation verifies a long command is cut
+// to 60 runes total, ellipsis included (fix round 2: the ellipsis
+// used to ride on top of the budget, rendering 61).
 func TestTerminalCardCommandTruncation(t *testing.T) {
 	var c TerminalCard
 	long := strings.Repeat("x", 100)
 	c.Add(started("shell_exec", mustJSONArgs(t, "command", long)))
 	got := c.Render()
-	want := strings.Repeat("x", 60) + "…"
+	want := strings.Repeat("x", 59) + "…"
 	if !strings.Contains(got, "<code>"+want+"</code>") {
-		t.Fatalf("card = %q, want command truncated to 60 runes + …", got)
+		t.Fatalf("card = %q, want command truncated to 59 runes + … (60 total)", got)
 	}
 	// Multi-byte truncation must not split a rune: 100 Bengali chars.
 	var c2 TerminalCard
 	bn := strings.Repeat("অ", 100)
 	c2.Add(started("shell_exec", mustJSONArgs(t, "command", bn)))
 	got2 := c2.Render()
-	if !strings.Contains(got2, strings.Repeat("অ", 60)+"…") {
-		t.Fatalf("card = %q, want 60 Bengali runes + …", got2)
+	if !strings.Contains(got2, strings.Repeat("অ", 59)+"…") {
+		t.Fatalf("card = %q, want 59 Bengali runes + … (60 total)", got2)
 	}
 	if !utf8.ValidString(got2) {
 		t.Fatalf("card is not valid UTF-8: %q", got2)

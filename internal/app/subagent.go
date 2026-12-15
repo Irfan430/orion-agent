@@ -46,8 +46,11 @@
 // Usage: the factory installs a temporary event handler on the child
 // (SetEventHandler is per-agent) capturing the TurnFinished event's
 // Usage.TotalTokens, and returns it as subagent.Usage. The child's
-// final error is propagated as the error — including MaxStepsError,
-// which is returned as err, never as output.
+// final error is propagated as the error — including MaxStepsError.
+// A max-steps child also returns its partial findings as output
+// (card-UX fix): the parent model reads them from the failed
+// result payload instead of losing the child's work; the status
+// still records failed, never done.
 package app
 
 import (
@@ -349,9 +352,25 @@ func newSubagentExecutor(provider model.Provider, cfg *config.Config, typedSrc *
 		// child.Run, so reading `captured` after Run returns is
 		// ordered after the write.
 		var captured int
+		// Card-UX fix: forward child TOOL activity to the parent
+		// turn's progress sink, where it folds into the parent's
+		// one terminal card. Text/step/turn events never forward
+		// (they would corrupt the parent's reply stream); a nil
+		// sink (CLI/scheduled spawns) forwards nothing, as before.
+		progress := subagent.ProgressFromContext(ctx)
 		child.SetEventHandler(func(ev core.ProgressEvent) {
-			if ev.Kind == core.EventTurnFinished {
+			switch ev.Kind {
+			case core.EventTurnFinished:
 				captured = ev.Usage.TotalTokens
+			case core.EventToolCallStarted, core.EventToolCallFinished:
+				if progress != nil {
+					progress(subagent.ProgressEvent{
+						ToolName:  ev.ToolName,
+						Arguments: ev.Arguments,
+						Finished:  ev.Kind == core.EventToolCallFinished,
+						Failed:    ev.Err != nil,
+					})
+				}
 			}
 		})
 		// The child turn must NOT inherit the parent's Telegram
@@ -371,7 +390,18 @@ func newSubagentExecutor(provider model.Provider, cfg *config.Config, typedSrc *
 		// turn's own error (if any) is what the caller needs.
 		_ = child.Shutdown()
 		// The child's final error propagates as the error,
-		// including MaxStepsError — never as output.
+		// including MaxStepsError. A max-steps child additionally
+		// returns its partial findings as output (card-UX fix) so
+		// the parent can use what the child found; the recorded
+		// status stays failed via runErr.
+		if out == "" && runErr != nil {
+			var maxErr *core.MaxStepsError
+			if errors.As(runErr, &maxErr) {
+				if summary := maxErr.PartialSummary(); summary != "" {
+					out = "Partial findings (subagent hit max steps):\n" + summary
+				}
+			}
+		}
 		return out, subagent.Usage{Tokens: captured}, runErr
 	}
 }

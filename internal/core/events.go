@@ -59,6 +59,13 @@ type ProgressEvent struct {
 	Arguments string
 	// Text is the streamed content chunk (EventTextDelta only).
 	Text string
+	// Child marks a tool event forwarded from a subagent child into
+	// the parent turn's progress feed (card-UX fix): the parent
+	// terminal card renders it as collapsed child activity inside
+	// the ONE parent card — a child never gets a card of its own.
+	// Only tool started/finished events are ever forwarded; child
+	// text/step/turn events never reach the parent feed.
+	Child bool
 	// Duration is set on ToolCallFinished (wall time of that tool run) and
 	// on TurnFinished (wall time of the whole turn).
 	Duration time.Duration

@@ -57,10 +57,24 @@ type streamFake struct {
 	// failFirstEdit makes the first editMessageText call fail with a
 	// "message to edit not found" error, to exercise the fallback.
 	failFirstEdit bool
-	editCalls     int
+	// failAllEdits makes every editMessageText call fail (card-UX
+	// fallback-cap test).
+	failAllEdits bool
+	editCalls    int
 	// notModified makes editMessageText fail with Telegram's
 	// "message is not modified" error.
 	notModified bool
+	// failHTMLSends makes every HTML sendMessage (the terminal
+	// card) fail with HTTP 400; htmlSendAttempts counts them
+	// (card creation-failure cap test).
+	failHTMLSends    bool
+	htmlSendAttempts int
+	// blockFirstHTMLSend, when non-nil, blocks the first HTML
+	// sendMessage until the channel is closed; htmlSendStarted
+	// is signalled (non-blocking) when that send begins
+	// (async card-sync stall test).
+	blockFirstHTMLSend chan struct{}
+	htmlSendStarted    chan struct{}
 }
 
 type streamSent struct {
@@ -87,6 +101,29 @@ func (f *streamFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusBadRequest)
 			fmt.Fprintf(w, `{"ok":false,"description":"bad json"}`)
 			return
+		}
+		if msg.ParseMode == "HTML" {
+			f.mu.Lock()
+			f.htmlSendAttempts++
+			attempt := f.htmlSendAttempts
+			fail := f.failHTMLSends
+			block := f.blockFirstHTMLSend
+			started := f.htmlSendStarted
+			f.mu.Unlock()
+			if fail {
+				w.WriteHeader(http.StatusBadRequest)
+				fmt.Fprint(w, `{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}`)
+				return
+			}
+			if block != nil && attempt == 1 {
+				if started != nil {
+					select {
+					case started <- struct{}{}:
+					default:
+					}
+				}
+				<-block
+			}
 		}
 		f.mu.Lock()
 		f.nextMsgID++
@@ -121,7 +158,7 @@ func (f *streamFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		f.editCalls++
 		call := f.editCalls
-		failFirst := f.failFirstEdit && call == 1
+		failFirst := (f.failFirstEdit && call == 1) || f.failAllEdits
 		notMod := f.notModified
 		if !failFirst && !notMod {
 			f.edits = append(f.edits, e)
@@ -395,12 +432,11 @@ func TestPollStreamCardEndToEnd(t *testing.T) {
 		}
 		return false
 	})
-	// Give the final card edit a moment to land (it precedes the reply,
-	// but the reply wait above can win the race on a fast loopback).
-	waitFor(t, "final card edit", func() bool {
-		_, edits, _ := fake.snapshot()
-		return len(edits) >= 1
-	})
+	// Card sync is async (card-UX fix round 1): the final card
+	// state may arrive as the creation send itself when the
+	// worker coalesces a fast turn, or as a final edit. Either
+	// way it precedes the reply (Flush before final send), so
+	// no extra wait is needed here.
 
 	sent, edits, actions := fake.snapshot()
 
@@ -428,11 +464,10 @@ func TestPollStreamCardEndToEnd(t *testing.T) {
 	} else {
 		finalCard = cardSends[len(cardSends)-1].Text
 	}
-	want := "💻 <b>terminal</b>\n" +
-		"<blockquote><b>Shell</b>  &lt;/&gt;\n<code>echo hello</code></blockquote>\n" +
+	want := "💻 <b>terminal</b> · 5 tools\n" +
+		"🖥 <code>echo hello</code>\n" +
 		"✍️ Writing /home/irfan/bin/pulse.sh\n" +
-		"<blockquote><b>Shell</b>  &lt;/&gt;\n<code>chmod +x ~/bin/pulse.sh &amp;&amp; ~/bin/pulse.sh</code></blockquote>\n" +
-		"(×2)\n" +
+		"🖥 <code>chmod +x ~/bin/pulse.sh &amp;&amp; ~/bin/pulse.sh</code> (×2)\n" +
 		"🧮 17*23+5"
 	if finalCard != want {
 		t.Fatalf("final card = %q, want %q", finalCard, want)
@@ -533,8 +568,24 @@ func TestPollStreamEditFailureFallsBackToFreshCard(t *testing.T) {
 	defer srv.Close()
 	g := newTestGateway(t, srv)
 
-	stats := &core.TurnStats{Provider: "deepseek", Model: "deepseek-chat", Tokens: 10, Steps: 1, Duration: 100 * time.Millisecond}
-	cancel, errCh := runPollStream(t, g, scriptedTurn(stats))
+	// Spaced emits (card-UX fix round 1): async sync coalesces a
+	// fast turn into one creation send with the final render, so
+	// no edit would ever fail. Emit, wait past the throttle so
+	// the card exists, emit more — the final flush then edits,
+	// fails, and must fall back to a fresh card.
+	handler := func(ctx context.Context, chatID int64, text string, images []model.ImageContent, emit func(core.ProgressEvent)) (string, *core.TurnStats, error) {
+		args := mustJSONArgsForTest("command", "echo hello")
+		emit(started("shell_exec", args))
+		emit(finished("shell_exec", args, nil))
+		time.Sleep(cardEditThrottle + 200*time.Millisecond)
+		calc := mustJSONArgsForTest("expression", "17*23+5")
+		emit(started("calculator", calc))
+		emit(finished("calculator", calc, nil))
+		emit(started("calculator", calc))
+		emit(finished("calculator", calc, nil))
+		return "done: 396", nil, nil
+	}
+	cancel, errCh := runPollStream(t, g, handler)
 	defer stopPollStream(t, cancel, errCh)
 
 	waitFor(t, "reply after edit failure", func() bool {
@@ -596,11 +647,24 @@ func TestPollStreamHandlerError(t *testing.T) {
 		return false
 	})
 	sent, edits, _ := fake.snapshot()
-	if len(edits) == 0 {
-		t.Fatal("no card edit after handler error; want a final edit showing the failed state")
+	// Async card sync may coalesce creation+final into one send;
+	// the final card state (last edit, else last card send) must
+	// show the failed marker either way.
+	finalCard := ""
+	if len(edits) > 0 {
+		finalCard = edits[len(edits)-1].Text
+	} else {
+		for _, m := range sent {
+			if m.ParseMode == "HTML" {
+				finalCard = m.Text
+			}
+		}
 	}
-	if last := edits[len(edits)-1].Text; !strings.Contains(last, " — failed") {
-		t.Fatalf("final card edit = %q, want the failed marker", last)
+	if finalCard == "" {
+		t.Fatal("no card after handler error; want a final card showing the failed state")
+	}
+	if !strings.Contains(finalCard, " — failed") {
+		t.Fatalf("final card = %q, want the failed marker", finalCard)
 	}
 	for _, m := range sent {
 		if strings.Contains(m.Text, "Sorry, I hit an error: kaboom") {
