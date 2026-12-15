@@ -168,6 +168,29 @@ func waitProposalStatus(t *testing.T, a *App, id string, want review.Status) rev
 	return p
 }
 
+// waitAuditLog polls the review audit log until it contains
+// needle. Engine.Apply/Reject persist the decided status
+// (Store.Update) BEFORE appending the audit line (AppendLog), so
+// waitProposalStatus can return while the handler goroutine has
+// not appended yet — a single-shot read races that window and
+// flakes under load. The line must still appear; only the
+// waiting is condition-based.
+func waitAuditLog(t *testing.T, dir, needle string) {
+	t.Helper()
+	path := filepath.Join(dir, "review", "review-log.jsonl")
+	deadline := time.Now().Add(10 * time.Second)
+	var logData []byte
+	var err error
+	for time.Now().Before(deadline) {
+		logData, err = os.ReadFile(path)
+		if err == nil && strings.Contains(string(logData), needle) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("audit log missing %s line: %v\n%s", needle, err, logData)
+}
+
 func TestReviewCardE2EApproveApplies(t *testing.T) {
 	a, p, dir, fake := runReviewCardE2E(t, "Approve")
 	decided := waitProposalStatus(t, a, p.ID, review.StatusApplied)
@@ -177,10 +200,7 @@ func TestReviewCardE2EApproveApplies(t *testing.T) {
 	if _, found, err := a.typedStore.Load("Prefers spaces"); err != nil || !found {
 		t.Fatalf("memory not applied (found=%v err=%v)", found, err)
 	}
-	logData, err := os.ReadFile(filepath.Join(dir, "review", "review-log.jsonl"))
-	if err != nil || !strings.Contains(string(logData), `"event":"apply"`) {
-		t.Fatalf("audit log missing apply line: %v\n%s", err, logData)
-	}
+	waitAuditLog(t, dir, `"event":"apply"`)
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		fake.mu.Lock()
@@ -200,8 +220,5 @@ func TestReviewCardE2EDenyAppliesNothing(t *testing.T) {
 	if _, found, _ := a.typedStore.Load("Prefers spaces"); found {
 		t.Fatal("deny applied the memory; want nothing created")
 	}
-	logData, err := os.ReadFile(filepath.Join(dir, "review", "review-log.jsonl"))
-	if err != nil || !strings.Contains(string(logData), `"event":"reject"`) {
-		t.Fatalf("audit log missing reject line: %v\n%s", err, logData)
-	}
+	waitAuditLog(t, dir, `"event":"reject"`)
 }
