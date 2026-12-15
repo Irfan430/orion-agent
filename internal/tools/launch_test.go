@@ -29,6 +29,10 @@ func launchTestTool() *launchTool {
 	lt.startShell = func(ctx context.Context, script string) (int, error) {
 		return 0, errors.New("shell launch not configured in this test")
 	}
+	// Hermetic defaults: no real pid/window state leaks into a
+	// test that does not set these seams itself.
+	lt.pidAlive = func(int) bool { return false }
+	lt.windowScan = func() ([]string, bool) { return nil, false }
 	lt.getenv = func(k string) string {
 		switch k {
 		case "XDG_DATA_HOME":
@@ -177,7 +181,17 @@ func TestLaunchFallsThroughToNextCandidate(t *testing.T) {
 		return 555555, nil
 	}
 	lt.startShell = func(ctx context.Context, script string) (int, error) { return 555555, nil }
-	lt.procScan = func() []launchProc { return []launchProc{{PID: 777, Cmd: "xdg-open https://example.com/"}} }
+	// Baseline is empty; the browser process appears after the
+	// shell fallback starts it (a pre-existing process would be
+	// "already running", not verification of this launch).
+	scans := 0
+	lt.procScan = func() []launchProc {
+		scans++
+		if scans == 1 {
+			return nil
+		}
+		return []launchProc{{PID: 777, Cmd: "firefox https://example.com/"}}
+	}
 
 	args, _ := json.Marshal(map[string]any{"target": "https://example.com/", "kind": "url", "wait_ms": 200})
 	msg, err := lt.Execute(context.Background(), args)
@@ -254,7 +268,11 @@ func TestLaunchUnverifiedSaysDoNotRelaunch(t *testing.T) {
 	lt.readDir = func(string) ([]os.DirEntry, error) { return nil, os.ErrNotExist }
 	lt.lookPath = func(name string) (string, error) { return "/usr/bin/" + name, nil }
 	lt.start = func(cmd string, args []string, extraEnv []string) (int, error) { return 999998, nil }
-	lt.procScan = func() []launchProc { return nil }
+	// A firefox process was already running before this launch,
+	// so the result is unverified (not proof this launch opened
+	// anything), not died: with no baseline match, a started pid
+	// that exits is the snap-death fall-through instead.
+	lt.procScan = func() []launchProc { return []launchProc{{PID: 12345, Cmd: "firefox"}} }
 	args, _ := json.Marshal(map[string]any{"target": "firefox", "kind": "app", "wait_ms": 50})
 	msg, err := lt.Execute(context.Background(), args)
 	if err != nil {
