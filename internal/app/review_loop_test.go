@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -215,12 +216,36 @@ func TestNewSessionFiresReviewTrigger(t *testing.T) {
 	if err := a.NewSession(); err != nil {
 		t.Fatalf("NewSession: %v", err)
 	}
+	var got review.Proposal
 	select {
-	case p := <-delivered:
-		if p.Title != "Prefers spaces" {
-			t.Fatalf("delivered proposal = %+v, want Prefers spaces", p)
+	case got = <-delivered:
+		if got.Title != "Prefers spaces" {
+			t.Fatalf("delivered proposal = %+v, want Prefers spaces", got)
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatalf("no proposal delivered after /new rotation (provider calls=%d)", prov.callCount())
 	}
+	// Drain the async goroutine before returning: delivery is
+	// signalled from inside the notifier, but deliverProposal
+	// afterwards persists the delivered state (trigger-state.json
+	// temp+rename) and appends the card-delivered audit line —
+	// both inside the TempDir. Returning on delivery alone races
+	// those writes against TempDir RemoveAll cleanup ("directory
+	// not empty"). The audit append is the goroutine's terminal
+	// write (state save precedes it; nothing writes after it), so
+	// condition-waiting for this proposal's card-delivered line
+	// proves the goroutine is done writing.
+	logPath := filepath.Join(dir, "review", "review-log.jsonl")
+	deadline := time.Now().Add(10 * time.Second)
+	var logData []byte
+	var err error
+	for time.Now().Before(deadline) {
+		logData, err = os.ReadFile(logPath)
+		if err == nil && strings.Contains(string(logData), `"event":"card-delivered"`) &&
+			strings.Contains(string(logData), `"proposal_id":"`+got.ID+`"`) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("audit log missing card-delivered line for %s: %v\n%s", got.ID, err, logData)
 }
