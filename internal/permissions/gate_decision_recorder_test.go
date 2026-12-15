@@ -124,14 +124,21 @@ func TestGateDecisionRecorder(t *testing.T) {
 	t.Run("restored card expiry timer", func(t *testing.T) {
 		storePath := filepath.Join(t.TempDir(), "pending-cards.json")
 		s := NewPendingCardStore(storePath)
+		created := time.Now()
 		if err := s.Put(PendingCard{Kind: "approval", ID: "exp1", ChatID: 99, SenderID: 7,
-			Tool: "shell_exec", CreatedAt: time.Now(), ExpiresAt: time.Now().Add(30 * time.Millisecond)}); err != nil {
+			Tool: "shell_exec", CreatedAt: created, ExpiresAt: created.Add(30 * time.Millisecond)}); err != nil {
 			t.Fatal(err)
 		}
 		g := NewGate(nil, nil)
 		recs := make(chan DecisionRecord, 2)
 		g.SetDecisionRecorder(func(rec DecisionRecord) { recs <- rec })
-		g.SetPendingCardStore(NewPendingCardStore(storePath))
+		// Freeze the restore store's clock at creation: load/List
+		// drop expired cards, so under load the fsync-bound Put
+		// plus reload could cross the 30ms expiry before restore,
+		// leaving no timer armed and no record ever (the flake).
+		// The gate's expiry timer still runs on real time, firing
+		// at expiry — or immediately if setup already passed it.
+		g.SetPendingCardStore(newPendingCardStore(storePath, func() time.Time { return created }))
 		select {
 		case rec := <-recs:
 			if rec.Tool != "shell_exec" || rec.Approved || rec.Source != "restored-expired" || rec.ChatID != 99 {

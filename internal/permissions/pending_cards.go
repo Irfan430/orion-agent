@@ -91,7 +91,16 @@ type PendingCardStore struct {
 // corrupt file means no cards — never a startup failure, never a
 // silently granted approval.
 func NewPendingCardStore(path string) *PendingCardStore {
-	s := &PendingCardStore{path: path, cards: map[string]PendingCard{}, now: time.Now}
+	return newPendingCardStore(path, time.Now)
+}
+
+// newPendingCardStore is NewPendingCardStore with an injectable
+// clock, so tests can freeze the load/List expiry filter at card
+// creation instead of racing real setup latency (fsync-bound Put
+// plus reload) against a short card expiry — the gate-recorder
+// expiry flake. Production always passes time.Now.
+func newPendingCardStore(path string, now func() time.Time) *PendingCardStore {
+	s := &PendingCardStore{path: path, cards: map[string]PendingCard{}, now: now}
 	s.key = s.loadOrCreateKey()
 	s.load()
 	return s
