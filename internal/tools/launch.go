@@ -10,8 +10,10 @@
 //
 //	app   : .desktop entry (Exec) → gtk-launch → flatpak run →
 //	        snap run → direct binary → /bin/sh nohup
-//	url   : xdg-open → gio open → known browser binary → nohup
-//	file  : xdg-open → gio open → nohup (file must exist)
+//	url   : default browser (.desktop Exec, snap-scoped) →
+//	        xdg-open → gio open → known browser binary → nohup
+//	file  : default handler for the mime type (inode/directory
+//	        for a folder) → xdg-open → gio open → nohup
 //	binary: the binary in PATH (or an absolute path) → nohup
 //
 // Snap apps (desktop entry under the snapd applications dir, an
@@ -61,6 +63,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -170,7 +173,7 @@ func (t *launchTool) Name() string { return "launch" }
 func (t *launchTool) RiskClass() permissions.Class { return permissions.ClassDestructive }
 
 func (t *launchTool) Description() string {
-	return "Open an app, file or URL on the desktop with fallbacks: app name or .desktop id (desktop entry → gtk-launch → flatpak → snap → binary → nohup; snap apps run via systemd-run --user --scope), file or URL (xdg-open → gio open → browser/nohup). Returns the method that started it, the pid, and exactly what was verified (sustained process, window title) versus not verified (tab/media playback is never verified by launch). The result's claim limit is binding: never claim an app/window/tab is open or media is playing beyond the verified line — verify with screenshot/ground first. On failure lists what was tried and the next action. Do not use input clicks on icons to launch."
+	return "Open an app, file, folder or URL on the desktop with fallbacks: app name or .desktop id (desktop entry → gtk-launch → flatpak → snap → binary → nohup; snap apps run via systemd-run --user --scope), file/folder/URL (resolved default handler → xdg-open → gio open → browser/nohup). Returns the method that started it, the pid, and exactly what was verified (sustained process, window title) versus not verified (tab/media playback is never verified by launch). The result's claim limit is binding: never claim an app/window/tab is open or media is playing beyond the verified line — verify with screenshot/ground first. On failure lists what was tried and the next action. Do not use input clicks on icons to launch."
 }
 
 func (t *launchTool) Definition() model.ToolDefinition {
@@ -267,6 +270,7 @@ func (t *launchTool) launchTarget(ctx context.Context, kind, target string, extr
 			pid, err = t.start(c.directCmd, c.directArgs, c.env)
 			if err == nil {
 				c.mode = strings.Replace(c.mode, " via systemd-run --user --scope", " (systemd-run failed: direct launch)", 1)
+				c.directCmd = "" // pid is the direct program again, not a scope
 			}
 		}
 		if err != nil {
@@ -280,7 +284,16 @@ func (t *launchTool) launchTarget(ctx context.Context, kind, target string, extr
 		if c.note != "" {
 			bind = append(append([]string{}, bind...), c.note)
 		}
-		v := t.verify(pid, c.expect, bind, baseline, baseWindows, baseWindowsOK, time.Duration(waitMs)*time.Millisecond)
+		verifyPID := pid
+		if c.delegate {
+			// Delegate pid alone proves nothing — zero evidence
+			// regardless of scope: a snap-scoped gtk-launch scope
+			// pid staying alive is still only the delegate. A
+			// non-delegate scope pid (directCmd set) staying
+			// alive proves the app itself runs.
+			verifyPID = 0
+		}
+		v := t.verify(verifyPID, c.expect, bind, c.hostBind, c.requireHost, baseline, baseWindows, baseWindowsOK, time.Duration(waitMs)*time.Millisecond)
 		if v.state == launchDied && v.windowTitle == "" {
 			// Started, then exited with no matching process and
 			// no new bound window: that method failed (the
@@ -369,28 +382,40 @@ type launchCandidate struct {
 	// bind tokens a new window title must contain to count as
 	// this app's window; defaults to expect (+ note) when empty.
 	bind []string
-	note string
+	// hostBind: URL host label; a new window binds only when
+	// the title carries BOTH the host label and a bind token
+	// (real browser titles: "Example Domain - Google Chrome").
+	// Either alone binds unrelated windows.
+	hostBind []string
+	// requireHost: URL launches always require the host label
+	// in a binding title, even when short/generic (bbc, x,
+	// mail, news) or unknown (IP host) — dropping it let a
+	// browser token alone bind any new browser window.
+	requireHost bool
+	note        string
 	// directCmd/directArgs: the unscoped form of a snap
 	// candidate, retried (labelled) if systemd-run fails to start.
 	directCmd  string
 	directArgs []string
 	// snap marks a snap app: maybeScope wraps it in
 	// systemd-run --user --scope before it is tried.
-	snap bool
+	snap     bool
+	delegate bool // hands off to the real app; its pid is not evidence
 	// script is the nohup fallback: a POSIX-sh script that checks
 	// the command exists (command -v), starts it with nohup in the
 	// background and echoes the pid. cmd/args are unused then.
 	script string
 }
 
-var launchBrowserNames = []string{"xdg-open", "gio", "google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "firefox"}
+// Browser process tokens (never delegates xdg-open/gio).
+var launchBrowserNames = []string{"google-chrome", "google-chrome-stable", "chrome", "chromium", "chromium-browser", "firefox", "brave", "vivaldi", "vivaldi-bin", "msedge", "zen", "zen-browser", "thorium", "thorium-browser", "librewolf"}
 
 func (t *launchTool) candidates(ctx context.Context, kind, target string, extra []string) []launchCandidate {
 	switch kind {
 	case "url":
-		return t.urlCandidates(target)
+		return t.urlCandidates(ctx, target)
 	case "file":
-		return t.fileCandidates(target)
+		return t.fileCandidates(ctx, target)
 	case "binary":
 		return t.binaryCandidates(target, extra)
 	case "app":
@@ -414,11 +439,15 @@ func launchEffectiveProgram(argv []string) []string {
 		switch {
 		case tok == "--":
 			return rest[1:]
-		case tok == "-u" || tok == "--unset":
+		case tok == "-u" || tok == "--unset" || tok == "-C" || tok == "--chdir" || tok == "-a" || tok == "--argv0":
+			// env options with a separate value token: the value
+			// (/tmp in `env -C /tmp firefox`) is not the program.
 			if len(rest) < 2 {
 				return nil
 			}
 			rest = rest[2:]
+		case tok == "-S" || tok == "--split-string" || strings.HasPrefix(tok, "--split-string="):
+			return nil // program is inside the split string: unknown
 		case strings.HasPrefix(tok, "-"):
 			rest = rest[1:] // -i, -0, --ignore-environment, --unset=X, …
 		case launchIsEnvAssignment(tok):
@@ -444,21 +473,223 @@ func launchIsEnvAssignment(tok string) bool {
 	return true
 }
 
-// launchExpectForExec derives the process token that confirms an
+// launchExpectForExec derives the process tokens that confirm an
 // Exec line started, from its effective program: `env …
 // /snap/bin/firefox` → "firefox" (never "env"), `snap run
-// firefox` → "firefox", `flatpak run org.mozilla.firefox` →
-// "firefox".
+// firefox` → "firefox", `flatpak run --branch=stable
+// --command=brave-browser com.brave.Browser` → "brave" (options
+// are parsed, never mistaken for the app), and wrapper binaries
+// map to their real process name (brave-browser-stable→brave,
+// vivaldi-stable→vivaldi-bin, microsoft-edge-stable→msedge,
+// google-chrome-stable→chrome). A wrong token makes an
+// already-running handler look dead and the chain multi-launches.
 func launchExpectForExec(argv []string) []string {
 	prog := launchEffectiveProgram(argv)
 	if len(prog) == 0 {
 		return nil
 	}
-	base := filepath.Base(prog[0])
-	if (base == "snap" || base == "flatpak") && len(prog) > 2 && prog[1] == "run" {
-		return []string{strings.ToLower(lastSegment(prog[2]))}
+	base := strings.ToLower(filepath.Base(prog[0]))
+	if launchDelegatePrograms[base] {
+		return nil // a hand-off helper is never the app process
 	}
-	return []string{base}
+	switch base {
+	case "snap":
+		if len(prog) > 1 && prog[1] == "run" {
+			if name := launchFirstNonOption(prog[2:]); name != "" {
+				// snap run <snap>[.<app>] — process is the snap name.
+				return launchWrapperExpect(strings.Split(name, ".")[0])
+			}
+			return nil
+		}
+	case "flatpak":
+		if len(prog) > 1 && prog[1] == "run" {
+			return launchFlatpakExpect(prog[2:])
+		}
+		return nil
+	}
+	return launchWrapperExpect(base)
+}
+
+// launchDelegatePrograms are hand-off helpers: they ask the
+// desktop/default handler to open something and exit (or exec
+// the real browser). As a handler/desktop Exec they must be
+// marked delegate — their own sustained pid is zero evidence
+// and their exit is not a death to retry past.
+var launchDelegatePrograms = map[string]bool{
+	"gtk-launch": true, "xdg-open": true, "gio": true,
+	"exo-open": true, "x-www-browser": true, "sensible-browser": true,
+	"www-browser": true, "gnome-open": true,
+	"kde-open": true, "kde-open5": true, "kde-open6": true,
+}
+
+// launchIsDelegateExec reports whether an Exec/command line
+// runs a hand-off helper (behind an env prefix too).
+func launchIsDelegateExec(argv []string) bool {
+	prog := launchEffectiveProgram(argv)
+	if len(prog) == 0 {
+		return false
+	}
+	return launchDelegatePrograms[strings.ToLower(filepath.Base(prog[0]))]
+}
+
+// launchWrapperExpect maps a wrapper/binary name to the process
+// name(s) it actually runs, wrapper first.
+func launchWrapperExpect(base string) []string {
+	base = strings.ToLower(filepath.Base(base))
+	var real []string
+	switch {
+	case strings.Contains(base, "chrome"):
+		real = []string{"chrome"}
+	case base == "brave" || strings.HasPrefix(base, "brave-browser") || base == "brave-bin":
+		real = []string{"brave"}
+	case strings.HasPrefix(base, "vivaldi"):
+		real = []string{"vivaldi", "vivaldi-bin"}
+	case strings.HasPrefix(base, "microsoft-edge") || base == "msedge" || base == "edge":
+		real = []string{"msedge"}
+	case base == "chromium-browser":
+		real = []string{"chromium"}
+	case strings.HasPrefix(base, "firefox-"):
+		real = []string{"firefox"}
+	case strings.HasPrefix(base, "opera-"):
+		real = []string{"opera"}
+	case base == "zen" || strings.HasPrefix(base, "zen-browser") || strings.HasPrefix(base, "zen-"):
+		real = []string{"zen"}
+	case strings.HasPrefix(base, "thorium"):
+		real = []string{"thorium"}
+	case strings.HasPrefix(base, "librewolf"):
+		real = []string{"librewolf"}
+	}
+	out := []string{base}
+	for _, r := range real {
+		if r != base {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// launchFirstNonOption returns the first non-flag token.
+func launchFirstNonOption(args []string) string {
+	for _, a := range args {
+		if a == "--" {
+			continue
+		}
+		if !strings.HasPrefix(a, "-") {
+			return a
+		}
+	}
+	return ""
+}
+
+// flatpak run options that take a separate value token.
+var launchFlatpakValueOptions = map[string]bool{
+	"--branch": true, "--arch": true, "--env": true,
+	"--filesystem": true, "--nofilesystem": true,
+	"--socket": true, "--nosocket": true,
+	"--device": true, "--nodevice": true,
+	"--share": true, "--unshare": true,
+	"--talk-name": true, "--no-talk-name": true,
+	"--own-name": true, "--no-own-name": true,
+	"--system-talk-name": true, "--system-no-talk-name": true,
+	"--system-own-name": true, "--system-no-own-name": true,
+	"--add-policy": true, "--remove-policy": true,
+	"--require-version": true, "--installation": true,
+	"--runtime": true, "--runtime-version": true,
+	"--sdk": true, "--sdk-version": true, "--app": true,
+	"--cwd": true, "--instance-id": true,
+	"--allow": true, "--disallow": true, "--allow-if": true,
+	"--persist": true, "--unset-env": true, "--env-fd": true,
+	"--parent-pid": true, "--app-path": true, "--usr-path": true,
+}
+
+// flatpak run boolean options (no value token). Any other
+// long option without "=" is unknown: it may take a value, so
+// the app id cannot be located honestly — nil expect, never a
+// guessed token (its value) that reads as died/multi-launches.
+var launchFlatpakFlagOptions = map[string]bool{
+	"--user": true, "--system": true, "--devel": true,
+	"--die-with-parent": true, "--file-forwarding": true,
+	"--no-documents-portal": true, "--log-session-bus": true,
+	"--log-system-bus": true, "--parent-expose-pids": true,
+	"--parent-share-pids": true, "--sandbox": true,
+	"--help": true, "--version": true,
+}
+
+// launchFlatpakExpect parses `flatpak run` options to the app
+// id / --command: the first non-option token is the app id and
+// everything after it is app arguments. --command names the
+// real binary and wins. No app id → nil expect (honest
+// unverified, never a guessed token that reads as died).
+func launchFlatpakExpect(args []string) []string {
+	var command, appID string
+	for i := 0; i < len(args) && appID == ""; i++ {
+		tok := args[i]
+		switch {
+		case tok == "--":
+			if i+1 < len(args) {
+				appID = args[i+1]
+			}
+		case strings.HasPrefix(tok, "--command="):
+			command = strings.TrimPrefix(tok, "--command=")
+		case tok == "--command":
+			if i+1 < len(args) {
+				command = args[i+1]
+				i++
+			}
+		case strings.HasPrefix(tok, "--"):
+			if strings.Contains(tok, "=") {
+				// self-contained value, whatever the option
+			} else if launchFlatpakValueOptions[tok] {
+				i++ // skip the option's value
+			} else if !launchFlatpakFlagOptions[tok] {
+				return nil // unknown: may take a value
+			}
+		case strings.HasPrefix(tok, "-") && tok != "-":
+			// short flag, no separate value in flatpak run
+		default:
+			appID = tok
+		}
+	}
+	if command != "" {
+		return launchWrapperExpect(command)
+	}
+	if appID != "" {
+		return launchFlatpakIDExpect(appID)
+	}
+	return nil
+}
+
+// launchFlatpakIDExpect maps a flatpak app id to its process:
+// known ids first, else the last segment — unless that segment
+// is generic (Browser/Client/Desktop/App), where the previous
+// segment names the app (com.brave.Browser→brave,
+// org.telegram.desktop→telegram, com.spotify.client→spotify).
+func launchFlatpakIDExpect(id string) []string {
+	switch strings.ToLower(id) {
+	case "com.brave.browser":
+		return launchWrapperExpect("brave")
+	case "com.vivaldi.vivaldi":
+		return launchWrapperExpect("vivaldi")
+	case "com.microsoft.edge":
+		return launchWrapperExpect("msedge")
+	case "com.google.chrome":
+		return launchWrapperExpect("chrome")
+	case "org.mozilla.firefox":
+		return launchWrapperExpect("firefox")
+	case "org.chromium.chromium":
+		return launchWrapperExpect("chromium")
+	case "com.opera.opera":
+		return launchWrapperExpect("opera")
+	}
+	parts := strings.Split(strings.ToLower(id), ".")
+	name := parts[len(parts)-1]
+	if len(parts) > 1 {
+		switch name {
+		case "browser", "client", "desktop", "app", "application", "stable":
+			name = parts[len(parts)-2]
+		}
+	}
+	return launchWrapperExpect(name)
 }
 
 // launchIsSnapCmd reports whether a command line is a snap app:
@@ -497,32 +728,131 @@ func (t *launchTool) maybeScope(c launchCandidate) launchCandidate {
 	return c
 }
 
-// Held (fix round 1): xdg-open/gio delegate to the default
-// handler unscoped — if that handler is a snap app it bypasses
-// the systemd scope, and an already-running handler makes the
-// result unverified (honestly reported, claim-gated). Scoping it
-// needs default-handler resolution (xdg-settings/mimeapps →
-// desktop entry → snap?) before reordering the chain; not done
-// here rather than guessing the handler.
-func (t *launchTool) urlCandidates(raw string) []launchCandidate {
-	var out []launchCandidate
-	if p, err := t.lookPath("xdg-open"); err == nil {
-		out = append(out, launchCandidate{mode: "xdg-open", cmd: p, args: []string{raw}, expect: launchBrowserNames})
+// defaultHandler resolves the entry a URL/file/folder opens in
+// (xdg-settings/xdg-mime), tried first (snap-scoped) with real
+// expect tokens the delegates inherit: dead handler falls
+// through, already-running reports unverified, never fake success.
+func (t *launchTool) defaultHandler(ctx context.Context, query string, args ...string) (launchDesktopEntry, bool) {
+	qctx, cancel := context.WithTimeout(ctx, launchQueryTimeout)
+	defer cancel()
+	out, err := t.runQuery(qctx, query, args...)
+	if err != nil {
+		return launchDesktopEntry{}, false
 	}
-	if p, err := t.lookPath("gio"); err == nil {
-		out = append(out, launchCandidate{mode: "gio open", cmd: p, args: []string{"open", raw}, expect: launchBrowserNames})
+	id := strings.TrimSuffix(strings.TrimSpace(strings.Split(out, "\n")[0]), ".desktop")
+	if id == "" || strings.ContainsAny(id, "/\\") {
+		return launchDesktopEntry{}, false
 	}
-	for _, name := range []string{"google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "firefox"} {
-		if p, err := t.lookPath(name); err == nil {
-			out = append(out, t.maybeScope(launchCandidate{mode: "browser " + name, cmd: p, args: []string{raw}, expect: []string{name}}))
+	for _, dir := range launchDesktopDirs(t) {
+		raw, err := t.readFile(filepath.Join(dir, id+".desktop"))
+		if err != nil {
+			continue
+		}
+		e, ok := parseLaunchDesktop(raw, id)
+		if !ok || e.Terminal {
+			return launchDesktopEntry{}, false
+		}
+		e.Snap = dir == "/var/lib/snapd/desktop/applications" || launchIsSnapCmd(e.Exec[0], e.Exec[1:])
+		return e, true
+	}
+	return launchDesktopEntry{}, false
+}
+
+// handlerCandidate: a delegate/helper Exec (xdg-open, gio
+// open, gtk-launch, x-www-browser, …) is marked delegate and
+// inherits fallbackExpect (browser tokens for a URL, nil for a
+// file) — its pid proves nothing and its exit must not read
+// as the app dying. requireHost is set for URL handlers.
+func (t *launchTool) handlerCandidate(e launchDesktopEntry, arg string, bind, hostBind []string, requireHost bool, fallbackExpect []string) launchCandidate {
+	cmd := e.Exec[0]
+	if !strings.Contains(cmd, "/") {
+		if p, err := t.lookPath(cmd); err == nil {
+			cmd = p
 		}
 	}
-	out = append(out, launchCandidate{
-		mode:   "shell nohup",
-		script: launchShellScript("xdg-open", []string{raw}),
-		expect: launchBrowserNames,
-	})
+	expect := launchExpectForExec(e.Exec)
+	delegate := launchIsDelegateExec(e.Exec)
+	if delegate {
+		expect = fallbackExpect
+	}
+	return t.maybeScope(launchCandidate{mode: "default handler " + e.ID, cmd: cmd,
+		args:   append(append([]string{}, e.Exec[1:]...), arg),
+		expect: expect, bind: bind, hostBind: hostBind, requireHost: requireHost, note: e.Name, snap: e.Snap, delegate: delegate})
+}
+
+// launchHostBind: the registrable host label a browser title
+// may carry ("example" in "Example Domain - Google Chrome").
+// Only the second-level label counts (subdomain labels bind
+// unrelated windows), but short/generic labels (bbc, x, mail,
+// news) are still returned: a URL launch requires the label
+// in the title together with a browser/handler token, and
+// dropping it let the browser token alone bind any new
+// browser window. An IP/single-label host has no label —
+// requireHost then means no title binds, honestly unverified.
+func launchHostBind(raw string) []string {
+	u, err := url.Parse(raw)
+	if err != nil || net.ParseIP(u.Hostname()) != nil {
+		return nil
+	}
+	labels := strings.Split(strings.TrimSuffix(strings.ToLower(u.Hostname()), "."), ".")
+	if len(labels) < 2 {
+		return nil
+	}
+	i := len(labels) - 2
+	if len(labels) >= 3 && launchSecondLevelSuffix[labels[len(labels)-2]+"."+labels[len(labels)-1]] {
+		i = len(labels) - 3
+	}
+	if labels[i] == "" {
+		return nil
+	}
+	return []string{labels[i]}
+}
+
+var launchSecondLevelSuffix = map[string]bool{
+	"co.uk": true, "org.uk": true, "ac.uk": true, "gov.uk": true,
+	"com.au": true, "net.au": true, "org.au": true, "co.nz": true,
+	"com.br": true, "com.bd": true, "com.in": true, "co.in": true,
+	"com.sg": true, "com.my": true, "com.ph": true, "com.vn": true,
+	"com.tr": true, "co.jp": true, "co.kr": true, "com.cn": true,
+	"com.tw": true, "com.hk": true, "com.mx": true, "com.ar": true,
+	"com.co": true, "com.pe": true, "com.eg": true, "com.pk": true,
+	"com.ng": true, "co.za": true, "com.ua": true, "com.pl": true,
+}
+
+// delegateCandidates: xdg-open/gio hand-off candidates.
+func (t *launchTool) delegateCandidates(arg string, expect, bind, hostBind []string, requireHost bool, note string) []launchCandidate {
+	var out []launchCandidate
+	for _, d := range []struct {
+		mode, bin string
+		args      []string
+	}{{"xdg-open", "xdg-open", []string{arg}}, {"gio open", "gio", []string{"open", arg}}} {
+		if p, err := t.lookPath(d.bin); err == nil {
+			out = append(out, launchCandidate{mode: d.mode, cmd: p, args: d.args, expect: expect, bind: bind, hostBind: hostBind, requireHost: requireHost, note: note, delegate: true})
+		}
+	}
 	return out
+}
+
+func (t *launchTool) urlCandidates(ctx context.Context, raw string) []launchCandidate {
+	expect, note := launchBrowserNames, ""
+	var out []launchCandidate
+	hostBind := launchHostBind(raw)
+	if e, ok := t.defaultHandler(ctx, "xdg-settings", "get", "default-web-browser"); ok {
+		note = e.Name
+		if exp := launchExpectForExec(e.Exec); len(exp) > 0 {
+			expect = exp
+		}
+		out = append(out, t.handlerCandidate(e, raw, nil, hostBind, true, launchBrowserNames))
+	}
+	out = append(out, t.delegateCandidates(raw, expect, expect, hostBind, true, note)...)
+	for _, name := range []string{"google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "firefox", "brave-browser", "brave-browser-stable", "vivaldi", "vivaldi-stable", "microsoft-edge", "microsoft-edge-stable", "zen-browser", "zen", "thorium-browser", "thorium", "librewolf"} {
+		if p, err := t.lookPath(name); err == nil {
+			exp := launchWrapperExpect(name)
+			out = append(out, t.maybeScope(launchCandidate{mode: "browser " + name, cmd: p, args: []string{raw}, expect: exp, bind: exp, hostBind: hostBind, requireHost: true}))
+		}
+	}
+	return append(out, launchCandidate{mode: "shell nohup", script: launchShellScript("xdg-open", []string{raw}),
+		expect: expect, bind: expect, hostBind: hostBind, requireHost: true, note: note, delegate: true})
 }
 
 // launchResolveFile turns ~/… and file:// URLs into a plain path.
@@ -541,32 +871,47 @@ func launchResolveFile(path string) string {
 	return resolved
 }
 
-func (t *launchTool) fileCandidates(path string) []launchCandidate {
+func (t *launchTool) fileCandidates(ctx context.Context, path string) []launchCandidate {
 	resolved := launchResolveFile(path)
-	// No expect tokens: the handler app is unknown (see the held
-	// note on urlCandidates), so process verification cannot
-	// confirm or refute it. A new window titled with the file
-	// name still binds as window evidence.
 	bind := []string{filepath.Base(resolved)}
+	mime := "inode/directory"
+	if fi, err := t.stat(resolved); err != nil || !fi.IsDir() {
+		mime = ""
+		qctx, cancel := context.WithTimeout(ctx, launchQueryTimeout)
+		if out, err := t.runQuery(qctx, "xdg-mime", "query", "filetype", resolved); err == nil {
+			if m := strings.TrimSpace(strings.Split(out, "\n")[0]); strings.Contains(m, "/") {
+				mime = m
+			}
+		}
+		cancel()
+	}
+	var expect []string
+	note := ""
 	var out []launchCandidate
-	if p, err := t.lookPath("xdg-open"); err == nil {
-		out = append(out, launchCandidate{mode: "xdg-open", cmd: p, args: []string{resolved}, bind: bind})
+	if mime != "" {
+		if e, ok := t.defaultHandler(ctx, "xdg-mime", "query", "default", mime); ok {
+			expect, note = launchExpectForExec(e.Exec), e.Name
+			out = append(out, t.handlerCandidate(e, resolved, bind, nil, false, nil))
+		}
 	}
-	if p, err := t.lookPath("gio"); err == nil {
-		out = append(out, launchCandidate{mode: "gio open", cmd: p, args: []string{"open", resolved}, bind: bind})
+	out = append(out, t.delegateCandidates(resolved, expect, bind, nil, false, note)...)
+	return append(out, launchCandidate{mode: "shell nohup", script: launchShellScript("xdg-open", []string{resolved}),
+		expect: expect, bind: bind, note: note, delegate: true})
+}
+
+// launchBinaryCandidate: a helper binary (xdg-open & co) is a
+// delegate with no expect token — its pid is not evidence.
+func launchBinaryCandidate(p string, extra []string) launchCandidate {
+	if launchIsDelegateExec([]string{p}) {
+		return launchCandidate{mode: "binary", cmd: p, args: extra, delegate: true}
 	}
-	out = append(out, launchCandidate{
-		mode:   "shell nohup",
-		script: launchShellScript("xdg-open", []string{resolved}),
-		bind:   bind,
-	})
-	return out
+	return launchCandidate{mode: "binary", cmd: p, args: extra, expect: launchWrapperExpect(filepath.Base(p))}
 }
 
 func (t *launchTool) binaryCandidates(target string, extra []string) []launchCandidate {
 	var out []launchCandidate
 	if p, err := t.lookPath(target); err == nil {
-		out = append(out, t.maybeScope(launchCandidate{mode: "binary", cmd: p, args: extra, expect: []string{filepath.Base(p)}}))
+		out = append(out, t.maybeScope(launchBinaryCandidate(p, extra)))
 	}
 	if strings.HasPrefix(target, "/") || strings.HasPrefix(target, "~/") {
 		p := target
@@ -576,13 +921,13 @@ func (t *launchTool) binaryCandidates(target string, extra []string) []launchCan
 			}
 		}
 		if fi, err := t.stat(p); err == nil && !fi.IsDir() {
-			out = append(out, t.maybeScope(launchCandidate{mode: "binary", cmd: p, args: extra, expect: []string{filepath.Base(p)}}))
+			out = append(out, t.maybeScope(launchBinaryCandidate(p, extra)))
 		}
 	}
 	out = append(out, launchCandidate{
 		mode:   "shell nohup",
 		script: launchShellScript(target, extra),
-		expect: []string{filepath.Base(target)},
+		expect: launchWrapperExpect(filepath.Base(target)),
 	})
 	return out
 }
@@ -608,30 +953,37 @@ func (t *launchTool) appCandidates(ctx context.Context, target string, extra []s
 			}
 		}
 		args := append(append([]string{}, e.Exec[1:]...), extra...)
-		out = append(out, t.maybeScope(launchCandidate{mode: "desktop entry " + e.ID, cmd: cmd, args: args, expect: launchExpectForExec(e.Exec), note: e.Name, snap: e.Snap}))
+		expect := launchExpectForExec(e.Exec)
+		delegate := launchIsDelegateExec(e.Exec)
+		if delegate {
+			// Hand-off Exec: expect the app named by the entry
+			// id (org.mozilla.firefox→firefox), never the helper.
+			expect = launchFlatpakIDExpect(strings.Split(e.ID, "_")[0])
+		}
+		out = append(out, t.maybeScope(launchCandidate{mode: "desktop entry " + e.ID, cmd: cmd, args: args, expect: expect, note: e.Name, snap: e.Snap, delegate: delegate}))
 	}
 	if len(entries) > 0 {
 		if p, err := t.lookPath("gtk-launch"); err == nil {
-			out = append(out, t.maybeScope(launchCandidate{mode: "gtk-launch", cmd: p, args: []string{entries[0].ID}, expect: launchExpectForExec(entries[0].Exec), note: entries[0].Name, snap: entries[0].Snap}))
+			out = append(out, t.maybeScope(launchCandidate{mode: "gtk-launch", cmd: p, args: []string{entries[0].ID}, expect: launchExpectForExec(entries[0].Exec), note: entries[0].Name, snap: entries[0].Snap, delegate: true}))
 		}
 	}
 	if p, err := t.lookPath("flatpak"); err == nil {
 		if id := t.flatpakAppID(ctx, target); id != "" {
-			out = append(out, launchCandidate{mode: "flatpak run " + id, cmd: p, args: append([]string{"run", id}, extra...), expect: []string{strings.ToLower(lastSegment(id))}})
+			out = append(out, launchCandidate{mode: "flatpak run " + id, cmd: p, args: append([]string{"run", id}, extra...), expect: launchFlatpakIDExpect(id)})
 		}
 	}
 	if p, err := t.lookPath("snap"); err == nil {
 		if name := t.snapName(ctx, target); name != "" {
-			out = append(out, t.maybeScope(launchCandidate{mode: "snap run " + name, cmd: p, args: append([]string{"run", name}, extra...), expect: []string{name}, snap: true}))
+			out = append(out, t.maybeScope(launchCandidate{mode: "snap run " + name, cmd: p, args: append([]string{"run", name}, extra...), expect: launchWrapperExpect(name), snap: true}))
 		}
 	}
 	if p, err := t.lookPath(target); err == nil {
-		out = append(out, t.maybeScope(launchCandidate{mode: "binary", cmd: p, args: extra, expect: []string{filepath.Base(p)}}))
+		out = append(out, t.maybeScope(launchBinaryCandidate(p, extra)))
 	}
 	out = append(out, launchCandidate{
 		mode:   "shell nohup",
 		script: launchShellScript(target, extra),
-		expect: []string{filepath.Base(target)},
+		expect: launchWrapperExpect(filepath.Base(target)),
 	})
 	return out
 }
@@ -674,7 +1026,7 @@ type launchVerifyResult struct {
 // is reported as such and grants no claim. The window scan
 // grace-polls briefly past the process check, because a snap
 // window can appear after the process evidence settles.
-func (t *launchTool) verify(pid int, expect, bind []string, baseline []launchProc, baseWindows []string, baseWindowsOK bool, wait time.Duration) launchVerifyResult {
+func (t *launchTool) verify(pid int, expect, bind, hostBind []string, requireHost bool, baseline []launchProc, baseWindows []string, baseWindowsOK bool, wait time.Duration) launchVerifyResult {
 	res := launchVerifyResult{state: launchUnverified}
 	if wait <= 0 {
 		return res
@@ -746,7 +1098,7 @@ func (t *launchTool) verify(pid int, expect, bind []string, baseline []launchPro
 		}
 		res.windowChecked = true
 		for _, title := range launchNewWindowTitles(baseWindows, titles) {
-			if launchTitleBinds(title, bind) {
+			if launchWindowBinds(title, bind, hostBind, requireHost) {
 				res.windowTitle = title
 				return res
 			}
@@ -761,21 +1113,86 @@ func (t *launchTool) verify(pid int, expect, bind []string, baseline []launchPro
 	}
 }
 
-// launchTitleBinds reports whether a window title names this
-// app: a bind token appears in the title, compared with case,
-// spaces and -/_/. separators removed ("google-chrome" binds
-// "… - Google Chrome", "firefox" binds "… — Mozilla Firefox").
-func launchTitleBinds(title string, bind []string) bool {
-	norm := func(s string) string {
-		return strings.NewReplacer(" ", "", "-", "", "_", "", ".", "").Replace(strings.ToLower(s))
+// launchWindowBinds: a URL launch (requireHost) binds only
+// when the title carries BOTH the host label and a bind
+// (browser/handler) token as separate words — either alone
+// matches unrelated windows ("Example - Text Editor",
+// "New Tab - Google Chrome" for bbc/mail/x/news/chrome.com).
+// A host label that is part of a bind token (chrome/google in
+// google-chrome) must appear again outside the browser-name
+// phrase ("Chrome Web Store - Google Chrome"), so the browser
+// token alone never satisfies the host. No label (IP host)
+// binds nothing. Without requireHost, a bind token alone
+// binds (app/file).
+func launchWindowBinds(title string, bind, hostBind []string, requireHost bool) bool {
+	if !requireHost {
+		return launchTitleBinds(title, bind)
 	}
-	nt := norm(title)
+	if len(hostBind) == 0 {
+		return false
+	}
+	words := launchTitleWords(title)
+	hostSpans := launchTitleMatchSpans(words, hostBind, 1)
+	bindSpans := launchTitleMatchSpans(words, bind, 3)
+	if len(hostSpans) == 0 || len(bindSpans) == 0 {
+		return false
+	}
+	hostWord := strings.Join(launchTitleWords(hostBind[0]), "")
 	for _, tok := range bind {
-		if n := norm(tok); len(n) >= 3 && strings.Contains(nt, n) {
-			return true
+		for _, w := range launchTitleWords(tok) {
+			if w == hostWord && len(hostSpans) < 2 {
+				return false // host word only inside the browser name
+			}
+		}
+	}
+	for _, h := range hostSpans {
+		for _, b := range bindSpans {
+			if h[1] <= b[0] || b[1] <= h[0] {
+				return true // disjoint host and browser words
+			}
 		}
 	}
 	return false
+}
+
+// launchTitleMatchSpans returns every [start,end) word span
+// where a token matches as whole word(s) concatenated
+// ("google-chrome" → the span of "Google Chrome").
+func launchTitleMatchSpans(words, bind []string, minLen int) [][2]int {
+	var spans [][2]int
+	for _, tok := range bind {
+		want := strings.Join(launchTitleWords(tok), "")
+		if len(want) < minLen {
+			continue
+		}
+		for i := range words {
+			acc := ""
+			for j := i; j < len(words) && len(acc) < len(want); j++ {
+				acc += words[j]
+				if acc == want {
+					spans = append(spans, [2]int{i, j + 1})
+				}
+			}
+		}
+	}
+	return spans
+}
+
+// launchTitleBinds reports whether a window title names this
+// app: a bind token appears as whole word(s) in the title
+// ("google-chrome" binds "… - Google Chrome", "stackoverflow"
+// binds "Stack Overflow", "firefox" binds "… — Mozilla
+// Firefox"), never as a substring of another word ("bing"
+// does not bind "Climbing", "example" does not bind "Examples").
+func launchTitleBinds(title string, bind []string) bool {
+	return len(launchTitleMatchSpans(launchTitleWords(title), bind, 3)) > 0
+}
+
+// launchTitleWords splits into lowercase alphanumeric words.
+func launchTitleWords(s string) []string {
+	return strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
+		return !(('a' <= r && r <= 'z') || ('0' <= r && r <= '9'))
+	})
 }
 
 // launchProcMatchToken matches an expect token against a

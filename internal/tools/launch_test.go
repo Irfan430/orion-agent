@@ -32,6 +32,9 @@ func launchTestTool() *launchTool {
 	// Hermetic defaults: no real pid/window state leaks into a
 	// test that does not set these seams itself.
 	lt.pidAlive = func(int) bool { return false }
+	lt.runQuery = func(context.Context, string, ...string) (string, error) {
+		return "", errors.New("no query in this test")
+	}
 	lt.windowScan = func() ([]string, bool) { return nil, false }
 	lt.getenv = func(k string) string {
 		switch k {
