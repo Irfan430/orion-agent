@@ -94,7 +94,8 @@ BIN_DIR ?= bin
 # CHANGELOG.md, and the rc10 binary reported rc9 because of it.
 # `make release-check` automates the mechanically checkable parts:
 # `orion version` == the exact-match git tag, CHANGELOG.md has a
-# heading for the tag, and the README test counts match the suite
+# heading for the tag, and the doc test counts (README banner +
+# ## Tests, docs/quick-start.md ## Tests) match the suite
 # (check-readme-counts runs the full suite itself, with TMPDIR=/tmp —
 # the sandbox tests assume TMPDIR is under /tmp; see Audit 7 §1.1).
 # It also builds orion WITHOUT ldflags and asserts the plain build
@@ -119,7 +120,7 @@ RELEASE_VERSION := $(RELEASE_TAG:v%=%)
 CHECK_BIN ?= $(BIN_DIR)/orion
 
 release-check: build check-version check-version-fallback check-changelog check-readme-counts
-	@echo "release-check: PASS — orion version matches $(RELEASE_TAG), plain build reports the fallback release, CHANGELOG has the tag heading, README counts match the suite"
+	@echo "release-check: PASS — orion version matches $(RELEASE_TAG), plain build reports the fallback release, CHANGELOG has the tag heading, doc counts match the suite"
 
 check-version:
 	@test -n "$(RELEASE_TAG)" || { echo "release-check: FAIL — HEAD is not exactly on a git tag (git describe --tags --exact-match failed); tag the commit before release-check"; exit 1; }
@@ -156,13 +157,30 @@ check-changelog:
 	@grep -q "^## \[$(RELEASE_VERSION)\]" CHANGELOG.md || { echo "release-check: FAIL — CHANGELOG.md has no '## [$(RELEASE_VERSION)]' heading for the tag; retitle the [Unreleased] section first"; exit 1; }
 	@echo "release-check: CHANGELOG.md has a '## [$(RELEASE_VERSION)]' heading"
 
-# check-readme-counts parses the README counts with grep -o (no `.*`,
+# check-readme-counts parses the doc counts (README banner, README
+# ## Tests, docs/quick-start.md ## Tests — the quick-start statement
+# went stale unpinned in round 13) with grep -o (no `.*`,
 # so a greedy prefix cannot split a thousands-separated number — an
 # earlier sed form parsed "1,105" as "5") and reduces them to bare
 # digits with awk, which always ends the line with a newline: the
-# tr/sed form left no trailing newline, so the two appended counts
+# tr/sed form left no trailing newline, so the appended counts
 # ran together into one unterminated line and POSIX `read` refused
-# it (n=0). (Do NOT put `#` comment lines inside the recipe below:
+# it (n=0). EVERY match of each statement shape is compared, never
+# head -1: a second stale statement must not hide behind a correct
+# first one (fix round 1). The digit reduction is awk gsub per
+# line, NOT tr -cs '0-9' ' ': tr also turns the newline between
+# two grep -o matches into a space, collapsing every match into
+# one line whose later fields awk never prints — first-match
+# evasion through the back door, proven by mutation probe. Only
+# the environment-independent numbers are compared — total, fail, and the package pair (green/total,
+# counted from the `ok` / `? [no test files]` lines of the -v log).
+# The pass/skip split is deliberately NOT compared: it varies by
+# host (the disabled-endpoint tests skip on the laptop while pprof
+# is live, ollama presence flips its smoke test), so comparing it
+# against the docs' reference split made release-check unpassable
+# outside the reference environment (fix round 1). The docs' split
+# itself stays pinned by TestReadmeCounts' known-skip set.
+# (Do NOT put `#` comment lines inside the recipe below:
 # a comment line has no trailing backslash, so it splits the
 # backslash-continued recipe into two shells and the second shell
 # loses $tmp.)
@@ -173,22 +191,27 @@ check-readme-counts:
 	fail=$$(grep -c '^--- FAIL: ' "$$tmp/test-v.log" || true); \
 	skip=$$(grep -c '^--- SKIP: ' "$$tmp/test-v.log" || true); \
 	total=$$((pass + fail + skip)); \
-	echo "release-check: suite counted $$total total ($$pass pass, $$fail fail, $$skip skip)"; \
-	grep -o '([0-9][0-9,]* tests total — [0-9][0-9,]* pass, [0-9][0-9,]* fail, [0-9][0-9,]* skip' README.md | head -1 | tr -d ',' | tr -cs '0-9' ' ' | awk '{print $$1, $$2, $$3, $$4}' > "$$tmp/readme-counts.txt"; \
-	grep -o '[0-9][0-9,]* tests total ([0-9][0-9,]* passing, [0-9][0-9,]* failing, [0-9][0-9,]* skipped' README.md | head -1 | tr -d ',' | tr -cs '0-9' ' ' | awk '{print $$1, $$2, $$3, $$4}' >> "$$tmp/readme-counts.txt"; \
+	green=$$(grep -c '^ok[[:space:]]' "$$tmp/test-v.log" || true); \
+	notest=$$(grep -c '^?[[:space:]]' "$$tmp/test-v.log" || true); \
+	pkgs=$$((green + notest)); \
+	echo "release-check: suite counted $$total total ($$pass pass, $$fail fail, $$skip skip), $$green/$$pkgs packages"; \
+	grep -o '([0-9][0-9,]* tests total — [0-9][0-9,]* pass, [0-9][0-9,]* fail, [0-9][0-9,]* skip; [0-9][0-9]*/[0-9][0-9]* packages)' README.md | awk '{gsub(/,/,""); gsub(/[^0-9]+/," "); print $$1, $$3, $$5, $$6}' > "$$tmp/banner-counts.txt"; \
+	grep -o '[0-9][0-9]*/[0-9][0-9]* packages, [0-9][0-9,]* tests total ([0-9][0-9,]* passing, [0-9][0-9,]* failing, [0-9][0-9,]* skipped)' README.md | awk '{gsub(/,/,""); gsub(/[^0-9]+/," "); print $$3, $$5, $$1, $$2}' > "$$tmp/readme-counts.txt"; \
+	grep -o '[0-9][0-9]*/[0-9][0-9]* packages, [0-9][0-9,]* tests total ([0-9][0-9,]* passing, [0-9][0-9,]* failing, [0-9][0-9,]* skipped)' docs/quick-start.md | awk '{gsub(/,/,""); gsub(/[^0-9]+/," "); print $$3, $$5, $$1, $$2}' > "$$tmp/quick-counts.txt"; \
+	nb=$$(grep -c . "$$tmp/banner-counts.txt" || true); nr=$$(grep -c . "$$tmp/readme-counts.txt" || true); nq=$$(grep -c . "$$tmp/quick-counts.txt" || true); \
+	cat "$$tmp/banner-counts.txt" "$$tmp/readme-counts.txt" "$$tmp/quick-counts.txt" > "$$tmp/doc-counts.txt"; \
 	ok=1; n=0; \
-	while read -r rtotal rpass rfail rskip; do \
+	while read -r rtotal rfail rgreen rpkgs; do \
 		n=$$((n + 1)); \
-		rtotal=$$(echo "$$rtotal" | tr -d ','); rpass=$$(echo "$$rpass" | tr -d ','); rfail=$$(echo "$$rfail" | tr -d ','); rskip=$$(echo "$$rskip" | tr -d ','); \
-		if [ "$$rtotal" != "$$total" ] || [ "$$rpass" != "$$pass" ] || [ "$$rfail" != "$$fail" ] || [ "$$rskip" != "$$skip" ]; then \
-			echo "release-check: FAIL — README count #$$n says $$rtotal total ($$rpass pass, $$rfail fail, $$rskip skip) but the suite counted $$total total ($$pass pass, $$fail fail, $$skip skip); update README first"; \
+		if [ "$$rtotal" != "$$total" ] || [ "$$rfail" != "$$fail" ] || [ "$$rgreen" != "$$green" ] || [ "$$rpkgs" != "$$pkgs" ]; then \
+			echo "release-check: FAIL — doc count #$$n (README banner, README ## Tests, quick-start ## Tests; every match checked) says $$rtotal total, $$rfail fail, $$rgreen/$$rpkgs packages but the suite counted $$total total, $$fail fail, $$green/$$pkgs packages; update README.md and docs/quick-start.md first"; \
 			ok=0; \
 		fi; \
-	done < "$$tmp/readme-counts.txt"; \
-	test "$$n" = 2 || { echo "release-check: FAIL — could not parse both README test counts (found $$n); the banner and ## Tests formats changed"; ok=0; }; \
+	done < "$$tmp/doc-counts.txt"; \
+	if [ "$$nb" -lt 1 ] || [ "$$nr" -lt 1 ] || [ "$$nq" -lt 1 ]; then echo "release-check: FAIL — could not parse every doc test count (banner $$nb, README ## Tests $$nr, quick-start ## Tests $$nq); a statement format changed"; ok=0; fi; \
 	test "$$ok" = 1 || exit 1; \
 	rm -rf "$$tmp"; \
-	echo "release-check: README test counts match the suite ($$total total, $$pass pass, $$fail fail, $$skip skip)"
+	echo "release-check: doc test counts match the suite ($$total total, $$fail fail, $$green/$$pkgs packages; $$n statements checked, pass/skip split $$pass/$$skip on this host not compared — environment-dependent)"
 
 build:
 	$(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/orion ./cmd/orion

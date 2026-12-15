@@ -3,9 +3,12 @@
 Orion is MIT-licensed (see [LICENSE](LICENSE)); the repository is
 public at https://github.com/irfan420x/orion-agent.
 
-21 packages (`go list ./...`):
+36 packages (`go list ./...`):
 
 ```
+.              Root package (test-only, orion_test): repo-level
+               contract pins — doc counts, changelog, CI workflow,
+               install/systemd templates, Makefile, drain bound.
 cmd/orion      CLI: run, chat, config, status, tools, memory, skills,
                subagent, agents, telegram, daemon, sessions, version
 cmd/oriond     Daemon: Telegram polling until interrupted
@@ -14,10 +17,16 @@ internal/app   Wiring: config -> provider -> tools -> memory -> agent
                used by both entrypoints. Per-chat agents, sessions
                (JSONL transcripts), the permission gate, and the
                per-chat budget live here.
+internal/backup  Snapshots the data dir (~/.orion) with rotation
+               and a verified restore path.
+internal/browserargs  Single decode+validate path for the browser
+               tool's arguments, shared by the permission gate
+               (approval card / always-allow scope) and the tool.
 internal/budget  Per-chat daily token budget (default unlimited/UTC day),
                persisted to <DataDir>/budget.json; pre-flight check,
                mid-turn abort, turn-end recording.
 internal/config  JSON config + env overrides + validation (0600 file)
+internal/controlui  Minimal localhost control UI.
 internal/core    Agent loop: system prompt + recent memory -> provider
                -> tool calls -> tool results -> reply. Max steps,
                per-iteration timeouts, ctx cancellation, streaming
@@ -30,9 +39,23 @@ internal/cost    USD cost estimates: versioned price table
                (v2026-11-13, effective 2026-11-13) + per-(provider,
                model) day pricing for /usage; unknown price reports
                "unknown", never $0.
+internal/coststats  Aggregate cost baseline: per-turn usage from
+               the daemon log (via internal/failstats) — tokens/
+               turn distribution, steps/turn, cache-hit rate,
+               side-call share, top expensive turn shapes.
+internal/debug  Optional pprof/debug endpoint.
+internal/errlog  Dedicated error log.
+internal/failstats  Failure-trace baseline: reads per-turn records
+               and the error log, judges each turn pass/fail,
+               reports first-error categories with rates.
 internal/hooks   Hook bus: PreToolUse / PostToolUse / Stop events run
                as external executables under ~/.orion/hooks only,
                scrubbed env, fail-closed PreToolUse.
+internal/inbox  Per-chat owner-message inbox (multitask): messages
+               for a chat queued while a turn is running.
+internal/launchargs  Single decode+validate path for the launch
+               tool's arguments, shared by the approval gate
+               and the tool, so the card shows exactly what runs.
 internal/mcp     MCP client (stdio): launches configured servers from
                <DataDir>/mcp.json, exposes mcp__<server>__<tool>
                tools; servers run sandboxed by default (fail-closed),
@@ -57,6 +80,10 @@ internal/model   Provider interface {Chat, Stream} + providers:
                custom (generic OpenAI-compatible endpoint added by config alone: providers.custom base_url + model required, api_key optional).
                NewProvider factory; retries with backoff; nested
                connect/progress/total timeouts (10s/60s/100s).
+internal/origin  Surface-agnostic location consent core: a nearby/
+               route query obtains the owner's location via the
+               surface's native consent flow and keeps it only
+               as long as he allowed.
 internal/review  Background-review / self-improvement loop (P2-10,
                opt-in, default OFF): signal pre-filter + hard token
                budget + structured pending proposals (memory/
@@ -64,6 +91,11 @@ internal/review  Background-review / self-improvement loop (P2-10,
                <DataDir>/review/; the owner applies/rejects via
                `orion review` — nothing is applied silently. Every
                run appends to review/review-log.jsonl.
+internal/room  Multi-agent rooms: durable hosted surfaces where
+               configured provider/model personas work a task
+               together under explicit routing and hard budgets.
+internal/runs  In-memory registry of live agent runs (multitask
+               harness).
 internal/permissions Permission gate: destructive/network tool classes,
                Telegram Approve/Deny/Always/Never with persisted
                rules (permissions.json, 0600), 90 s timeout, card
@@ -83,6 +115,11 @@ internal/sandbox/cmd/launcher  orion-seccomp: the tiny static helper
                the sandboxed command (filters persist across execve).
 internal/security  Canonical token-based IsBlockedCommand (ONE copy),
                secret scanner/redactor, SHA-256 hash-chained audit log.
+internal/selfheal  In-daemon self-healing decisions: supervisor
+               detection, /restart re-exec, proxy-env discovery,
+               crash-loop backoff, poll-stall escalation,
+               telegram-offset startup integrity (see Daemon
+               lifecycle below).
 internal/session Per-session JSONL transcripts: append-only, one file
                per session, with rotation, resume, and legacy
                memory.json migration.
