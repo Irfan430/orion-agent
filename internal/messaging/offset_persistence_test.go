@@ -48,6 +48,30 @@ func offsetFileValue(t *testing.T, dir string) string {
 	return strings.TrimSpace(string(raw))
 }
 
+// waitOffsetPersisted polls until g's durable watermark reaches
+// want. PollStream deliberately does not wait for turn handlers
+// on shutdown, so a test that simulates a crash/restart by
+// cancelling polling leaves the "dead" process's handler alive
+// in-process; releasing it from a defer lets its markDecided
+// persist (CreateTemp+rename inside the data dir) race
+// t.TempDir's RemoveAll cleanup — "directory not empty"
+// (reproduced 2026-12-15: 19/200 + 15/200 in a -count=200 loop,
+// and 1/3 of 5-package parallel runs). offsetPersisted is
+// assigned under offsetPersistMu only after persistOffset
+// returns, so observing want under the same mutex proves the
+// write has finished and no writer remains in the dir.
+func waitOffsetPersisted(t *testing.T, g *TelegramGateway, want int64) {
+	t.Helper()
+	// waitForLong, not waitFor: the persist fsyncs, and under
+	// full-suite parallel load that can stall for seconds; the
+	// condition, not the deadline, is what makes this exact.
+	waitForLong(t, fmt.Sprintf("offset persisted to %d", want), func() bool {
+		g.offsetPersistMu.Lock()
+		defer g.offsetPersistMu.Unlock()
+		return g.offsetPersisted == want
+	})
+}
+
 // TestRestartUpdateNotReplayedAfterRestart simulates the live
 // incident: a /restart update whose handler confirms the update
 // and triggers the restart, then the process "exits" (ctx cancel)
@@ -130,10 +154,14 @@ func TestRestartUpdateNotReplayedAfterRestart(t *testing.T) {
 		return len(dispatched) == 1
 	})
 	mu.Lock()
-	defer mu.Unlock()
-	if dispatched[0] != "hello again" {
-		t.Fatalf("post-restart dispatched %q, want only the new update (the /restart update must not replay)", dispatched)
+	got := dispatched[0]
+	mu.Unlock()
+	if got != "hello again" {
+		t.Fatalf("post-restart dispatched %q, want only the new update (the /restart update must not replay)", got)
 	}
+	// Drain the post-restart turn's markDecided persist before
+	// TempDir cleanup (see waitOffsetPersisted).
+	waitOffsetPersisted(t, g2, 102)
 }
 
 // TestInFlightUpdateStillRedeliveredAfterCrash is the at-least-once
@@ -195,6 +223,13 @@ func TestInFlightUpdateStillRedeliveredAfterCrash(t *testing.T) {
 		raw, err := os.ReadFile(filepath.Join(dir, OffsetStateFileName))
 		return err == nil && strings.TrimSpace(string(raw)) == "51"
 	})
+	waitOffsetPersisted(t, g2, 51)
+	// The crashed process's handler is still blocked in-process:
+	// release it now and drain its late markDecided persist
+	// before TempDir cleanup instead of from the defer above
+	// (see waitOffsetPersisted).
+	releaseAll()
+	waitOffsetPersisted(t, g1, 51)
 }
 
 // TestPersistedOffsetStaysBehindSlowTurn pins the contiguous-run
@@ -230,19 +265,23 @@ func TestPersistedOffsetStaysBehindSlowTurn(t *testing.T) {
 		releaseAll()
 		stopPollStream(t, cancel, errCh)
 	}()
-	// The fast turn's reply proves it completed (decided) while
-	// the slow one is still running.
+	// The fast turn's reply proves it completed while the slow
+	// one is still running, but markDecided (and its persist)
+	// runs after the reply send — poll for the persisted state
+	// instead of asserting it immediately after the reply.
 	waitFor(t, "fast reply sent", func() bool { return len(fake.sentSnapshot()) >= 1 })
 	// Watermark 60 (contiguous, behind the slow turn); the fast
 	// turn's id persists as decided-ahead so it cannot replay.
-	if got := offsetFileValue(t, dir); got != "60\n61" {
-		t.Fatalf("persisted offset state with slow turn in flight = %q, want watermark 60 with decided-ahead 61", got)
-	}
+	waitFor(t, "persisted watermark 60 with decided-ahead 61", func() bool {
+		raw, err := os.ReadFile(filepath.Join(dir, OffsetStateFileName))
+		return err == nil && strings.TrimSpace(string(raw)) == "60\n61"
+	})
 	releaseAll()
 	waitFor(t, "persisted offset past both turns", func() bool {
 		raw, err := os.ReadFile(filepath.Join(dir, OffsetStateFileName))
 		return err == nil && strings.TrimSpace(string(raw)) == "62"
 	})
+	waitOffsetPersisted(t, g, 62)
 }
 
 // TestCorruptOffsetFileStartsFromZero: a torn/tampered offset file
@@ -408,17 +447,29 @@ func TestRestartBehindSlowTurnNotReplayed(t *testing.T) {
 	}
 	cancel2, errCh2 := runPollStream(t, g2, handler2)
 	defer stopPollStream(t, cancel2, errCh2)
-	waitFor(t, "slow turn re-dispatched, watermark past both", func() bool {
+	// waitForLong: observed once timing out at waitFor's 5s
+	// under load (2026-12-15 count loop); re-dispatch involves
+	// the poll loop, reply send and card finalisation, none of
+	// which has a 5s latency contract.
+	waitForLong(t, "slow turn re-dispatched, watermark past both", func() bool {
 		mu.Lock()
 		n := len(dispatched)
 		mu.Unlock()
 		return n == 1 && g2.Offset() == 202
 	})
 	mu.Lock()
-	defer mu.Unlock()
-	if dispatched[0] != "slow" {
-		t.Fatalf("post-restart dispatched %q, want only the slow turn re-run (no /restart replay)", dispatched)
+	got := dispatched[0]
+	mu.Unlock()
+	if got != "slow" {
+		t.Fatalf("post-restart dispatched %q, want only the slow turn re-run (no /restart replay)", got)
 	}
+	// Drain both markDecided persists before TempDir cleanup:
+	// g2's re-run turn, and the pre-restart slow handler still
+	// blocked in-process — release it now instead of from the
+	// defer above (see waitOffsetPersisted).
+	waitOffsetPersisted(t, g2, 202)
+	releaseAll()
+	waitOffsetPersisted(t, g1, 202)
 }
 
 // TestStaleAdvanceCannotOverwriteConfirmedOffset is the reviewer
@@ -536,6 +587,9 @@ func TestDecidedAtWatermarkDoesNotStallPolling(t *testing.T) {
 			MessageID: 2, Chat: TGChat{ID: 77}, Text: "hello", From: &TGUser{ID: 77},
 		}})
 		waitFor(t, "next update dispatched", func() bool { return dispatched.Load() == 1 })
+		// Drain that turn's markDecided persist before TempDir
+		// cleanup (see waitOffsetPersisted).
+		waitOffsetPersisted(t, g, wantOffset+1)
 	}
 	// Seeding: watermark 100 with decided-ahead 100,101 (contiguous
 	// run at the watermark) consumes to 102.
