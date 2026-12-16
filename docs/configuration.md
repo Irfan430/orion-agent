@@ -125,7 +125,10 @@
   // not which account on that origin is signed in), session
   // navigate is public https only, and
   // navigate/click requests are intercepted so redirects or form
-  // posts to loopback/private targets fail in-browser.
+  // posts to loopback/private targets fail in-browser. The
+  // session is bound to one chat at a time (5-minute idle owner
+  // lease from its last admitted action); another chat is
+  // refused without learning who holds it.
   // Residual risk, stated plainly: DNS rebinding (the browser
   // re-resolves after our check; interception validates each
   // request host, but a rebinding host can answer differently to

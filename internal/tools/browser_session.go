@@ -17,6 +17,12 @@ package tools
 //   - approval-gated as the same ClassDestructive browser tool,
 //     per session action (always-allow never covers it),
 //     excluded from child registries and plan mode like extract;
+//   - chat-bound by an owner lease (F-03): one chat holds the
+//     session for 5 min idle from its last admitted action;
+//     another chat is refused (kind denied, no owner identity,
+//     origin, URL or countdown disclosed) instead of navigating
+//     the tab mid-sequence. Bucket 0 (no approval context) binds
+//     like any chat; release is idle-only, never turn-end;
 //   - loopback only: the dialer refuses non-loopback endpoints,
 //     and the port comes from config, never from model args;
 //   - never launches, closes or kills Firefox, never ends its
@@ -138,6 +144,42 @@ func (t *browserTool) sessionError(kind, format string, v ...any) error {
 	return &ToolError{Tool: t.Name(), Kind: kind, Err: fmt.Errorf(format, v...)}
 }
 
+// browserSessionLeaseIdle is how long one chat holds the
+// existing session after its last admitted action (ISO-D2,
+// pinned 5 min: a navigate→snapshot→click sequence spans model
+// steps and approval prompts, whose gate window runs to 90 s;
+// a forgotten lease is still bounded to minutes).
+const browserSessionLeaseIdle = 5 * time.Minute
+
+// acquireSessionLease binds the session to chatID, or refuses a
+// different chat while the owner's lease is live. Admission
+// refreshes the idle clock here, before dialling, so a 30 s
+// action cannot expire mid-action and a failed dial still counts
+// as admitted. Held while idle < browserSessionLeaseIdle;
+// expired at idle >= it (a backwards clock therefore fails
+// closed). The refusal discloses no owner chatID, origin, URL or
+// exact countdown — no probing oracle — and kind denied makes it
+// terminal in the auto ladder (autoGuardRefusal), so a refused
+// chat never falls through to a real browser window.
+func (t *browserTool) acquireSessionLease(chatID int64) error {
+	nowFn := t.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn()
+	t.leaseMu.Lock()
+	defer t.leaseMu.Unlock()
+	if t.leaseHeld && t.leaseOwner != chatID &&
+		now.Sub(t.leaseLast) < browserSessionLeaseIdle {
+		return t.sessionError("denied",
+			"browser session is in use by another chat; retry in a few minutes")
+	}
+	t.leaseHeld = true
+	t.leaseOwner = chatID
+	t.leaseLast = now
+	return nil
+}
+
 // executeSession runs one validated session action. Args come
 // from browserargs.Parse (shared with the gate): action
 // canonical, per-action fields and caps already enforced, so
@@ -164,6 +206,18 @@ func (t *browserTool) executeSession(ctx context.Context, a browserargs.Args) (T
 		if err := t.checkSessionNavigateURL(runCtx, strings.TrimSpace(a.URL)); err != nil {
 			return ToolResult{}, t.sessionError("denied", "%v", err)
 		}
+	}
+
+	// Chat-bind lease (F-03), acquisition order pinned: after
+	// SessionEnabled, port validation and the navigate guard, so
+	// an action refused by any of those binds nothing and blocks
+	// no other chat; before dialling, under the lease mutex, so
+	// two chats passing the guard concurrently cannot both reach
+	// the tab. Snapshot/click have no pre-dial guard, so for them
+	// this is the first check after port validation. The auto
+	// ladder's session leg lands here too.
+	if err := t.acquireSessionLease(chatIDFromContext(ctx)); err != nil {
+		return ToolResult{}, err
 	}
 
 	// Request interception guards the actions that can cause

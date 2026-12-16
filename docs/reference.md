@@ -107,7 +107,9 @@ click on password/OTP/payment-field pages, intercept
 navigate/click requests so loopback/private targets fail
 in-browser, navigate public https only, and prompt for
 approval on every session action — an "always allow" rule
-never covers the logged-in session), `code_exec`
+never covers the logged-in session; the session is bound to
+one chat at a time by a 5-minute idle owner lease, so another
+chat is refused without learning who holds it), `code_exec`
 (run a python or javascript snippet inside the sandbox — always
 sandboxed with no network and no unsandboxed fallback, whatever
 the sandbox config says for the shell; host filesystem and

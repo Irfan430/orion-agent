@@ -173,10 +173,23 @@ type browserTool struct {
 	// launchURL opens a URL in a real browser window (the auto
 	// ladder's last step). A field so tests never spawn a browser.
 	launchURL func(ctx context.Context, rawURL string) (string, error)
+	// Session lease (F-03): the existing Firefox session is bound
+	// to one chat at a time. Per-chat agents share one registry
+	// (app rebuildChatAgentLocked builds on a.Tools), so this one
+	// tool instance is the cross-chat binding point. leaseHeld is
+	// separate from leaseOwner because bucket 0 (no approval
+	// context) is a real owner, not "unbound".
+	leaseMu    sync.Mutex
+	leaseHeld  bool
+	leaseOwner int64
+	leaseLast  time.Time // last admitted owner session action
+	// now is the lease clock. A field so tests inject time and
+	// never sleep; production is time.Now.
+	now func() time.Time
 }
 
 func newBrowserTool(deps BrowserDeps, trusted []*net.IPNet) (*browserTool, error) {
-	return &browserTool{deps: deps, trusted: trusted, start: launchBrowser, launchURL: browserLaunchURL}, nil
+	return &browserTool{deps: deps, trusted: trusted, start: launchBrowser, launchURL: browserLaunchURL, now: time.Now}, nil
 }
 
 // browserLaunchURL is the real-browser-window fallback used by the
