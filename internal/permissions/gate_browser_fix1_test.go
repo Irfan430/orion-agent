@@ -42,7 +42,7 @@ func TestGateBrowserSummaryHidesSecrets(t *testing.T) {
 	if !strings.Contains(shot, "invalid") {
 		t.Errorf("deleted screenshot summary %q, want invalid marker", shot)
 	}
-	if got := persistedSummary("browser", `{"action":"type","selector":"#q","value":"hunter2secret"}`); strings.Contains(got, "hunter2secret") {
+	if got := persistedSummary("browser", `{"action":"type","selector":"#q","value":"hunter2secret"}`, nil); strings.Contains(got, "hunter2secret") {
 		t.Fatalf("persisted summary leaks value: %q", got)
 	}
 }
@@ -61,7 +61,7 @@ func TestGateBrowserSessionNeverAlwaysAllowed(t *testing.T) {
 		return nil
 	}
 	// Extract honours the standing rule: no prompt.
-	if ok, reason := g.Check(ctxWithChat(t), "browser", `{"action":"extract","url":"https://example.com/"}`); !ok {
+	if ok, reason, _ := g.Check(ctxWithChat(t), "browser", `{"action":"extract","url":"https://example.com/"}`); !ok {
 		t.Fatalf("extract with allow rule denied: %s", reason)
 	}
 	if prompted != 0 {
@@ -77,7 +77,7 @@ func TestGateBrowserSessionNeverAlwaysAllowed(t *testing.T) {
 		`{"action":"screenshot"}`,                       // deleted: prompts, tool refuses
 	} {
 		before := prompted
-		if ok, reason := g.Check(ctxWithChat(t), "browser", args); !ok {
+		if ok, reason, _ := g.Check(ctxWithChat(t), "browser", args); !ok {
 			t.Fatalf("session %s denied: %s", args, reason)
 		}
 		if prompted != before+1 {

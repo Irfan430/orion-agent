@@ -33,7 +33,7 @@ func TestGateDecisionRecorder(t *testing.T) {
 	t.Run("safe tool records nothing", func(t *testing.T) {
 		g := NewGate(nil, nil)
 		got := record(g)
-		if ok, _ := g.Check(ctx, "calculator", `{"expression":"1+1"}`); !ok {
+		if ok, _, _ := g.Check(ctx, "calculator", `{"expression":"1+1"}`); !ok {
 			t.Fatal("calculator should pass")
 		}
 		if len(*got) != 0 {
@@ -44,7 +44,7 @@ func TestGateDecisionRecorder(t *testing.T) {
 	t.Run("denylist denial", func(t *testing.T) {
 		g := NewGate(nil, nil)
 		got := record(g)
-		if ok, _ := g.Check(ctx, "shell_exec", `{"command":"rm -rf /"}`); ok {
+		if ok, _, _ := g.Check(ctx, "shell_exec", `{"command":"rm -rf /"}`); ok {
 			t.Fatal("denylisted command allowed")
 		}
 		wantOne(t, *got, "shell_exec", false, "denylist")
@@ -60,10 +60,10 @@ func TestGateDecisionRecorder(t *testing.T) {
 		}
 		g := NewGate(rules, nil)
 		got := record(g)
-		if ok, _ := g.Check(ctx, "web_fetch", `{"url":"https://example.com"}`); !ok {
+		if ok, _, _ := g.Check(ctx, "web_fetch", `{"url":"https://example.com"}`); !ok {
 			t.Fatal("rule-allowed web_fetch denied")
 		}
-		if ok, _ := g.Check(ctx, "shell_exec", `{"command":"ls"}`); ok {
+		if ok, _, _ := g.Check(ctx, "shell_exec", `{"command":"ls"}`); ok {
 			t.Fatal("rule-denied shell_exec allowed")
 		}
 		if len(*got) != 2 || (*got)[0].Source != "rule" || !(*got)[0].Approved ||
@@ -80,7 +80,7 @@ func TestGateDecisionRecorder(t *testing.T) {
 			return nil
 		})
 		got := record(g)
-		if ok, _ := g.Check(ctx, "shell_exec", `{"command":"ls"}`); !ok {
+		if ok, _, _ := g.Check(ctx, "shell_exec", `{"command":"ls"}`); !ok {
 			t.Fatal("approved shell_exec denied")
 		}
 		// Resolve must not double-record a live card.
@@ -94,7 +94,7 @@ func TestGateDecisionRecorder(t *testing.T) {
 			return nil
 		})
 		got := record(g)
-		if ok, _ := g.Check(ctx, "shell_exec", `{"command":"ls"}`); ok {
+		if ok, _, _ := g.Check(ctx, "shell_exec", `{"command":"ls"}`); ok {
 			t.Fatal("declined shell_exec allowed")
 		}
 		wantOne(t, *got, "shell_exec", false, "prompt")
@@ -104,7 +104,7 @@ func TestGateDecisionRecorder(t *testing.T) {
 		g := NewGate(nil, func(_ context.Context, req ApprovalRequest) error { return nil })
 		g.SetTimeout(20 * time.Millisecond)
 		got := record(g)
-		if ok, _ := g.Check(ctx, "shell_exec", `{"command":"ls"}`); ok {
+		if ok, _, _ := g.Check(ctx, "shell_exec", `{"command":"ls"}`); ok {
 			t.Fatal("timed-out shell_exec allowed")
 		}
 		wantOne(t, *got, "shell_exec", false, "timeout")
@@ -113,7 +113,7 @@ func TestGateDecisionRecorder(t *testing.T) {
 	t.Run("no approver", func(t *testing.T) {
 		g := NewGate(nil, nil)
 		got := record(g)
-		if ok, _ := g.Check(ctx, "shell_exec", `{"command":"ls"}`); ok {
+		if ok, _, _ := g.Check(ctx, "shell_exec", `{"command":"ls"}`); ok {
 			t.Fatal("gated tool allowed with no approver")
 		}
 		wantOne(t, *got, "shell_exec", false, "no-approver")
@@ -182,7 +182,7 @@ func TestGateDecisionRecorder(t *testing.T) {
 	t.Run("child gate", func(t *testing.T) {
 		g := NewChildGate()
 		got := record(g)
-		if ok, _ := g.Check(ctx, "shell_exec", `{"command":"ls"}`); ok {
+		if ok, _, _ := g.Check(ctx, "shell_exec", `{"command":"ls"}`); ok {
 			t.Fatal("child gate allowed gated tool")
 		}
 		wantOne(t, *got, "shell_exec", false, "child-no-approver")

@@ -32,7 +32,7 @@ func TestGateRestoredBrowserAlwaysAllowNeverPersists(t *testing.T) {
 		g1.SetTimeout(time.Hour)
 		ctx, cancel := context.WithCancel(WithApprovalContext(context.Background(), 42, 100))
 		done := make(chan bool, 1)
-		go func() { ok, _ := g1.Check(ctx, "browser", args); done <- ok }()
+		go func() { ok, _, _ := g1.Check(ctx, "browser", args); done <- ok }()
 		req := <-prompted
 
 		// Restart: new gate over the same store and rules.
@@ -56,7 +56,7 @@ func TestGateRestoredBrowserAlwaysAllowNeverPersists(t *testing.T) {
 			go g2.Resolve(req.ID, true, nil)
 			return nil
 		}
-		if ok, reason := g2.Check(ctxWithChat(t), "browser",
+		if ok, reason, _ := g2.Check(ctxWithChat(t), "browser",
 			`{"action":"extract","url":"https://example.com/"}`); !ok {
 			t.Fatalf("%s: extract after restored resolve denied: %s", args, reason)
 		}

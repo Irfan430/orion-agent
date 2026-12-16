@@ -65,7 +65,7 @@ type checkResult struct {
 func checkAsync(gate *permissions.Gate, tool, args string) chan checkResult {
 	done := make(chan checkResult, 1)
 	go func() {
-		ok, reason := gate.Check(context.Background(), tool, args)
+		ok, reason, _ := gate.Check(context.Background(), tool, args)
 		done <- checkResult{ok, reason}
 	}()
 	return done
@@ -184,7 +184,7 @@ func TestRunCLIWithLinesApprovalAnswerNotChat(t *testing.T) {
 			seen = append(seen, input)
 			mu.Unlock()
 			if input == "deploy" {
-				ok, reason := gate.Check(ctx, "shell_exec", `{"command":"echo proof-hi"}`)
+				ok, reason, _ := gate.Check(ctx, "shell_exec", `{"command":"echo proof-hi"}`)
 				if ok {
 					return "ran it", nil
 				}
@@ -241,7 +241,7 @@ func TestRunCLIWithLinesExpiredPromptDoesNotEatNextLine(t *testing.T) {
 	go func() {
 		done <- RunCLIWithLines(context.Background(), lines, replOut, func(ctx context.Context, input string) (string, error) {
 			if input == "deploy" {
-				ok, reason := gate.Check(ctx, "shell_exec", `{"command":"echo proof-hi"}`)
+				ok, reason, _ := gate.Check(ctx, "shell_exec", `{"command":"echo proof-hi"}`)
 				if ok {
 					return "ran it", nil
 				}
@@ -447,7 +447,7 @@ func TestQueuedPromptExpiredBeforeClaimNeverPrints(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	second := make(chan checkResult, 1)
 	go func() {
-		ok, reason := gate.Check(ctx, "shell_exec", `{"command":"echo two"}`)
+		ok, reason, _ := gate.Check(ctx, "shell_exec", `{"command":"echo two"}`)
 		second <- checkResult{ok, reason}
 	}()
 	// Wait until the second prompter has registered (it queues

@@ -51,7 +51,7 @@ func TestGateDenylistCaseVariant(t *testing.T) {
 		// prompts again: the failure then is "prompted", not a
 		// 90s hang.
 		g.SetTimeout(50 * time.Millisecond)
-		ok, reason := g.Check(ctxWithChat(t), name, denylisted)
+		ok, reason, _ := g.Check(ctxWithChat(t), name, denylisted)
 		if ok {
 			t.Errorf("Check(%q, denylisted): allowed, want denied", name)
 		}
@@ -75,7 +75,7 @@ func TestGateDenylistCaseVariantControl(t *testing.T) {
 		prompted = true
 		return nil
 	})
-	ok, reason := g.Check(ctxWithChat(t), "shell_exec", `{"command":"rm -rf /"}`)
+	ok, reason, _ := g.Check(ctxWithChat(t), "shell_exec", `{"command":"rm -rf /"}`)
 	if ok || !strings.Contains(reason, "denylist") || prompted {
 		t.Errorf("lowercase control: ok=%v reason=%q prompted=%v, want denied/denylist/no-prompt", ok, reason, prompted)
 	}
@@ -85,7 +85,7 @@ func TestGateDenylistCaseVariantControl(t *testing.T) {
 	})
 	g2.SetTimeout(time.Millisecond) // prompt, then time out fast
 	prompted = false
-	ok, _ = g2.Check(ctxWithChat(t), "SHELL_EXEC", `{"command":"echo hi"}`)
+	ok, _, _ = g2.Check(ctxWithChat(t), "SHELL_EXEC", `{"command":"echo hi"}`)
 	if ok {
 		t.Error("non-denylisted SHELL_EXEC call was allowed without approval")
 	}

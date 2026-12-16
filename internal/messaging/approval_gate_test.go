@@ -84,7 +84,7 @@ func TestSharedApprovalWiringPromptsAndResolvesViaInstalledHandler(t *testing.T)
 	ctx := permissions.WithApprovalContext(context.Background(), 77, 77)
 	resultCh := make(chan bool, 1)
 	go func() {
-		ok, _ := gate.Check(ctx, "shell_exec", `{"command":"echo hi"}`)
+		ok, _, _ := gate.Check(ctx, "shell_exec", `{"command":"echo hi"}`)
 		resultCh <- ok
 	}()
 	var reqID string
@@ -172,7 +172,7 @@ func TestSharedApprovalCallbackRejectsStranger(t *testing.T) {
 	ctx := permissions.WithApprovalContext(context.Background(), 77, 77)
 	resultCh := make(chan bool, 1)
 	go func() {
-		ok, _ := gate.Check(ctx, "shell_exec", `{"command":"echo hi"}`)
+		ok, _, _ := gate.Check(ctx, "shell_exec", `{"command":"echo hi"}`)
 		resultCh <- ok
 	}()
 	var reqID string
@@ -262,7 +262,7 @@ func TestSharedApprovalExpiryEditsCard(t *testing.T) {
 	ctx := permissions.WithApprovalContext(context.Background(), 77, 77)
 	resultCh := make(chan bool, 1)
 	go func() {
-		ok, _ := gate.Check(ctx, "shell_exec", `{"command":"echo hi"}`)
+		ok, _, _ := gate.Check(ctx, "shell_exec", `{"command":"echo hi"}`)
 		resultCh <- ok
 	}()
 	var reqID string

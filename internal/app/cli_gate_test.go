@@ -50,7 +50,7 @@ func TestNewCLIPermissionGatePromptsDespiteStandingRules(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dataDir, "pending-cards.json")); !os.IsNotExist(err) {
 		t.Errorf("pending-cards.json stat err = %v, want not-exist (CLI gate must not create it)", err)
 	}
-	ok, reason := gate.Check(context.Background(), "shell_exec", `{"command":"echo proof-hi"}`)
+	ok, reason, _ := gate.Check(context.Background(), "shell_exec", `{"command":"echo proof-hi"}`)
 	if !ok {
 		t.Fatalf("approved shell_exec denied: %q", reason)
 	}
@@ -63,7 +63,7 @@ func TestNewCLIPermissionGatePromptsDespiteStandingRules(t *testing.T) {
 		t.Error("destructive call was not prompted (standing allow rule leaked into CLI)")
 	}
 	// Safe class: no prompt.
-	ok, reason = gate.Check(context.Background(), "calculator", `{"expression":"1+1"}`)
+	ok, reason, _ = gate.Check(context.Background(), "calculator", `{"expression":"1+1"}`)
 	if !ok {
 		t.Errorf("safe tool denied: %q", reason)
 	}

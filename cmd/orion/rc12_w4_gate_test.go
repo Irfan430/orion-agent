@@ -70,7 +70,7 @@ func TestW4WireGateInstallsGateAndCallbackHandler(t *testing.T) {
 	checkCtx := permissions.WithApprovalContext(context.Background(), 111, 111)
 	resultCh := make(chan bool, 1)
 	go func() {
-		ok, _ := gate.Check(checkCtx, "shell_exec", `{"command":"echo hi"}`)
+		ok, _, _ := gate.Check(checkCtx, "shell_exec", `{"command":"echo hi"}`)
 		resultCh <- ok
 	}()
 	var reqID string

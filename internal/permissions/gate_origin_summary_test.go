@@ -24,7 +24,7 @@ func TestRequestSummarySharedOriginEgress(t *testing.T) {
 		if !strings.Contains(got, "your shared location") {
 			t.Errorf("RequestSummary(%s, %s) = %q, want shared-location egress named", tc.tool, tc.args, got)
 		}
-		if persisted := persistedSummary(tc.tool, tc.args); !strings.Contains(persisted, "your shared location") {
+		if persisted := persistedSummary(tc.tool, tc.args, nil); !strings.Contains(persisted, "your shared location") {
 			t.Errorf("persistedSummary(%s, %s) = %q, want shared-location egress named", tc.tool, tc.args, persisted)
 		}
 	}

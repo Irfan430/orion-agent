@@ -24,7 +24,7 @@ func TestChildRegistryLocationToolsGateDenied(t *testing.T) {
 		if _, ok := childReg.Get(name); !ok {
 			t.Errorf("child registry missing %q, want it registered like web_search", name)
 		}
-		allowed, _ := gate.Check(context.Background(), name, `{}`)
+		allowed, _, _ := gate.Check(context.Background(), name, `{}`)
 		if allowed {
 			t.Errorf("child gate allowed %q, want denied (ClassNetwork, no approver)", name)
 		}

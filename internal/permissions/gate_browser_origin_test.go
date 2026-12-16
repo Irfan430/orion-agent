@@ -36,7 +36,7 @@ func TestGateBrowserClickCardShowsOrigin(t *testing.T) {
 	}
 	// Persisted summary carries the same origin (restored card).
 	sum = persistedSummary("browser",
-		`{"action":"click","selector":"#save","expect_origin":"https://example.com"}`)
+		`{"action":"click","selector":"#save","expect_origin":"https://example.com"}`, nil)
 	if !strings.Contains(sum, "https://example.com") {
 		t.Errorf("persisted click summary %q missing origin", sum)
 	}
@@ -87,7 +87,7 @@ func TestGateBrowserClickCardOriginFirstDelimitedTarget(t *testing.T) {
 	}
 	// Persisted (restored) card carries the same unredacted origin.
 	sum = persistedSummary("browser",
-		`{"action":"click","selector":"#x","expect_origin":"https://sk-ant-abcdefgh.example.com"}`)
+		`{"action":"click","selector":"#x","expect_origin":"https://sk-ant-abcdefgh.example.com"}`, nil)
 	if !strings.Contains(sum, "https://sk-ant-abcdefgh.example.com") {
 		t.Errorf("persisted click summary %q: canonical origin redacted away", sum)
 	}

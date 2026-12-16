@@ -99,11 +99,11 @@ func TestWireCLIGateModes(t *testing.T) {
 		if a.PermissionGate() != gate {
 			t.Errorf("%s: gate not installed on app", tc.name)
 		}
-		ok, reason := gate.Check(context.Background(), "shell_exec", `{"command":"echo proof-hi"}`)
+		ok, reason, _ := gate.Check(context.Background(), "shell_exec", `{"command":"echo proof-hi"}`)
 		if ok != tc.wantOK {
 			t.Errorf("%s: shell_exec approved=%v (%q), want %v", tc.name, ok, reason, tc.wantOK)
 		}
-		if ok, reason := gate.Check(context.Background(), "calculator", `{"expression":"1+1"}`); !ok {
+		if ok, reason, _ := gate.Check(context.Background(), "calculator", `{"expression":"1+1"}`); !ok {
 			t.Errorf("%s: safe tool denied: %q", tc.name, reason)
 		}
 	}
@@ -150,7 +150,7 @@ func TestWireCLIGateTerminalSharesLines(t *testing.T) {
 	}
 	done := make(chan bool, 1)
 	go func() {
-		ok, _ := gate.Check(context.Background(), "file_write", `{"path":"/tmp/x","content":"hi"}`)
+		ok, _, _ := gate.Check(context.Background(), "file_write", `{"path":"/tmp/x","content":"hi"}`)
 		done <- ok
 	}()
 	deadline := time.Now().Add(10 * time.Second)

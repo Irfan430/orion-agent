@@ -346,7 +346,7 @@ func TestW3WireGateApprovesRoundTrip(t *testing.T) {
 	ctx := permissions.WithApprovalContext(context.Background(), 111, 111)
 	resultCh := make(chan bool, 1)
 	go func() {
-		ok, _ := gate.Check(ctx, "shell_exec", `{"command":"echo hi"}`)
+		ok, _, _ := gate.Check(ctx, "shell_exec", `{"command":"echo hi"}`)
 		resultCh <- ok
 	}()
 	var reqID string

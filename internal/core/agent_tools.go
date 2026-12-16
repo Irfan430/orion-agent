@@ -70,7 +70,7 @@ func (a *Agent) executeToolResult(ctx context.Context, tc model.ToolCall) (tools
 		a.executePreparedToolCall(ctx, prepared)
 	}
 	if prepared.executed {
-		a.postToolHooks(ctx, prepared.tc.Name, prepared.args, prepared.result.Text)
+		a.postToolHooks(permissions.TransferEgressIdentity(prepared.approvedCtx, ctx), prepared.tc.Name, prepared.args, prepared.result.Text)
 	}
 	// Preserve the typed failure flag on the returned result:
 	// prepared.failed is the counter's signal (prepare refusal,
@@ -119,6 +119,14 @@ type preparedToolCall struct {
 	loopCounted bool
 	done        bool
 	executed    bool
+	// approvedCtx is the ctx Gate.Check returned (D6): ctx plus
+	// the bound egress identity for an approved detected form.
+	// Prepare-phase hooks/journal run under it directly; the
+	// execution phase transfers the identity value into its own
+	// ctx (the decision ctx may already be cancelled by then —
+	// parallel_tools.go), and post-tool hooks likewise. Nil when
+	// no gate ran.
+	approvedCtx context.Context
 	journal     *ToolJournal
 	journalUID  int64
 	journalArg  string
@@ -199,7 +207,8 @@ func (a *Agent) prepareToolCall(ctx context.Context, tc model.ToolCall) *prepare
 		return p
 	}
 	if g := a.permissionGate(); g != nil {
-		if allowed, reason := g.Check(ctx, tc.Name, tc.Arguments); !allowed {
+		allowed, reason, approvedCtx := g.Check(ctx, tc.Name, tc.Arguments)
+		if !allowed {
 			a.logf("tool %q denied by permission gate: %s", tc.Name, reason)
 			// The typed denial signal (second return value):
 			// this single return is the ONLY place a gate
@@ -215,6 +224,11 @@ func (a *Agent) prepareToolCall(ctx context.Context, tc model.ToolCall) *prepare
 			p.done = true
 			return p
 		}
+		p.approvedCtx = approvedCtx
+	}
+	if p.approvedCtx != nil {
+		// D6: hooks/journal/tool execute with approvedCtx.
+		ctx = p.approvedCtx
 	}
 	// Hook bus, PreToolUse (rc9, audit P0 #6): consulted after the
 	// gate has allowed the call and before anything executes. A
@@ -328,6 +342,10 @@ func (a *Agent) prepareToolCall(ctx context.Context, tc model.ToolCall) *prepare
 // skill/tool_search are serial barriers and only ever run alone.
 // PostToolUse hooks are the caller's finalisation step.
 func (a *Agent) executePreparedToolCall(ctx context.Context, p *preparedToolCall) {
+	// D6: the tool executes with the bound identity. The value
+	// transfers into this phase's ctx; the decision ctx itself
+	// may be cancelled already (parallel path).
+	ctx = permissions.TransferEgressIdentity(p.approvedCtx, ctx)
 	tc := p.tc
 	args := p.args
 	boundedName := tools.BoundEchoedName(tc.Name)

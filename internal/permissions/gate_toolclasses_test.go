@@ -23,7 +23,7 @@ func TestGateSetToolClasses(t *testing.T) {
 	// maps) and Check allows it.
 	g := NewGate(NewRuleStore(""), deny)
 	g.SetTimeout(10 * time.Millisecond)
-	if ok, _ := g.Check(ctx, "calculator", `{}`); !ok {
+	if ok, _, _ := g.Check(ctx, "calculator", `{}`); !ok {
 		t.Fatal("calculator without installed classes: Check denied, want allowed (ClassSafe)")
 	}
 	// Install a map that (wrongly, for the test) declares
@@ -31,7 +31,7 @@ func TestGateSetToolClasses(t *testing.T) {
 	// installed map can only RAISE a tool Classify calls Safe,
 	// never lower one Classify gates (see classify).
 	g.SetToolClasses(map[string]Class{"calculator": ClassDestructive})
-	if ok, _ := g.Check(ctx, "calculator", `{}`); ok {
+	if ok, _, _ := g.Check(ctx, "calculator", `{}`); ok {
 		t.Fatal("calculator declared Destructive: Check allowed, want gated")
 	}
 	// The other direction is fail-closed: an installed map that
@@ -39,20 +39,20 @@ func TestGateSetToolClasses(t *testing.T) {
 	// — Classify calls shell_exec Destructive, and the hardcoded
 	// maps are the authority, so Check still gates it.
 	g.SetToolClasses(map[string]Class{"shell_exec": ClassSafe})
-	if ok, _ := g.Check(ctx, "shell_exec", `{"command":"echo hi"}`); ok {
+	if ok, _, _ := g.Check(ctx, "shell_exec", `{"command":"echo hi"}`); ok {
 		t.Fatal("shell_exec declared Safe: Check allowed, want gated (Classify is the authority)")
 	}
 	// A tool absent from the map still falls back to Classify:
 	// file_read stays Safe, web_fetch stays Network.
-	if ok, _ := g.Check(ctx, "file_read", `{}`); !ok {
+	if ok, _, _ := g.Check(ctx, "file_read", `{}`); !ok {
 		t.Fatal("file_read (not in the installed map): Check denied, want allowed (Classify fallback)")
 	}
-	if ok, _ := g.Check(ctx, "web_fetch", `{}`); ok {
+	if ok, _, _ := g.Check(ctx, "web_fetch", `{}`); ok {
 		t.Fatal("web_fetch (not in the installed map): Check allowed, want gated (Classify fallback)")
 	}
 	// Clearing the map restores the hardcoded behaviour.
 	g.SetToolClasses(nil)
-	if ok, _ := g.Check(ctx, "calculator", `{}`); !ok {
+	if ok, _, _ := g.Check(ctx, "calculator", `{}`); !ok {
 		t.Fatal("calculator after clearing installed classes: Check denied, want allowed")
 	}
 	// Case folding (F-A21-17): installed-map keys and the
@@ -60,14 +60,14 @@ func TestGateSetToolClasses(t *testing.T) {
 	// raises the lower-case tool and a mixed-case call is
 	// raised by a lower-case key.
 	g.SetToolClasses(map[string]Class{"CALCULATOR": ClassDestructive})
-	if ok, _ := g.Check(ctx, "calculator", `{}`); ok {
+	if ok, _, _ := g.Check(ctx, "calculator", `{}`); ok {
 		t.Fatal("calculator with installed CALCULATOR=Destructive: Check allowed, want gated")
 	}
-	if ok, _ := g.Check(ctx, "CALCULATOR", `{}`); ok {
+	if ok, _, _ := g.Check(ctx, "CALCULATOR", `{}`); ok {
 		t.Fatal("CALCULATOR with installed CALCULATOR=Destructive: Check allowed, want gated")
 	}
 	g.SetToolClasses(map[string]Class{"calculator": ClassDestructive})
-	if ok, _ := g.Check(ctx, "CALCULATOR", `{}`); ok {
+	if ok, _, _ := g.Check(ctx, "CALCULATOR", `{}`); ok {
 		t.Fatal("CALCULATOR with installed calculator=Destructive: Check allowed, want gated")
 	}
 	g.SetToolClasses(nil)

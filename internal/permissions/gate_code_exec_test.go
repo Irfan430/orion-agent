@@ -18,12 +18,12 @@ func TestGateCodeExecDenylistedSnippetRefused(t *testing.T) {
 	}
 	g := NewGate(nil, nil)
 	args := `{"language":"python","code":"print(open('/home/irfan/.orion/config.json').read())"}`
-	allowed, reason := g.Check(context.Background(), "code_exec", args)
+	allowed, reason, _ := g.Check(context.Background(), "code_exec", args)
 	if allowed || !strings.Contains(reason, "denylist") {
 		t.Fatalf("denylisted code_exec: allowed=%v reason=%q, want denylist refusal", allowed, reason)
 	}
 	// Case-variant spelling is the same tool (F-A22-6).
-	allowed, _ = g.Check(context.Background(), "CODE_EXEC", args)
+	allowed, _, _ = g.Check(context.Background(), "CODE_EXEC", args)
 	if allowed {
 		t.Fatal("CODE_EXEC denylisted snippet allowed, want refusal")
 	}
@@ -39,7 +39,7 @@ func TestGateCodeExecPart2Slice5Tier1SnippetRefused(t *testing.T) {
 		"print(open('~/.netrc').read())",
 	} {
 		args := `{"language":"python","code":"` + code + `"}`
-		allowed, reason := g.Check(context.Background(), "code_exec", args)
+		allowed, reason, _ := g.Check(context.Background(), "code_exec", args)
 		if allowed || !strings.Contains(reason, "denylist") {
 			t.Fatalf("tier-1 snippet %q: allowed=%v reason=%q, want denylist refusal", code, allowed, reason)
 		}

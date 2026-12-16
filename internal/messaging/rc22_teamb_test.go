@@ -235,7 +235,7 @@ func TestRC22ApprovalCardStatesPerChatScope(t *testing.T) {
 	ctx := permissions.WithApprovalContext(context.Background(), 77, 77)
 	resultCh := make(chan bool, 1)
 	go func() {
-		ok, _ := gate.Check(ctx, "shell_exec", `{"command":"echo hi"}`)
+		ok, _, _ := gate.Check(ctx, "shell_exec", `{"command":"echo hi"}`)
 		resultCh <- ok
 	}()
 	// Find the card the prompter sent and its request ID.

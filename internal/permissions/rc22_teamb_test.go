@@ -50,7 +50,7 @@ func TestRC22PerChatAllowRuleIsolated(t *testing.T) {
 		return nil
 	})
 	g.SetTimeout(20 * time.Millisecond)
-	if ok, reason := g.Check(ctxForChat(111, 111), "shell_exec", `{"command":"echo hi"}`); !ok {
+	if ok, reason, _ := g.Check(ctxForChat(111, 111), "shell_exec", `{"command":"echo hi"}`); !ok {
 		t.Errorf("chat 111 denied by its own allow rule: %s", reason)
 	}
 	if prompted[111] {
@@ -58,7 +58,7 @@ func TestRC22PerChatAllowRuleIsolated(t *testing.T) {
 	}
 	// Chat 222 has no rule: it must be prompted, then time out
 	// (nobody answers) and be denied.
-	if ok, _ := g.Check(ctxForChat(222, 222), "shell_exec", `{"command":"echo hi"}`); ok {
+	if ok, _, _ := g.Check(ctxForChat(222, 222), "shell_exec", `{"command":"echo hi"}`); ok {
 		t.Error("chat 222 allowed by chat 111's rule")
 	}
 	if !prompted[222] {
@@ -78,7 +78,7 @@ func TestRC22PerChatDenyRuleIsolated(t *testing.T) {
 		prompted = true
 		return nil
 	})
-	if ok, _ := g.Check(ctxForChat(111, 111), "file_write", `{"path":"/tmp/x","content":"y"}`); ok {
+	if ok, _, _ := g.Check(ctxForChat(111, 111), "file_write", `{"path":"/tmp/x","content":"y"}`); ok {
 		t.Error("chat 111 allowed despite its deny rule")
 	}
 	if prompted {
@@ -92,7 +92,7 @@ func TestRC22PerChatDenyRuleIsolated(t *testing.T) {
 		go func() { _ = g2.Resolve(req.ID, true, nil) }()
 		return nil
 	})
-	if ok, reason := g2.Check(ctxForChat(222, 222), "file_write", `{"path":"/tmp/x","content":"y"}`); !ok {
+	if ok, reason, _ := g2.Check(ctxForChat(222, 222), "file_write", `{"path":"/tmp/x","content":"y"}`); !ok {
 		t.Errorf("chat 222 denied by chat 111's deny rule: %s", reason)
 	}
 }
@@ -106,7 +106,7 @@ func TestRC22AlwaysInOneChatStillPromptsInAnother(t *testing.T) {
 	g := NewGate(rules, nil)
 	allow := ActionAllow
 	g.prompter = approvingPrompter(g, &allow)
-	if ok, reason := g.Check(ctxForChat(111, 111), "web_fetch", `{"url":"https://example.com"}`); !ok {
+	if ok, reason, _ := g.Check(ctxForChat(111, 111), "web_fetch", `{"url":"https://example.com"}`); !ok {
 		t.Fatalf("chat 111 always-allow call denied: %s", reason)
 	}
 	if a, ok := rules.LookupForChat(111, "web_fetch"); !ok || a != ActionAllow {
@@ -119,7 +119,7 @@ func TestRC22AlwaysInOneChatStillPromptsInAnother(t *testing.T) {
 		prompted = true
 		return nil
 	}
-	if ok, _ := g.Check(ctxForChat(111, 111), "web_fetch", `{"url":"https://example.com"}`); !ok {
+	if ok, _, _ := g.Check(ctxForChat(111, 111), "web_fetch", `{"url":"https://example.com"}`); !ok {
 		t.Error("chat 111 denied after its always-allow")
 	}
 	if prompted {
@@ -134,7 +134,7 @@ func TestRC22AlwaysInOneChatStillPromptsInAnother(t *testing.T) {
 		go func() { _ = g.Resolve(req.ID, false, nil) }()
 		return nil
 	}
-	if ok, _ := g.Check(ctxForChat(222, 222), "web_fetch", `{"url":"https://example.com"}`); ok {
+	if ok, _, _ := g.Check(ctxForChat(222, 222), "web_fetch", `{"url":"https://example.com"}`); ok {
 		t.Error("chat 222 allowed by chat 111's always-allow")
 	}
 	if !prompted {
@@ -267,7 +267,7 @@ func TestRC22DenylistStillAbsolutePerChat(t *testing.T) {
 		return nil
 	})
 	for _, chat := range []int64{111, 222} {
-		if ok, _ := g.Check(ctxForChat(chat, chat), "shell_exec", `{"command":"rm -rf /"}`); ok {
+		if ok, _, _ := g.Check(ctxForChat(chat, chat), "shell_exec", `{"command":"rm -rf /"}`); ok {
 			t.Errorf("chat %d: denylisted command allowed by a per-chat allow rule", chat)
 		}
 	}
@@ -275,7 +275,7 @@ func TestRC22DenylistStillAbsolutePerChat(t *testing.T) {
 		t.Error("denylisted command prompted the user")
 	}
 	// The same per-chat allow still permits a harmless command.
-	if ok, reason := g.Check(ctxForChat(111, 111), "shell_exec", `{"command":"echo hi"}`); !ok {
+	if ok, reason, _ := g.Check(ctxForChat(111, 111), "shell_exec", `{"command":"echo hi"}`); !ok {
 		t.Errorf("harmless command denied by per-chat allow rule: %s", reason)
 	}
 }

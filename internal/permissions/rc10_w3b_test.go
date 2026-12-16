@@ -38,7 +38,7 @@ func TestW3BResolveRecordsOutcomeBeforeDelivery(t *testing.T) {
 	})
 	resultCh := make(chan bool, 1)
 	go func() {
-		ok, _ := g.Check(ctxWithChat(t), "shell_exec", `{"command":"echo hi"}`)
+		ok, _, _ := g.Check(ctxWithChat(t), "shell_exec", `{"command":"echo hi"}`)
 		resultCh <- ok
 	}()
 	var req ApprovalRequest
@@ -91,7 +91,7 @@ func TestW3BResolveRecordsDenialToo(t *testing.T) {
 	g.SetTimeout(30 * time.Second)
 	resultCh := make(chan bool, 1)
 	go func() {
-		ok, _ := g.Check(ctxWithChat(t), "shell_exec", `{"command":"echo hi"}`)
+		ok, _, _ := g.Check(ctxWithChat(t), "shell_exec", `{"command":"echo hi"}`)
 		resultCh <- ok
 	}()
 	var req ApprovalRequest
@@ -134,7 +134,7 @@ func TestW3BPrompterFailureIsLogged(t *testing.T) {
 		return errors.New("send failed: network down")
 	})
 	g.SetLogger(log.New(&buf, "", 0))
-	ok, reason := g.Check(ctxWithChat(t), "shell_exec", `{"command":"echo hi"}`)
+	ok, reason, _ := g.Check(ctxWithChat(t), "shell_exec", `{"command":"echo hi"}`)
 	if ok {
 		t.Error("prompter error allowed the call")
 	}

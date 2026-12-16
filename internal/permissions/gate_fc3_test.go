@@ -36,7 +36,7 @@ func TestGateUnattendedIgnoresAllowRule(t *testing.T) {
 		return nil
 	})
 	start := time.Now()
-	allowed, reason := gate.Check(unattendedCtx(t), "shell_exec", `{"command":"echo hi"}`)
+	allowed, reason, _ := gate.Check(unattendedCtx(t), "shell_exec", `{"command":"echo hi"}`)
 	elapsed := time.Since(start)
 	if allowed {
 		t.Error("unattended Check(shell_exec) allowed the call, want denied (persisted allow rules never apply to scheduled turns)")
@@ -66,7 +66,7 @@ func TestGateInteractiveStillHonoursAllowRule(t *testing.T) {
 		prompted = true
 		return nil
 	})
-	if allowed, reason := gate.Check(ctxWithChat(t), "shell_exec", `{"command":"echo hi"}`); !allowed {
+	if allowed, reason, _ := gate.Check(ctxWithChat(t), "shell_exec", `{"command":"echo hi"}`); !allowed {
 		t.Errorf("interactive Check(shell_exec) = denied (%q), want allowed by the persisted allow rule", reason)
 	}
 	if prompted {
@@ -88,7 +88,7 @@ func TestGateUnattendedDenyRuleStillDenies(t *testing.T) {
 		prompted = true
 		return nil
 	})
-	if allowed, reason := gate.Check(unattendedCtx(t), "shell_exec", `{"command":"echo hi"}`); allowed {
+	if allowed, reason, _ := gate.Check(unattendedCtx(t), "shell_exec", `{"command":"echo hi"}`); allowed {
 		t.Error("unattended Check(shell_exec) allowed the call, want denied by the persisted deny rule")
 	} else if !strings.Contains(reason, "denied by permission rule") {
 		t.Errorf("unattended denial reason = %q, want the deny-rule reason", reason)
@@ -103,7 +103,7 @@ func TestGateUnattendedDenyRuleStillDenies(t *testing.T) {
 // applies to gated tools only.
 func TestGateUnattendedSafeToolStillAllowed(t *testing.T) {
 	gate := NewGate(NewRuleStore(""), nil)
-	if allowed, reason := gate.Check(unattendedCtx(t), "calculator", `{"expression":"1+1"}`); !allowed {
+	if allowed, reason, _ := gate.Check(unattendedCtx(t), "calculator", `{"expression":"1+1"}`); !allowed {
 		t.Errorf("unattended Check(calculator) = denied (%q), want allowed (safe tools run freely)", reason)
 	}
 }
@@ -126,7 +126,7 @@ func TestGateUnattendedDoesNotWaitForApproval(t *testing.T) {
 	}
 	done := make(chan result, 1)
 	go func() {
-		allowed, reason := gate.Check(unattendedCtx(t), "shell_exec", `{"command":"echo hi"}`)
+		allowed, reason, _ := gate.Check(unattendedCtx(t), "shell_exec", `{"command":"echo hi"}`)
 		done <- result{allowed, reason}
 	}()
 	select {

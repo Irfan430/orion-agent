@@ -23,7 +23,7 @@ func TestNewChildGateDeniesGatedTools(t *testing.T) {
 	// Safe tools run: a child that could not read or compute
 	// could do no useful work at all.
 	for _, tool := range []string{"calculator", "file_read", "grep", "task_create", "file_list"} {
-		if ok, reason := g.Check(ctx, tool, `{}`); !ok {
+		if ok, reason, _ := g.Check(ctx, tool, `{}`); !ok {
 			t.Errorf("child gate Check(%q) denied: %s — safe tools must still run in a child", tool, reason)
 		}
 	}
@@ -58,7 +58,7 @@ func TestNewChildGateDeniesGatedTools(t *testing.T) {
 	}
 	for _, c := range denied {
 		start := time.Now()
-		ok, reason := g.Check(ctx, c.tool, c.args)
+		ok, reason, _ := g.Check(ctx, c.tool, c.args)
 		if d := time.Since(start); d > 10*time.Second {
 			t.Errorf("child gate Check(%q) took %v, want a prompt denial (no approver can ever answer a child turn)", c.tool, d)
 		}
@@ -73,13 +73,13 @@ func TestNewChildGateDeniesGatedTools(t *testing.T) {
 	// The shell denylist still fires first, even on the child
 	// gate: a denylisted command is denied as denylisted, not
 	// merely as unapproved.
-	if ok, reason := g.Check(ctx, "shell_exec", `{"command":"rm -rf /"}`); ok || !strings.Contains(reason, "denylist") {
+	if ok, reason, _ := g.Check(ctx, "shell_exec", `{"command":"rm -rf /"}`); ok || !strings.Contains(reason, "denylist") {
 		t.Errorf("child gate Check(shell_exec, denylisted) = (%v, %q), want denial naming the denylist", ok, reason)
 	}
 
 	// Case folding (F-A22-6): SHELL_EXEC is shell_exec, never a
 	// second, unguarded identity.
-	if ok, _ := g.Check(ctx, "SHELL_EXEC", `{"command":"echo hi"}`); ok {
+	if ok, _, _ := g.Check(ctx, "SHELL_EXEC", `{"command":"echo hi"}`); ok {
 		t.Error("child gate Check(SHELL_EXEC) allowed, want denial (case-folded to shell_exec)")
 	}
 }

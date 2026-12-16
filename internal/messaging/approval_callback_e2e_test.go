@@ -273,7 +273,7 @@ func (h *w6Harness) turnHandler() TurnFunc {
 	return func(ctx context.Context, chatID int64, text string, images []model.ImageContent, emit func(core.ProgressEvent)) (string, *core.TurnStats, error) {
 		senderID, _ := SenderIDFromContext(ctx)
 		ctx = permissions.WithApprovalContext(ctx, chatID, senderID)
-		allowed, reason := h.gate.Check(ctx, "shell_exec", `{"command":"echo hi"}`)
+		allowed, reason, _ := h.gate.Check(ctx, "shell_exec", `{"command":"echo hi"}`)
 		if !allowed {
 			h.denied.Store(reason)
 			return "denied: " + reason, nil, nil

@@ -78,7 +78,7 @@ func TestS94ApprovalFromDetachedTurnDeny(t *testing.T) {
 	}
 	h.setHandler(func(ctx context.Context, chatID int64, text string, images []model.ImageContent, emit func(core.ProgressEvent)) (string, *core.TurnStats, error) {
 		actx := permissions.WithApprovalContext(ctx, chatID, 77)
-		ok, _ := gate.Check(actx, "shell_exec", `{"command":"echo hi"}`)
+		ok, _, _ := gate.Check(actx, "shell_exec", `{"command":"echo hi"}`)
 		if ok {
 			return "APPROVED-RAN", nil, nil
 		}

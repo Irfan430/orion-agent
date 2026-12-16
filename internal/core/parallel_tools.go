@@ -417,7 +417,7 @@ func (a *Agent) executeToolWave(ctx context.Context, step int, wave []model.Tool
 	for i, p := range prepared {
 		foldedName := permissions.NormalizeToolName(p.tc.Name)
 		if p.executed {
-			a.postToolHooks(ctx, p.tc.Name, p.args, p.result.Text)
+			a.postToolHooks(permissions.TransferEgressIdentity(p.approvedCtx, ctx), p.tc.Name, p.args, p.result.Text)
 		}
 		if foldedName == "web_search" && searchResultUsable(p.result.Text) {
 			*searchedUsable = true

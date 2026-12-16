@@ -24,7 +24,7 @@ func TestGateBrowserAutoIsSessionAction(t *testing.T) {
 		go g.Resolve(req.ID, true, &allow)
 		return nil
 	}
-	ok, reason := g.Check(ctxWithChat(t), "browser", `{"action":"auto","url":"https://example.com/"}`)
+	ok, reason, _ := g.Check(ctxWithChat(t), "browser", `{"action":"auto","url":"https://example.com/"}`)
 	if !ok {
 		t.Fatalf("auto with allow rule denied: %s", reason)
 	}

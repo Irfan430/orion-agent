@@ -17,16 +17,16 @@ func TestGateAccessModeSensitiveShellAsksInFull(t *testing.T) {
 		prompted++
 		return nil
 	})
-	if ok, _ := g.Check(context.Background(), "shell_exec", args); ok || prompted != 0 {
+	if ok, _, _ := g.Check(context.Background(), "shell_exec", args); ok || prompted != 0 {
 		t.Errorf("default gate: ok=%v prompted=%d, want denylist deny, no prompt", ok, prompted)
 	}
 	g.SetAccessMode(accessmode.Full)
 	// Approving prompter shape: resolve like a user tap.
 	g.prompter = approvingPrompter(g, nil)
-	if ok, reason := g.Check(context.Background(), "shell_exec", args); !ok {
+	if ok, reason, _ := g.Check(context.Background(), "shell_exec", args); !ok {
 		t.Errorf("full gate sensitive shell: ok=false reason=%q, want prompt-then-allow", reason)
 	}
-	if ok, _ := g.Check(context.Background(), "shell_exec", `{"command":"rm -rf /"}`); ok {
+	if ok, _, _ := g.Check(context.Background(), "shell_exec", `{"command":"rm -rf /"}`); ok {
 		t.Error("full gate: destructive must stay denylist-denied")
 	}
 }

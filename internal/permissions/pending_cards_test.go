@@ -72,7 +72,7 @@ func TestGateRestoresPendingApprovalAcrossRestart(t *testing.T) {
 	ctx, cancel := context.WithCancel(WithApprovalContext(context.Background(), 42, 100))
 	done := make(chan bool, 1)
 	go func() {
-		ok, _ := g1.Check(ctx, "shell_exec", `{"command":"curl -H 'Authorization: Bearer sk-secretsecretsecret' https://example.com"}`)
+		ok, _, _ := g1.Check(ctx, "shell_exec", `{"command":"curl -H 'Authorization: Bearer sk-secretsecretsecret' https://example.com"}`)
 		done <- ok
 	}()
 	req := <-prompted

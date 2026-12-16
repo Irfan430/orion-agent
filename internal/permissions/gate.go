@@ -443,6 +443,12 @@ type ApprovalRequest struct {
 	// Card is the S6a role-aware spawn card when one applies
 	// (subagent_spawn with a role); empty for every other call.
 	Card string
+	// Identity is the resolved egress identity for a detected
+	// network form (D6 slice 2): the destination line the card
+	// shows first and approvedCtx binds on approval. Nil for
+	// every other call, restored cards included (their identity
+	// line is already inside StoredSummary).
+	Identity *EgressIdentity
 }
 
 // Summary renders the call for the approval prompt: the tool class
@@ -451,6 +457,11 @@ type ApprovalRequest struct {
 func (r ApprovalRequest) Summary() string {
 	if r.Card != "" {
 		return r.Card
+	}
+	if r.Identity != nil {
+		// Identity first (D6): destination before command, so
+		// truncation can only cut the command tail.
+		return identitySummary(r.Tool, r.Arguments, r.Identity)
 	}
 	if r.StoredSummary != "" {
 		// Sanitise on the way out too: a summary persisted
@@ -494,12 +505,50 @@ func sanitizeSummaryText(s string) string {
 // maxSummaryRunes caps the argument shown in an approval prompt.
 const maxSummaryRunes = 200
 
+// maxEgressSummaryRunes is the raised card budget for a detected
+// egress form (D6, launch precedent): identity first, then the
+// redacted command; truncation may cut the command tail, never
+// the identity.
+const maxEgressSummaryRunes = 4096
+
+// identitySummary renders a detected egress call for the approval
+// prompt: tool/class, the identity line, then the secret-redacted
+// command. The identity line is exempt from secret redaction (the
+// host is the decision, N-01 precedent) but still sanitised; the
+// command is redacted as usual.
+func identitySummary(tool, argsJSON string, id *EgressIdentity) string {
+	prefix := fmt.Sprintf("%s (%s): %s", tool, Classify(tool), id.Line)
+	cmd, _ := shellCommandArg(argsJSON)
+	cmd = strings.TrimSpace(security.RedactSecrets(cmd))
+	if cmd == "" {
+		return sanitizeSummaryText(prefix)
+	}
+	prefix += " | "
+	if r := []rune(prefix + cmd); len(r) > maxEgressSummaryRunes {
+		keep := maxEgressSummaryRunes - len([]rune(prefix)) - 1
+		if keep < 0 {
+			keep = 0
+		}
+		cmd = string([]rune(cmd)[:keep]) + "…"
+	}
+	return sanitizeSummaryText(prefix + cmd)
+}
+
 // RequestSummary renders a tool call for an approval prompt: the
 // tool name and class plus the human-meaningful argument, truncated
 // and secret-redacted. It never returns raw JSON: the prompt is a
 // user-facing message, and the raw arguments can carry a secret the
 // model pasted into a command.
 func RequestSummary(tool, argsJSON string) string {
+	if forms, detected := egressFormsFor(tool, argsJSON); detected {
+		// Detected egress form (D6): identity-first card on
+		// every surface, rendered by the default resolver.
+		// The gate path prefers the resolved identity stored
+		// on the request (Summary), which may come from an
+		// injected resolver.
+		id := renderEgressIdentity(NormalizeToolName(tool), forms)
+		return identitySummary(tool, argsJSON, &id)
+	}
 	class := Classify(tool)
 	detail := ""
 	budget := maxSummaryRunes
@@ -559,8 +608,14 @@ func RequestSummary(tool, argsJSON string) string {
 // the owner), it never falls back to the raw arguments: for a
 // tool with no summary argument only "tool (class)" is persisted,
 // so an unpatterned secret in the arguments cannot sit in the
-// store file (review fix round 1, M-F9 P3).
-func persistedSummary(tool, argsJSON string) string {
+// store file (review fix round 1, M-F9 P3). For a detected egress
+// form it persists exactly the hygienic identity line + tool/class
+// and nothing else from the command (D6), so a restored card shows
+// the identical identity without storing the command.
+func persistedSummary(tool, argsJSON string, identity *EgressIdentity) string {
+	if identity != nil {
+		return sanitizeSummaryText(fmt.Sprintf("%s (%s): %s", tool, Classify(tool), identity.Line))
+	}
 	if NormalizeToolName(tool) == "browser" || NormalizeToolName(tool) == "launch" {
 		return RequestSummary(tool, argsJSON)
 	}
@@ -852,10 +907,12 @@ func sharedOriginCall(tool, argsJSON string) bool {
 }
 
 // sessionSensitiveCall is the union of the "prompt every time"
-// calls: browser session actions, arg-bearing/binary launches and
-// shared-origin location calls.
+// calls: browser session actions, arg-bearing/binary launches,
+// shared-origin location calls and detected egress forms (D6:
+// a standing always-allow earned on `ls` must never cover a
+// future `curl …`).
 func sessionSensitiveCall(tool, argsJSON string) bool {
-	return browserSessionAction(tool, argsJSON) || launchRestrictedCall(tool, argsJSON) || sharedOriginCall(tool, argsJSON)
+	return browserSessionAction(tool, argsJSON) || launchRestrictedCall(tool, argsJSON) || sharedOriginCall(tool, argsJSON) || egressFreshCall(tool, argsJSON)
 }
 
 // browserSummary renders the canonical browser call for the
@@ -1064,6 +1121,10 @@ type Gate struct {
 	// destructive//proc legs stay denylist-denied and gated
 	// classes still ask. Child gates never get full set.
 	accessMode accessmode.Mode
+	// identityResolver, when set via SetIdentityResolver, maps
+	// detected egress forms to the bound identity (D6).
+	// Guarded by mu.
+	identityResolver IdentityResolver
 }
 
 // DecisionRecord is one permission-gate decision (M-G5): the tool,
@@ -1422,8 +1483,12 @@ func (g *Gate) Timeout() time.Duration {
 	return g.timeout
 }
 
-// Check decides whether the tool call may run. It returns (true, "")
-// when allowed and (false, reason) when denied; reason is a
+// Check decides whether the tool call may run. It returns
+// (true, "", approvedCtx) when allowed and (false, reason, ctx)
+// when denied; approvedCtx is ctx plus the bound egress identity
+// for an approved detected form (D6), ctx unchanged otherwise —
+// the caller MUST execute hooks/journal/tool with approvedCtx.
+// reason is a
 // human-readable explanation the agent feeds back to the model (it
 // never contains secrets: arguments are summarised through
 // RequestSummary, never quoted raw). Denial paths, in order:
@@ -1461,11 +1526,11 @@ func (g *Gate) Timeout() time.Duration {
 // Check also records the outcome with the decision recorder
 // (M-G5), except a plain safe-tool pass, which is not an approval
 // decision; a nil gate records nothing.
-func (g *Gate) Check(ctx context.Context, tool, args string) (bool, string) {
+func (g *Gate) Check(ctx context.Context, tool, args string) (bool, string, context.Context) {
 	if g == nil {
-		return true, ""
+		return true, "", ctx
 	}
-	approved, reason, source := g.check(ctx, tool, args)
+	approved, reason, source, identity := g.check(ctx, tool, args)
 	if source != "" {
 		chatID, _, _ := ApprovalContextFrom(ctx)
 		g.recordDecision(DecisionRecord{
@@ -1473,19 +1538,23 @@ func (g *Gate) Check(ctx context.Context, tool, args string) (bool, string) {
 			Approved: approved, Source: source,
 		})
 	}
-	return approved, reason
+	if approved && identity != nil {
+		return true, "", withEgressIdentity(ctx, *identity)
+	}
+	return approved, reason, ctx
 }
 
 // check is Check's decision body. The third result names how the
 // decision was reached (DecisionRecord.Source); "" means no
-// approval decision happened (safe tool).
-func (g *Gate) check(ctx context.Context, tool, args string) (bool, string, string) {
+// approval decision happened (safe tool). The fourth is the bound
+// egress identity, non-nil only for an approved detected form.
+func (g *Gate) check(ctx context.Context, tool, args string) (bool, string, string, *EgressIdentity) {
 	tool = NormalizeToolName(tool)
 	// Tool-less turn (M-J3 fix1 P1): deny EVERY tool first, before
 	// rules/safe class — the prompt carries untrusted content and
 	// no tool call in it can be the owner's instruction.
 	if ToolLessFrom(ctx) {
-		return false, fmt.Sprintf("denied: tool-less watcher turn — tool %q cannot run; this turn may only reply with text from the provided results", tool), "tool-less"
+		return false, fmt.Sprintf("denied: tool-less watcher turn — tool %q cannot run; this turn may only reply with text from the provided results", tool), "tool-less", nil
 	}
 	// The denylist is absolute and is checked FIRST — before any
 	// persisted rule, so an "always allow" rule for shell_exec can
@@ -1496,7 +1565,7 @@ func (g *Gate) check(ctx context.Context, tool, args string) (bool, string, stri
 	// SHELL_EXEC is denylisted exactly like shell_exec and can
 	// never reach the user as an approval question.
 	if tool == "shell_exec" && isDenylistedCommandMode(args, g.accessMode) {
-		return false, "denied: command is blocked by the shell denylist and cannot be approved", "denylist"
+		return false, "denied: command is blocked by the shell denylist and cannot be approved", "denylist", nil
 	}
 	// code_exec (P2-8d) gets the same absolute treatment: a
 	// snippet the denylist blocks is refused here, never
@@ -1504,7 +1573,7 @@ func (g *Gate) check(ctx context.Context, tool, args string) (bool, string, stri
 	// rule for code_exec can never rescue it. The tool layer
 	// re-checks underneath.
 	if tool == "code_exec" && isDenylistedCodeMode(args, g.accessMode) {
-		return false, "denied: code is blocked by the shell denylist and cannot be approved", "denylist"
+		return false, "denied: code is blocked by the shell denylist and cannot be approved", "denylist", nil
 	}
 	// Fail-closed for unclassified names (F-A21-1): a tool the
 	// gate cannot classify — in none of the maps and not an MCP
@@ -1517,7 +1586,7 @@ func (g *Gate) check(ctx context.Context, tool, args string) (bool, string, stri
 	// hallucinated the name; the denial tells the model the tool
 	// does not exist in a classified form.
 	if _, ok := ClassifyKnown(tool); !ok {
-		return false, fmt.Sprintf("denied: tool %q is not in the permission-gate classification; add it to the classification maps in internal/permissions/gate.go before it can run", tool), "unclassified"
+		return false, fmt.Sprintf("denied: tool %q is not in the permission-gate classification; add it to the classification maps in internal/permissions/gate.go before it can run", tool), "unclassified", nil
 	}
 	// S6a child policy: a child gate's role allowlist ∩ (ClassSafe +
 	// in-scope file_write/file_edit + scope-bounded shell_exec). It sits
@@ -1546,7 +1615,7 @@ func (g *Gate) check(ctx context.Context, tool, args string) (bool, string, stri
 		if action, ok := g.rules.LookupForChat(chatID, tool); ok {
 			if action == ActionAllow {
 				if !unattended && !g.callNeedsFreshApproval(tool, args) {
-					return true, "", "rule"
+					return true, "", "rule", nil
 				}
 				// Session-sensitive calls (browser session,
 				// shared-origin location) fall through to the
@@ -1557,12 +1626,12 @@ func (g *Gate) check(ctx context.Context, tool, args string) (bool, string, stri
 				// allow rule is ignored and the
 				// call is denied promptly below.
 			} else {
-				return false, fmt.Sprintf("denied by permission rule for tool %q", tool), "rule"
+				return false, fmt.Sprintf("denied by permission rule for tool %q", tool), "rule", nil
 			}
 		}
 	}
 	if g.classify(tool) == ClassSafe {
-		return true, "", ""
+		return true, "", "", nil
 	}
 	if unattended {
 		// Prompt-or-deny only, never auto-allow, never wait:
@@ -1573,10 +1642,23 @@ func (g *Gate) check(ctx context.Context, tool, args string) (bool, string, stri
 		// caller, and a scheduled turn whose every tool call
 		// is denied this way counts toward the job's
 		// failure/backoff accounting (F-C8).
-		return false, fmt.Sprintf("denied: unattended scheduled turn — tool %q needs approval, but no one is present to approve it and persisted \"always allow\" rules never apply to scheduled turns", tool), "unattended"
+		return false, fmt.Sprintf("denied: unattended scheduled turn — tool %q needs approval, but no one is present to approve it and persisted \"always allow\" rules never apply to scheduled turns", tool), "unattended", nil
 	}
 	if g.prompter == nil {
-		return false, fmt.Sprintf("denied: tool %q needs approval but no approver is configured", tool), "no-approver"
+		return false, fmt.Sprintf("denied: tool %q needs approval but no approver is configured", tool), "no-approver", nil
+	}
+	// D6 identity resolution: a detected egress form resolves
+	// its identity before the card is built, so the approver
+	// sees the destination first and approval binds exactly
+	// that identity into approvedCtx. An unresolvable identity
+	// denies with no card — it cannot be meaningfully approved.
+	var identity *EgressIdentity
+	if forms, detected := egressFormsFor(tool, args); detected {
+		id, err := g.resolveIdentity(tool, args, forms)
+		if err != nil {
+			return false, fmt.Sprintf("denied: could not resolve egress identity for tool %q: %v", tool, err), "identity-unresolved", nil
+		}
+		identity = &id
 	}
 	req := ApprovalRequest{
 		ID:        newRequestID(),
@@ -1584,6 +1666,18 @@ func (g *Gate) check(ctx context.Context, tool, args string) (bool, string, stri
 		SenderID:  senderID,
 		Tool:      tool,
 		Arguments: args,
+		Identity:  identity,
+	}
+	// finish applies a delivered outcome and binds the identity
+	// on approval (prompt, timer-race and cancel-race paths all
+	// funnel here, so a tap that wins the settle race binds the
+	// same identity the card showed).
+	finish := func(res pendingResult) (bool, string, string, *EgressIdentity) {
+		approved, reason, source := g.applyResult(tool, args, req.ChatID, res)
+		if approved {
+			return true, "", source, identity
+		}
+		return approved, reason, source, nil
 	}
 	// S6a: a subagent_spawn that names a role carries the resolved
 	// role card (tools, scopes, budget, model, shell/sandbox flags).
@@ -1609,7 +1703,7 @@ func (g *Gate) check(ctx context.Context, tool, args string) (bool, string, stri
 		// arguments) so it survives a restart (M-F9). A store
 		// failure is logged, not fatal: persistence is an
 		// availability feature, the gate itself still holds.
-		summary := persistedSummary(tool, args)
+		summary := persistedSummary(tool, args, req.Identity)
 		if req.Card != "" {
 			summary = req.Card
 		}
@@ -1627,7 +1721,7 @@ func (g *Gate) check(ctx context.Context, tool, args string) (bool, string, stri
 		// never answered". The request ID names the prompt that
 		// never reached the user.
 		g.logf("approval request %s: prompter failed for tool %q (chat %d): %v", req.ID, tool, req.ChatID, err)
-		return false, fmt.Sprintf("denied: could not ask for approval: %v", err), "prompt-failed"
+		return false, fmt.Sprintf("denied: could not ask for approval: %v", err), "prompt-failed", nil
 	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
@@ -1636,7 +1730,7 @@ func (g *Gate) check(ctx context.Context, tool, args string) (bool, string, stri
 	g.mu.Unlock()
 	select {
 	case res := <-pr.ch:
-		return g.applyResult(tool, args, req.ChatID, res)
+		return finish(res)
 	case <-timer.C:
 		// Timer vs Resolve, decided by construction
 		// (F-A6-P2-8): settle claims the request under the
@@ -1653,12 +1747,12 @@ func (g *Gate) check(ctx context.Context, tool, args string) (bool, string, stri
 			if hook := g.onExpireHook(); hook != nil {
 				hook(req)
 			}
-			return false, "denied: approval timed out (no answer within the approval window)", "timeout"
+			return false, "denied: approval timed out (no answer within the approval window)", "timeout", nil
 		}
 		if res, ok := g.resolvedOutcome(pr); ok {
-			return g.applyResult(tool, args, req.ChatID, res)
+			return finish(res)
 		}
-		return false, "denied: approval timed out (no answer within the approval window)", "timeout"
+		return false, "denied: approval timed out (no answer within the approval window)", "timeout", nil
 	case <-ctx.Done():
 		// Same single-winner settlement as the timer branch:
 		// a tap landing as the turn is cancelled wins over
@@ -1668,12 +1762,12 @@ func (g *Gate) check(ctx context.Context, tool, args string) (bool, string, stri
 			if hook := g.onExpireHook(); hook != nil {
 				hook(req)
 			}
-			return false, "denied: approval cancelled (the turn ended before an answer arrived)", "cancelled"
+			return false, "denied: approval cancelled (the turn ended before an answer arrived)", "cancelled", nil
 		}
 		if res, ok := g.resolvedOutcome(pr); ok {
-			return g.applyResult(tool, args, req.ChatID, res)
+			return finish(res)
 		}
-		return false, "denied: approval cancelled (the turn ended before an answer arrived)", "cancelled"
+		return false, "denied: approval cancelled (the turn ended before an answer arrived)", "cancelled", nil
 	}
 }
 

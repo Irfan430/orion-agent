@@ -1,0 +1,264 @@
+package permissions
+
+// Egress identity plumbing (egress/script contract r61, D6 slice
+// 2): a detected network form is fresh-approved with its
+// destination named FIRST on the card, and the approved identity
+// travels to the tool in approvedCtx — never via model-visible
+// arguments — so later slices can bind execution to what was
+// approved (D5 hash-binding, slice 4) and refuse absent identity
+// at the exec seam (slice 5, with the child-contained marker).
+// This slice is plumbing + disclosure, labelled heuristic: it is
+// not containment, and until slice 5 a nil-gate detected form
+// still runs unbound.
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"strings"
+
+	"github.com/irfan/orion/internal/security"
+)
+
+// EgressIdentityState is the three-state identity value D6
+// decided: a bound set (prompt/--yes approved), a child-contained
+// marker (minted only by the child gate's shell allow path,
+// slice 5), or absent (no value in ctx). Slice 2 mints only the
+// bound state; the marker state exists so slice 5 needs no type
+// churn.
+type EgressIdentityState int
+
+const (
+	// EgressIdentityBound: the approver saw this identity and
+	// approved this call.
+	EgressIdentityBound EgressIdentityState = iota
+	// EgressIdentityChildContained: no approver exists (child
+	// turn); M1 sandbox containment is the control. Minted in
+	// slice 5 only.
+	EgressIdentityChildContained
+)
+
+// EgressIdentity is the resolved identity of one detected call:
+// the hygienic line the card showed (and the persisted summary
+// keeps), the detected forms it was rendered from, and the hash
+// of the exact command string the gate parsed (the future
+// child-marker binding, D6).
+type EgressIdentity struct {
+	State       EgressIdentityState
+	Tool        string
+	Line        string
+	Forms       []security.EgressForm
+	CommandHash string
+}
+
+// egressIdentityContextKey carries the bound identity in
+// approvedCtx. Unexported: no env var, file or model-visible
+// argument can mint it, and there is no exported constructor —
+// only the gate creates one. TransferEgressIdentity copies an
+// existing value between contexts (the parallel path's decide
+// ctx is cancelled before execution); it cannot fabricate one.
+type egressIdentityContextKey struct{}
+
+// EgressIdentityFrom reads the bound identity carried by ctx.
+// ok is false when ctx carries none (innocent call, denied call,
+// nil gate, or a turn ctx that never went through Check).
+func EgressIdentityFrom(ctx context.Context) (EgressIdentity, bool) {
+	if ctx == nil {
+		return EgressIdentity{}, false
+	}
+	v, ok := ctx.Value(egressIdentityContextKey{}).(EgressIdentity)
+	return v, ok
+}
+
+// TransferEgressIdentity returns `to` carrying the identity `from`
+// carries, or `to` unchanged when `from` carries none. It exists
+// for the agent loop: Check runs under a decision ctx that is
+// cancelled before the execution phase, so the identity value —
+// not the cancelled ctx — must move to the exec ctx.
+func TransferEgressIdentity(from, to context.Context) context.Context {
+	if to == nil {
+		to = context.Background()
+	}
+	id, ok := EgressIdentityFrom(from)
+	if !ok {
+		return to
+	}
+	return context.WithValue(to, egressIdentityContextKey{}, id)
+}
+
+func withEgressIdentity(ctx context.Context, id EgressIdentity) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, egressIdentityContextKey{}, id)
+}
+
+// IdentityResolver maps detected forms to the identity the card
+// shows and approvedCtx binds. It is injected from the app/tools
+// layer, which owns sandbox config/root/cwd, because permissions
+// must not grow filesystem knowledge (D6 plumbing (2)): script
+// forms (slice 4) resolve by reading files at gate time. An
+// error denies the call with no card — an identity that cannot
+// be resolved cannot be approved.
+type IdentityResolver func(tool, argsJSON string, forms []security.EgressForm) (EgressIdentity, error)
+
+// SetIdentityResolver installs the identity resolver. Nil restores
+// the default network renderer (destination identity needs no
+// filesystem, so slice 2's stub forms resolve in-package; the
+// app/tools FS resolver wires in with script forms, slice 4).
+func (g *Gate) SetIdentityResolver(fn IdentityResolver) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.identityResolver = fn
+	g.mu.Unlock()
+}
+
+func (g *Gate) resolveIdentity(tool, argsJSON string, forms []security.EgressForm) (EgressIdentity, error) {
+	g.mu.Lock()
+	fn := g.identityResolver
+	g.mu.Unlock()
+	var (
+		id  EgressIdentity
+		err error
+	)
+	if fn != nil {
+		id, err = fn(tool, argsJSON, forms)
+	} else {
+		id = renderEgressIdentity(tool, forms)
+	}
+	if err != nil {
+		return EgressIdentity{}, err
+	}
+	// The gate owns the binding fields whatever the resolver
+	// returned: state, tool, forms and the command hash are
+	// facts about this call, not resolver opinion.
+	id.State = EgressIdentityBound
+	id.Tool = tool
+	id.Forms = forms
+	if cmd, ok := shellCommandArg(argsJSON); ok {
+		sum := sha256.Sum256([]byte(cmd))
+		id.CommandHash = hex.EncodeToString(sum[:])
+	}
+	return id, nil
+}
+
+// shellCommandArg extracts the command string from shell_exec
+// args. ok is false when the args do not parse or carry no
+// command string.
+func shellCommandArg(argsJSON string) (string, bool) {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(argsJSON), &raw); err != nil {
+		return "", false
+	}
+	v, ok := raw["command"]
+	if !ok {
+		return "", false
+	}
+	var cmd string
+	if err := json.Unmarshal(v, &cmd); err != nil {
+		return "", false
+	}
+	return cmd, true
+}
+
+// egressFormsFor returns the detected forms for a call, or nil
+// when the call carries none. Only shell_exec is detected in
+// slice 2 (launch argv is slice 5, D7c). Unparseable shell args
+// fail closed as detected with no forms: the gate cannot prove
+// the call innocent, so it prompts fresh and the tool then
+// refuses the invalid call (browser-session precedent).
+func egressFormsFor(tool, argsJSON string) (forms []security.EgressForm, detected bool) {
+	if NormalizeToolName(tool) != "shell_exec" {
+		return nil, false
+	}
+	cmd, ok := shellCommandArg(argsJSON)
+	if !ok {
+		return nil, true
+	}
+	forms = security.DetectEgressForms(cmd)
+	return forms, len(forms) > 0
+}
+
+// egressFreshCall reports whether a call is a detected egress
+// form: prompt every time, never honour or persist an
+// always-allow rule (D6, sessionSensitiveCall union).
+func egressFreshCall(tool, argsJSON string) bool {
+	_, detected := egressFormsFor(tool, argsJSON)
+	return detected
+}
+
+// maxIdentityDestinations caps the destinations named on the
+// identity line (D6): beyond it a "+N more" count leads the line
+// so truncation can never hide that destinations were elided.
+const maxIdentityDestinations = 8
+
+// renderEgressIdentity is the default resolver: destination
+// identity from the forms alone. URL destinations win; a network
+// binary with no literal destination names the binary. The line
+// is `shell network: <destinations>` — identity first on the
+// card, before the command (D6).
+func renderEgressIdentity(tool string, forms []security.EgressForm) EgressIdentity {
+	var dests []string
+	seen := map[string]bool{}
+	add := func(s string) {
+		if s != "" && !seen[s] {
+			seen[s] = true
+			dests = append(dests, s)
+		}
+	}
+	for _, f := range forms {
+		if f.Kind == security.EgressFormURL {
+			add(hygienicURL(f.URL))
+		}
+	}
+	if len(dests) == 0 {
+		for _, f := range forms {
+			if f.Kind == security.EgressFormNetworkBinary {
+				add(f.Binary + " (no literal destination)")
+			}
+		}
+	}
+	if len(dests) == 0 {
+		// Detected but formless (unparseable args): name the
+		// uncertainty, never a guessed destination.
+		dests = append(dests, "unparseable shell call (destination unknown)")
+	}
+	line := "shell network: "
+	if extra := len(dests) - maxIdentityDestinations; extra > 0 {
+		line += fmt.Sprintf("+%d more; ", extra)
+		dests = dests[:maxIdentityDestinations]
+	}
+	line += strings.Join(dests, ", ")
+	return EgressIdentity{State: EgressIdentityBound, Tool: tool, Line: sanitizeSummaryText(line), Forms: forms}
+}
+
+// hygienicURL renders a URL destination for the card/persisted
+// summary (D6 URL hygiene): scheme + host + port + path only.
+// Userinfo and fragment are always stripped; a query is shown as
+// ?query-redacted (presence named, values never — a token in the
+// query is the common secret shape). The host is exempt from
+// secret redaction (it is the decision being approved, browser
+// expect_origin precedent N-01); the path is secret-redacted and
+// capped with a marked elision so one long path cannot push
+// other destinations off the line.
+func hygienicURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return security.RedactSecrets(cleanSummaryText(raw))
+	}
+	hidden := u.RawQuery != "" || u.ForceQuery
+	path := security.RedactSecrets(u.Path)
+	if r := []rune(path); len(r) > 120 {
+		path = string(r[:120]) + "…"
+	}
+	out := u.Scheme + "://" + u.Host + path
+	if hidden {
+		out += "?query-redacted"
+	}
+	return cleanSummaryText(out)
+}

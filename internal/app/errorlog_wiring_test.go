@@ -85,7 +85,7 @@ func TestErrorLogDaemonSourcesReachFile(t *testing.T) {
 		t.Fatalf("NewPermissionGate: %v", err)
 	}
 	ctx := permissions.WithApprovalContext(context.Background(), 4242, 0)
-	if ok, _ := gate.Check(ctx, "shell_exec", `{}`); ok {
+	if ok, _, _ := gate.Check(ctx, "shell_exec", `{}`); ok {
 		t.Fatal("gate allowed shell_exec with a failing prompter")
 	}
 

@@ -42,7 +42,7 @@ func TestW3BResolveTimerConsistency(t *testing.T) {
 		g.SetOnExpire(func(req ApprovalRequest) { expireHooks.Add(1) })
 		resultCh := make(chan bool, 1)
 		go func() {
-			ok, _ := g.Check(ctxWithChat(t), "shell_exec", `{"command":"echo hi"}`)
+			ok, _, _ := g.Check(ctxWithChat(t), "shell_exec", `{"command":"echo hi"}`)
 			resultCh <- ok
 		}()
 		if i%2 == 1 {
@@ -151,7 +151,7 @@ func TestW3BResolveAfterExpiryReturnsFalse(t *testing.T) {
 	g.SetOnExpire(func(req ApprovalRequest) { close(expired) })
 	resultCh := make(chan bool, 1)
 	go func() {
-		ok, _ := g.Check(ctxWithChat(t), "shell_exec", `{"command":"echo hi"}`)
+		ok, _, _ := g.Check(ctxWithChat(t), "shell_exec", `{"command":"echo hi"}`)
 		resultCh <- ok
 	}()
 	// Wait until the request is pending, then let the window elapse.

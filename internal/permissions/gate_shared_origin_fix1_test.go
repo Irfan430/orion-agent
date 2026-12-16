@@ -31,7 +31,7 @@ func TestGateSharedOriginPromptsEveryTime(t *testing.T) {
 			go g.Resolve(req.ID, true, &allow)
 			return nil
 		}
-		ok, reason := g.Check(ctxWithChat(t), tc.tool, tc.args)
+		ok, reason, _ := g.Check(ctxWithChat(t), tc.tool, tc.args)
 		if !ok {
 			t.Fatalf("%s %s denied: %s", tc.tool, tc.args, reason)
 		}
@@ -52,7 +52,7 @@ func TestGateSharedOriginAlwaysAllowNotPersisted(t *testing.T) {
 		return nil
 	}
 	for i := 0; i < 2; i++ {
-		ok, reason := g.Check(ctxWithChat(t), "place_nearby", `{"category":"mosque","origin":"shared"}`)
+		ok, reason, _ := g.Check(ctxWithChat(t), "place_nearby", `{"category":"mosque","origin":"shared"}`)
 		if !ok {
 			t.Fatalf("shared nearby %d denied: %s", i, reason)
 		}
@@ -64,7 +64,7 @@ func TestGateSharedOriginAlwaysAllowNotPersisted(t *testing.T) {
 		t.Error("always-allow rule persisted from a shared-origin call")
 	}
 	// A place-name search still honours/persists always-allow.
-	ok, reason := g.Check(ctxWithChat(t), "place_nearby", `{"category":"mosque","near":"Kaki Bukit"}`)
+	ok, reason, _ := g.Check(ctxWithChat(t), "place_nearby", `{"category":"mosque","near":"Kaki Bukit"}`)
 	if !ok {
 		t.Fatalf("near search denied: %s", reason)
 	}
@@ -72,7 +72,7 @@ func TestGateSharedOriginAlwaysAllowNotPersisted(t *testing.T) {
 		t.Error("always-allow from a place-name search was not persisted")
 	}
 	before := prompted
-	if ok, reason := g.Check(ctxWithChat(t), "place_nearby", `{"category":"atm","near":"Tampines"}`); !ok {
+	if ok, reason, _ := g.Check(ctxWithChat(t), "place_nearby", `{"category":"atm","near":"Tampines"}`); !ok {
 		t.Fatalf("near search with rule denied: %s", reason)
 	}
 	if prompted != before {

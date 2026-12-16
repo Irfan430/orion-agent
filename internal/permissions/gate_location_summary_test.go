@@ -41,7 +41,7 @@ func TestRequestSummaryLocationEgressArgs(t *testing.T) {
 		}
 		// The persisted summary must carry the same egress args,
 		// never raw JSON and never less than the live card.
-		persisted := persistedSummary(tc.tool, tc.args)
+		persisted := persistedSummary(tc.tool, tc.args, nil)
 		for _, want := range tc.want {
 			if !strings.Contains(persisted, want) {
 				t.Errorf("persistedSummary(%s, %s) = %q, missing egress arg %q", tc.tool, tc.args, persisted, want)

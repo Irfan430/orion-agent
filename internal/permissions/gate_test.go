@@ -123,7 +123,7 @@ func TestGateDeniesUnknownTool(t *testing.T) {
 		return nil
 	})
 	g.SetTimeout(10 * time.Millisecond)
-	if ok, reason := g.Check(ctxWithChat(t), "wipe_notes", `{}`); ok {
+	if ok, reason, _ := g.Check(ctxWithChat(t), "wipe_notes", `{}`); ok {
 		t.Error("gate allowed an unclassified tool, want denied")
 	} else if !strings.Contains(reason, "not in the permission-gate classification") {
 		t.Errorf("denial reason = %q, want it to name the missing classification", reason)
@@ -134,7 +134,7 @@ func TestGateDeniesUnknownTool(t *testing.T) {
 	// A gate with no prompter denies it too (deny, not prompt, is
 	// the fail-closed answer either way).
 	g2 := NewGate(NewRuleStore(""), nil)
-	if ok, _ := g2.Check(ctxWithChat(t), "wipe_notes", `{}`); ok {
+	if ok, _, _ := g2.Check(ctxWithChat(t), "wipe_notes", `{}`); ok {
 		t.Error("prompter-less gate allowed an unclassified tool, want denied")
 	}
 }
@@ -149,7 +149,7 @@ func TestGateDeniesUnknownToolDespiteAllowRule(t *testing.T) {
 		t.Fatalf("Set allow rule: %v", err)
 	}
 	g := NewGate(rules, func(ctx context.Context, req ApprovalRequest) error { return nil })
-	if ok, _ := g.Check(ctxWithChat(t), "wipe_notes", `{}`); ok {
+	if ok, _, _ := g.Check(ctxWithChat(t), "wipe_notes", `{}`); ok {
 		t.Error("gate allowed an unclassified tool with an allow rule, want denied")
 	}
 }
@@ -215,7 +215,7 @@ func TestRuleStoreRoundTrip(t *testing.T) {
 
 func TestGateNilAllowsEverything(t *testing.T) {
 	var g *Gate
-	if ok, _ := g.Check(ctxWithChat(t), "shell_exec", `{"command":"rm -rf /"}`); !ok {
+	if ok, _, _ := g.Check(ctxWithChat(t), "shell_exec", `{"command":"rm -rf /"}`); !ok {
 		t.Error("nil gate must allow (no gate installed = CLI behaviour)")
 	}
 	if g.PendingCount() != 0 {
@@ -232,7 +232,7 @@ func TestGateSafeToolsNeedNoApproval(t *testing.T) {
 		prompted = true
 		return nil
 	})
-	if ok, reason := g.Check(ctxWithChat(t), "calculator", `{"expression":"1+1"}`); !ok {
+	if ok, reason, _ := g.Check(ctxWithChat(t), "calculator", `{"expression":"1+1"}`); !ok {
 		t.Errorf("calculator denied: %s", reason)
 	}
 	if prompted {
@@ -250,7 +250,7 @@ func TestGateDenyRuleShortCircuits(t *testing.T) {
 		prompted = true
 		return nil
 	})
-	ok, reason := g.Check(ctxWithChat(t), "shell_exec", `{"command":"echo hi"}`)
+	ok, reason, _ := g.Check(ctxWithChat(t), "shell_exec", `{"command":"echo hi"}`)
 	if ok {
 		t.Error("deny rule allowed the call")
 	}
@@ -272,7 +272,7 @@ func TestGateAllowRuleShortCircuits(t *testing.T) {
 		prompted = true
 		return nil
 	})
-	if ok, reason := g.Check(ctxWithChat(t), "file_write", `{"path":"/tmp/x","content":"y"}`); !ok {
+	if ok, reason, _ := g.Check(ctxWithChat(t), "file_write", `{"path":"/tmp/x","content":"y"}`); !ok {
 		t.Errorf("allow rule denied the call: %s", reason)
 	}
 	if prompted {
@@ -296,7 +296,7 @@ func approvingPrompter(g *Gate, persist *Action) Prompter {
 func TestGateApproveRoundTrip(t *testing.T) {
 	g := NewGate(NewRuleStore(""), nil)
 	g.prompter = approvingPrompter(g, nil)
-	ok, reason := g.Check(ctxWithChat(t), "shell_exec", `{"command":"echo hi"}`)
+	ok, reason, _ := g.Check(ctxWithChat(t), "shell_exec", `{"command":"echo hi"}`)
 	if !ok {
 		t.Fatalf("approved call denied: %s", reason)
 	}
@@ -314,7 +314,7 @@ func TestGateDenyRoundTrip(t *testing.T) {
 		}()
 		return nil
 	}
-	ok, reason := g.Check(ctxWithChat(t), "file_write", `{"path":"/tmp/x","content":"y"}`)
+	ok, reason, _ := g.Check(ctxWithChat(t), "file_write", `{"path":"/tmp/x","content":"y"}`)
 	if ok {
 		t.Error("declined call was allowed")
 	}
@@ -328,7 +328,7 @@ func TestGateAlwaysAllowPersistsRule(t *testing.T) {
 	g := NewGate(rules, nil)
 	allow := ActionAllow
 	g.prompter = approvingPrompter(g, &allow)
-	if ok, reason := g.Check(ctxWithChat(t), "web_fetch", `{"url":"https://example.com"}`); !ok {
+	if ok, reason, _ := g.Check(ctxWithChat(t), "web_fetch", `{"url":"https://example.com"}`); !ok {
 		t.Fatalf("always-allow call denied: %s", reason)
 	}
 	// The rule is per-chat (F-A16-3): it is stored for chat 42
@@ -348,7 +348,7 @@ func TestGateAlwaysAllowPersistsRule(t *testing.T) {
 		prompted = true
 		return nil
 	}
-	if ok, _ := g.Check(ctxWithChat(t), "web_fetch", `{"url":"https://example.com"}`); !ok {
+	if ok, _, _ := g.Check(ctxWithChat(t), "web_fetch", `{"url":"https://example.com"}`); !ok {
 		t.Error("persisted allow rule denied the call")
 	}
 	if prompted {
@@ -367,7 +367,7 @@ func TestGateNeverAllowPersistsDenyRule(t *testing.T) {
 		}()
 		return nil
 	}
-	if ok, _ := g.Check(ctxWithChat(t), "shell_exec", `{"command":"echo hi"}`); ok {
+	if ok, _, _ := g.Check(ctxWithChat(t), "shell_exec", `{"command":"echo hi"}`); ok {
 		t.Fatal("never-allow call was allowed")
 	}
 	// Per-chat (F-A16-3): stored for chat 42 only.
@@ -391,7 +391,7 @@ func TestGateDenylistIsAbsolute(t *testing.T) {
 	// A destructive command from the denylist test corpus. The
 	// value is a test string only; nothing is executed.
 	for _, cmd := range []string{"rm -rf /", "rm -rf / --no-preserve-root", "mkfs.ext4 /dev/sda1", "iptables -L"} {
-		ok, reason := g.Check(ctxWithChat(t), "shell_exec", `{"command":`+quoteJSON(cmd)+`}`)
+		ok, reason, _ := g.Check(ctxWithChat(t), "shell_exec", `{"command":`+quoteJSON(cmd)+`}`)
 		if ok {
 			t.Errorf("denylisted command %q was allowed", cmd)
 		}
@@ -417,12 +417,12 @@ func TestGateDenylistIsAbsolute(t *testing.T) {
 		prompted = true
 		return nil
 	})
-	ok, _ := g2.Check(ctxWithChat(t), "shell_exec", `{"command":"rm -rf /"}`)
+	ok, _, _ := g2.Check(ctxWithChat(t), "shell_exec", `{"command":"rm -rf /"}`)
 	if ok {
 		t.Error("allow rule rescued a denylisted command")
 	}
 	// ...but the same rule still allows a harmless command.
-	ok, reason := g2.Check(ctxWithChat(t), "shell_exec", `{"command":"echo hi"}`)
+	ok, reason, _ := g2.Check(ctxWithChat(t), "shell_exec", `{"command":"echo hi"}`)
 	if !ok {
 		t.Errorf("allow rule denied a harmless command: %s", reason)
 	}
@@ -450,7 +450,7 @@ func TestGateTimeoutDenies(t *testing.T) {
 	})
 	g.SetTimeout(50 * time.Millisecond)
 	start := time.Now()
-	ok, reason := g.Check(ctxWithChat(t), "shell_exec", `{"command":"echo hi"}`)
+	ok, reason, _ := g.Check(ctxWithChat(t), "shell_exec", `{"command":"echo hi"}`)
 	if ok {
 		t.Error("timed-out approval was allowed")
 	}
@@ -483,7 +483,7 @@ func TestGateOnExpireFiresOnTimeoutNotOnResolve(t *testing.T) {
 	g2.SetTimeout(50 * time.Millisecond)
 	g2.SetOnExpire(func(req ApprovalRequest) { expired <- req })
 	go func() {
-		_, _ = g2.Check(ctxWithChat(t), "shell_exec", `{"command":"echo hi"}`)
+		_, _, _ = g2.Check(ctxWithChat(t), "shell_exec", `{"command":"echo hi"}`)
 	}()
 	var req ApprovalRequest
 	select {
@@ -516,7 +516,7 @@ func TestGateOnExpireFiresOnTimeoutNotOnResolve(t *testing.T) {
 	})
 	g3.SetOnExpire(func(req ApprovalRequest) { expired <- req })
 	go func() {
-		ok, _ := g3.Check(ctxWithChat(t), "shell_exec", `{"command":"echo hi"}`)
+		ok, _, _ := g3.Check(ctxWithChat(t), "shell_exec", `{"command":"echo hi"}`)
 		answered <- ok
 	}()
 	select {
@@ -544,7 +544,7 @@ func TestGateCancelledContextDenies(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 		cancel()
 	}()
-	ok, reason := g.Check(ctx, "shell_exec", `{"command":"echo hi"}`)
+	ok, reason, _ := g.Check(ctx, "shell_exec", `{"command":"echo hi"}`)
 	if ok {
 		t.Error("cancelled approval was allowed")
 	}
@@ -555,13 +555,13 @@ func TestGateCancelledContextDenies(t *testing.T) {
 
 func TestGateNoPrompterDeniesGated(t *testing.T) {
 	g := NewGate(NewRuleStore(""), nil)
-	if ok, reason := g.Check(ctxWithChat(t), "shell_exec", `{"command":"echo hi"}`); ok {
+	if ok, reason, _ := g.Check(ctxWithChat(t), "shell_exec", `{"command":"echo hi"}`); ok {
 		t.Error("no-prompter gate allowed a gated call")
 	} else if reason == "" {
 		t.Error("no-prompter deny reason is empty")
 	}
 	// Safe tools still pass with no prompter.
-	if ok, _ := g.Check(ctxWithChat(t), "calculator", `{}`); !ok {
+	if ok, _, _ := g.Check(ctxWithChat(t), "calculator", `{}`); !ok {
 		t.Error("no-prompter gate denied a safe tool")
 	}
 }
@@ -570,7 +570,7 @@ func TestGatePrompterErrorDenies(t *testing.T) {
 	g := NewGate(NewRuleStore(""), func(ctx context.Context, req ApprovalRequest) error {
 		return errors.New("send failed")
 	})
-	if ok, reason := g.Check(ctxWithChat(t), "shell_exec", `{"command":"echo hi"}`); ok {
+	if ok, reason, _ := g.Check(ctxWithChat(t), "shell_exec", `{"command":"echo hi"}`); ok {
 		t.Error("prompter error allowed the call")
 	} else if reason == "" {
 		t.Error("prompter-error reason is empty")

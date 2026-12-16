@@ -23,7 +23,7 @@ func TestToolLessContextDeniesEveryTool(t *testing.T) {
 		"subagent_spawn", "subagent_stop", "shell_exec", "web_search",
 		"calculator", "skill", "tool_search", "mcp__x__y",
 	} {
-		ok, reason := g.Check(ctx, tool, `{}`)
+		ok, reason, _ := g.Check(ctx, tool, `{}`)
 		if ok {
 			t.Errorf("%s allowed in tool-less turn", tool)
 		}
@@ -32,7 +32,7 @@ func TestToolLessContextDeniesEveryTool(t *testing.T) {
 		}
 	}
 	// Interactive ctx unaffected: safe tool still runs.
-	if ok, _ := g.Check(context.Background(), "file_read", `{}`); !ok {
+	if ok, _, _ := g.Check(context.Background(), "file_read", `{}`); !ok {
 		t.Error("file_read denied outside tool-less turn")
 	}
 }

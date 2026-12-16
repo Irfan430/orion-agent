@@ -43,7 +43,7 @@ func TestGateBrowserParserMismatchFailsClosed(t *testing.T) {
 		if strings.Contains(sum, "evil") || strings.Contains(sum, "#safe") {
 			t.Errorf("RequestSummary(%s) = %q leaks a non-canonical target", args, sum)
 		}
-		if got := persistedSummary("browser", args); !strings.Contains(got, "invalid") {
+		if got := persistedSummary("browser", args, nil); !strings.Contains(got, "invalid") {
 			t.Errorf("persistedSummary(%s) = %q, want invalid marker", args, got)
 		}
 	}
@@ -95,7 +95,7 @@ func TestGateBrowserMismatchNeverAlwaysAllowed(t *testing.T) {
 		go g.Resolve(req.ID, true, &allow)
 		return nil
 	}
-	if ok, reason := g.Check(ctxWithChat(t), "browser",
+	if ok, reason, _ := g.Check(ctxWithChat(t), "browser",
 		`{"action":"extract","Action":"click","selector":"#x"}`); !ok {
 		t.Fatalf("mismatched call denied outright (want prompt): %s", reason)
 	}
