@@ -330,51 +330,135 @@ func gitSubcommand(args []string) string {
 	return ""
 }
 
+// packageSubcommands are the egress subcommands per package
+// binary (canonical name; pip is versioned, apt covers apt-get).
+var packageSubcommands = map[string]map[string]bool{
+	"pip":   {"install": true, "download": true},
+	"apt":   {"install": true, "update": true, "upgrade": true, "dist-upgrade": true, "download": true, "source": true},
+	"npm":   {"install": true, "i": true, "ci": true, "add": true, "update": true, "upgrade": true, "exec": true, "dlx": true, "create": true},
+	"yarn":  {"install": true, "add": true, "upgrade": true, "update": true, "dlx": true, "exec": true, "create": true},
+	"pnpm":  {"install": true, "add": true, "upgrade": true, "update": true, "dlx": true, "exec": true, "create": true},
+	"cargo": {"install": true, "add": true, "update": true, "fetch": true},
+	"brew":  {"install": true, "upgrade": true, "update": true, "tap": true},
+	"go":    {"get": true, "install": true},
+	"bun":   {"install": true, "add": true},
+}
+
+// innocentSubcommands stop the package scan: a package word
+// after one is its argument (`pip3 show install`, `npm run
+// install`), never the subcommand.
+var innocentSubcommands = map[string]map[string]bool{
+	"pip":   {"list": true, "show": true, "freeze": true, "check": true, "config": true, "cache": true, "debug": true, "hash": true, "help": true, "search": true, "uninstall": true, "wheel": true, "completion": true, "index": true},
+	"apt":   {"policy": true, "show": true, "search": true, "list": true, "depends": true, "rdepends": true, "changelog": true, "clean": true, "autoclean": true, "check": true, "moo": true, "help": true, "purge": true, "remove": true, "autoremove": true, "edit-sources": true, "satisfies": true},
+	"npm":   {"list": true, "ls": true, "show": true, "view": true, "info": true, "run": true, "test": true, "start": true, "stop": true, "restart": true, "publish": true, "pack": true, "init": true, "login": true, "logout": true, "whoami": true, "config": true, "cache": true, "fund": true, "audit": true, "outdated": true, "prune": true, "dedupe": true, "link": true, "unlink": true, "root": true, "prefix": true, "bin": true, "docs": true, "home": true, "repo": true, "bugs": true, "search": true, "explore": true, "help": true, "ping": true, "doctor": true, "set": true, "get": true, "edit": true, "version": true, "diff": true, "dist-tag": true, "owner": true, "team": true, "token": true, "profile": true, "access": true, "deprecate": true, "unpublish": true, "star": true, "stars": true, "unstar": true},
+	"yarn":  {"run": true, "list": true, "info": true, "why": true, "outdated": true, "audit": true, "publish": true, "pack": true, "init": true, "login": true, "logout": true, "config": true, "cache": true, "check": true, "licenses": true, "owner": true, "team": true, "version": true, "help": true, "workspace": true, "workspaces": true, "node": true, "set": true, "plugin": true, "remove": true},
+	"pnpm":  {"run": true, "list": true, "ls": true, "why": true, "outdated": true, "audit": true, "publish": true, "pack": true, "init": true, "login": true, "logout": true, "config": true, "store": true, "env": true, "setup": true, "remove": true, "prune": true, "rebuild": true, "root": true, "bin": true, "doctor": true, "licenses": true},
+	"cargo": {"build": true, "check": true, "test": true, "run": true, "doc": true, "clean": true, "new": true, "init": true, "search": true, "publish": true, "login": true, "logout": true, "owner": true, "yank": true, "version": true, "help": true, "bench": true, "metadata": true, "tree": true, "fmt": true, "clippy": true, "remove": true, "uninstall": true},
+	"brew":  {"list": true, "ls": true, "info": true, "search": true, "outdated": true, "doctor": true, "config": true, "home": true, "uninstall": true, "remove": true, "cleanup": true, "pin": true, "unpin": true, "link": true, "unlink": true, "services": true, "desc": true, "deps": true, "uses": true, "leaves": true, "analytics": true, "shellenv": true, "env": true},
+	"go":    {"build": true, "run": true, "test": true, "vet": true, "fmt": true, "doc": true, "env": true, "version": true, "list": true, "mod": true, "work": true, "tool": true, "generate": true, "clean": true, "bug": true, "fix": true},
+	"bun":   {"run": true, "build": true, "test": true, "dev": true, "init": true, "publish": true, "pm": true},
+}
+
+// packageBooleanFlags take no operand, so the next token is in
+// subcommand position. Unknown flags are NOT assumed boolean:
+// their next token may be an operand (egrev198 P2).
+var packageBooleanFlags = map[string]bool{
+	"-q": true, "--quiet": true, "-v": true, "--verbose": true,
+	"-y": true, "--yes": true, "--assume-yes": true,
+	"-g": true, "--global": true, "--silent": true,
+	"--no-color": true, "--disable-pip-version-check": true,
+	"--no-input": true, "--isolated": true,
+	"--require-virtualenv": true, "--no-cache-dir": true,
+	"--force": true, "--offline": true, "--locked": true,
+	"--frozen-lockfile": true, "--ignore-scripts": true,
+	"--no-audit": true, "--no-fund": true,
+}
+
+func packageCanonical(base string) string {
+	switch {
+	case versionedName(base, "pip"):
+		return "pip"
+	case base == "apt" || base == "apt-get":
+		return "apt"
+	default:
+		return base
+	}
+}
+
+// packageSubcommand scans the leading flag/operand tokens for a
+// known subcommand instead of trusting the first non-flag token:
+// an unlisted operand-taking global flag (`pip3 --timeout 5
+// install`, `npm --cache /tmp install`) otherwise makes its
+// operand pose as the subcommand and the install goes silent
+// (egrev198 P2). First known token wins: a package subcommand
+// detects, an innocent one stops the scan. An innocent word
+// immediately after an unknown flag may be that flag's operand,
+// so it does not stop the scan; an unknown word in subcommand
+// position (start, after a boolean/--opt=value/known-operand
+// flag or --) is an unknown subcommand and stops it.
+func packageSubcommand(base string, args []string) string {
+	canon := packageCanonical(base)
+	pkg, ok := packageSubcommands[canon]
+	if !ok {
+		return ""
+	}
+	innocent := innocentSubcommands[canon]
+	subPos := true // next non-flag token is in subcommand position
+	afterUnknownFlag := false
+	for i := 0; i < len(args); i++ {
+		a := strings.Trim(args[i], `"'`)
+		switch {
+		case a == "--":
+			subPos, afterUnknownFlag = true, false
+		case strings.HasPrefix(a, "+") && len(a) > 1:
+			// cargo +nightly install: toolchain selector
+		case strings.HasPrefix(a, "-") && a != "-":
+			switch {
+			case packageOperandFlags[a]:
+				i++ // skip its operand
+				subPos, afterUnknownFlag = true, false
+			case packageBooleanFlags[a] || strings.Contains(a, "=") || shortBooleanCluster(a):
+				// No separate operand follows.
+				subPos, afterUnknownFlag = true, false
+			default:
+				subPos, afterUnknownFlag = false, true
+			}
+		default:
+			if pkg[a] {
+				return a
+			}
+			if innocent[a] && !afterUnknownFlag {
+				return ""
+			}
+			if subPos {
+				return "" // unknown subcommand
+			}
+			// Operand of an unknown flag: keep scanning.
+			afterUnknownFlag = false
+		}
+	}
+	return ""
+}
+
+// shortBooleanCluster reports a combined short-flag token made
+// only of known boolean letters (-yq, -qv).
+func shortBooleanCluster(a string) bool {
+	if len(a) < 3 || a[0] != '-' || a[1] == '-' {
+		return false
+	}
+	for _, c := range a[1:] {
+		if c != 'q' && c != 'v' && c != 'y' && c != 'g' {
+			return false
+		}
+	}
+	return true
+}
+
 // packageForm detects D3 package-install forms. Innocent
 // subcommands (pip3 list, apt-get policy, npm list) never detect.
 func packageForm(base string, args []string) (EgressForm, bool) {
-	sub := firstOperand(args)
-	mk := func(detail string) (EgressForm, bool) {
-		return EgressForm{Kind: EgressFormPackage, Binary: base, Detail: detail}, true
-	}
-	switch {
-	case versionedName(base, "pip"):
-		if sub == "install" || sub == "download" {
-			return mk(sub)
-		}
-	case base == "apt" || base == "apt-get":
-		switch sub {
-		case "install", "update", "upgrade", "dist-upgrade", "download", "source":
-			return mk(sub)
-		}
-	case base == "npm":
-		switch sub {
-		case "install", "i", "ci", "add", "update", "upgrade", "exec", "dlx", "create":
-			return mk(sub)
-		}
-	case base == "yarn" || base == "pnpm":
-		switch sub {
-		case "install", "add", "upgrade", "update", "dlx", "exec", "create":
-			return mk(sub)
-		}
-	case base == "cargo":
-		switch sub {
-		case "install", "add", "update", "fetch":
-			return mk(sub)
-		}
-	case base == "brew":
-		switch sub {
-		case "install", "upgrade", "update", "tap":
-			return mk(sub)
-		}
-	case base == "go":
-		if sub == "get" || sub == "install" {
-			return mk(sub)
-		}
-	case base == "bun":
-		if sub == "install" || sub == "add" {
-			return mk(sub)
-		}
+	if sub := packageSubcommand(base, args); sub != "" {
+		return EgressForm{Kind: EgressFormPackage, Binary: base, Detail: sub}, true
 	}
 	return EgressForm{}, false
 }

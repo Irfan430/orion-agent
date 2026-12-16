@@ -328,3 +328,55 @@ func TestDetectEgressFixForwardFreshInnocent(t *testing.T) {
 		}
 	}
 }
+
+// Egress s3 fix-forward 2 (egrev198 P2 residual): an unlisted
+// operand-taking global flag before the subcommand must not make
+// a package install silent. Scan leading tokens for a known
+// subcommand; innocent subcommands stop the scan.
+func TestDetectEgressPackageFlagScan(t *testing.T) {
+	cases := []struct{ cmd, want string }{
+		// Review probes verbatim (were silent).
+		{"pip3 --timeout 5 install requests", "pkg:pip3 install"},
+		{"pip3 --retries 3 install requests", "pkg:pip3 install"},
+		{"pip3 --cert /tmp/ca.pem install requests", "pkg:pip3 install"},
+		{"npm --cache /tmp install lodash", "pkg:npm install"},
+		{"npm --loglevel verbose install lodash", "pkg:npm install"},
+		{"npm --userconfig /tmp/npmrc install lodash", "pkg:npm install"},
+		// Same class, other binaries / shapes.
+		{"pip3 --timeout 5 --retries 3 download requests", "pkg:pip3 download"},
+		{"pip3 --timeout=5 install requests", "pkg:pip3 install"},
+		{"pip3 --no-cache-dir install requests", "pkg:pip3 install"},
+		{"apt-get --print-uris install jq", "pkg:apt-get install"},
+		{"apt-get -t stable install jq", "pkg:apt-get install"},
+		{"yarn --cwd /tmp install", "pkg:yarn install"},
+		{"pnpm --dir /tmp add lodash", "pkg:pnpm add"},
+		{"cargo --color always install ripgrep", "pkg:cargo install"},
+		{"brew --repository /tmp install jq", "pkg:brew install"},
+		{"go -mod=mod install example.com/cmd@latest", "pkg:go install"},
+		{"bun --cwd /tmp install", "pkg:bun install"},
+		{"npm --cache /tmp ci", "pkg:npm ci"},
+		// Innocent pairs pinned: innocent subcommand stops scan,
+		// a later package word is its argument.
+		{"pip3 show install", ""},
+		{"npm run install", ""},
+		{"pip3 --timeout 5 show install", ""},
+		{"npm --cache /tmp run install", ""},
+		{"pip3 -q show install", ""},
+		{"npm list install", ""},
+		{"apt-get policy install", ""},
+		{"cargo build install", ""},
+		{"brew info install", ""},
+		{"go env install", ""},
+		{"yarn run install", ""},
+		{"pip3 frobnicate install", ""},
+	}
+	for _, tc := range cases {
+		v := DetectEgress(tc.cmd)
+		if v.Absolute {
+			t.Errorf("DetectEgress(%q) absolute %q, want fresh/innocent", tc.cmd, v.Category)
+		}
+		if got := egressKinds(v.Forms); got != tc.want {
+			t.Errorf("DetectEgress(%q) forms = %q, want %q", tc.cmd, got, tc.want)
+		}
+	}
+}
