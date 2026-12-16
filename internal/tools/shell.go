@@ -356,7 +356,7 @@ func (t *shellExecTool) Name() string { return "shell_exec" }
 func (t *shellExecTool) RiskClass() permissions.Class { return permissions.ClassDestructive }
 
 func (t *shellExecTool) Description() string {
-	return "Run a shell command via /bin/sh -c and return its combined stdout/stderr plus the exit code. Blocked destructive commands are refused."
+	return "Run shell command (/bin/sh -c); return output + exit code. Destructive/metadata/loopback refused; network/script: fresh approval (heuristic, not containment)."
 }
 
 func (t *shellExecTool) Definition() model.ToolDefinition {
@@ -501,7 +501,7 @@ func (t *shellExecTool) Execute(ctx context.Context, args json.RawMessage) (stri
 				return "", &ToolError{Tool: t.Name(), Kind: "denied", Err: errors.New(msg)}
 			}
 			if t.sandboxCfg.AllowUnsandboxedFallback {
-				sandboxWarn = fmt.Sprintf("%v; ran without sandbox isolation", sandboxErr)
+				sandboxWarn = fmt.Sprintf("%v; ran without sandbox isolation — egress/script detection is heuristic friction + disclosure, not containment, and this run had host network/filesystem access", sandboxErr)
 				log.Printf("orion: shell_exec: %s", sandboxWarn)
 			} else {
 				msg := sandboxRefusalMessage(sandboxErr, unavailable)
@@ -516,7 +516,7 @@ func (t *shellExecTool) Execute(ctx context.Context, args json.RawMessage) (stri
 		// just in the file. (A zero sandbox.Config in tests hits
 		// this branch too; the log line is the same fact: no
 		// isolation.)
-		log.Printf("orion: shell_exec: sandbox disabled; running command without sandbox isolation (enable with `orion sandbox on` to confine shell_exec)")
+		log.Printf("orion: shell_exec: sandbox disabled; running command without sandbox isolation — egress/script detection is heuristic friction + disclosure, not containment (enable with `orion sandbox on` to confine shell_exec)")
 	}
 	cmd.Cancel = func() error {
 		if cmd.Process != nil {

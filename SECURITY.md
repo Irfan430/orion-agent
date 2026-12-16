@@ -608,6 +608,128 @@ subset (`swapon`, `kexec`, `bpf`, `userfaultfd`, `setns`,
 `settimeofday`, `syslog` on this VM); the sandbox filter is the
 portable layer that blocks the rest on any host.
 
+## Egress and script execution (heuristic, not containment)
+
+Policy used to be per-tool, not per-destination: the same
+loopback/metadata destination refused via `web_fetch`/browser was
+reachable via `shell_exec`/`launch` whenever the sandbox was off
+or `allow_network` was on, and a script file was approved by
+filename only. The egress/script work (slices 1–5) adds
+**friction + disclosure** on top of the denylist and permission
+gate. It is a **heuristic** layer, labelled as such everywhere it
+is claimed: detection is not containment, and only the sandbox
+(empty network namespace) contains egress today. A sandbox egress
+proxy would be containment; it is a separate, not-yet-built
+contract, and nothing here claims it.
+
+What landed:
+
+- **Absolute-refusal set (pre-prompt, no rescue).** A detected
+  destination in the metadata/loopback set — cloud metadata
+  addresses (including `169.254.169.254`, the link-local metadata
+  range, `100.100.100.200`, `fd00:ec2::254`,
+  `metadata.google.internal`) and loopback (`127.0.0.0/8`, `::1`,
+  `localhost`, `0.0.0.0/8` forms), including integer/hex/octal,
+  IPv4-mapped, userinfo and trailing-dot spellings, in
+  destination position — is refused typed `denied` before any
+  card. No always-allow rule, `--yes`, or approval tap rescues
+  it; the refusal reason names the category only, never the
+  literal. Innocent literals stay innocent: `echo 127.0.0.1` and
+  grepping a doc for a metadata address are not refused.
+- **Fresh approval for detected network/script forms.** Known
+  network binaries and subcommands (`curl`, `wget`, `git clone`,
+  package installs, URL/host literals, shell-open forms such as
+  `xdg-open <url>`, interpreter/script forms) prompt **every
+  time**, with the destination/script identity first on the card.
+  An always-allow earned on a benign command never covers them
+  and tapping always-allow on one does not persist. Unattended
+  turns deny them; CLI `--yes` auto-approves only with the
+  logged notice, and the absolute set still denies.
+- **Hash-bound script identity.** A script form's approval binds
+  the resolved path, SHA-256 hash and scan verdict; the exec
+  seam re-resolves and compares before spawn, so approve-X-run-Y
+  (file changed between card and exec) is denied with no spawn.
+  A script carrying a blocked payload or a metadata literal is
+  refused; a loopback literal inside a script is disclosed on
+  the card. Forms that cannot be bound — module (`-m`), stdin,
+  remote code, `make` includes, Go packages, oversize unscanned
+  files (identity-only past the 1 MiB scan cap) — are labelled
+  **unbound** on the card, never silently claimed bound.
+  `file_write`/`file_edit` cards show the labelled content hash,
+  so write → run hash comparison is possible.
+- **Launch parity.** `launch` binary/app argv is judged as a
+  detector segment token-wise (never joined): the absolute set
+  refuses, script argv is hash-bound, and the denylist applies
+  with the same token rules as shell (`bash`/`ssh`/`rm -rf`/
+  `chmod 777` via launch are refused, not merely approvable).
+  A plain public http/https launch keeps its previous rule
+  behaviour. Residual, named: operator-installed desktop-entry
+  `Exec` argv and `kind=file` handler choice are outside this
+  judgement — no broader "route-around closed" claim is made.
+- **Trusted egress CIDRs are bounded.** `trusted_egress_cidrs`
+  (empty by default) excepts deployment gateway/LAN ranges from
+  the `web_fetch`/browser SSRF guard, checked before refusals —
+  so an unbounded entry would disable the guard. Entries are
+  rejected at load/parse, naming the rule, when they (a) /0 in
+  either family, (b) intersect loopback, (c) intersect a
+  cloud-metadata address, (d) are broader than /8 (IPv4) or /16
+  (IPv6), (e) intersect `0.0.0.0/8` or `::/128`, (f) intersect
+  link-local, or (g) multicast. IPv4-mapped spellings are
+  normalised before the IPv4 rules. Trusted ranges affect the
+  fetch/browser guard only; they do not widen shell egress.
+- **Proxy trust (disclosed, unchanged).** When a proxy is
+  configured for a fetch URL, the SSRF pre-check still resolves
+  and judges the target, but the dial goes to the proxy and
+  proxy-side resolution is trusted — the pinned-IP dial that
+  defeats DNS rebinding without a proxy cannot pin what the
+  proxy resolves. Scrubbing proxy env would break this
+  deployment's egress; designing it out belongs to the future
+  proxy contract.
+- **Child and MCP postures.** A subagent child shell requires
+  the contained posture (sandbox on, `allow_network=false`);
+  with `allow_network=true` child shell is denied naming the
+  flag, and the spawn card's `sandbox_network=`/`shell=` fields
+  agree. The one unbound detected-form run is the
+  child-contained marker under re-verified contained posture.
+  MCP servers keep the host network namespace by design (see
+  MCP confinement below) and `"sandbox": false` is fully
+  unconfined; both are disclosed, not changed by this work.
+- **Operator-configured sinks are out of scope.** Model
+  providers, Telegram/Discord, speech, image generation, cost
+  refresh, location and search backends use operator-configured
+  destinations, not model-chosen ones; this section governs
+  model-chosen destination/effect via shell, script, launch and
+  trusted-CIDR bounds and does not claim those sinks.
+
+Posture matrix (egress/script view; "heuristic" = the
+friction + disclosure layer above):
+
+| # | Posture | Egress/script |
+|---|---|---|
+| M1 | Sandbox on, `allow_network=false` | Contained (empty netns). Innocent public curl/git via shell **fails contained** here — correct, not a bug |
+| M2 | Sandbox on, `allow_network=true` | Host network; absolute-refusal set + fresh approval (heuristic) |
+| M3 | Sandbox off (explicit / warn-and-run) | Host network + filesystem; same heuristic layer; startup warning names egress/script |
+| M4 | Sandbox on, establishment fails, fallback off | Refused fail-closed |
+| M5 | Establishment fails, `allow_unsandboxed_fallback=true` | Runs unconfined; result warning names egress/script + heuristic label |
+| M6 | `code_exec`, any config | Forced contained posture; `allow_network=true` does not weaken it |
+| M7 | Child shell | Contained only; `allow_network=true` ⇒ denied naming the flag |
+| M8 | MCP default / `"sandbox": false` | Host network by design / fully unconfined (disclosed) |
+| M9 | Unattended / tool-less / child network tools | Denied |
+| M10 | CLI `--yes` | Fresh set auto-approved with logged notice; absolute set still denies |
+| M11 | Browser guard refusal | Terminal denied; shell-open/launch routes judged as above; desktop-entry residual named |
+| M12 | Trusted CIDRs set | Bounded fetch/browser exception only; shell unaffected |
+| M1a/M2a | + seccomp filter applied | Netns posture as M1/M2 plus syscall filter |
+| M1b/M2b | + filter disabled/opted out | Netns posture as M1/M2, **no syscall filter**; degraded run logged per command |
+| M4b | Seccomp launcher missing, no opt-in | Refused fail-closed even with fallback on |
+| M6b | `code_exec` with seccomp opt-ins | M6 network/filesystem posture; filter per opt-ins (M1a or M1b, never bare M1) |
+
+Stated non-goals of the heuristic layer: variable/substitution-
+built destinations, DNS names resolving into the absolute set,
+configured git remotes without a URL literal, and script-internal
+egress past the scan. Owner live proof of these legs is prepared
+in [docs/egress-proof.md](docs/egress-proof.md); suite-green does
+not close it.
+
 ## Secret handling
 
 - `security.RedactSecrets` / `ScanSecrets` detect OpenAI keys,

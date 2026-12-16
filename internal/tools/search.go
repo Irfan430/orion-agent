@@ -129,7 +129,7 @@ func (t *grepTool) Name() string { return "grep" }
 func (t *grepTool) RiskClass() permissions.Class { return permissions.ClassSafe }
 
 func (t *grepTool) Description() string {
-	return "Search file contents for a pattern (regex by default, or literal text), recursively under a directory. Returns matching lines as path:line: text with optional context lines. Paths are confined to the working directory and the temp directory, exactly like file_read: paths outside them, symlinks escaping them, and sensitive directories are refused or skipped, never followed. Use this instead of shell_exec grep, which bypasses file confinement. Binary files and .git are skipped."
+	return "Search file contents for a pattern (regex by default, or literal text), recursively under a directory. Returns matching lines as path:line: text with optional context lines. default access mode: cwd + temp only; full mode widens, exactly like file_read: paths outside them, symlinks escaping them, and sensitive directories are refused or skipped, never followed. Use this instead of shell_exec grep, which bypasses file confinement. Binary files and .git are skipped."
 }
 
 func (t *grepTool) Definition() model.ToolDefinition {
@@ -683,7 +683,7 @@ func (t *globTool) Name() string { return "glob" }
 func (t *globTool) RiskClass() permissions.Class { return permissions.ClassSafe }
 
 func (t *globTool) Description() string {
-	return "Find files and directories by recursive glob pattern, e.g. \"**/*.go\" or \"src/**/*.ts\", under a directory. Patterns are matched against the path relative to that directory: \"*\" matches within one path segment, \"**\" matches zero or more segments, \"?\" matches one character and \"[...]\" a character class. \"*.go\" matches only the top level; use \"**/*.go\" for all depths. Paths are confined to the working directory and the temp directory, exactly like file_list. Symlinks escaping the directory are skipped, never followed."
+	return "Find files and directories by recursive glob pattern, e.g. \"**/*.go\" or \"src/**/*.ts\", under a directory. Patterns are matched against the path relative to that directory: \"*\" matches within one path segment, \"**\" matches zero or more segments, \"?\" matches one character and \"[...]\" a character class. \"*.go\" matches only the top level; use \"**/*.go\" for all depths. default access mode: cwd + temp only; full mode widens, exactly like file_list. Symlinks escaping the directory are skipped, never followed."
 }
 
 func (t *globTool) Definition() model.ToolDefinition {

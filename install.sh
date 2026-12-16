@@ -423,7 +423,7 @@ echo "  $BIN_DIR/orion"
 [ "$HAS_ORIOND" -eq 1 ] && echo "  $BIN_DIR/oriond"
 [ -x "$BIN_DIR/orion-seccomp" ] && echo "  $BIN_DIR/orion-seccomp"
 echo "config: $CONFIG_PATH"
-echo "sandbox: on by default when bwrap is available, warn-and-run off when bwrap is missing (toggle with 'orion sandbox on|off|status' — see README.md \"Sandbox (shell_exec)\")"
+echo "sandbox: on by default when bwrap is available, warn-and-run off when bwrap is missing (toggle with 'orion sandbox on|off|status' — see README.md \"Sandbox (shell_exec)\"); egress/script detection is heuristic friction + disclosure, not containment"
 case ":$PATH:" in
 *":$BIN_DIR:"*) ;;
 *)

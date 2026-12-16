@@ -751,7 +751,7 @@ func (t *fileReadTool) Name() string { return "file_read" }
 func (t *fileReadTool) RiskClass() permissions.Class { return permissions.ClassSafe }
 
 func (t *fileReadTool) Description() string {
-	return "Read a text file and return its contents. Small files are returned whole. For a large file, search first with grep, then read only the lines you need with start_line/end_line (1-based, inclusive); without a range a large file returns its first lines plus guidance, never a whole-file dump. Paths are confined to the working directory and the temp directory. Symlinked files are refused."
+	return "Read a text file. Large files: use start_line/end_line (1-based, inclusive) or grep first; without a range only first lines + guidance return, never a whole-file dump. default access mode: cwd + temp only; full mode widens. Symlinked files are refused."
 }
 
 func (t *fileReadTool) Definition() model.ToolDefinition {
@@ -1012,7 +1012,7 @@ func (t *fileWriteTool) Name() string { return "file_write" }
 func (t *fileWriteTool) RiskClass() permissions.Class { return permissions.ClassDestructive }
 
 func (t *fileWriteTool) Description() string {
-	return "Write content to a file (up to 1MB), creating parent directories as needed. Overwrites an existing file; refuses paths that are directories. Paths are confined to the working directory and the temp directory. Symlinked files are refused."
+	return "Write content to a file (up to 1MB), creating parent directories as needed. Overwrites an existing file; refuses paths that are directories. default access mode: cwd + temp only; full mode widens. Symlinked files are refused."
 }
 
 func (t *fileWriteTool) Definition() model.ToolDefinition {
@@ -1118,7 +1118,7 @@ func (t *fileEditTool) Name() string { return "file_edit" }
 func (t *fileEditTool) RiskClass() permissions.Class { return permissions.ClassDestructive }
 
 func (t *fileEditTool) Description() string {
-	return "Replace an exact text match in a file. Fails if old_text is absent or matches more than once. Paths are confined to the working directory and the temp directory. Symlinked files are refused."
+	return "Replace an exact text match in a file. Fails if old_text is absent or matches more than once. default access mode: cwd + temp only; full mode widens. Symlinked files are refused."
 }
 
 func (t *fileEditTool) Definition() model.ToolDefinition {
@@ -1280,7 +1280,7 @@ func (t *fileListTool) Name() string { return "file_list" }
 func (t *fileListTool) RiskClass() permissions.Class { return permissions.ClassSafe }
 
 func (t *fileListTool) Description() string {
-	return "List the entries of a directory, sorted by name, with type and size. Paths are confined to the working directory and the temp directory. Symlinked directories are refused."
+	return "List the entries of a directory, sorted by name, with type and size. default access mode: cwd + temp only; full mode widens. Symlinked directories are refused."
 }
 
 func (t *fileListTool) Definition() model.ToolDefinition {

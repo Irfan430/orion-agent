@@ -268,6 +268,17 @@
 }
 ```
 
+`trusted_egress_cidrs` (top-level, empty by default) lists
+deployment gateway/LAN ranges excepted from the
+`web_fetch`/browser SSRF guard. Entries are bounds-checked at
+load and out-of-bounds entries are **rejected** with an error
+naming the rule: `/0` in either family (e.g. `0.0.0.0/0`),
+loopback, cloud-metadata, broader than /8 (IPv4) or /16
+(IPv6), `0.0.0.0/8`/`::/128`, link-local and multicast ranges
+can never be trusted, so the knob cannot disable the guard.
+Trusted ranges do not widen shell egress. See
+[SECURITY.md](../SECURITY.md), "Egress and script execution".
+
 Environment overrides: `ORION_PROVIDER`, `ORION_API_KEY`, `ORION_MODEL`,
 `ORION_TELEGRAM_TOKEN`, `ORION_TELEGRAM_BASE_URL` (Bot API endpoint —
 honoured by `oriond`, `orion daemon` and `orion telegram poll`), `ORION_DATA_DIR`, `ORION_SANDBOX` (`on`/`off`; an omitted `sandbox.enabled` defaults on when bwrap is available and warn-and-run off when bwrap is missing — toggle with `orion sandbox on|off|status`),

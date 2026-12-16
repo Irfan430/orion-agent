@@ -177,6 +177,26 @@ probe result is cached for the process lifetime, so a daemon restart
 is needed to re-probe after fixing the host. See [SECURITY.md](../SECURITY.md)
 for the full reasoning and the fail-closed rules.
 
+## Egress and script execution
+
+Detected network/script forms in `shell_exec` and `launch`
+(curl/git/package installs, URL/host literals, shell-open
+forms, interpreter/script forms) need fresh approval every
+time with the destination/script identity first on the card —
+an always-allow earned on a benign command never covers them.
+Metadata/loopback destinations are refused outright
+(pre-prompt, no always-allow/`--yes` rescue), script approvals
+are hash-bound and re-checked at exec, unbindable forms are
+labelled unbound, and `trusted_egress_cidrs` exceptions are
+bounded so they cannot disable the SSRF guard. This layer is
+**heuristic** friction + disclosure, **not containment**: only
+the sandbox (empty network namespace) contains egress, public
+curl/git via shell fails contained in that posture, and
+proxy-side resolution is trusted when a proxy is configured.
+Full posture matrix, absolute set, trusted bounds and
+residuals: [SECURITY.md](../SECURITY.md), "Egress and script
+execution (heuristic, not containment)".
+
 ## MCP servers (confinement)
 
 MCP servers configured in `<data_dir>/mcp.json` (e.g. `~/.orion/mcp.json`,

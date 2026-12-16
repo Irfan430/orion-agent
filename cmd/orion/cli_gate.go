@@ -102,7 +102,7 @@ func wireCLIGateWith(build func(permissions.Prompter) (*permissions.Gate, error)
 func cliGateNotice(opts cliGateOptions) string {
 	switch {
 	case opts.yes:
-		return "orion: --yes: destructive/network tool calls will be auto-approved (denylist still applies)\n"
+		return "orion: --yes: destructive/network tool calls will be auto-approved (denylist and the egress absolute-refusal set still apply; detected network/script forms are heuristic friction + disclosure, not containment)\n"
 	case !opts.terminal:
 		return "orion: stdin is not a terminal: destructive/network tool calls will be denied (use --yes to auto-approve)\n"
 	}
