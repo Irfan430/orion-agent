@@ -238,6 +238,8 @@ type TelegramGateway struct {
 	// detachAcked dedupes the detach ack per (chat, update) so a
 	// redelivered update can never ack twice.
 	detachAcked sync.Map
+	// turnJobsRecovered guards S9-5 recovery to once per process.
+	turnJobsRecovered atomic.Bool
 	// debounceWindow, when >0 (WithMessageDebounce; production
 	// wirings pass MessageDebounceFromEnv(), default 2s), is the
 	// quiet window rapid plain-text messages from one

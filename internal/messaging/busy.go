@@ -111,6 +111,8 @@ type busyState struct {
 	// startedAt is when the turn registered (just before the
 	// handler ran), for the ack's elapsed detail.
 	startedAt time.Time
+	// text is what the running turn was asked (S9-3 /status).
+	text string
 	// tool is the tool the turn is currently running ("" when
 	// between tools), step is the latest provider step number.
 	tool string
@@ -666,8 +668,8 @@ func (g *TelegramGateway) busyFor(chatID int64) (*busyState, bool) {
 // handler runs — registering earlier would let a later arrival
 // cancel a turn that has not started yet, losing that message's
 // turn with no reply.
-func (g *TelegramGateway) registerBusy(chatID int64, ctx context.Context, cancel context.CancelFunc) *busyState {
-	st := &busyState{startedAt: time.Now(), ctx: ctx, cancel: cancel}
+func (g *TelegramGateway) registerBusy(chatID int64, ctx context.Context, cancel context.CancelFunc, text string) *busyState {
+	st := &busyState{startedAt: time.Now(), text: text, ctx: ctx, cancel: cancel}
 	g.busyMu.Lock()
 	defer g.busyMu.Unlock()
 	if g.busy == nil {
@@ -756,4 +758,24 @@ func (s *busyState) isTurnMessage(id int64) bool {
 	_, ok := s.sentIDs[id]
 	s.mu.Unlock()
 	return ok
+}
+
+// statusText renders the S9-3 /status fast-path reply for a live
+// detached/running turn: what, elapsed, step, tool, queued count.
+func (s *busyState) statusText() string {
+	if s == nil {
+		return "Nothing is running for this chat."
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	what := s.text
+	if r := []rune(what); len(r) > 60 {
+		what = string(r[:60]) + "…"
+	}
+	out := "⏳ Running: " + what + s.detailLocked()
+	if s.queued > 0 {
+		out += fmt.Sprintf("\nQueued behind it: %d", s.queued)
+	}
+	out += "\n/stop cancels it; /steer <text> redirects it."
+	return out
 }

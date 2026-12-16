@@ -58,7 +58,7 @@ func newS2FixGateway(t *testing.T) *s2FixGateway {
 func (h *s2FixGateway) busyStateFor(turnMsgID int64) *busyState {
 	ctx, cancel := context.WithCancel(context.Background())
 	h.t.Cleanup(cancel)
-	st := h.gw.registerBusy(77, ctx, cancel)
+	st := h.gw.registerBusy(77, ctx, cancel, "test")
 	st.noteMessageID(turnMsgID)
 	return st
 }

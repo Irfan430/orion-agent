@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/irfan/orion/internal/core"
@@ -250,6 +251,7 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 	// Poll-recovery baseline: the watchdog counts from loop start until
 	// the first completed poll (see notePollLoopStarted).
 	g.notePollLoopStarted()
+	g.recoverTurnJobs(ctx) // S9-5: leftover detached jobs
 
 	// Semaphore bounding concurrent handlers; striped locks serialise
 	// handlers for the same chat (best-effort per-chat ordering).
@@ -599,7 +601,7 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 	// pending ask_user_question: replyChainTryAnswer reads the
 	// message text, which is empty for a photo, so it returns
 	// false and the photo runs as a normal turn.
-	handleTurnBody := func(upd Update, text string, images []model.ImageContent, voiceOrigin bool, onStarted func()) {
+	handleTurnBody := func(upd Update, text string, images []model.ImageContent, voiceOrigin bool, onStarted func(), onResult func(string)) {
 		// panicStream is the running turn's reply streamer, set
 		// once the turn starts (below): a handler panic after text
 		// already streamed must finalise that message with the
@@ -701,6 +703,27 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 				g.logf("telegram poll: /steer idle reply to chat %d failed: %v", chatID, err)
 			}
 			return
+		}
+
+		// S9-3 fast-path: /status and /stop must answer while a
+		// turn runs, not queue behind its lock. Only intercepted
+		// when a turn is live; idle chats keep the full command
+		// handlers. /steer above is the redirect path.
+		if name, _, _, ok := parseCommandToken(upd.Message.Text); ok && (name == "status" || name == "stop") {
+			if st, live := g.busyFor(chatID); live && st != nil {
+				var msg string
+				if name == "status" {
+					msg = st.statusText()
+				} else if st.cancelRun() {
+					msg = "⏹ Stopped the running turn."
+				} else {
+					msg = "Nothing is running for this chat."
+				}
+				if err := g.SendMessage(ctx, chatID, msg); err != nil {
+					g.logf("telegram poll: /%s fast-path reply to chat %d failed: %v", name, chatID, err)
+				}
+				return
+			}
 		}
 
 		// Busy-input handling (before the per-chat lock): a new
@@ -939,7 +962,7 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 		// window sees no busy run and simply waits on the lock).
 		turnCtx, turnCancel := context.WithCancel(handlerCtx)
 		defer turnCancel()
-		busySt = g.registerBusy(chatID, turnCtx, turnCancel)
+		busySt = g.registerBusy(chatID, turnCtx, turnCancel, text)
 		defer g.unregisterBusy(chatID, busySt)
 		// S2: the streamed reply message is the turn's own message —
 		// a reply to it is a follow-up (steer), not a new task. The
@@ -1195,6 +1218,9 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 		closeSink()
 		stopTyping()
 		forceFresh = len(leftoverResults) > 0
+		if onResult != nil {
+			onResult(reply)
+		}
 		audioDelivered := sendTurnResult(reply, stats, herr, mainStream)
 		// Voice-origin turn (M-J2): with /voice on for this chat
 		// and a synthesizer wired, the reply is also spoken
@@ -1223,15 +1249,27 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 	// one reply, so exactly once.
 	handleTurn := func(upd Update, text string, images []model.ImageContent, voiceOrigin bool) {
 		if g.detachAfter <= 0 {
-			handleTurnBody(upd, text, images, voiceOrigin, nil)
+			handleTurnBody(upd, text, images, voiceOrigin, nil, nil)
 			return
 		}
 		started := make(chan struct{})
 		done := make(chan struct{})
+		chatID := upd.Message.Chat.ID
+		var detached atomic.Bool
 		go func() {
 			defer close(done)
 			var once sync.Once
-			handleTurnBody(upd, text, images, voiceOrigin, func() { once.Do(func() { close(started) }) })
+			handleTurnBody(upd, text, images, voiceOrigin, func() { once.Do(func() { close(started) }) }, func(reply string) {
+				if detached.Load() {
+					g.updateTurnJob(chatID, upd.UpdateID, func(j *turnJob) bool {
+						j.Done, j.Result = true, reply
+						return true
+					})
+				}
+			})
+			if detached.Load() {
+				g.updateTurnJob(chatID, upd.UpdateID, func(*turnJob) bool { return false })
+			}
 		}()
 		select {
 		case <-done:
@@ -1242,7 +1280,9 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 		select {
 		case <-done:
 		case <-time.After(g.detachAfter):
-			chatID := upd.Message.Chat.ID
+			detached.Store(true)
+			// S9-5: durable record BEFORE the ack/confirm.
+			g.recordTurnJob(turnJob{UpdateID: upd.UpdateID, ChatID: chatID, Text: text, StartedAt: time.Now()})
 			if g.claimDetachAck(chatID, upd.UpdateID) {
 				if err := g.SendMessage(ctx, chatID, detachAckText(text)); err != nil {
 					g.logf("telegram poll: detach ack to chat %d failed: %v", chatID, err)

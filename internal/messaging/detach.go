@@ -64,5 +64,5 @@ func detachAckText(text string) string {
 	if what == "" {
 		what = "your request"
 	}
-	return "⏳ Started in the background: " + what + "\nThe chat is free — the result will arrive here when it's done."
+	return "⏳ Started in the background: " + what + "\nThe chat is free — the result will arrive here when it's done. /status checks it, /stop cancels it, /steer <text> redirects it."
 }

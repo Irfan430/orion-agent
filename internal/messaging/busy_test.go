@@ -509,7 +509,7 @@ func TestBusyStateCancelRunReportsLiveness(t *testing.T) {
 	// A live run: cancelRun reports true and cancels it; a second
 	// call reports false — the run is already done.
 	ctx, cancel := context.WithCancel(context.Background())
-	st := h.gw.registerBusy(77, ctx, cancel)
+	st := h.gw.registerBusy(77, ctx, cancel, "test")
 	if !st.cancelRun() {
 		t.Error("cancelRun(live run) = false, want true")
 	}
@@ -526,7 +526,7 @@ func TestBusyStateCancelRunReportsLiveness(t *testing.T) {
 	defer cancel1()
 	ctx2, cancel2 := context.WithCancel(context.Background())
 	defer cancel2()
-	st2 := h.gw.registerBusy(77, ctx1, cancel1)
+	st2 := h.gw.registerBusy(77, ctx1, cancel1, "test")
 	defer h.gw.unregisterBusy(77, st2)
 	st2.setCancel(ctx2, cancel2)
 	if !st2.cancelRun() {
