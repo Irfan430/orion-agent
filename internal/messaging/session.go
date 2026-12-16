@@ -8,6 +8,12 @@
 // survive a daemon restart. A missing file means defaults; a corrupt
 // file means defaults too (the load error is kept for the caller to
 // log) — a bad sessions file must never stop the daemon starting.
+// But a corrupt/unsupported file is never overwritten either (locks
+// P0 slice 1, contract §2.2): the load error is sticky and every
+// save refuses for the store's lifetime, leaving the file
+// byte-identical until the operator fixes or deletes it and
+// restarts. Starting empty and saving over it would destroy the
+// only copy of every chat's title/usage/pause state.
 //
 // The pause flag is PER CHAT (P1-O3): /pause in one chat pauses
 // only that chat's new work, never another chat's. It is persisted
@@ -115,7 +121,9 @@ func (s *SessionStore) LoadError() error {
 // for clean shutdown, where it guarantees the sessions file is
 // present for the next start (a daemon that ran with zero turns
 // would otherwise leave no file at all). Best-effort at shutdown:
-// callers log the error but must not fail the exit.
+// callers log the error but must not fail the exit. On a store
+// whose file failed to load, Save refuses like every setter
+// (sticky loadErr, see package doc).
 func (s *SessionStore) Save() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -178,6 +186,9 @@ func (s *SessionStore) load() error {
 func (s *SessionStore) saveLocked() error {
 	if s.path == "" {
 		return nil
+	}
+	if s.loadErr != nil {
+		return fmt.Errorf("messaging: save refused, sessions file did not load cleanly (fix or delete it and restart): %w", s.loadErr)
 	}
 	dir := filepath.Dir(s.path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {

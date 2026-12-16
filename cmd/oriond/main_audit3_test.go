@@ -156,8 +156,12 @@ func TestDaemonStartStopRestart(t *testing.T) {
 	}
 
 	// State must have survived the stop: the daemon writes its
-	// memory/audit/sessions under the data dir on startup.
-	for _, f := range []string{"memory.json", "audit.jsonl", "sessions.json"} {
+	// audit/sessions under the data dir on startup. memory.json
+	// is deliberately absent after a zero-turn run (locks P0
+	// slice 1, contract §2.5): Save/Close with no pending op are
+	// no-ops, so a daemon that stored nothing creates no file —
+	// and the restart below proves missing-file = empty store.
+	for _, f := range []string{"audit.jsonl", "sessions.json"} {
 		if _, err := os.Stat(home + "/.orion/" + f); err != nil {
 			t.Errorf("after stop: %s missing: %v", f, err)
 		}

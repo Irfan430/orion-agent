@@ -22,7 +22,13 @@ import (
 // means no rules; a corrupt file means no rules plus a load error
 // the caller logs — a bad rules file must never stop the daemon
 // starting, and must never silently grant anything (fail closed: no
-// rules, so every gated call prompts).
+// rules, so every gated call prompts). Nor is a corrupt/unsupported
+// file ever overwritten (locks P0 slice 1, contract §2.2): the load
+// error is sticky, every save refuses for the store's lifetime and
+// the file stays byte-identical until the operator fixes or deletes
+// it and restarts — starting empty and saving over it would destroy
+// the only copy of the owner's allow/deny decisions, and a refused
+// allow must not take effect in-process either.
 //
 // Rules are per-chat (F-A16-3): a rule is keyed by (chatID, tool),
 // so "Always allow shell_exec" tapped in one chat never approves
@@ -244,6 +250,9 @@ func (s *RuleStore) SetForChat(chatID int64, tool string, action Action) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.saveRefusedLocked(); err != nil {
+		return err
+	}
 	s.rules[ruleKey{chatID: chatID, tool: tool}] = action
 	return s.saveLocked()
 }
@@ -263,6 +272,9 @@ func (s *RuleStore) DeleteForChat(chatID int64, tool string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.saveRefusedLocked(); err != nil {
+		return err
+	}
 	delete(s.rules, ruleKey{chatID: chatID, tool: NormalizeToolName(tool)})
 	return s.saveLocked()
 }
@@ -291,9 +303,23 @@ func (s *RuleStore) List() []Rule {
 // saveLocked writes the store atomically (temp file 0600 in the same
 // directory + rename + dir fsync). Callers must hold s.mu (write).
 // An in-memory-only store (empty path) is a no-op success.
+// saveRefusedLocked reports the sticky load error when the rules
+// file did not load cleanly at construction. Callers must hold
+// s.mu. Checked before any in-memory mutation as well as in
+// saveLocked, so a refused allow never takes effect in-process.
+func (s *RuleStore) saveRefusedLocked() error {
+	if s.loadErr != nil {
+		return fmt.Errorf("permissions: save refused, rules file did not load cleanly (fix or delete it and restart): %w", s.loadErr)
+	}
+	return nil
+}
+
 func (s *RuleStore) saveLocked() error {
 	if s.path == "" {
 		return nil
+	}
+	if err := s.saveRefusedLocked(); err != nil {
+		return err
 	}
 	dir := filepath.Dir(s.path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {

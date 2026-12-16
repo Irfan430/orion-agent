@@ -199,6 +199,17 @@ type Manager struct {
 	// slow disk never blocks task bookkeeping.
 	storeDir  string
 	persistMu sync.Mutex
+	// persistRefused is set once at construction when the state
+	// file exists but cannot be trusted (corrupt, unreadable, or
+	// version != persistedStateVersion): the registry starts
+	// empty in memory, but persistSnapshot refuses for the
+	// Manager's lifetime so the empty snapshot never overwrites
+	// the only copy of the prior state (locks P0 slice 1,
+	// contract §2.2). Immutable after construction, so reads in
+	// persistSnapshot need no lock. persistRefuseLogged (guarded
+	// by persistMu) keeps the refusal log to one line.
+	persistRefused      bool
+	persistRefuseLogged bool
 	// deadLetterTokens / deadLetterTasks are the dead-letter ledger
 	// (F-A8-P2-1, semantics fixed F-A9-P2-8): tokens of finished
 	// tasks that left the registry through eviction WITHOUT ever

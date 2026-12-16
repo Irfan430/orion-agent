@@ -21,7 +21,12 @@
 // how many tasks were lost, so the loss is visible, not silent.
 // A corrupt or unreadable state file logs and starts empty — a
 // bad state file must never stop the daemon starting, and must
-// never invent a result.
+// never invent a result. It is also never overwritten (locks P0
+// slice 1, contract §2.2): persistence is refused for the
+// Manager's lifetime (persistRefused) and the file stays
+// byte-identical until the operator fixes or deletes it and
+// restarts — saving the empty registry over it would destroy the
+// only copy of finished results and the dead-letter ledger.
 //
 // A Manager with no store directory (NewManager /
 // NewManagerWithExecutor, "" dir) behaves exactly as before:
@@ -143,7 +148,8 @@ func (m *Manager) loadPersistedState() {
 		if os.IsNotExist(err) {
 			return
 		}
-		log.Printf("subagent: persisted state %s unreadable (%v); starting with empty registry", path, err)
+		m.persistRefused = true
+		log.Printf("subagent: persisted state %s unreadable (%v); starting with empty registry, persistence refused (file left untouched; fix or delete it and restart)", path, err)
 		return
 	}
 	if len(strings.TrimSpace(string(data))) == 0 {
@@ -151,11 +157,13 @@ func (m *Manager) loadPersistedState() {
 	}
 	var st persistedState
 	if err := json.Unmarshal(data, &st); err != nil {
-		log.Printf("subagent: persisted state %s corrupt (%v); starting with empty registry", path, err)
+		m.persistRefused = true
+		log.Printf("subagent: persisted state %s corrupt (%v); starting with empty registry, persistence refused (file left untouched; fix or delete it and restart)", path, err)
 		return
 	}
 	if st.Version != persistedStateVersion {
-		log.Printf("subagent: persisted state %s has unsupported version %d (want %d); starting with empty registry", path, st.Version, persistedStateVersion)
+		m.persistRefused = true
+		log.Printf("subagent: persisted state %s has unsupported version %d (want %d); starting with empty registry, persistence refused (file left untouched; fix or delete it and restart)", path, st.Version, persistedStateVersion)
 		return
 	}
 	m.mu.Lock()
@@ -224,6 +232,15 @@ func (m *Manager) loadPersistedState() {
 // charge.
 func (m *Manager) persistSnapshot() {
 	if m.storeDir == "" {
+		return
+	}
+	if m.persistRefused {
+		m.persistMu.Lock()
+		if !m.persistRefuseLogged {
+			m.persistRefuseLogged = true
+			log.Printf("subagent: persistence refused, state file in %s did not load cleanly at startup; in-memory registry only, file left untouched", m.storeDir)
+		}
+		m.persistMu.Unlock()
 		return
 	}
 	m.mu.Lock()

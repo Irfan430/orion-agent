@@ -52,6 +52,15 @@ type FileStore struct {
 	facts    map[string]Fact
 	messages []model.Message
 	closed   bool
+	// dirty is true when a mutation has not yet persisted
+	// successfully. Every mutation saves immediately, so dirty
+	// is only set between a mutation and its save, or after a
+	// failed save (Save/Close then retry the persist). A clean
+	// store's Save/Close are no-ops (locks P0 slice 1, contract
+	// §2.5): a read-only open or a refused second instance must
+	// never rewrite memory.json from its stale snapshot and
+	// clobber another process's writes.
+	dirty bool
 }
 
 // Compile-time check that FileStore satisfies Store.
@@ -171,6 +180,7 @@ func (s *FileStore) AddFact(key, value string) error {
 		fact = Fact{Key: key, Value: value, CreatedAt: now, UpdatedAt: now}
 	}
 	s.facts[key] = fact
+	s.dirty = true
 	return s.saveLocked()
 }
 
@@ -199,6 +209,7 @@ func (s *FileStore) DeleteFact(key string) error {
 		return nil
 	}
 	delete(s.facts, strings.TrimSpace(key))
+	s.dirty = true
 	return s.saveLocked()
 }
 
@@ -262,6 +273,7 @@ func (s *FileStore) AddMessage(msg model.Message) error {
 		copy(trimmed, s.messages[len(s.messages)-MaxMessages:])
 		s.messages = trimmed
 	}
+	s.dirty = true
 	return s.saveLocked()
 }
 
@@ -303,6 +315,7 @@ func (s *FileStore) ReplaceMessages(msgs []model.Message) error {
 		cp = trimmed
 	}
 	s.messages = cp
+	s.dirty = true
 	return s.saveLocked()
 }
 
@@ -315,21 +328,31 @@ func (s *FileStore) ClearMessages() error {
 		return err
 	}
 	s.messages = []model.Message{}
+	s.dirty = true
 	return s.saveLocked()
 }
 
-// Save persists the current in-memory state to disk atomically.
+// Save persists any mutation whose immediate save failed. With
+// nothing pending it is a no-op and never rewrites the file
+// (locks P0 slice 1): a read-only CLI command or a refused second
+// poller exiting through Save/Close must leave memory.json
+// byte-identical instead of overwriting live state with its
+// Build-time snapshot.
 func (s *FileStore) Save() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.checkOpenLocked(); err != nil {
 		return err
 	}
+	if !s.dirty {
+		return nil
+	}
 	return s.saveLocked()
 }
 
-// Close persists the current state and marks the store closed. Every
-// subsequent operation returns ErrClosed. Close is idempotent.
+// Close persists any pending mutation (see Save: clean = no-op,
+// file untouched) and marks the store closed. Every subsequent
+// operation returns ErrClosed. Close is idempotent.
 //
 // If the final save fails, Close returns the error and the store stays
 // open, so the save can be retried (call Save or Close again) instead
@@ -347,8 +370,10 @@ func (s *FileStore) Close() error {
 	if s.closed {
 		return nil
 	}
-	if err := s.saveLocked(); err != nil {
-		return err
+	if s.dirty {
+		if err := s.saveLocked(); err != nil {
+			return err
+		}
 	}
 	s.closed = true
 	return nil
@@ -417,6 +442,7 @@ func (s *FileStore) saveLocked() error {
 	if err := syncDir(s.dataDir); err != nil {
 		return fmt.Errorf("memory: sync data dir %q: %w", s.dataDir, err)
 	}
+	s.dirty = false
 	return nil
 }
 
