@@ -294,6 +294,12 @@ func (t *grepTool) Execute(ctx context.Context, args json.RawMessage) (string, e
 	var files []string
 	scanned := 0
 	skippedSymlink := 0
+	skippedProtected := 0
+	// Hoisted once per walk (sensitive-dirs contract §6): the walk
+	// must prune protected dirs itself — root confinement alone
+	// does not stop a walk rooted at an ancestor (e.g. $HOME) from
+	// descending into ~/.ssh and reading it (N1).
+	protectedDirs := sensitiveWalkDirs()
 	scanCapped := false
 	walkErrors := 0
 	walkErr := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
@@ -325,6 +331,18 @@ func (t *grepTool) Execute(ctx context.Context, args json.RawMessage) (string, e
 			scanCapped = true
 			return filepath.SkipAll
 		}
+		// Protected entries are pruned before any include/exclude
+		// evaluation, and counted once per entry encountered, so
+		// the footer count is invariant under pattern changes and
+		// cannot be used as an existence oracle (§6.1). The walk
+		// root itself is never protected (confinePath refuses it).
+		if p != root && inSensitiveDirs(p, protectedDirs) {
+			skippedProtected++
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
 		if d.IsDir() {
 			// A symlinked directory never arrives here:
 			// WalkDir Lstat-reports it with IsDir()==false, so
@@ -347,7 +365,7 @@ func (t *grepTool) Execute(ctx context.Context, args json.RawMessage) (string, e
 			// a link to a file inside .git was read even though
 			// the walk skips .git dirs (F-A5-P2-29).
 			target, rerr := filepath.EvalSymlinks(p)
-			if rerr != nil || !within(target, root) || inSensitiveDir(target) || underGitDir(target) {
+			if rerr != nil || !within(target, root) || inSensitiveDirs(target, protectedDirs) || underGitDir(target) {
 				skippedSymlink++
 				return nil
 			}
@@ -397,6 +415,9 @@ func (t *grepTool) Execute(ctx context.Context, args json.RawMessage) (string, e
 	if skippedSymlink > 0 {
 		out += fmt.Sprintf("\n[skipped %d symlinked path(s) outside the searched directory]", skippedSymlink)
 	}
+	if skippedProtected > 0 {
+		out += fmt.Sprintf("\n[skipped %d protected path(s) during the search]", skippedProtected)
+	}
 	if walkErrors > 0 {
 		out += fmt.Sprintf("\n[skipped %d unreadable path(s) during the search]", walkErrors)
 	}
@@ -409,7 +430,28 @@ func (t *grepTool) Execute(ctx context.Context, args json.RawMessage) (string, e
 // already outside them, but a target must be checked on its own
 // terms too.
 func inSensitiveDir(path string) bool {
-	for _, d := range sensitiveDirs() {
+	return inSensitiveDirs(path, sensitiveWalkDirs())
+}
+
+// sensitiveWalkDirs returns the protected dirs for one walk, plus
+// the symlink-resolved form of each entry that resolves. The walk
+// root is symlink-resolved by confinePath, so entries under a
+// symlinked $HOME arrive resolved and would miss the unresolved
+// join; the resolved variant closes that spelling gap for the
+// walk. A dangling entry keeps only its unresolved form.
+func sensitiveWalkDirs() []string {
+	dirs := sensitiveDirs()
+	out := append([]string(nil), dirs...)
+	for _, d := range dirs {
+		if resolved, err := filepath.EvalSymlinks(d); err == nil && resolved != d {
+			out = append(out, resolved)
+		}
+	}
+	return out
+}
+
+func inSensitiveDirs(path string, dirs []string) bool {
+	for _, d := range dirs {
 		if within(path, d) {
 			return true
 		}
@@ -805,6 +847,9 @@ func (t *globTool) Execute(ctx context.Context, args json.RawMessage) (string, e
 	var matches []string
 	scanned := 0
 	skippedSymlink := 0
+	skippedProtected := 0
+	// Hoisted once per walk; see grep Execute (N1 walk closure).
+	protectedDirs := sensitiveWalkDirs()
 	capped := false
 	scanCapped := false
 	walkErr := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
@@ -834,6 +879,16 @@ func (t *globTool) Execute(ctx context.Context, args json.RawMessage) (string, e
 		if p == root {
 			return nil
 		}
+		// Protected entries are pruned before pattern matching:
+		// neither contents nor the entry name itself is listed,
+		// and the count is pattern-invariant (§6.1, no oracle).
+		if inSensitiveDirs(p, protectedDirs) {
+			skippedProtected++
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
 		if d.IsDir() {
 			// A symlinked directory never arrives here:
 			// WalkDir Lstat-reports it with IsDir()==false, so
@@ -850,7 +905,7 @@ func (t *globTool) Execute(ctx context.Context, args json.RawMessage) (string, e
 			// a link into .git must not smuggle its files back
 			// in, F-A5-P2-29).
 			target, rerr := filepath.EvalSymlinks(p)
-			if rerr != nil || !within(target, root) || inSensitiveDir(target) || underGitDir(target) {
+			if rerr != nil || !within(target, root) || inSensitiveDirs(target, protectedDirs) || underGitDir(target) {
 				skippedSymlink++
 				return nil
 			}
@@ -896,6 +951,9 @@ func (t *globTool) Execute(ctx context.Context, args json.RawMessage) (string, e
 	}
 	if skippedSymlink > 0 {
 		notes = append(notes, fmt.Sprintf("skipped %d symlinked path(s) outside the searched directory", skippedSymlink))
+	}
+	if skippedProtected > 0 {
+		notes = append(notes, fmt.Sprintf("skipped %d protected path(s) during the search", skippedProtected))
 	}
 	if len(matches) == 0 {
 		if len(notes) > 0 {
