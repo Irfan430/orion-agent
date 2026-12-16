@@ -4,7 +4,11 @@
 #   make install   build and install to /usr/local/bin or ~/.local/bin
 #                  (same rules as install.sh; prefer ./install.sh for
 #                  the full flow including default config + --systemd)
-#   make test      run the full test suite
+#   make test      run the full test suite (CI parity: TMPDIR=/tmp,
+#                  display vars unset, -timeout 20m)
+#   make ci        local mirror of .github/workflows/ci.yml:
+#                  gofmt check, vet, build, test — same gates,
+#                  same order, same flags, reference env
 #   make golden    run the M-G1 golden set (offline, recorded turns)
 #   make vet       go vet ./...
 #   make fmt       gofmt -l (fails if any file needs formatting)
@@ -87,7 +91,7 @@ LDFLAGS := -X $(VERSION_PKG).Commit=$(COMMIT) -X $(VERSION_PKG).BuildDate=$(DATE
 
 BIN_DIR ?= bin
 
-.PHONY: build install test vet fmt version clean release-check check-version check-version-fallback check-changelog check-readme-counts golden
+.PHONY: build install test ci vet fmt version clean release-check check-version check-version-fallback check-changelog check-readme-counts golden
 
 # Release gate (Audit 7, F-A7-P2-7; Audit 8, F-A8-P2-4). The
 # version-vs-tag check used to be a doc-only checklist item in
@@ -228,8 +232,22 @@ build:
 install:
 	./install.sh
 
+# test/CI S3 (census entry 8): make test runs the suite the way
+# CI does — TMPDIR pinned to /tmp (sandbox tests assume TMPDIR
+# under /tmp; a TMPDIR under $HOME is fail-by-design for direct
+# `go test`, I5, and is never fixed by weakening the sandbox),
+# display variables unset (reference env; helpers also clear
+# them), and CI's -timeout 20m. make ci below mirrors ci.yml
+# gate-for-gate (go-ci: one definition, two callers); S4 extends
+# both together when shuffle/count land.
 test:
-	$(GO) test ./...
+	env -u DISPLAY -u WAYLAND_DISPLAY TMPDIR=/tmp $(GO) test -timeout 20m ./...
+
+ci:
+	@test -z "$$(gofmt -l .)" || { echo "gofmt: these files need formatting:"; gofmt -l .; exit 1; }
+	$(GO) vet ./...
+	$(GO) build ./...
+	env -u DISPLAY -u WAYLAND_DISPLAY TMPDIR=/tmp $(GO) test -timeout 20m ./...
 
 # Golden set (M-G1): recorded turn cases, offline scripted provider,
 # code-based checks. Non-zero exit on regression.
@@ -240,7 +258,7 @@ vet:
 	$(GO) vet ./...
 
 fmt:
-	@test -z "$$(gofmt -l cmd internal)" || { echo "gofmt -l:"; gofmt -l cmd internal; exit 1; }
+	@test -z "$$(gofmt -l .)" || { echo "gofmt -l:"; gofmt -l .; exit 1; }
 
 version:
 	@echo "orion $(EFFECTIVE_VERSION) commit $(COMMIT) built $(DATE)"

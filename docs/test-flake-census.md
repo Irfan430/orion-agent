@@ -130,14 +130,34 @@ Screenshot tests set `DISPLAY` without clearing
 no `make ci` local mirror of `ci.yml`. `TMPDIR` under `$HOME`
 breaks sandbox tests by design and must stay an attributable,
 documented failure — never fixed by weakening the sandbox.
-Status: OPEN; fix is slice S3.
+Status: CLOSED-PENDING-CI-PROOF by S3 (2026-12-17, base
+`97c05a1d`): screenshot/input fake-env helpers now clear
+`WAYLAND_DISPLAY`/`XDG_SESSION_TYPE`/`XDG_CURRENT_DESKTOP`
+(matching ground's hermetic helper; pin
+`TestScreenshotEnvNeutralisesHostileSession`, red leg:
+`TestScreenshotHappyPath` failed closed on KWin under
+`WAYLAND_DISPLAY=wayland-bogus XDG_CURRENT_DESKTOP=KDE` pre-fix,
+PASS post-fix); `make test` pins the reference env
+(`TMPDIR=/tmp`, display unset, `-timeout 20m`) and `make ci`
+mirrors ci.yml gate-for-gate (pin `TestMakefileCIParity`);
+`make fmt` aligned to `gofmt -l .`. `TMPDIR` under `$HOME` for
+direct `go test` stays FAIL BY DESIGN (I5). A green CI test
+step at a head containing S3 is still owed before this entry
+closes.
 
 ### 9. Systemd harness / environment
 `TestInstallSystemdFailsWhenSystemctlFails` has failed in-suite
 on harness capacity and passed isolated; a GOTMPDIR comment in
 the systemd install path is suspected false under a hostile
 `TMPDIR` (UNVERIFIED at `cc795b6f`). Status: OPEN, censused;
-comment truth is slice S3 scope.
+comment truth is slice S3 scope. Verified FALSE by reading at
+`97c05a1d`: `gotmp` derived from `t.TempDir()`, which follows
+`$TMPDIR`, so a hostile `TMPDIR` under `$HOME` put the child's
+GOTMPDIR under `$HOME`. Status: CLOSED-PENDING-CI-PROOF by S3
+(2026-12-17): `installTestGoTmpDir` pins the child GOTMPDIR
+explicitly under `/tmp` for both systemd tests and the sibling
+sandbox-default test, making the comment true; a green CI test
+step at a head containing S3 is still owed.
 
 ### 10. `/tmp` ENOSPC harness capacity
 A 512M tmpfs `/tmp` can fill mid-suite (984 `TempDir()` sites in

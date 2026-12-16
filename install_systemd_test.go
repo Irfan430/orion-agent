@@ -117,6 +117,24 @@ func installTestSnapshot(t *testing.T, path string) (exists bool, content []byte
 	return true, b
 }
 
+// installTestGoTmpDir returns a fresh GOTMPDIR for a child
+// install.sh run, created explicitly under /tmp (test/CI S3,
+// census entry 9). It must NOT be derived from t.TempDir():
+// that follows $TMPDIR, so under a hostile TMPDIR under $HOME
+// the child's GOTMPDIR landed under $HOME — the layout the
+// Audit-12 §8 lesson says breaks the suite, and the opposite
+// of what the call-site comment claimed. Pinning under /tmp
+// makes the comment true; failure to create it is loud.
+func installTestGoTmpDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "orion-gotmp-*")
+	if err != nil {
+		t.Fatalf("create GOTMPDIR under /tmp: %v", err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	return dir
+}
+
 func TestInstallSystemdInstallsAndEnablesUnit(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("install.sh is a bash script; not runnable on Windows")
@@ -177,13 +195,10 @@ func TestInstallSystemdInstallsAndEnablesUnit(t *testing.T) {
 
 	// Child environment: scratch HOME, stubs first on PATH, Go
 	// toolchain reachable, USER set (install.sh is `set -u` and
-	// passes $USER to loginctl enable-linger). GOTMPDIR stays
-	// under /tmp (never under /home — it breaks the suite) and
-	// TMPDIR is unset.
-	gotmp := filepath.Join(scratch, "gotmp")
-	if err := os.MkdirAll(gotmp, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	// passes $USER to loginctl enable-linger). GOTMPDIR is
+	// pinned under /tmp by installTestGoTmpDir (never under
+	// /home — it breaks the suite; S3) and TMPDIR is unset.
+	gotmp := installTestGoTmpDir(t)
 	env := []string{
 		"HOME=" + home,
 		"USER=testuser",
@@ -368,10 +383,7 @@ func TestInstallSystemdFailsWhenSystemctlFails(t *testing.T) {
 	realUnit := filepath.Join(realHome, ".config", "systemd", "user", "orion.service")
 	realExists, realContent := installTestSnapshot(t, realUnit)
 
-	gotmp := filepath.Join(scratch, "gotmp")
-	if err := os.MkdirAll(gotmp, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	gotmp := installTestGoTmpDir(t)
 	env := []string{
 		"HOME=" + home,
 		"USER=testuser",

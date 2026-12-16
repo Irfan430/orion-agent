@@ -236,6 +236,10 @@ func TestFocusMovedToNewWindow(t *testing.T) {
 
 func TestScreenshotDiffCaptureScreenNoBackend(t *testing.T) {
 	t.Setenv("DISPLAY", ":1")
+	// Hermetic session env (S3): no inherited Wayland/desktop.
+	t.Setenv("WAYLAND_DISPLAY", "")
+	t.Setenv("XDG_SESSION_TYPE", "")
+	t.Setenv("XDG_CURRENT_DESKTOP", "")
 	tool := newScreenshotTool()
 	tool.lookPath = func(name string) (string, error) { return "", errors.New("fake lookPath failure") }
 	if _, err := tool.captureScreen(context.Background()); err == nil {

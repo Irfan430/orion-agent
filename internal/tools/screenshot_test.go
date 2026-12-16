@@ -52,6 +52,15 @@ func makeTestPNG(t *testing.T, w, h int) []byte {
 func newFakeScreenshotEnv(t *testing.T) *fakeScreenshotEnv {
 	t.Helper()
 	t.Setenv("DISPLAY", ":1")
+	// Hermetic session env (test/CI S3, census entry 8): clear
+	// the Wayland/desktop classification inherited from the host,
+	// like newFakeGroundEnv — otherwise a Wayland host silently
+	// turns this fake X11 desktop into a Wayland/Plasma cell
+	// (sessionKind prefers WAYLAND_DISPLAY) and captures fail
+	// closed on KWin. Wayland cases set these explicitly.
+	t.Setenv("WAYLAND_DISPLAY", "")
+	t.Setenv("XDG_SESSION_TYPE", "")
+	t.Setenv("XDG_CURRENT_DESKTOP", "")
 	home := t.TempDir()
 	env := &fakeScreenshotEnv{
 		tool:  newScreenshotTool(),
@@ -102,6 +111,29 @@ func newFakeScreenshotEnv(t *testing.T) *fakeScreenshotEnv {
 		return nil, errors.New("no KWin on fake desktop")
 	}
 	return env
+}
+
+// TestScreenshotEnvNeutralisesHostileSession pins S3/census-8:
+// a hostile inherited Wayland/Plasma session must not leak into
+// the fake X11 desktop (pre-fix, TestScreenshotHappyPath failed
+// closed on KWin under WAYLAND_DISPLAY=wayland-bogus).
+func TestScreenshotEnvNeutralisesHostileSession(t *testing.T) {
+	t.Setenv("WAYLAND_DISPLAY", "wayland-bogus")
+	t.Setenv("XDG_SESSION_TYPE", "wayland")
+	t.Setenv("XDG_CURRENT_DESKTOP", "KDE")
+	env := newFakeScreenshotEnv(t)
+	for _, k := range []string{"WAYLAND_DISPLAY", "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP"} {
+		if got := os.Getenv(k); got != "" {
+			t.Errorf("%s = %q after newFakeScreenshotEnv, want cleared", k, got)
+		}
+	}
+	if got := env.tool.sessionKind(); got != "x11" {
+		t.Errorf("sessionKind = %q, want x11 (fake desktop)", got)
+	}
+	res := env.call(t, `{}`)
+	if len(res.Images) != 1 {
+		t.Fatalf("hostile-session capture got %d images, want 1", len(res.Images))
+	}
 }
 
 // advance moves the fake clock past the 1s min interval.

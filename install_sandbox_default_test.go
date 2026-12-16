@@ -43,10 +43,9 @@ func TestInstallDefaultConfigSandboxKA(t *testing.T) {
 		"HOME=" + home,
 		"USER=testuser",
 		"PATH=" + goDir + ":" + os.Getenv("PATH"),
-		"GOTMPDIR=" + filepath.Join(scratch, "gotmp"),
-	}
-	if err := os.MkdirAll(filepath.Join(scratch, "gotmp"), 0o755); err != nil {
-		t.Fatal(err)
+		// GOTMPDIR pinned under /tmp, never derived from
+		// t.TempDir()/$TMPDIR (S3, census entry 9).
+		"GOTMPDIR=" + installTestGoTmpDir(t),
 	}
 	cmd := exec.Command(bash, filepath.Join(repoRoot, "install.sh"), "--prefix", prefix)
 	cmd.Dir = repoRoot

@@ -81,3 +81,63 @@ func TestMakefileGoFallback(t *testing.T) {
 		t.Errorf("bare make with a broken GO did not fail with the toolchain error:\n%s", out)
 	}
 }
+
+// TestMakefileCIParity pins test/CI S3 (census entry 8): make
+// test must run the suite the way CI does (TMPDIR=/tmp, display
+// vars unset, -timeout 20m) and make ci must mirror ci.yml
+// gate-for-gate in order (gofmt -l ., vet, build, test), so the
+// local command cannot drift from the CI gate again. Exact
+// recipe lines, anchored: a weakened line is a different line.
+func TestMakefileCIParity(t *testing.T) {
+	repoRoot := installTestRepoRoot(t)
+	raw, err := os.ReadFile(filepath.Join(repoRoot, "Makefile"))
+	if err != nil {
+		t.Fatalf("read Makefile: %v", err)
+	}
+	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+	lineSet := map[string]bool{}
+	for _, l := range lines {
+		lineSet[l] = true
+	}
+	for _, want := range []string{
+		"\tenv -u DISPLAY -u WAYLAND_DISPLAY TMPDIR=/tmp $(GO) test -timeout 20m ./...",
+		"\t$(GO) vet ./...",
+		"\t$(GO) build ./...",
+	} {
+		if !lineSet[want] {
+			t.Errorf("Makefile is missing exact recipe line %q (make test/ci must mirror ci.yml in the reference env)", want)
+		}
+	}
+	// The ci target exists and its gates run in ci.yml order:
+	// gofmt check, vet, build, test.
+	ciAt := -1
+	for i, l := range lines {
+		if l == "ci:" {
+			ciAt = i
+			break
+		}
+	}
+	if ciAt < 0 {
+		t.Fatal("Makefile has no ci: target (S3: make ci mirrors ci.yml)")
+	}
+	order := []string{"gofmt -l .", "$(GO) vet ./...", "$(GO) build ./...", "$(GO) test -timeout 20m ./..."}
+	pos := ciAt
+	for _, needle := range order {
+		found := -1
+		for i := pos; i < len(lines); i++ {
+			if strings.Contains(lines[i], needle) {
+				found = i
+				break
+			}
+		}
+		if found < 0 {
+			t.Fatalf("make ci gate %q not found in order after line %d", needle, pos)
+		}
+		pos = found + 1
+	}
+	// fmt must check the same tree CI checks (gofmt -l .), not a
+	// narrower subtree.
+	if strings.Contains(string(raw), "gofmt -l cmd internal") {
+		t.Error("Makefile fmt still checks only cmd internal; CI checks gofmt -l . (S3 parity)")
+	}
+}

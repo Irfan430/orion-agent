@@ -175,6 +175,9 @@ func newFakeInputEnv(t *testing.T) *fakeInputEnv {
 	t.Helper()
 	t.Setenv("DISPLAY", ":1")
 	t.Setenv("WAYLAND_DISPLAY", "")
+	// Hermetic session env (S3): no inherited desktop class.
+	t.Setenv("XDG_SESSION_TYPE", "")
+	t.Setenv("XDG_CURRENT_DESKTOP", "")
 	home := t.TempDir()
 	env := &fakeInputEnv{
 		tool:            newInputTool(),
