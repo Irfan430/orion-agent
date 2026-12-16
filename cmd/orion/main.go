@@ -192,6 +192,37 @@ func acquireInstanceLock(dataDir string) (*os.File, error) {
 	return f, nil
 }
 
+// lockPollerInstance takes the instance lock BEFORE buildApp
+// (locks S5(ii)): a refused second poller must run no Build side
+// effects (provider probe, stores, MCP children, skills seeding,
+// role presets, memory migration) against the live daemon's data
+// dir. LoadDataDir resolves the same dir Build will use (default
+// -> config data_dir -> ORION_DATA_DIR); malformed config still
+// fails here, before the lock, while a semantically invalid config
+// on a second instance now refuses already-running (exit 2) —
+// refusal is the truthful first fact. MkdirAll(0700) covers first
+// run: acquire opens <dataDir>/oriond.lock O_CREATE, which fails
+// if the dir is missing (creation used to happen inside Build).
+// The caller defers lockFile.Close(), Builds, and asserts
+// a.Config.DataDir == dataDir before polling: LoadDataDir and
+// Build's Load are two reads, and a data_dir edit between them
+// would leave the lock on the old dir and the poller on the new
+// one. Keep in sync with cmd/oriond's inline copy.
+func lockPollerInstance() (*os.File, string, error) {
+	dataDir, err := config.LoadDataDir("")
+	if err != nil {
+		return nil, "", err
+	}
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return nil, "", fmt.Errorf("orion: create data dir %q: %w", dataDir, err)
+	}
+	lockFile, err := acquireInstanceLock(dataDir)
+	if err != nil {
+		return nil, "", err
+	}
+	return lockFile, dataDir, nil
+}
+
 // signalName spells a shutdown signal the way an operator reads
 // it ("SIGTERM", "SIGINT"): os.Signal's String() says "terminated"
 // / "interrupt", which in a log reads like a crash description,
@@ -1202,24 +1233,28 @@ func cmdTelegram(ctx context.Context, args []string) error {
 		fmt.Printf("telegram: token valid, bot @%s\n", username)
 		return nil
 	}
-	a, err := buildApp()
-	if err != nil {
-		return err
-	}
-	defer a.Close()
-	// F-A18-5: single-instance guard — the same flock on
-	// <dataDir>/oriond.lock oriond holds (see acquireInstanceLock):
-	// a second `orion telegram poll` would draw a Telegram 409 and
-	// flap the good poller. Taken here, before the token check and
-	// gateway setup, so the refusal is fast and never talks to
-	// Telegram at all. `telegram test` returned above and never
-	// polls, so it takes no lock. Held (defer Close) until this
-	// command returns.
-	lockFile, err := acquireInstanceLock(a.Config.DataDir)
+	// F-A18-5 + locks S5(ii): single-instance guard — the same
+	// flock on <dataDir>/oriond.lock oriond holds, taken BEFORE
+	// buildApp (see lockPollerInstance): a second `orion telegram
+	// poll` would draw a Telegram 409 and flap the good poller,
+	// and a refused instance must run no Build side effects
+	// against the live data dir. `telegram test` returned above
+	// and never polls, so it takes no lock. Held (defer Close)
+	// until this command returns.
+	lockFile, dataDir, err := lockPollerInstance()
 	if err != nil {
 		return err
 	}
 	defer lockFile.Close()
+	a, err := buildApp()
+	if err != nil {
+		return err
+	}
+	if a.Config.DataDir != dataDir {
+		a.Close()
+		return fmt.Errorf("telegram: data dir changed during startup (locked %q, config now %q); refusing to poll without the instance lock", dataDir, a.Config.DataDir)
+	}
+	defer a.Close()
 	if a.Config.TelegramToken == "" {
 		return fmt.Errorf("telegram: no token configured (set ORION_TELEGRAM_TOKEN or config telegram_token)")
 	}
@@ -1297,22 +1332,27 @@ Run Telegram polling until interrupted. Takes no arguments.
 	if len(args) > 0 {
 		return fmt.Errorf("daemon: takes no arguments (got %q)", strings.Join(args, " "))
 	}
-	a, err := buildApp()
-	if err != nil {
-		return err
-	}
-	defer a.Close()
-	// F-A18-5: single-instance guard — the same flock on
-	// <dataDir>/oriond.lock oriond holds (see acquireInstanceLock):
-	// a second `orion daemon` would draw a Telegram 409 and flap
-	// the good daemon. Taken here, before getMe and the startup
-	// banner, so the refusal is fast and never talks to Telegram
-	// at all. Held (defer Close) until this command returns.
-	lockFile, err := acquireInstanceLock(a.Config.DataDir)
+	// F-A18-5 + locks S5(ii): single-instance guard — the same
+	// flock on <dataDir>/oriond.lock oriond holds, taken BEFORE
+	// buildApp (see lockPollerInstance): a second `orion daemon`
+	// would draw a Telegram 409 and flap the good daemon, and a
+	// refused instance must run no Build side effects against the
+	// live data dir. Held (defer Close) until this command
+	// returns.
+	lockFile, dataDir, err := lockPollerInstance()
 	if err != nil {
 		return err
 	}
 	defer lockFile.Close()
+	a, err := buildApp()
+	if err != nil {
+		return err
+	}
+	if a.Config.DataDir != dataDir {
+		a.Close()
+		return fmt.Errorf("daemon: data dir changed during startup (locked %q, config now %q); refusing to poll without the instance lock", dataDir, a.Config.DataDir)
+	}
+	defer a.Close()
 	if a.Config.TelegramToken == "" {
 		return fmt.Errorf("daemon: no telegram token configured; run `orion chat` for CLI mode instead")
 	}

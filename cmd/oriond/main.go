@@ -297,37 +297,70 @@ func run(args []string) int {
 	discoverProxyEnv()
 	daemonStart := time.Now()
 
-	a, err := app.Build("")
+	// F-A17-3 + locks S5(ii): single-instance guard — an exclusive
+	// flock on <dataDir>/oriond.lock, held for the life of the
+	// process, taken BEFORE app.Build. A second oriond polling with
+	// the same token draws Telegram 409 Conflict, which is fatal:
+	// both instances flap, and the good daemon dies with the bad
+	// one. Refusal must also precede Build: a doomed second
+	// instance that Builds first runs every Build side effect
+	// (provider probe, stores, MCP children, skills seeding, role
+	// presets, memory migration) against the live daemon's data
+	// dir before exiting. LoadDataDir resolves the same dir Build
+	// will use (default -> config data_dir -> ORION_DATA_DIR);
+	// malformed config still fails here, before the lock (exit 1),
+	// while a semantically invalid config on a second instance now
+	// exits 2 already-running — refusal is the truthful first fact.
+	// flock is released when the process dies (fd close), so a
+	// crash can never leave a stale lock behind; the lock file
+	// itself stays on disk, empty, which is fine — the lock is the
+	// flock, not the file's existence.
+	dataDir, err := config.LoadDataDir("")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "oriond: %v\n", err)
 		return 1
 	}
-	defer a.Close()
-
-	// F-A17-3: single-instance guard — an exclusive flock on
-	// <dataDir>/oriond.lock, held for the life of the process. A
-	// second oriond polling with the same token draws Telegram 409
-	// Conflict, which is fatal: both instances flap, and the good
-	// daemon dies with the bad one. The lock is taken before
-	// getMe/polling starts, so the second instance exits 2 with a
-	// clear log line and never talks to Telegram at all. flock is
-	// released when the process dies (fd close), so a crash can
-	// never leave a stale lock behind; the lock file itself stays
-	// on disk, empty, which is fine — the lock is the flock, not
-	// the file's existence.
+	// First run: acquire opens <dataDir>/oriond.lock O_CREATE,
+	// which fails if the dir is missing; creation used to happen
+	// inside Build (memory.NewFileStore, 0700). MkdirAll(0700)
+	// cannot widen via umask. A refused instance creating the dir
+	// is impossible in practice: if a poller holds the lock, the
+	// dir exists.
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		fmt.Fprintf(os.Stderr, "oriond: create data dir %q: %v\n", dataDir, err)
+		return 1
+	}
 	// M-G3: after a self re-exec the lock fd is inherited (flock
 	// held continuously across execve); adopt it instead of
-	// re-acquiring. Otherwise acquire normally.
-	lockFile, adopted := adoptInheritedLock(a.Config.DataDir)
+	// re-acquiring. Otherwise acquire normally. The lock is now
+	// also held across Build, so a second poller or --restore
+	// during a slow first startup refuses instead of racing Build.
+	lockFile, adopted := adoptInheritedLock(dataDir)
 	if !adopted {
 		var err error
-		lockFile, err = acquireInstanceLock(a.Config.DataDir)
+		lockFile, err = acquireInstanceLock(dataDir)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "oriond: %v\n", err)
 			return exitAlreadyRunning
 		}
 	}
 	defer lockFile.Close()
+
+	a, err := app.Build("")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "oriond: %v\n", err)
+		return 1
+	}
+	// LoadDataDir and Build's Load are two reads: an operator
+	// editing data_dir between them would leave the lock on the
+	// old dir and the poller on the new one — two pollers, 409
+	// flap. Refuse to poll on a dir we do not hold the lock for.
+	if a.Config.DataDir != dataDir {
+		a.Close()
+		fmt.Fprintf(os.Stderr, "oriond: data dir changed during startup (locked %q, config now %q); refusing to poll without the instance lock\n", dataDir, a.Config.DataDir)
+		return 1
+	}
+	defer a.Close()
 
 	// M-G3 startup self-check: supervisor detection, offset
 	// integrity, crash-loop record + backoff (after the lock, so a

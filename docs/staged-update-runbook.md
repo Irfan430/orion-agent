@@ -142,7 +142,7 @@ ssh -F /home/hatch/.ssh/config irfan-x \
    env -u TMPDIR GOTMPDIR=/tmp/gotmp-<tag>-laptop ~/go-sdk/go/bin/go test ./... -count=1 -v'
 ```
 
-Pass bar on **both** hosts: exit 0, **37/37 packages ok, 0 FAIL**. Record the
+Pass bar on **both** hosts: exit 0, **38/38 packages ok, 0 FAIL**. Record the
 exact PASS / FAIL / SKIP counts from the `-v` output; skip counts differ by
 host environment, so record them rather than expecting a fixed number. Do
 not stage anything on a red suite.
@@ -500,7 +500,7 @@ section is the standing procedure, exercised only if a check fails.)
 ## Checklist (tear-off)
 
 - [ ] §1 baseline recorded; VM 0 / laptop 1; unit enabled/active/running; config `600`; `<prev-sha>` read from `~/.orion/bin/DEPLOYED` (first runbook deploy: derived per §1)
-- [ ] Suites green VM + laptop (37/37 pkgs, 0 FAIL; the 3 disabled-endpoint tests skip on the laptop while pprof is live, run+pass on the VM); exact top-level counts recorded
+- [ ] Suites green VM + laptop (38/38 pkgs, 0 FAIL; the 3 disabled-endpoint tests skip on the laptop while pprof is live, run+pass on the VM); exact top-level counts recorded
 - [ ] Tree rsynced (`--exclude=.git`, `-F` ssh); binaries built on laptop to staging names
 - [ ] Fallbacks `*.prev-<prev-sha>` kept **before** swap (or config backup `*.bak-…`, or preserved unit `orion.service.prev-<prev-sha>`); `DEPLOYED` marker written at staging (binary variant)
 - [ ] Counts re-checked immediately before restart

@@ -308,23 +308,33 @@ func TestRC24RestoreSkipsInstanceLock(t *testing.T) {
 	dataDir := filepath.Join(t.TempDir(), "orion")
 	backupDir := filepath.Join(t.TempDir(), "backups")
 	want := rc23W3SeedDataDir(t, dataDir)
-	// The snapshot's lock file carries marker content so a
-	// replacement would be visible.
-	if err := os.WriteFile(filepath.Join(dataDir, "oriond.lock"), []byte("snapshot-lock"), 0o600); err != nil {
-		t.Fatalf("write snapshot lock: %v", err)
-	}
 	snap, err := Snapshot(dataDir, backupDir)
 	if err != nil {
 		t.Fatalf("Snapshot: %v", err)
 	}
-	// The manifest must list the lock file — otherwise this test
-	// would pass vacuously without exercising the skip.
+	// Locks slice 3: Snapshot no longer lists *.lock at all.
+	// Restore must still skip one in an OLD snapshot's manifest
+	// (contract §5 innocent), so inject oriond.lock into the
+	// manifest by hand — marker content makes a replacement
+	// visible.
 	manData, err := os.ReadFile(filepath.Join(snap, manifestFileName))
 	if err != nil {
 		t.Fatalf("read manifest: %v", err)
 	}
-	if !strings.Contains(string(manData), "oriond.lock") {
-		t.Fatalf("manifest does not list oriond.lock — the skip is untested:\n%s", manData)
+	var man manifest
+	if err := json.Unmarshal(manData, &man); err != nil {
+		t.Fatalf("decode manifest: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(snap, "oriond.lock"), []byte("snapshot-lock"), 0o600); err != nil {
+		t.Fatalf("write snapshot lock: %v", err)
+	}
+	man.Files = append(man.Files, manifestFile{Path: "oriond.lock", Size: 13, SHA256: "unused-skipped", Mode: 0o600})
+	manData, err = json.MarshalIndent(man, "", "  ")
+	if err != nil {
+		t.Fatalf("encode manifest: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(snap, manifestFileName), manData, 0o600); err != nil {
+		t.Fatalf("write manifest: %v", err)
 	}
 
 	// The live data dir has its own lock file (held by the

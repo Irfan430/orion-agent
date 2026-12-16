@@ -75,14 +75,36 @@ const manifestVersion = 1
 // manifestFileName is the manifest's file name inside a snapshot.
 const manifestFileName = "manifest.json"
 
-// instanceLockFileName is the daemon's instance-lock file
-// (oriond.lock, held via flock by cmd/oriond and cmd/orion).
-// Restore never verifies or copies it: it is a runtime artifact,
-// not data — the restoring process holds the live lock (F-A18-2),
-// and flock follows the inode, so replacing the file would
-// silently drop the lock and let a second daemon start against a
-// half-restored data dir.
-const instanceLockFileName = "oriond.lock"
+// pendingCardsFileName + pendingCardsKeyFileName are the
+// daemon-gate pending-approval cards and their HMAC key
+// (internal/permissions pending_cards.go; keyPath = cards path
+// + ".key"). They snapshot/restore as a pair — both or neither
+// (locks contract r58 §1b/§2): cards without their key fail MAC
+// and drop, and replacing a live .key under a running daemon
+// silently invalidates its live cards.
+const (
+	pendingCardsFileName    = "pending-cards.json"
+	pendingCardsKeyFileName = "pending-cards.json.key"
+)
+
+// isRuntimeArtifact reports whether a data-dir-relative path is
+// a runtime artifact Snapshot must skip (locks contract r58 §2):
+// any *.lock (flock identity follows the inode — a restored
+// lock file is a replaced inode, so holder and newcomer can
+// both believe they hold the lock) and any in-flight atomic-
+// write temp .*.tmp (the stores' CreateTemp shape; a restored
+// temp is litter that can masquerade as state). A non-dot
+// *.tmp is operator data and is kept.
+func isRuntimeArtifact(relSlash string) bool {
+	base := relSlash
+	if i := strings.LastIndexByte(relSlash, '/'); i >= 0 {
+		base = relSlash[i+1:]
+	}
+	if strings.HasSuffix(base, ".lock") {
+		return true
+	}
+	return strings.HasPrefix(base, ".") && strings.HasSuffix(base, ".tmp")
+}
 
 // liveSnapshotNote is recorded in every manifest Snapshot writes
 // (F-A18-8): the snapshot is live, not quiesced, and the operator
@@ -236,6 +258,13 @@ func Snapshot(dataDir, backupDir string) (string, error) {
 	if err := os.MkdirAll(dst, 0o700); err != nil {
 		return "", fmt.Errorf("backup: create snapshot dir: %w", err)
 	}
+	// Pending-cards pair (locks contract r58 §2): both or
+	// neither. Decide before the walk — exactly one of cards /
+	// .key present means the pair is already mismatched and
+	// neither is snapshotted.
+	_, cardsErr := os.Stat(filepath.Join(srcAbs, pendingCardsFileName))
+	_, keyErr := os.Stat(filepath.Join(srcAbs, pendingCardsKeyFileName))
+	skipPendingPair := (cardsErr == nil) != (keyErr == nil)
 	// A snapshot that fails part-way is removed, never left
 	// half-populated for Restore to trip over.
 	man := manifest{Version: manifestVersion, CreatedAt: time.Now(), Source: srcAbs, Quiesced: false, Consistency: liveSnapshotNote}
@@ -269,6 +298,15 @@ func Snapshot(dataDir, backupDir string) (string, error) {
 		// Symlinks and non-regular files are skipped, never
 		// followed: see the package comment.
 		if d.Type()&fs.ModeSymlink != 0 || !d.Type().IsRegular() {
+			return nil
+		}
+		// Runtime artifacts never snapshot (locks contract
+		// r58 §2): *.lock and in-flight .*.tmp at any depth.
+		relSlash := filepath.ToSlash(rel)
+		if isRuntimeArtifact(relSlash) {
+			return nil
+		}
+		if skipPendingPair && (relSlash == pendingCardsFileName || relSlash == pendingCardsKeyFileName) {
 			return nil
 		}
 		fi, err := d.Info()
@@ -352,10 +390,12 @@ func copyFileHashed(src, dst string, mode fs.FileMode) (string, error) {
 // are not in the snapshot are left alone (a merge restore, not a
 // wipe-and-replace — deleting the operator's newer files because
 // a snapshot predates them would be data loss, not recovery).
-// The instance-lock file (oriond.lock) is never verified or
-// restored: it is a runtime artifact, not data, and the restoring
-// process holds the live lock (F-A18-2) — replacing the file
-// would silently drop that lock.
+// Lock files (*.lock, incl. oriond.lock) are never verified or
+// restored: runtime artifacts, not data, and flock follows the
+// inode — replacing a live lock file would silently drop that
+// lock (F-A18-2, generalised by locks contract r58 §2). The
+// pending-cards pair restores both-or-neither and never over a
+// live .key (see skip set in Restore).
 func Restore(snapshotPath, dataDir string) error {
 	if strings.TrimSpace(snapshotPath) == "" {
 		return fmt.Errorf("backup: snapshot path must not be empty")
@@ -378,15 +418,36 @@ func Restore(snapshotPath, dataDir string) error {
 	if man.Version != manifestVersion {
 		return fmt.Errorf("backup: unsupported manifest version %d in %q (want %d)", man.Version, snapAbs, manifestVersion)
 	}
+	// Skip set (locks contract r58 §2): every *.lock at any
+	// depth (F-A18-2 generalised — flock follows the inode, so
+	// replacing any live lock file silently drops that lock),
+	// and the pending-cards pair unless the manifest carries
+	// both halves AND no live .key exists to replace. A lone
+	// half, or a pair over a live key, restores neither half:
+	// the live pair stays consistent, and a mismatched restored
+	// pair would only drop every card on MAC failure.
+	inManifest := map[string]bool{}
+	for _, f := range man.Files {
+		inManifest[f.Path] = true
+	}
+	_, liveKeyErr := os.Stat(filepath.Join(dataDir, pendingCardsKeyFileName))
+	restorePendingPair := inManifest[pendingCardsFileName] && inManifest[pendingCardsKeyFileName] && liveKeyErr != nil
+	skip := func(relSlash string) bool {
+		if strings.HasSuffix(relSlash, ".lock") {
+			return true
+		}
+		if relSlash == pendingCardsFileName || relSlash == pendingCardsKeyFileName {
+			return !restorePendingPair
+		}
+		return false
+	}
 	// Verify first, write second: hash every snapshot file and
 	// refuse the whole restore on the first mismatch.
 	for _, f := range man.Files {
 		if f.Path == "" || strings.Contains(f.Path, "..") || filepath.IsAbs(f.Path) {
 			return fmt.Errorf("backup: manifest in %q has unsafe path %q", snapAbs, f.Path)
 		}
-		if f.Path == instanceLockFileName {
-			// F-A18-2: the instance-lock file is a runtime
-			// artifact, never restored (see Restore doc).
+		if skip(f.Path) {
 			continue
 		}
 		p := filepath.Join(snapAbs, filepath.FromSlash(f.Path))
@@ -409,9 +470,9 @@ func Restore(snapshotPath, dataDir string) error {
 		return fmt.Errorf("backup: create data dir: %w", err)
 	}
 	for _, f := range man.Files {
-		if f.Path == instanceLockFileName {
-			// F-A18-2: never replace the live lock file (see
-			// Restore doc) — the restoring process holds it.
+		if skip(f.Path) {
+			// Never replace a live lock file or a live
+			// pending-cards .key (see skip set above).
 			continue
 		}
 		src := filepath.Join(snapAbs, filepath.FromSlash(f.Path))
