@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +25,7 @@ import (
 	"github.com/irfan/orion/internal/memory"
 	"github.com/irfan/orion/internal/model"
 	"github.com/irfan/orion/internal/permissions"
+	"github.com/irfan/orion/internal/security"
 	"github.com/irfan/orion/internal/skills"
 	"github.com/irfan/orion/internal/tools"
 )
@@ -476,6 +478,13 @@ func (a *Agent) RunStreamWithEventHandlerWithImages(ctx context.Context, input s
 	return a.run(ctx, input, images, true, fn, h)
 }
 
+// ErrTurnPanic is returned by a turn that panicked inside the
+// agent loop and was recovered at run entry (F-04). The panic
+// value is never included: it may carry URLs, secrets or user
+// text, so the chat sees only this generic text and the redacted
+// stack goes to the daemon log. Match with errors.Is.
+var ErrTurnPanic = errors.New("core: turn failed (internal panic recovered); see daemon log")
+
 // run is the shared loop for Run and RunStream. When stream is true
 // every step goes through provider.Stream (exactly one provider call
 // per step); otherwise every step goes through provider.Chat.
@@ -484,7 +493,30 @@ func (a *Agent) RunStreamWithEventHandlerWithImages(ctx context.Context, input s
 // handler". images, when non-nil, ride on the user message of this
 // turn only (vision); they are never recorded in memory (see the
 // userMsg comment below), so a later turn never re-sends them.
-func (a *Agent) run(ctx context.Context, input string, images []model.ImageContent, stream bool, streamFn func(chunk string) error, handler EventHandler) (string, error) {
+func (a *Agent) run(ctx context.Context, input string, images []model.ImageContent, stream bool, streamFn func(chunk string) error, handler EventHandler) (result string, err error) {
+	// F-04: recover at the one loop every turn shares, registered
+	// FIRST (before runMu.Lock) so during unwind the handler-clear
+	// and unlock defers below run before this one — the agent is
+	// left unlocked, handler-free and usable for the next turn.
+	// A panic here must fail this turn only, never the daemon and
+	// every other chat with it. Accepted residuals: no
+	// TurnFinished is emitted on this path (finishTurn is never
+	// reached, so the turn's spend is unrecorded in footer/budget)
+	// and side-channel usage is deliberately NOT drained — it
+	// folds into the next turn's TurnFinished exactly once, as
+	// late extraction already does, rather than vanishing.
+	// Recover catches panics only, not runtime fatals/OOM.
+	defer func() {
+		if r := recover(); r != nil {
+			line := security.RedactSecrets(fmt.Sprintf("turn panic recovered: %v\n%s", r, debug.Stack()))
+			if len(line) > 8*1024 {
+				line = strings.ToValidUTF8(line[:8*1024], "")
+			}
+			a.logf("%s", line)
+			result = ""
+			err = ErrTurnPanic
+		}
+	}()
 	if ctx == nil {
 		ctx = context.Background()
 	}
