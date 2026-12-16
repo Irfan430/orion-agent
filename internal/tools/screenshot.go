@@ -72,7 +72,12 @@
 //     enumeration fails (a stripped env may be Plasma), only a
 //     known non-Plasma Wayland desktop reports sensitive_check
 //     "partial" honestly; malformed KWin output is an
-//     enumeration failure, never an empty window list;
+//     enumeration failure, never an empty window list.
+//     Standalone captures re-run the same union after capture
+//     (sensitive-capture slice 3): a hit, a lost source, a
+//     tuple downgrade or a mid-capture lock discards the
+//     capture before encode/write/stage/aux, and the raw
+//     full-screen file is deleted explicitly after any crop;
 //   - screenshots stay local: finished files are 0600 in the
 //     0700 ~/.orion/screenshots/ dir (the backend-created raw
 //     file is umask inside that dir, removed after the call),
@@ -288,6 +293,10 @@ type screenshotTool struct {
 	// portalCapture runs the portal Screenshot exchange and
 	// writes the PNG to the raw path (screenshot_portal.go).
 	portalCapture func(ctx context.Context, rawPath string) error
+	// removeFile deletes the raw capture on discard and after
+	// crop (sensitive-capture slice 3); a seam so tests can
+	// inject a cleanup failure.
+	removeFile func(path string) error
 }
 
 func newScreenshotTool() *screenshotTool {
@@ -320,6 +329,7 @@ func newScreenshotToolWithBudget(budget *CaptureBudget, owner bool) *screenshotT
 	t.cursor = t.defaultCursor
 	t.screenLocked = t.defaultScreenLocked
 	t.portalCapture = t.defaultPortalCapture
+	t.removeFile = os.Remove
 	return t
 }
 
@@ -563,40 +573,51 @@ func (t *screenshotTool) executeResult(ctx context.Context, args json.RawMessage
 		return denied("%v", err)
 	}
 
-	// Sensitive-window check BEFORE capturing anything (plan
-	// §5.3): a password manager / bank / OTP window focused or
-	// visible refuses the capture outright. Fail closed
-	// (F-M2R-5): when no window title can be read at all
-	// ("unavailable" — xdotool missing, no XWayland), the capture
-	// does NOT proceed on an unverified screen. The one exception
-	// is a capture ground already verified on sources at least
-	// as strong (AT-SPI tree + KWin list on Wayland, AT-SPI
-	// tree + this xdotool list on X11): ground marks that
-	// context, and the check is skipped — verifying twice
-	// would refuse a verified capture on a pure-Wayland
-	// session where xdotool
-	// sees nothing.
+	// Sensitive-window union BEFORE capturing anything (plan
+	// §5.3; sensitive-capture slice 3, contract D6-D8): a
+	// password manager / bank / OTP window focused or visible
+	// refuses the capture outright. Fail closed (F-M2R-5): when
+	// a required source cannot answer ("unavailable" — KWin
+	// failure on Plasma, no xdotool list or active window on
+	// X11), the capture does NOT proceed on an unverified
+	// screen. The one exception is a capture ground already
+	// verified on sources at least as strong (AT-SPI tree +
+	// KWin list on Wayland, AT-SPI tree + this xdotool list on
+	// X11): ground marks that context and owns pre+post
+	// verification, so BOTH union legs — lock included — are
+	// skipped here (D6); verifying twice would refuse a
+	// verified capture on a pure-Wayland session where xdotool
+	// sees nothing. Standalone, the union re-runs after capture
+	// (below) and any hit or tuple downgrade discards.
+	// Standalone has no AT-SPI walk until slice 5, so its
+	// content component is absent and the honest label is
+	// "partial", never "ok" (D8 matrix).
 	var sensitiveCheck string
+	var preUnion *sensitiveUnionResult
 	if label, verified := SensitiveVerifiedFromContext(ctx); verified {
 		// Ground's own label, carried on the mark — never a
 		// hardcoded "ok" (M-J1 fix round 2, P2-3).
 		sensitiveCheck = label
 	} else {
-		var sensitiveErr, sensitiveDetail string
-		sensitiveCheck, sensitiveErr, sensitiveDetail = t.checkSensitive(ctx, session)
-		if sensitiveCheck == "unavailable" {
-			return denied("cannot determine the visible windows (%s): I will not capture blind", sensitiveDetail)
+		pre := runSensitiveUnion(ctx, t.unionSources(session, a.Region))
+		preUnion = &pre
+		if pre.cancelled {
+			return ToolResult{}, &ToolError{Tool: t.Name(), Kind: "timeout",
+				Err: fmt.Errorf("screenshot interrupted during the sensitive-window check: %w", ctx.Err())}
 		}
-		if sensitiveErr != "" {
+		if pre.unavailable != "" {
+			return denied("cannot determine the visible windows (%s): I will not capture blind", pre.unavailable)
+		}
+		if pre.category != "" {
 			// The refusal names the category only — never the window
 			// title, which could itself carry sensitive text.
-			return denied("this screen shows a %s: I will not capture or describe it", sensitiveErr)
+			return denied("this screen shows a %s: I will not capture or describe it", pre.category)
 		}
-	}
-
-	// Screen locked / display off: error, no retry (plan §4.1).
-	if locked, _ := t.screenLocked(ctx); locked {
-		return failed("the screen is locked (or the display is off): unlock it and ask again — I will not retry on my own")
+		// Screen locked / display off: error, no retry (plan §4.1).
+		if pre.locked {
+			return failed("the screen is locked (or the display is off): unlock it and ask again — I will not retry on my own")
+		}
+		sensitiveCheck = pre.label()
 	}
 
 	// Capture through the chain, in order, probing lazily and
@@ -634,6 +655,39 @@ func (t *screenshotTool) executeResult(ctx context.Context, args json.RawMessage
 		return failed("%v", captureErr)
 	}
 
+	// Post-capture union (slice 3, D7/D8): standalone captures
+	// re-verify immediately after the capture returns, before
+	// crop/encode/write/stage/aux and before the summary title
+	// fetch. A sensitive hit, a required source failing, any
+	// tuple downgrade vs pre, a mid-capture lock, or a parent
+	// cancel discards the capture: the raw file is deleted
+	// explicitly (not only by the deferred remove) and the
+	// in-memory image is dropped unencoded. A remove failure
+	// never rescues the capture — the refusal stands and the
+	// error carries a cleanup note naming our own path.
+	if preUnion != nil {
+		post := runSensitiveUnion(ctx, t.unionSources(session, a.Region))
+		discard := func(kind, format string, v ...any) (ToolResult, error) {
+			msg := fmt.Sprintf(format, v...)
+			if rerr := t.removeFile(rawPath); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+				msg += fmt.Sprintf(" (cleanup failed: could not delete the raw capture %s: %v)", rawPath, rerr)
+			}
+			return ToolResult{}, &ToolError{Tool: t.Name(), Kind: kind, Err: errors.New(msg)}
+		}
+		switch {
+		case post.cancelled:
+			return discard("timeout", "screenshot interrupted during the post-capture sensitive re-check: %v", ctx.Err())
+		case post.category != "":
+			return discard("denied", "this screen shows a %s: I will not capture or describe it", post.category)
+		case post.unavailable != "":
+			return discard("denied", "cannot determine the visible windows (%s) after capture: I will not keep this capture", post.unavailable)
+		case post.locked:
+			return discard("execution", "the screen is locked (or the display is off): unlock it and ask again — I will not retry on my own")
+		case preUnion.tuple.downgradedBy(post.tuple):
+			return discard("denied", "the visible windows could no longer be verified after capture: I will not keep this capture")
+		}
+	}
+
 	// Crop, scale, encode to the requested format, shrinking
 	// until the image fits the per-image cap. (Decode already
 	// happened in the chain, under the raw-size and pixel caps,
@@ -644,10 +698,41 @@ func (t *screenshotTool) executeResult(ctx context.Context, args json.RawMessage
 		r := a.Region
 		crop := image.Rect(r.X, r.Y, r.X+r.Width, r.Y+r.Height)
 		if !crop.In(image.Rect(bounds.Min.X, bounds.Min.Y, bounds.Max.X, bounds.Max.Y)) {
+			// The raw file is a full-screen capture even for a
+			// region (D7 raw rule): delete it explicitly on
+			// this return path too, not only via the defer.
+			_ = t.removeFile(rawPath)
 			return invalid("region %+v lies outside the %dx%d capture", *r, bounds.Dx(), bounds.Dy())
 		}
 		img = cropImage(img, crop)
 		bounds = img.Bounds()
+	}
+	// Raw full-screen rule (D7): the raw file holds everything
+	// outside a requested region, including a proven-excluded
+	// form, so it is deleted explicitly once the crop (if any)
+	// succeeded — before encode/write/stage/aux. The deferred
+	// remove and the 1 h sweep remain kill backstops. A delete
+	// failure fails the capture rather than leaving a
+	// full-screen copy behind silently.
+	if rerr := t.removeFile(rawPath); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+		return failed("cannot delete the raw capture %s: %v", rawPath, rerr)
+	}
+
+	// Summary title gate (D10 screenshot leg): standalone, the
+	// focused title is fetched after the post union and before
+	// write/stage; a sensitive title discards the capture
+	// (a focused window is never proven excluded) naming the
+	// category only. Under ground's verified mark the fetch
+	// stays at summary build below — ground's own title gate
+	// is slice 4.
+	var focusedWindow string
+	if preUnion != nil {
+		if w, err := t.activeWindow(ctx); err == nil && w != "" {
+			if TitleLooksSensitive(w) {
+				return denied("this screen shows a %s: I will not capture or describe it", SensitiveTitleCategory(w))
+			}
+			focusedWindow = w
+		}
 	}
 	// Effective scale: the requested scale, then capped to max_width.
 	scaleW := float64(bounds.Dx()) * scale
@@ -721,7 +806,10 @@ func (t *screenshotTool) executeResult(ctx context.Context, args json.RawMessage
 			summary.MediaTag = "MEDIA:" + mediaPath
 		}
 	}
-	if w, err := t.activeWindow(ctx); err == nil && w != "" {
+	if preUnion != nil {
+		// Standalone: the D10-gated title fetched above.
+		summary.FocusedWindow = focusedWindow
+	} else if w, err := t.activeWindow(ctx); err == nil && w != "" {
 		summary.FocusedWindow = w
 	}
 	if cur, ok := t.cursor(ctx); ok {
@@ -1192,91 +1280,27 @@ func desktopKind(desktop string) string {
 	return "unknown"
 }
 
-// checkSensitive inspects the visible windows before capture.
-// It returns ("ok"|"partial"|"unavailable", "", detail) on pass
-// or unavailable, or ("", category, "") when a sensitive window
-// is present. detail is the honest reason an "unavailable"
-// denial carries (which source failed and why) — never a window
-// title.
-//
+// unionSources wires this tool's seams into the shared
+// sensitive-capture union (sensitive_union.go, slice 3).
 // Sources, unioned (M-J1 — closing the XWayland-only gap):
-//   - xdotool titles: every window on X11, XWayland windows only
-//     on Wayland. A native Wayland window is invisible to it.
-//   - KWin sens flags (Wayland, Plasma or unknown desktop): the
-//     compositor sees every window, native Wayland included;
-//     captions are matched inside KWin and only the pattern
-//     leaves (F-M2R-15), via ground's helper.
-//
-// "ok" means a source that sees ALL windows verified none is
-// sensitive (xdotool on X11, KWin on Wayland). "partial" means
-// only XWayland/active windows could be checked — a known
-// non-Plasma Wayland desktop has no enumeration source, so the
-// capture proceeds honestly labelled instead of falsely "ok".
-// On such a desktop the xdotool list is ADVISORY: with only
-// native Wayland windows open, xdotool enumeration errors ("no
-// windows found") and there is no active X window — that is the
-// normal shape of the desktop, not an unverifiable screen, and
-// denying on it made every GNOME screenshot refuse blind before
-// any backend ran (owner live failure 2026-12-14). A sensitive
-// title xdotool CAN see still refuses, always.
-// "unavailable" means nothing could be verified where a source
-// is expected to answer and the CALLER must refuse (F-M2R-5):
-// X11 with no xdotool list, and Plasma Wayland when the KWin
-// helper fails or returns malformed output — there the source
-// exists, so its failure is fail-closed, never a silent
-// downgrade to the XWayland-only check. The same applies to an
-// unclassifiable desktop (empty/unrecognised
-// XDG_CURRENT_DESKTOP — possibly Plasma with a stripped env):
-// KWin must verify, or the capture refuses (P2-2). An
-// enumeration that succeeds but finds no windows is a result,
-// not a failure.
-func (t *screenshotTool) checkSensitive(ctx context.Context, session string) (string, string, string) {
-	kwinChecked := false
-	if session == "wayland" && kwinVerificationRequiredEnv(t.getenv) {
-		wins, err := t.kwinWindows(ctx)
-		if err != nil {
-			return "unavailable", "", "KWin window enumeration failed on this Plasma/unclassified Wayland desktop: " + truncateForError(err.Error())
-		}
-		kwinChecked = true
-		for _, w := range wins {
-			if w.Sens != "" {
-				return "", SensitiveTitleCategory(w.Sens), ""
-			}
-		}
+// xdotool titles (every window on X11, XWayland only on
+// Wayland) and KWin sens flags (Plasma/unknown Wayland; the
+// compositor sees native Wayland too, captions matched inside
+// KWin so only the pattern leaves, F-M2R-15). Screenshot keeps
+// the refusal-only xdotool hit check alongside a clean KWin
+// list. No tree source yet: the standalone AT-SPI walk is
+// slice 5, so standalone content ranks absent and the label
+// caps at "partial".
+func (t *screenshotTool) unionSources(session string, reg *region) sensitiveUnionSources {
+	return sensitiveUnionSources{
+		class:           screenshotSessionClass(session, t.getenv),
+		kwinWindows:     t.kwinWindows,
+		windowTitles:    t.windowTitles,
+		activeWindow:    t.activeWindow,
+		screenLocked:    t.screenLocked,
+		region:          reg,
+		xdotoolWhenKWin: true,
 	}
-	titles, err := t.windowTitles(ctx)
-	if err != nil {
-		if kwinChecked {
-			// KWin already verified every window, XWayland
-			// included; xdotool adds nothing.
-			return "ok", "", ""
-		}
-		// No list: fall back to the active window alone.
-		active, aerr := t.activeWindow(ctx)
-		if aerr == nil && active != "" {
-			if TitleLooksSensitive(active) {
-				return "", SensitiveTitleCategory(active), ""
-			}
-			return "partial", "", ""
-		}
-		if session == "wayland" && desktopKind(t.getenv("XDG_CURRENT_DESKTOP")) == "non-plasma" {
-			// Advisory list on a known non-Plasma Wayland
-			// desktop: no enumeration source exists there,
-			// and xdotool seeing no XWayland windows is
-			// expected with native windows only. Proceed
-			// honestly labelled partial — the documented
-			// policy — instead of refusing blind.
-			return "partial", "", ""
-		}
-		return "unavailable", "", "no window list available (xdotool enumeration failed: " + truncateForError(err.Error()) + ")"
-	}
-	if hit := FindSensitiveTitle(titles); hit != "" {
-		return "", SensitiveTitleCategory(hit), ""
-	}
-	if session == "wayland" && !kwinChecked {
-		return "partial", "", ""
-	}
-	return "ok", "", ""
 }
 
 // defaultKWinWindows runs ground's embedded KWin helper once

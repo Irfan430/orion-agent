@@ -96,11 +96,14 @@ func TestScreenshotKWinCleanXdotoolSensitiveStillRefuses(t *testing.T) {
 	}
 }
 
-func TestScreenshotKWinCleanOnPlasmaReportsOK(t *testing.T) {
+func TestScreenshotKWinCleanOnPlasmaReportsPartial(t *testing.T) {
 	env := kdeWaylandEnv(t, []kwinWindow{{Class: "firefox", Active: true}}, nil)
 	s := parseSummary(t, env.call(t, `{}`))
-	if s.SensitiveCheck != "ok" {
-		t.Errorf("sensitive_check = %q, want ok (KWin verified native windows)", s.SensitiveCheck)
+	// Slice 3 (D8 matrix): KWin verified titles, but with no
+	// standalone content walk until slice 5 the label is
+	// partial, not ok.
+	if s.SensitiveCheck != "partial" {
+		t.Errorf("sensitive_check = %q, want partial (titles verified, content absent)", s.SensitiveCheck)
 	}
 	if s.Session != "wayland" {
 		t.Errorf("session = %q, want wayland", s.Session)
@@ -172,13 +175,14 @@ func TestScreenshotUnknownDesktopKWinFailureFailsClosed(t *testing.T) {
 	}
 }
 
-func TestScreenshotUnknownDesktopKWinCleanReportsOK(t *testing.T) {
-	// Unknown desktop but KWin answers clean: every window was
-	// verified, so "ok" is honest.
+func TestScreenshotUnknownDesktopKWinCleanReportsPartial(t *testing.T) {
+	// Unknown desktop but KWin answers clean: every window's
+	// title was verified; the label is partial since slice 3
+	// (content absent standalone until slice 5).
 	env := unknownWaylandEnv(t, "", []kwinWindow{{Class: "firefox", Active: true}}, nil)
 	s := parseSummary(t, env.call(t, `{}`))
-	if s.SensitiveCheck != "ok" {
-		t.Errorf("sensitive_check = %q, want ok (KWin verified on unknown desktop)", s.SensitiveCheck)
+	if s.SensitiveCheck != "partial" {
+		t.Errorf("sensitive_check = %q, want partial (KWin verified titles on unknown desktop)", s.SensitiveCheck)
 	}
 }
 

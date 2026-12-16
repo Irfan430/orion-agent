@@ -961,20 +961,29 @@ func xdotoolReconciled(tree *atspiOutput, titles []string) bool {
 // it did not run or failed — the Wayland union is refusal-only
 // and never credits the label).
 func groundSensitiveLabel(tree *atspiOutput, kwin []kwinWindow, xdotoolTitles []string, lockKnownUnlocked bool) string {
-	if !lockKnownUnlocked || !treeContentComplete(tree) {
-		return "partial"
+	// Delegates to the shared union tuple (slice 3) so the
+	// label rule cannot drift between the capture tools.
+	tuple := sensitiveTuple{title: titleNone, content: contentAbsent, lock: lockRankUnknown}
+	if kwin != nil || xdotoolTitles != nil {
+		tuple.title = titleEvery
 	}
-	switch {
-	case kwin != nil:
-		if kwinReconciled(tree, kwin) {
-			return "ok"
+	if tree != nil {
+		tuple.content = contentPresentIncomplete
+		reconciled := false
+		switch {
+		case kwin != nil:
+			reconciled = kwinReconciled(tree, kwin)
+		case xdotoolTitles != nil:
+			reconciled = xdotoolReconciled(tree, xdotoolTitles)
 		}
-	case xdotoolTitles != nil:
-		if xdotoolReconciled(tree, xdotoolTitles) {
-			return "ok"
+		if treeContentComplete(tree) && reconciled {
+			tuple.content = contentCompleteReconciled
 		}
 	}
-	return "partial"
+	if lockKnownUnlocked {
+		tuple.lock = lockRankKnown
+	}
+	return tuple.label()
 }
 
 // kwinClassCompatible reports whether an AT-SPI app name and a

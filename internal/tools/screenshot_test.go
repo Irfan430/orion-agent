@@ -171,8 +171,10 @@ func TestScreenshotHappyPath(t *testing.T) {
 	if s.CursorVisibleInImage {
 		t.Errorf("cursor_visible_in_image = true, want false")
 	}
-	if s.SensitiveCheck != "ok" {
-		t.Errorf("sensitive_check = %q, want ok", s.SensitiveCheck)
+	// Slice 3 (D8 matrix): standalone has no content walk
+	// until slice 5, so the honest label is partial.
+	if s.SensitiveCheck != "partial" {
+		t.Errorf("sensitive_check = %q, want partial (no standalone content walk yet)", s.SensitiveCheck)
 	}
 	// The file exists, 0600, under ~/.orion/screenshots.
 	info, err := os.Stat(s.File)
@@ -526,18 +528,20 @@ func TestScreenshotSensitiveVerifiedSkipsCheck(t *testing.T) {
 	}
 }
 
-func TestScreenshotEmptyWindowListIsOk(t *testing.T) {
+func TestScreenshotEmptyWindowListIsPartial(t *testing.T) {
 	// Live finding (laptop 2026-11-15): xdotool enumerates 3
 	// visible X windows, all with empty titles, and no X window
 	// is focused — that is a successful enumeration with no
-	// sensitive title, so the check is "ok", not "unavailable".
+	// sensitive title, so the capture proceeds — labelled
+	// "partial" since slice 3 (no standalone content walk
+	// until slice 5), not "unavailable".
 	// (A nil slice from a stub used to read as failure.)
 	env := newFakeScreenshotEnv(t)
 	env.tool.windowTitles = func(ctx context.Context) ([]string, error) { return []string{}, nil }
 	env.tool.activeWindow = func(ctx context.Context) (string, error) { return "", nil }
 	res := env.call(t, `{}`)
-	if s := parseSummary(t, res); s.SensitiveCheck != "ok" {
-		t.Errorf("sensitive_check = %q, want ok", s.SensitiveCheck)
+	if s := parseSummary(t, res); s.SensitiveCheck != "partial" {
+		t.Errorf("sensitive_check = %q, want partial", s.SensitiveCheck)
 	}
 	if s := parseSummary(t, res); s.FocusedWindow != "" {
 		t.Errorf("focused_window = %q, want empty (no X window focused)", s.FocusedWindow)
