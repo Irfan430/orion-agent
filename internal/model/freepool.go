@@ -1,6 +1,6 @@
 // Package model — native free-pool router (M-H4).
 //
-// Orion's own replacement for the Hermes orfree.py aggregator: when
+// Orion's own replacement for the Orion Core orfree.py aggregator: when
 // providers.openrouter.free_pool.enabled is set, the openrouter
 // provider becomes a router over OpenRouter's live free pool
 // instead of one pinned model. It discovers the pool from the
@@ -31,7 +31,7 @@
 // for the same reason — pricing that old cannot prove a model
 // is still free.
 //
-// Beyond Hermes's static cascade (tool-capable first, largest
+// Beyond Orion Core's static cascade (tool-capable first, largest
 // context, fixed cooldown): ranking is learned per model from
 // observed success rate, tool-turn success rate and latency EWMA
 // with a neutral prior, so unseen models are explored after

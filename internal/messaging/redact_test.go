@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-// TestRedactDisplayTextCredentialPaths verifies the Hermes leak —
+// TestRedactDisplayTextCredentialPaths verifies the Orion Core leak —
 // $(cat ~/.hermes/tokens/n8n-api.key) — never appears in rendered
 // output, and that credential paths in all their forms are redacted.
 func TestRedactDisplayTextCredentialPaths(t *testing.T) {
@@ -35,7 +35,7 @@ func TestRedactDisplayTextCredentialPaths(t *testing.T) {
 			t.Errorf("%s: RedactDisplayText(%q) = %q, want [redacted]", tc.name, tc.in, got)
 		}
 	}
-	// The exact Hermes shape becomes $(cat [redacted]).
+	// The exact Orion Core shape becomes $(cat [redacted]).
 	if got := RedactDisplayText(`K-$(cat ~/.hermes/tokens/n8n-api.key)`); !strings.Contains(got, "$(cat [redacted])") {
 		t.Fatalf("RedactDisplayText = %q, want $(cat [redacted])", got)
 	}
@@ -116,7 +116,7 @@ func TestRedactDisplayTextHeaderForms(t *testing.T) {
 }
 
 // TestRedactDisplayTextCardIntegration verifies the renderer never
-// shows the Hermes leak even when the model emits it as a command.
+// shows the Orion Core leak even when the model emits it as a command.
 func TestRedactDisplayTextCardIntegration(t *testing.T) {
 	var c TerminalCard
 	c.Add(started("shell_exec", mustJSONArgs(t, "command", "K-$(cat ~/.hermes/tokens/n8n-api.key)")))

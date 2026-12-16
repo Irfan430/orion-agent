@@ -3,7 +3,7 @@
 // the same canonical parse the tool executes with, so what the
 // owner sees is exactly what runs (no case-variant/duplicate key or
 // type-coercion reading can differ), and the card can always show
-// the whole target, kind and argv (Muse #1 review round 1, P1).
+// the whole target, kind and argv (Atlas review round 1, P1).
 package launchargs
 
 import (
@@ -164,7 +164,7 @@ func ValidateTarget(kind, target string) error {
 // validateURL restricts explicit kind=url to public http/https URLs
 // (the same scheme rule the browser auto action uses): a bare
 // launch url goes through xdg-open's handlers, never arbitrary
-// schemes (Muse review round 1, P3).
+// schemes (Atlas review round 1, P3).
 func validateURL(raw string) error {
 	if hasControl(raw) || strings.ContainsAny(raw, " \t\r\n\\") {
 		return fmt.Errorf("url contains spaces, controls or backslashes")

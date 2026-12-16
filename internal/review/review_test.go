@@ -231,7 +231,7 @@ func TestRunRespectsHardTokenBudget(t *testing.T) {
 	}
 }
 
-// Empty model result records outcome=none (Hermes parity, but logged).
+// Empty model result records outcome=none (Orion Core parity, but logged).
 func TestRunNoneOutcomeLogged(t *testing.T) {
 	fake := &fakeProvider{reply: `{"proposals":[]}`, usage: model.Usage{TotalTokens: 42}}
 	e, dir := newEngine(t, fake, enabledSettings())

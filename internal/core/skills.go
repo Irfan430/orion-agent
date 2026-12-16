@@ -376,7 +376,7 @@ func (a *Agent) executeSkillTool(ctx context.Context, tc model.ToolCall, args js
 		}
 	}
 	if parsable && action == "invoke" {
-		// Token P4 (Hermes analysis 2026-12-15): re-invoking the
+		// Token P4 (Orion Core analysis 2026-12-15): re-invoking the
 		// active skill re-pasted its full text each time (4x in
 		// one turn). Already active -> one line, no registry call.
 		if active, ok := a.activeSkillState(); ok && active.name == strings.TrimSpace(parsed.Name) {

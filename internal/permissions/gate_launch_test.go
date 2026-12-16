@@ -1,6 +1,6 @@
 package permissions
 
-// Muse #1 review round 1 (P1): the launch approval card must show
+// Atlas review round 1 (P1): the launch approval card must show
 // kind, target and the whole argv, and an "always allow" earned on
 // a plain launch must not cover an arg-bearing or binary launch.
 

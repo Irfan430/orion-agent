@@ -1366,7 +1366,7 @@ func (a *App) sweepFinishedSubagents(cs *chatSession, chatID int64) int {
 			// the late usage once it arrives (F-A7-2a).
 			continue
 		}
-		// Atomic claim under ONE lock (Muse #1 S3a review P2-2): two
+		// Atomic claim under ONE lock (Atlas S3a review P2-2): two
 		// concurrent sweeps (turn-end vs session-close) must never both
 		// see the task unswept and both charge it.
 		a.chatsMu.Lock()

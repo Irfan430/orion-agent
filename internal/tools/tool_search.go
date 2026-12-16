@@ -1,4 +1,4 @@
-// Package tools — tool deferral (Hermes-style) and the tool_search tool.
+// Package tools — tool deferral (Orion Core-style) and the tool_search tool.
 //
 // A provider call carries every registered tool's definition, and
 // the definitions dominate the prompt: 32 tools cost ~8,711 tokens

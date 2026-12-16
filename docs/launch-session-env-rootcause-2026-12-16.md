@@ -1,6 +1,6 @@
 # Launch session-env verify — root cause (2026-12-16, round 171 slice A)
 
-Trigger: Muse #1 verdict 09:30 SGT — "Launch promoted 31eb5bc
+Trigger: Atlas verdict 09:30 SGT — "Launch promoted 31eb5bc
 deployed. CLI Downloads 66996 token verify FAIL. Fix session-env
 verify." (Earlier same lane: 08:34, 37672 tokens, window verify
 FAIL.) No live CLI transcript/log of the failing turn is in

@@ -3,7 +3,7 @@ package review
 // Deterministic mistake ledger (M-D4, P3-3): the feedback loop
 // from repeated mistakes.
 //
-// The reference design (Hermes background review) lets a model
+// The reference design (Orion Core background review) lets a model
 // notice repeated patterns post-session and silently rewrite
 // skills/memory. Orion's ledger is stricter and deterministic —
 // no model call is involved in detection at all:

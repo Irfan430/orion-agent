@@ -545,7 +545,7 @@ func TestExecuteResultDelimitsDelimitedResultToolWithinCap(t *testing.T) {
 	}
 }
 
-// MCP isError follow-up (Muse #1 final-check condition): a
+// MCP isError follow-up (Atlas final-check condition): a
 // DelimitedResultTool's ERROR text is server-controlled too — an
 // MCP isError result's text rides inside the ToolError the model
 // reads — so the registry must delimit it exactly like a success

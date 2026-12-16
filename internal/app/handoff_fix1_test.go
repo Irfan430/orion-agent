@@ -1,6 +1,6 @@
 package app
 
-// S3b fix round 1 (Muse #1 review 2026-12-15-0200):
+// S3b fix round 1 (Atlas review 2026-12-15-0200):
 //   P1/P2 — child output went verbatim into a `system` block: a
 //           quoted `</subagent-handoff>` could close the block early and
 //           the rest became system instruction; secrets were not

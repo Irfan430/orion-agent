@@ -187,7 +187,7 @@ func (a *Agent) executeToolSearchTool(ctx context.Context, tc model.ToolCall, ar
 		}
 	}
 	if len(kept) > 0 {
-		// Token P3 (Hermes analysis 2026-12-15): a re-reveal of
+		// Token P3 (Orion Core analysis 2026-12-15): a re-reveal of
 		// tools already in the session set re-pasted 6-7 KB of
 		// descriptions per call (88k resent tokens in one turn).
 		// Already-revealed matches return a one-line note; only

@@ -90,7 +90,7 @@ func autoErrLine(err error) string {
 // autoGuardRefusal reports whether err is a guard/SSRF refusal
 // (ToolError kind "denied"): such a refusal is terminal for the
 // auto ladder — falling back to the session or to a real browser
-// window would route around the guard (Muse #1 review round 1, P2).
+// window would route around the guard (Atlas review round 1, P2).
 func autoGuardRefusal(err error) bool {
 	var te *ToolError
 	return errors.As(err, &te) && te.Kind == "denied"

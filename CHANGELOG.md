@@ -756,7 +756,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Audit 23 fix batch (2026-11-16)
 
 Thirteen Audit 23 / MEDIA-review findings fixed, one commit per
-finding, all verified by Muse #1 in fresh clones (package tests +
+finding, all verified by Atlas in fresh clones (package tests +
 full suite). Suite: **1,869 tests total (1,865 pass, 0 fail, 4 skip),
 24/24 packages**, plain AND `-race`, 0 data races.
 
@@ -1241,7 +1241,7 @@ declared context window instead of a hardcoded 32768 tokens
   reworked as `TestAudit3HistoryBudgetOverride32768` (it now
   pins the override path) with the step timeout raised 5s → 10s
   and the outer deadline 10s → 30s (the isolated run took 6.8s).
-  Remote main was still a907d3e when this landed, and Muse #1's
+  Remote main was still a907d3e when this landed, and Atlas's
   fix batch skips F-A22-15, so this change reworks the test
   first; his batch must re-check against it.
 
@@ -1410,13 +1410,13 @@ reply. Suite: **1,523 tests total (1,519 pass, 0 fail, 4 skip),
 24/24 packages**.
 
 - **Explicit tags only, no bare-path extraction.** A path merely
-  mentioned in prose is never sent (unlike Hermes's
+  mentioned in prose is never sent (unlike Orion Core's
   `extract_local_files`); only a `MEDIA:` line on its own line
   sends. No auto-tagging from tool results: the model decides.
 - **Unknown extensions fall back to `sendDocument`, and every
   extracted tag is either delivered or replaced by a visible
   refusal/failure note** — no `MEDIA:` line ever reaches the chat.
-  This is the direct fix for the Hermes bug where an unknown
+  This is the direct fix for the Orion Core bug where an unknown
   extension left the tag visible and the file unsent.
 - **Fail-closed paths.** The denylist (`~/.orion`, `~/.ssh`,
   `~/.gnupg`, `/etc`, credential/key filename patterns) is checked
@@ -1527,7 +1527,7 @@ F-A22-19: `%q` stays). Suite after the full fix batch:
   on the probe line, so a changed sandbox probe result is
   visible without re-reading the docs.
 - **F-A22-15 — SKIPPED, superseded.** The history-budget test
-  rework is Muse #2's context-window AUTO build (provider-window
+  rework is Nova's context-window AUTO build (provider-window
   budgets replace the hardcoded 32768); the fix batch does not
   touch it.
 - **F-A22-16 (P3) — Plan-mode tools excluded from the child
@@ -1547,7 +1547,7 @@ F-A22-19: `%q` stays). Suite after the full fix batch:
   structural challenge detection against real DDG challenge
   pages.
 - **F-A22-23 (P3) — Fetch truncation is marked, never silent.**
-  Hermes-shaped truncation (75% head / 25% tail, line
+  Orion Core-shaped truncation (75% head / 25% tail, line
   boundaries, `[TRUNCATED]` banner, "showing X+Y of Z" footer)
   plus `fetch_id` + `offset` paging — the direct fix for the
   reported half-information search (a >1 MB lite page truncated
@@ -2229,7 +2229,7 @@ Deliberately NOT done (and why):
   pipeline, UI, or browser/calendar/email tools. Those are
   feature-phase items (only AFTER production-ready) or
   competitive notes, not rc22.
-- NO audit spawned. Audits are Muse #1's job (via the shared
+- NO audit spawned. Audits are Atlas's job (via the shared
   repo, user is the bridge).
 
 ## [0.2.0-rc21] — 2026-11-14
@@ -3578,7 +3578,7 @@ race clean, 14/14 packages.
   namespace, shared host clock).
   (`internal/core/events.go`, `internal/messaging/render.go`,
   `redact.go`, `commands.go`, `session.go`): the gateway now streams
-  a Hermes-style "💻 terminal" card per turn — one message, edited
+  an Orion Core-style "💻 terminal" card per turn — one message, edited
   in place as tool calls accumulate (blockquote Shell blocks,
   ✍️ file writes, `(×N)` dedupe, 4000-rune budget, HTML escaping),
   typing indicator while the turn runs, and a structured final reply
@@ -3588,7 +3588,7 @@ race clean, 14/14 packages.
   (`/help`, `/new`, `/stop`, `/status`, `/model`, `/usage`,
   `/undo`, `/retry`, `/pause`, `/agents`, `/title`, `/compress`,
   `/save`, `/restart`, `/whoami`, `/footer`, `/memory`) backed by a
-  persistent per-chat session store. Better than the Hermes
+  persistent per-chat session store. Better than the Orion Core
   reference in one place that matters: displayed commands are
   passed through `RedactDisplayText`, so credential paths and
   secret-looking values (e.g. `$(cat ~/.hermes/tokens/…)`) render

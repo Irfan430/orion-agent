@@ -1883,7 +1883,7 @@ func TestNearCapInvalidLinesKillServer(t *testing.T) {
 	}
 }
 
-// MCP isError follow-up (Muse #1 final-check condition): an
+// MCP isError follow-up (Atlas final-check condition): an
 // isError result's text is server-controlled and reaches the
 // model inside the tool error, so it must arrive delimited as
 // untrusted data exactly like a success result — a spoofed end

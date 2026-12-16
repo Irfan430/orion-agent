@@ -85,7 +85,7 @@ func newRunID() string {
 // uniqueIDLocked returns an id not already in use. The generator is
 // retried; if it keeps colliding (a broken/constant source) a numeric
 // suffix is appended until the id is unique — Begin never overwrites
-// an existing entry (Muse #1 S1 review P3-4).
+// an existing entry (Atlas S1 review P3-4).
 func (r *Registry) uniqueIDLocked() string {
 	base := r.idFn()
 	if _, taken := r.byID[base]; !taken {
@@ -152,7 +152,7 @@ func (r *Registry) Update(id string, step int, tool string) {
 
 // Touch bumps LastActivityAt only. Unlike Update it leaves Step and
 // Tool exactly as they are — calling Update(id, 0, "") here would
-// silently clear the tool of a run that is still using it (Muse #1
+// silently clear the tool of a run that is still using it (Atlas
 // S1 review residual P3).
 func (r *Registry) Touch(id string) {
 	if r == nil {
@@ -208,7 +208,7 @@ func (r *Registry) End(id string, status Status) {
 // Active returns the running runs of one chat, oldest first. The
 // match is exact for any sign of chatID — Telegram group and
 // supergroup ids are negative (-100…), so a negative value is a real
-// chat, never a wildcard (Muse #1 S1 review P2). Use ActiveAll for
+// chat, never a wildcard (Atlas S1 review P2). Use ActiveAll for
 // every chat.
 func (r *Registry) Active(chatID int64) []Run {
 	if r == nil {

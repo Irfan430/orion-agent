@@ -20,7 +20,7 @@ import (
 	"strings"
 )
 
-// Bounds (design + Muse #1 review conditions).
+// Bounds (design + Atlas review conditions).
 const (
 	// DefaultBudgetTokens is the per-child budget when a role (and the
 	// spawn call) does not name one.

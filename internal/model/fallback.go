@@ -12,12 +12,12 @@
 // the per-turn part (which providers this turn already tried, the
 // hop record, the usage split).
 //
-// Selection rules (where Orion deliberately differs from Hermes):
+// Selection rules (where Orion deliberately differs from Orion Core):
 //
 //   - The chain order is the operator's explicit priority from
 //     config (default first, then fallback_providers in order).
 //     There is no monotonic "fallback index" carried across turns
-//     (Hermes keeps one in the session): every turn recomputes
+//     (Orion Core keeps one in the session): every turn recomputes
 //     from the live cooldown table, so a recovered primary is
 //     picked up by the very next turn instead of waiting for the
 //     session's index to walk back.

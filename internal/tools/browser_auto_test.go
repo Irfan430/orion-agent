@@ -76,7 +76,7 @@ func TestBrowserAutoRequiresURL(t *testing.T) {
 	}
 }
 
-// Muse #1 review round 1, P2: a guard/SSRF refusal is terminal for
+// Atlas review round 1, P2: a guard/SSRF refusal is terminal for
 // the auto ladder — the session and the real-browser window are
 // never tried after a refusal (that would route around the guard).
 func TestBrowserAutoGuardRefusalIsTerminal(t *testing.T) {

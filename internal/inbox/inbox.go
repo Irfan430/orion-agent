@@ -18,7 +18,7 @@
 //
 // S2 scope: text items carry the message text; media items carry a
 // REFERENCE only (kind/file_id/caption/message_id) — the media
-// download/handling itself is Muse #2's lane. A media update is
+// download/handling itself is Nova's lane. A media update is
 // queued as a reference, never dropped and never duplicated.
 package inbox
 

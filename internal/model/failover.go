@@ -6,7 +6,7 @@
 // asks it about every provider error, and the chain benches the
 // failed provider for the class's cooldown (see Cooldown).
 //
-// Classes (Hermes' error_classifier.py maps the same failures, but
+// Classes (Orion Core's error_classifier.py maps the same failures, but
 // Orion classifies from its own typed APIError instead of string
 // matching, and benches per provider: credential rotation within
 // a provider (P2-4, credential_pool.go) runs first, and only an

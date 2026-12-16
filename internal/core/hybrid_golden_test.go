@@ -106,7 +106,7 @@ func goldenCorpus() []TypedMemory {
 		{"Orion memory recall", "How typed memory recall works", "project",
 			"Selector side-query reads the manifest headers and picks relevant memories; keyword fallback scores token overlap when the provider fails. Surfaced set prevents re-injection; drift check marks stale memories."},
 		{"Token cost rule", "Cut Orion token use", "feedback",
-			"Raising the daily token limit is not the point; cut token use instead. Compare how Hermes answers the same question. Budget command shows spend; free model is the default."},
+			"Raising the daily token limit is not the point; cut token use instead. Compare how Orion Core answers the same question. Budget command shows spend; free model is the default."},
 		{"Laptop SSH access", "Reaching the irfan-x laptop", "reference",
 			"Tailscale address 100.123.245.12. Always ssh with explicit -F config path because the root config symlink is ephemeral and vanishes on VM replacement. Proxy command goes through the egress proxy."},
 	}

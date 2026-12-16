@@ -51,7 +51,7 @@ const (
 	// budget (P2-O9): one Telegram chat may consume this many tokens
 	// per UTC day before the budget check refuses further turns.
 	// The default is 0 (unlimited) — owner order 2026-12-11: no
-	// daily limit by default, like Hermes. A finite cap is opt-in
+	// daily limit by default, like Orion Core. A finite cap is opt-in
 	// via per_chat_daily_token_budget in config or /budget <number>
 	// (1000-10000000); the usage alert threshold stays a separate,
 	// info-only knob that never refuses a turn.
@@ -2823,7 +2823,7 @@ func (c *Config) ShouldRefreshPrices() bool {
 // model is the entry's model, else the global model). The provider
 // is returned as its canonical lowercase key.
 // Resolution is exact-match only — deliberately no fuzzy
-// family-matching (Hermes picks a "best" versioned model when a
+// family-matching (Orion Core picks a "best" versioned model when a
 // bare family name matches several; Orion refuses to guess which
 // model the operator meant and reports the ambiguity as an error
 // instead: name the model explicitly). An unresolvable route is an

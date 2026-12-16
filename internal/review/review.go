@@ -7,7 +7,7 @@
 // a model: the mistake ledger (M-D4) and skill-lifecycle
 // prune/improve proposals from usage stats (M-I4, lifecycle.go).
 //
-// This is deliberately stricter than the reference design (Hermes
+// This is deliberately stricter than the reference design (Orion Core
 // agent/background_review.py), which prompts a model post-session
 // and silently maintains MEMORY.md/skills itself with no token
 // budget, no provenance, and no owner approval. Here:

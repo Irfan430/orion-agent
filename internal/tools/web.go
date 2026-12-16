@@ -882,7 +882,7 @@ func (t *webFetchTool) Execute(ctx context.Context, args json.RawMessage) (strin
 		return out, nil
 	}
 	// Over budget: retain the full extracted text and give the
-	// model the way to page it (Hermes' shape — head+tail on line
+	// model the way to page it (Orion Core's shape — head+tail on line
 	// boundaries, exact counts, stored copy + paging call).
 	fetchID := storeFetch(raw, full)
 	out += fmt.Sprintf("\n[continue: web_fetch {\"fetch_id\": %q, \"offset\": %d} shows chars %d-%d of %d]", fetchID, headChars, headChars, min(headChars+budget, totalChars), totalChars)
@@ -1093,7 +1093,7 @@ func joinBackendNames(names []string) string {
 // render renders the envelope into the model-facing string: the
 // numbered results, then — when degraded — one explicit note naming
 // every failed/challenged/torn backend and the backends the shown
-// results were rescued from (Hermes' rescued_from + original error,
+// results were rescued from (Orion Core's rescued_from + original error,
 // in prose; there is no backend pin and no cache, so a rescued
 // result can never be cached or silently re-pinned).
 func (e searchEnvelope) render(query string) string {

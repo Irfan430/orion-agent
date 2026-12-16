@@ -53,7 +53,7 @@ var mediaRoute = map[string]string{
 // lookup is case-insensitive; any extension not in mediaRoute —
 // including .py, .log, a made-up .zzz, or no extension at all —
 // falls through to sendDocument. There is no unroutable extension:
-// this is the fix for the Hermes bug where an unknown extension
+// this is the fix for the Orion Core bug where an unknown extension
 // left the raw MEDIA: tag visible in the chat and the file unsent.
 func routeMedia(ext string) string {
 	if m, ok := mediaRoute[strings.ToLower(ext)]; ok {

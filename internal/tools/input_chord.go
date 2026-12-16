@@ -7,7 +7,7 @@
 // (sensitive-window refusal, focus re-check, ClassDestructive
 // approval, unattended ban: all in input.go, unchanged).
 //
-// Beyond Hermes (broad unsandboxed computer-use input): names
+// Beyond Orion Core (broad unsandboxed computer-use input): names
 // only, never raw keycodes; a bare letter/digit stays refused
 // (the type op owns text); and a documented deny list refuses
 // session-level chords whose parts are individually

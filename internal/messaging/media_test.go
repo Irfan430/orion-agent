@@ -264,7 +264,7 @@ func TestMediaRouteTable(t *testing.T) {
 	}
 }
 
-// TestMediaRouteUnknownExtensionIsDocument is the anti-Hermes-#34517
+// TestMediaRouteUnknownExtensionIsDocument is the anti-Orion Core-#34517
 // test: an unknown extension must still send (as a document), never
 // leave the tag visible with the file unsent.
 func TestMediaRouteUnknownExtensionIsDocument(t *testing.T) {

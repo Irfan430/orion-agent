@@ -166,7 +166,7 @@ func TestConcurrentAppendsAreSerialised(t *testing.T) {
 	}
 }
 
-// S2 fix round 1 (P3, Muse #1 review): Prune must never drop a live
+// S2 fix round 1 (P3, Atlas review): Prune must never drop a live
 // (queued / running) row — a queued message still waiting for its turn
 // is exactly the crash-recovery data the inbox exists for. max bounds
 // the finished (done) history only.

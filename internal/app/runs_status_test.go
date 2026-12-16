@@ -31,7 +31,7 @@ func TestStatusLineShowsRunningRuns(t *testing.T) {
 		t.Errorf("StatusLine = %q, missing the global run", g)
 	}
 	// A negative group chat id is a real chat: its /status must not
-	// show another chat's run (Muse #1 S1 review P2).
+	// show another chat's run (Atlas S1 review P2).
 	grp := a.Runs.Begin(-1001234567890, runs.KindMain, "")
 	if s := a.StatusLineForChat(111); strings.Contains(s, grp.ID) {
 		t.Errorf("chat 111 status leaks the group run: %q", s)

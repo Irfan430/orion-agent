@@ -4,7 +4,7 @@
 // sandbox-only shell, per-child budget and max_steps, role prompt),
 // and the role-aware spawn approval card.
 //
-// The rules are the S6a conditions approved by Muse #1
+// The rules are the S6a conditions approved by Atlas
 // (muse-notes/hermes/2026-12-15-0400-hermes-s6a-scope-design.md):
 // a child shell needs the sandbox active AND its writable work dir
 // inside the effective write scopes; file_write/file_edit targets are

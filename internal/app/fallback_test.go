@@ -401,7 +401,7 @@ func TestExpensiveSwitchWarning(t *testing.T) {
 		{"deepseek", "deepseek-flash", "openai", "gpt-4o-mini", false},
 		// Cheaper: no warning.
 		{"anthropic", "claude-opus-4", "deepseek", "deepseek-flash", false},
-		// Unknown price on either side: never fires (Hermes rule
+		// Unknown price on either side: never fires (Orion Core rule
 		// — a warning must not invent a price).
 		{"deepseek", "no-such-model", "anthropic", "claude-opus-4", false},
 		{"deepseek", "deepseek-flash", "anthropic", "no-such-model", false},

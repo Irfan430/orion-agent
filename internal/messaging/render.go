@@ -151,7 +151,7 @@ type TerminalCard struct {
 // Add consumes one ProgressEvent. Only ToolCallStarted events create
 // entries; ToolCallFinished updates the matching entry's status — a
 // finished entry keeps its text, a failed one gets a " — failed"
-// suffix at render time. (Hermes shows no checkmarks, so successful
+// suffix at render time. (Orion Core shows no checkmarks, so successful
 // entries get no marker at all.) Compaction events create entries
 // too, so the warning band and the auto-compaction itself reach the
 // user on the card instead of only in the daemon log: a warning
@@ -388,7 +388,7 @@ func renderEntry(e cardEntry, maxDisplay int) string {
 }
 
 // cardGroup is a run of identical consecutive entries, collapsed into
-// one rendered block with a "(×N)" line, exactly like Hermes.
+// one rendered block with a "(×N)" line, exactly like Orion Core.
 type cardGroup struct {
 	entry cardEntry
 	count int

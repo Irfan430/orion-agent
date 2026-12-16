@@ -25,7 +25,7 @@ package tools
 // (BuildWatcherPrompt). The owner enabling the preset is the
 // authorization for that specific query; the model still cannot
 // choose queries or URLs, and every fetch is audit-logged by the
-// daemon. This is the beyond-Hermes shape: Telegram-native,
+// daemon. This is the beyond-Orion Core shape: Telegram-native,
 // owner-gated presets instead of a store/API cron the model or a
 // web UI can create.
 //

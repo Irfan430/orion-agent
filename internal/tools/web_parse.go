@@ -15,7 +15,7 @@
 //     (SearXNG's shape: challenge-form presence, missing results
 //     container — not a substring search for the English word
 //     "challenge").
-//   - binary-body detection by magic bytes (Hermes' table shape).
+//   - binary-body detection by magic bytes (Orion Core's table shape).
 //   - head+tail truncation with exact counts + a stored-copy fetch
 //     store, so a cut page can be paged (web_fetch fetch_id+offset).
 //
@@ -711,7 +711,7 @@ var binarySignatures = []binarySignature{
 // A text body never matches: no text format starts with these
 // signatures or embeds NUL bytes.
 func detectBinaryKind(body []byte) (kind string, ok bool) {
-	// NUL-stripped, per Hermes: some payloads are NUL-padded.
+	// NUL-stripped, per Orion Core: some payloads are NUL-padded.
 	trimmed := bytes.TrimLeft(body, "\x00")
 	for _, sig := range binarySignatures {
 		if sig.offset == 0 {
@@ -742,7 +742,7 @@ func detectBinaryKind(body []byte) (kind string, ok bool) {
 // ---------------------------------------------------------------- Head+tail truncation + stored fetches
 
 // maxStoredFetchChars caps the full text kept for continuation
-// (Hermes' MAX_STORED_TEXT_CHARS is 2,000,000).
+// (Orion Core's MAX_STORED_TEXT_CHARS is 2,000,000).
 const maxStoredFetchChars = 2_000_000
 
 // maxStoredFetches caps how many fetched pages the daemon retains
@@ -820,7 +820,7 @@ func loadStoredFetch(id string) (storedFetch, bool) {
 }
 
 // truncateHeadTail renders s as a head+tail window of at most budget
-// runes (Hermes' shape): ~75% head + ~25% tail, both cuts snapped
+// runes (Orion Core's shape): ~75% head + ~25% tail, both cuts snapped
 // to line boundaries so no line is sliced mid-way. It returns the
 // window, the head/tail char counts, the total, and whether s was
 // cut at all. The omitted middle starts at headChars, so a

@@ -1,6 +1,6 @@
 package main
 
-// CLI proof path (Muse #1 assignment 2026-12-16): `orion run`
+// CLI proof path (Atlas assignment 2026-12-16): `orion run`
 // must show the same tokens+cache footer Telegram shows, so a
 // CLI launch-verify proof can read the turn's token count from
 // the CLI output itself, and a ceiling/same-error stop must

@@ -21,7 +21,7 @@ import (
 
 // PollStream loops on GetUpdates until ctx is cancelled, delivering
 // each incoming message with non-empty text to handler and sending the
-// handler's reply back to the same chat, with a live Hermes-style
+// handler's reply back to the same chat, with a live Orion Core-style
 // terminal card rendered from the handler's progress events.
 //
 //   - Before the handler runs, a "typing" chat action is sent and

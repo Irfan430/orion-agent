@@ -62,7 +62,7 @@ re-implemented in Go for Orion.
   injected. No types, no Why/How structure, no drift check, no
   background session extraction, no age.
 - `/compress` saves a summary as a flat fact; `/memory` reviews
-  facts and forgets by number (Hermes-style, fine as a shell).
+  facts and forgets by number (Orion Core-style, fine as a shell).
 
 ## Implementation plan (next phase after Audit 3)
 

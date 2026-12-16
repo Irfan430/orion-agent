@@ -1,6 +1,6 @@
 package messaging
 
-// S2 fix round 1 (Muse #1 review 2026-12-15-0055):
+// S2 fix round 1 (Atlas review 2026-12-15-0055):
 //   P1 — reply-to-run photo/voice was steered with an EMPTY text
 //        (the busy path read upd.Message.Text, empty for photo and
 //        voice) and the content was dropped.

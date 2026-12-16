@@ -247,7 +247,7 @@ func valueCarriesURLPassword(value string) bool {
 // total counts every byte the command produced, including discarded
 // ones, so the marker can report the true output size.
 //
-// cappedWriter is safe for concurrent use (Hermes-audit P0 #1): one
+// cappedWriter is safe for concurrent use (Orion Core-audit P0 #1): one
 // writer may be shared between a command's Stdout and Stderr, and
 // mu serialises Write against itself and against snapshot. os/exec
 // already serialises Write when Stdout and Stderr are the same

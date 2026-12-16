@@ -141,7 +141,7 @@ func TestFetchedTaskStillPendingForSweep(t *testing.T) {
 	}
 }
 
-// S3a fix round 1 (Muse #1 P2-1): the persisted swept set keeps the
+// S3a fix round 1 (Atlas P2-1): the persisted swept set keeps the
 // NEWEST ids in insertion order, so it always covers the Manager's
 // reloadable snapshot (newest 200 finished tasks) even after the chat
 // has swept more than the cap; a restart sweep of a newest task is 0.
@@ -200,7 +200,7 @@ func TestSweptSetPersistsNewestIDsInOrder(t *testing.T) {
 	}
 }
 
-// S3a fix round 1 (Muse #1 P2-2): the sweep claim is atomic under one
+// S3a fix round 1 (Atlas P2-2): the sweep claim is atomic under one
 // lock — concurrent sweeps of the same chat charge a task exactly once.
 func TestConcurrentSweepsChargeOnce(t *testing.T) {
 	dir := t.TempDir()
@@ -249,7 +249,7 @@ func TestConcurrentSweepsChargeOnce(t *testing.T) {
 	}
 }
 
-// S3a fix round 2 (Muse #1 probe: 13/30 persisted under concurrent
+// S3a fix round 2 (Atlas probe: 13/30 persisted under concurrent
 // sweeps): the sweep's save is serialised across snapshot + write +
 // rename, so two concurrent sweeps can never let an older snapshot's
 // rename land last and drop the newer ids from disk. Loops the probe:

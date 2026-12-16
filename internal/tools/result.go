@@ -653,7 +653,7 @@ func (r *Registry) ExecuteResult(ctx context.Context, name string, args json.Raw
 	// sanitiseErr is the one error-text choke point for this
 	// dispatch. Error text from a DelimitedResultTool is NOT
 	// framework text: an MCP isError result's server-controlled
-	// text rides inside it (Muse #1 final-check condition), a
+	// text rides inside it (Atlas final-check condition), a
 	// JSON-RPC error message from the server does too, and so
 	// does server-advertised schema text echoed by validation
 	// (enum values are formatted raw). It gets the same

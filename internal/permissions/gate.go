@@ -520,7 +520,7 @@ func RequestSummary(tool, argsJSON string) string {
 		detail = browserSummary(argsJSON)
 		budget = maxBrowserSummaryRunes
 	} else if NormalizeToolName(tool) == "launch" {
-		// Muse #1 review round 1 (P1): launch executes model-supplied
+		// Atlas review round 1 (P1): launch executes model-supplied
 		// argv, so the card must show kind, target AND the whole
 		// argv — one strict parser shared with the tool, a budget
 		// that covers the parser's own caps.
@@ -770,7 +770,7 @@ func cleanSummaryText(v string) string {
 }
 
 // launchSummary renders the canonical launch call for the approval
-// prompt: kind, target and the whole argv (Muse #1 review round 1,
+// prompt: kind, target and the whole argv (Atlas review round 1,
 // P1 — the card used to show only target, hiding kind=binary and
 // every model-supplied arg). Invalid args render as an explicit
 // marker, never raw JSON and never a guessed benign call.
@@ -796,7 +796,7 @@ func launchSummary(argsJSON string) string {
 // launchRestrictedCall reports whether a launch call carries
 // model-supplied argv or names a raw binary: such calls prompt
 // every time and never honour/persist an "always allow" rule
-// (Muse #1 review round 1, P1 — a standing allow earned on a benign
+// (Atlas review round 1, P1 — a standing allow earned on a benign
 // launch must not cover an arg-bearing call). Decided by the same
 // strict parser the tool executes with; unparseable args fail
 // closed as restricted.

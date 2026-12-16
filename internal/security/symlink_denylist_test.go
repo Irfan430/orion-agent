@@ -109,7 +109,7 @@ func TestSymlinkDenylist(t *testing.T) {
 }
 
 // A symlink into a system tree used as a write target is refused
-// even though the literal path is under /tmp (beyond-Hermes write
+// even though the literal path is under /tmp (beyond-Orion Core write
 // coverage), while reading an ordinary system file via symlink
 // stays allowed (only sensitive dirs are read-blocked).
 func TestSymlinkWriteTargetSystemPath(t *testing.T) {

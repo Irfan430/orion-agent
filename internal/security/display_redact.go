@@ -4,7 +4,7 @@ package security
 // max-steps partial findings, Discord replies).
 //
 // Orion must never echo secrets into a chat, even when the model itself
-// produced them: the Hermes screenshots show a Shell block echoing
+// produced them: the Orion Core screenshots show a Shell block echoing
 // $(cat ~/.hermes/tokens/n8n-api.key). RedactDisplayText is applied to
 // every piece of model/tool-derived text before it is shown, on top of
 // RedactSecrets (which catches API-key-shaped values). It additionally

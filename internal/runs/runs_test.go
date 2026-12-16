@@ -84,7 +84,7 @@ func TestFormatElapsedAndTokens(t *testing.T) {
 	}
 }
 
-// Muse #1 S1 review P2: a negative Telegram group chat id is a real
+// Atlas S1 review P2: a negative Telegram group chat id is a real
 // chat, never a "show everything" wildcard.
 func TestNegativeGroupChatIDIsNotWildcard(t *testing.T) {
 	r := New()

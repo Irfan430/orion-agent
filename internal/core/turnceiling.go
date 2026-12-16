@@ -7,7 +7,7 @@ import (
 	"github.com/irfan/orion/internal/model"
 )
 
-// Per-turn token ceiling (Muse #1 assignment 2026-12-16; token
+// Per-turn token ceiling (Atlas assignment 2026-12-16; token
 // contract D1 value). Root cause it closes: the only hard stops
 // were max_steps (40) and the opt-in per-chat daily budget (the
 // CLI path installs none), so one runaway turn could burn

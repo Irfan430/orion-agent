@@ -20,7 +20,7 @@
 //     takes the lock and done when the turn finishes.
 //
 // Media items are stored as a REFERENCE only (kind/file_id/caption/
-// message_id); the bytes stay Telegram's — that lane is Muse #2's.
+// message_id); the bytes stay Telegram's — that lane is Nova's.
 package messaging
 
 import (

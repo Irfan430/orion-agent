@@ -12,7 +12,7 @@ import (
 
 // TestP2AllowAllDefaults: fresh defaults carry a 10-minute allow-all
 // window and an unlimited (0) per-chat daily budget — owner order
-// 2026-12-11: no daily limit by default, like Hermes; a limit is
+// 2026-12-11: no daily limit by default, like Orion Core; a limit is
 // opt-in via config or /budget <number>.
 func TestP2AllowAllDefaults(t *testing.T) {
 	cfg := Default()

@@ -250,7 +250,7 @@ func (g *TelegramGateway) handleBusyArrival(ctx context.Context, chatID int64, s
 		return false
 	}
 	mode := g.busyModeFor(chatID)
-	// S2 fix round 1 (P1, Muse #1 review 0055): a steer carries the
+	// S2 fix round 1 (P1, Atlas review 0055): a steer carries the
 	// turn's own text — the photo caption or the voice transcript —
 	// never upd.Message.Text, which is empty for a photo and a voice
 	// note. Such an empty steer was accepted and dropped the content.

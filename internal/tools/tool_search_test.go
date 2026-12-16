@@ -1,4 +1,4 @@
-// Tool deferral (Hermes-style): a small core set is sent on every
+// Tool deferral (Orion Core-style): a small core set is sent on every
 // provider call; the rest are hidden but discoverable through the
 // tool_search tool, which reveals them for the rest of the turn.
 package tools

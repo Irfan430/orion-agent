@@ -1,6 +1,6 @@
 package core
 
-// Per-turn token ceiling + same-error stop (Muse #1 assignment
+// Per-turn token ceiling + same-error stop (Atlas assignment
 // 2026-12-16, token contract D1). Seams: Agent.Run with a scripted
 // provider (public boundary) and maxHistoryTokens derivation.
 // Expected values are literals from the contract (cap 65,536),

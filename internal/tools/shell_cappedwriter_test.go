@@ -1,6 +1,6 @@
 package tools
 
-// Regression test (Hermes-audit P0 #1): a single cappedWriter shared
+// Regression test (Orion Core-audit P0 #1): a single cappedWriter shared
 // between a command's Stdout and Stderr must tolerate concurrent
 // Write calls. os/exec happens to serialise Write when Stdout and
 // Stderr are the same comparable writer (one pipe, one copy
