@@ -705,6 +705,67 @@ func kwinMinimizedWindowIndexes(tree *atspiOutput, kwin []kwinWindow) map[int]bo
 	return minimized
 }
 
+// groundSensitiveContentCategory is the pre-capture content
+// check (sensitive-capture slice 1, contract D1=B/D3): it
+// returns the refusal category when a credential element is not
+// proven excluded from the captured pixels, "" when every such
+// element is proven excluded (or none exists). Exclusion only
+// on proof: (a) the element's window is proven minimized (KWin
+// unique match, kwinMinimizedWindowIndexes), or (b) region
+// capture only — valid Win, valid element and window boxes,
+// proven screen-true geometry, box disjoint from the region.
+// Screen-true: X11 always (AT-SPI coords absolute); Plasma /
+// unclassifiable Wayland only for a window with exactly one
+// KWin candidate (its offset was already applied by
+// applyWindowOffsets, or was zero); known non-Plasma Wayland
+// never (boxes may be window-relative, no correction source).
+// Full-screen the view is unbounded, so an apparently
+// off-screen box excludes nothing. Win nil/out-of-range,
+// degenerate boxes and SHOWING-unknown all refuse — a missing
+// signal never clears a credential form. Category only: no
+// element name ever leaves this function (F-M2R-15).
+func groundSensitiveContentCategory(tree *atspiOutput, kwin []kwinWindow, reg *region, x11Session, nonPlasma bool) string {
+	if tree == nil {
+		return ""
+	}
+	minimized := kwinMinimizedWindowIndexes(tree, kwin)
+	category := ""
+	for _, se := range sensitiveElements(tree.Elements) {
+		el := se.el
+		validWin := el.Win != nil && *el.Win >= 0 && *el.Win < len(tree.Windows)
+		excluded := false
+		if validWin && minimized[*el.Win] {
+			excluded = true
+		} else if reg != nil && validWin &&
+			el.X >= 0 && el.Y >= 0 && el.W > 1 && el.H > 1 {
+			win := tree.Windows[*el.Win]
+			screenTrue := false
+			switch {
+			case x11Session:
+				screenTrue = true
+			case nonPlasma:
+				screenTrue = false
+			default:
+				screenTrue = len(matchKWinCandidates(win, kwin)) == 1
+			}
+			disjoint := el.X+el.W <= reg.X || reg.X+reg.Width <= el.X ||
+				el.Y+el.H <= reg.Y || reg.Y+reg.Height <= el.Y
+			excluded = screenTrue && disjoint &&
+				win.X >= 0 && win.Y >= 0 && win.W > 1 && win.H > 1
+		}
+		if excluded {
+			continue
+		}
+		// Password outranks one-time-code, as in
+		// FindSensitiveContent.
+		if se.category == "sign-in form" {
+			return se.category
+		}
+		category = se.category
+	}
+	return category
+}
+
 // kwinClassCompatible reports whether an AT-SPI app name and a
 // KWin resource class name the same app. Both sides are split
 // into words (on spaces and the separators classes use) and any
@@ -1434,6 +1495,20 @@ func (t *groundTool) ExecuteResult(ctx context.Context, args json.RawMessage) (T
 		}
 		if hit := FindSensitiveTitle(titles); hit != "" {
 			return denied("this screen shows a %s: I will not capture, ground or describe it", SensitiveTitleCategory(hit))
+		}
+		// Content check (sensitive-capture slice 1, D3(a)):
+		// titles cannot see an innocent-titled sign-in form, so
+		// the tree's credential elements refuse here — after
+		// KWin offsets, before filter/capture/snapshot, and
+		// independent of requested roles/max_elements. A denial
+		// produces no image, no summary and no snapshot (the
+		// element list itself would name the form). Exclusion
+		// only on proof (D1=B): proven-minimized window, or
+		// proven out-of-region element.
+		nonPlasma := os.Getenv("WAYLAND_DISPLAY") != "" &&
+			desktopKind(os.Getenv("XDG_CURRENT_DESKTOP")) == "non-plasma"
+		if cat := groundSensitiveContentCategory(tree, kwin, a.Region, x11Session, nonPlasma); cat != "" {
+			return denied("this screen shows a %s: I will not capture, ground or describe it", cat)
 		}
 	}
 	if kwin != nil {

@@ -370,10 +370,21 @@ var otpFieldNameMarkers = []string{
 // Nothing from the elements is ever logged or echoed: the
 // return values are a category and window indices only — never
 // a name, title, or value (F-M2R-15).
-func FindSensitiveContent(elements []atspiElement) (string, map[int]bool) {
-	category := ""
-	windows := map[int]bool{}
-	unplaced := false
+// sensitiveElement is one credential-entry element with its
+// refusal category. The element itself is carried so capture
+// paths can apply per-element exclusion proofs (box, window);
+// callers must never echo its name (F-M2R-15).
+type sensitiveElement struct {
+	el       atspiElement
+	category string
+}
+
+// sensitiveElements is the shared classification behind
+// FindSensitiveContent and the capture paths' content check
+// (sensitive-capture D3): SHOWING=false skipped, SHOWING-unknown
+// kept, password role / OTP-name editable only.
+func sensitiveElements(elements []atspiElement) []sensitiveElement {
+	var out []sensitiveElement
 	for _, el := range elements {
 		if el.Showing != nil && !*el.Showing {
 			continue
@@ -388,9 +399,19 @@ func FindSensitiveContent(elements []atspiElement) (string, map[int]bool) {
 				cat = "one-time-code / second-factor dialog"
 			}
 		}
-		if cat == "" {
-			continue
+		if cat != "" {
+			out = append(out, sensitiveElement{el: el, category: cat})
 		}
+	}
+	return out
+}
+
+func FindSensitiveContent(elements []atspiElement) (string, map[int]bool) {
+	category := ""
+	windows := map[int]bool{}
+	unplaced := false
+	for _, se := range sensitiveElements(elements) {
+		el, cat := se.el, se.category
 		// A password field outranks a one-time-code field in
 		// the category, regardless of walk order: the form
 		// takes the credential, the code is the second factor.

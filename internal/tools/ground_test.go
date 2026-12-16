@@ -24,9 +24,12 @@ import (
 )
 
 // fakeGroundEnv is a stubbed ground tool plus its clock and a
-// canned AT-SPI tree (the GitHub login page from the M2 design
-// probe: username entry, password field, two links, plus the
+// canned AT-SPI tree (a benign page of the M2 design probe's
+// shape: username entry, search entry, two links, plus the
 // degenerate/offscreen/heading traps the filters must catch).
+// Sensitive-capture D2: the default fixture must not be a login
+// page — ground now refuses credential forms pre-capture — so
+// the login shape lives in groundLoginTreeJSON, opt-in only.
 type fakeGroundEnv struct {
 	tool         *groundTool
 	clock        time.Time
@@ -41,7 +44,33 @@ type fakeGroundEnv struct {
 	kwinCalled   bool   // runKWinHelper was invoked (F-M2R-26 pre-check)
 }
 
+// groundTreeJSON is the benign default fixture (D2(i)): same
+// windows/boxes/roles shape as the old login fixture, with the
+// password field a search entry, titles de-logined, and valid
+// win tags on every element.
 func groundTreeJSON() string {
+	return `{"windows": [
+		{"title": "Example — Mozilla Firefox", "app": "Firefox", "role": "frame", "focused": true, "x": 0, "y": 0, "w": 1920, "h": 1080},
+		{"title": "Kate — notes.txt", "app": "Kate", "role": "frame", "focused": false, "x": 0, "y": 0, "w": 800, "h": 600}],
+	"elements": [
+		{"role": "entry", "name": "Username or email address", "x": 784, "y": 383, "w": 352, "h": 40, "win": 0},
+		{"role": "entry", "name": "Search", "x": 784, "y": 464, "w": 352, "h": 40, "win": 0},
+		{"role": "link", "name": "Forgot password?", "x": 1019, "y": 439, "w": 117, "h": 21, "win": 0},
+		{"role": "link", "name": "Create an account", "x": 954, "y": 730, "w": 119, "h": 20, "win": 0},
+		{"role": "link", "name": "Skip to content", "x": -1, "y": -1, "w": -1, "h": -1, "win": 0},
+		{"role": "push button", "name": "Sign in", "x": 500, "y": 500, "w": 1, "h": 1, "win": 0},
+		{"role": "entry", "name": "Offscreen field", "x": -5, "y": 100, "w": 100, "h": 20, "win": 0},
+		{"role": "heading", "name": "Welcome", "x": 784, "y": 300, "w": 200, "h": 30, "win": 0},
+		{"role": "check box", "name": "", "x": 784, "y": 540, "w": 20, "h": 20, "win": 0},
+		{"role": "combo box", "name": "Language", "x": 100, "y": 100, "w": 120, "h": 30, "win": 0}],
+	"focused_window": {"title": "Example — Mozilla Firefox", "app": "Firefox"},
+	"walked_nodes": 140}`
+}
+
+// groundLoginTreeJSON is the old default fixture verbatim (the
+// GitHub sign-in page, elements untagged): opt-in only, for
+// refusal tests exercising the real login shape (D2).
+func groundLoginTreeJSON() string {
 	return `{"windows": [
 		{"title": "Sign in to GitHub · GitHub — Mozilla Firefox", "app": "Firefox", "role": "frame", "focused": true, "x": 0, "y": 0, "w": 1920, "h": 1080},
 		{"title": "Kate — notes.txt", "app": "Kate", "role": "frame", "focused": false, "x": 0, "y": 0, "w": 800, "h": 600}],
@@ -193,7 +222,7 @@ func TestGroundHappyPath(t *testing.T) {
 	if s.Screen.Width != 1920 || s.Screen.Height != 1080 || s.Screen.Scale != 1 {
 		t.Errorf("screen = %+v, want 1920x1080 scale 1", s.Screen)
 	}
-	if s.FocusedWindow == nil || s.FocusedWindow.Title != "Sign in to GitHub · GitHub — Mozilla Firefox" || s.FocusedWindow.App != "Firefox" {
+	if s.FocusedWindow == nil || s.FocusedWindow.Title != "Example — Mozilla Firefox" || s.FocusedWindow.App != "Firefox" {
 		t.Errorf("focused_window = %+v, want the AT-SPI focused window", s.FocusedWindow)
 	}
 	// snapshot_id shape: g-YYYYMMDD-HHMMSS-<16 hex> (64-bit
@@ -205,7 +234,7 @@ func TestGroundHappyPath(t *testing.T) {
 		t.Errorf("taken_at = %q does not parse as RFC3339: %v", s.TakenAt, err)
 	}
 	// The design probe's elements, in tree order, minus the traps:
-	// entry, password, 2 links, check box (empty name -> role),
+	// entry, search entry, 2 links, check box (empty name -> role),
 	// combo box = 6. Degenerate (-1,-1 / 1x1), offscreen and the
 	// heading are filtered out.
 	if len(s.Elements) != 6 {
@@ -232,10 +261,11 @@ func TestGroundHappyPath(t *testing.T) {
 	if username.CentreNorm != (groundPoint{X: 500, Y: 373}) {
 		t.Errorf("element 1 centre_norm = %+v, want {500 373}", username.CentreNorm)
 	}
-	// Element 2: password — role + box only, no value anywhere.
+	// Element 2: search entry (benign fixture, D2) — the login
+	// shape's password field now refuses pre-capture instead.
 	pw := s.Elements[1]
-	if pw.Role != "password text" || pw.Name != "Password" {
-		t.Errorf("element 2 = %+v, want password text \"Password\"", pw)
+	if pw.Role != "entry" || pw.Name != "Search" {
+		t.Errorf("element 2 = %+v, want entry \"Search\"", pw)
 	}
 	if pw.Box != (groundBox{X: 784, Y: 464, W: 352, H: 40}) {
 		t.Errorf("element 2 box = %+v, want {784 464 352 40}", pw.Box)
@@ -300,7 +330,7 @@ func TestGroundWalkFairAcrossWindows(t *testing.T) {
 	}
 	els = append(els,
 		`{"role": "entry", "name": "Username or email address", "x": 784, "y": 383, "w": 352, "h": 40, "win": 1}`,
-		`{"role": "password text", "name": "Password", "x": 784, "y": 464, "w": 352, "h": 40, "win": 1}`,
+		`{"role": "entry", "name": "Search", "x": 784, "y": 464, "w": 352, "h": 40, "win": 1}`,
 		`{"role": "button", "name": "Sign in", "x": 784, "y": 520, "w": 352, "h": 40, "win": 1}`,
 	)
 	env.helper = `{"windows": [
@@ -321,7 +351,7 @@ func TestGroundWalkFairAcrossWindows(t *testing.T) {
 	// The second window's content must survive the first
 	// window's flood — the live failure was exactly this
 	// element missing from the list.
-	for _, name := range []string{"Sign in", "Username or email address", "Password"} {
+	for _, name := range []string{"Sign in", "Username or email address", "Search"} {
 		if _, ok := byName[name]; !ok {
 			t.Errorf("second-window element %q missing from the list (walk-cap starvation)", name)
 		}
@@ -396,7 +426,7 @@ func TestGroundRegionZoom(t *testing.T) {
 	env := newFakeGroundEnv(t)
 	res := env.call(t, `{"region": {"x": 700, "y": 300, "width": 600, "height": 300}}`)
 	s := parseGroundSummary(t, res)
-	// Inside the region (centre test): username (960,403), password
+	// Inside the region (centre test): username (960,403), search
 	// (960,484), "Forgot password?" (1077,449) and the check box
 	// (794,550). "Create an account" (1013,740) and the combo box
 	// (160,115) are outside.
