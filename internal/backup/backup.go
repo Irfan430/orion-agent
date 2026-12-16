@@ -262,10 +262,16 @@ func Snapshot(dataDir, backupDir string) (string, error) {
 	// Pending-cards pair (locks contract r58 §2): both or
 	// neither. Decide before the walk — exactly one of cards /
 	// .key present means the pair is already mismatched and
-	// neither is snapshotted.
-	_, cardsErr := os.Stat(filepath.Join(srcAbs, pendingCardsFileName))
-	_, keyErr := os.Stat(filepath.Join(srcAbs, pendingCardsKeyFileName))
-	skipPendingPair := (cardsErr == nil) != (keyErr == nil)
+	// neither is snapshotted. Presence means a regular file
+	// under Lstat, matching what the walk will copy: a
+	// symlinked half is skipped by the walk, so counting it
+	// present (os.Stat follows the link) would snapshot the
+	// regular half alone.
+	regularPresent := func(name string) bool {
+		fi, err := os.Lstat(filepath.Join(srcAbs, name))
+		return err == nil && fi.Mode().IsRegular()
+	}
+	skipPendingPair := regularPresent(pendingCardsFileName) != regularPresent(pendingCardsKeyFileName)
 	// A snapshot that fails part-way is removed, never left
 	// half-populated for Restore to trip over.
 	man := manifest{Version: manifestVersion, CreatedAt: time.Now(), Source: srcAbs, Quiesced: false, Consistency: liveSnapshotNote}
@@ -419,17 +425,17 @@ func Restore(snapshotPath, dataDir string) error {
 	if man.Version != manifestVersion {
 		return fmt.Errorf("backup: unsupported manifest version %d in %q (want %d)", man.Version, snapAbs, manifestVersion)
 	}
-	// Canonicalise manifest paths once (post-promotion review
-	// P2): an alias spelling (./pending-cards.json.key,
-	// oriond.lock/, pending-cards.json/.) must not bypass the
-	// skip set below while filepath.Join resolves it onto the
-	// live file. Non-canonical, absolute, dot, or escaping
-	// paths refuse the whole restore.
-	for _, f := range man.Files {
-		clean := path.Clean(f.Path)
-		if f.Path == "" || clean != f.Path || clean == "." || path.IsAbs(f.Path) || clean == ".." || strings.HasPrefix(clean, "../") {
-			return fmt.Errorf("backup: manifest in %q has unsafe path %q", snapAbs, f.Path)
-		}
+	// Canonicalise manifest paths once, before any policy
+	// decision: filepath.Join cleans, so matching f.Path
+	// verbatim let aliases bypass the skip set while landing
+	// on the protected file ("./pending-cards.json.key"
+	// replaced a live key, "oriond.lock/" a live lock,
+	// "pending-cards.json/." restored lone cards). Every
+	// consumer below — inManifest, skip, unsafe check,
+	// verify, copy — sees the same cleaned slash path Join
+	// will produce.
+	for i := range man.Files {
+		man.Files[i].Path = path.Clean(man.Files[i].Path)
 	}
 	// Skip set (locks contract r58 §2): every *.lock at any
 	// depth (F-A18-2 generalised — flock follows the inode, so
@@ -457,7 +463,7 @@ func Restore(snapshotPath, dataDir string) error {
 	// Verify first, write second: hash every snapshot file and
 	// refuse the whole restore on the first mismatch.
 	for _, f := range man.Files {
-		if f.Path == "" || strings.Contains(f.Path, "..") || filepath.IsAbs(f.Path) {
+		if f.Path == "." || f.Path == ".." || strings.HasPrefix(f.Path, "../") || path.IsAbs(f.Path) {
 			return fmt.Errorf("backup: manifest in %q has unsafe path %q", snapAbs, f.Path)
 		}
 		if skip(f.Path) {
