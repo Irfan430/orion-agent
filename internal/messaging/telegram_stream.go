@@ -990,6 +990,20 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 				// already reached the turn log/stats upstream —
 				// outcome honesty is unchanged, only the user
 				// message carries the findings.
+				var ceilErr *core.TurnCeilingError
+				if errors.As(herr, &ceilErr) {
+					text := "⏱ Token ceiling শেষ — partial findings:"
+					if summary := ceilErr.PartialSummary(); summary != "" {
+						text += "\n\n" + summary
+					}
+					text += fmt.Sprintf("\n\n⚠️ Turn stopped at the per-turn token ceiling (%d used, ceiling %d) before further spend. 'continue' বললে নতুন turn-এ আবার শুরু করব।", ceilErr.Used, ceilErr.Ceiling)
+					if stats != nil {
+						text += "\n\n" + FormatFooter(stats)
+					}
+					stream.retireToPointer()
+					g.sendFinalReply(ctx, chatID, "token-ceiling partial findings", text)
+					return false
+				}
 				var maxErr *core.MaxStepsError
 				if errors.As(herr, &maxErr) {
 					if summary := maxErr.PartialSummary(); summary != "" {

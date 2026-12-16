@@ -233,6 +233,14 @@ func (t *launchTool) launchTarget(ctx context.Context, kind, target string, extr
 		kind = t.detectKind(target)
 	}
 	if kind == "file" {
+		// Bare home-folder name ("Downloads"): resolve to the
+		// real path so candidates, bind tokens and the report
+		// all name the folder actually opened.
+		if p, ok := t.bareHomeDir(target); ok {
+			target = p
+		}
+	}
+	if kind == "file" {
 		p := launchResolveFile(target)
 		if _, err := t.stat(p); err != nil {
 			return "", fmt.Errorf("launch %q: file not found (%v) — next: check the path with file_list/file_read, then open it with kind=app and args=[<path>]; do not call launch again with the same target and kind", target, err)
@@ -362,6 +370,12 @@ func (t *launchTool) detectKind(target string) string {
 	if strings.HasSuffix(strings.ToLower(target), ".desktop") {
 		return "app"
 	}
+	if _, ok := t.bareHomeDir(target); ok {
+		// "Downloads" / "Documents": a bare name that is an
+		// existing directory under HOME is that folder, not an
+		// app/binary hunt (the CLI Downloads proof case).
+		return "file"
+	}
 	if _, err := t.lookPath(target); err == nil {
 		// A program on PATH with that exact name is a binary,
 		// but an app name can share a binary name ("firefox") —
@@ -371,6 +385,37 @@ func (t *launchTool) detectKind(target string) string {
 		return "app"
 	}
 	return "app"
+}
+
+// bareHomeDir resolves a bare folder name (no separator, not
+// "." or "..") to $HOME/<name> when that path exists and is a
+// directory. Anything else — app names, missing folders,
+// traversal shapes — does not resolve, so app detection is
+// unchanged for them.
+func (t *launchTool) bareHomeDir(target string) (string, bool) {
+	if target == "" || target == "." || target == ".." ||
+		strings.Contains(target, "/") || strings.Contains(target, "\\") {
+		return "", false
+	}
+	home := ""
+	if t.getenv != nil {
+		home = t.getenv("HOME")
+	}
+	if home == "" {
+		var err error
+		if home, err = os.UserHomeDir(); err != nil || home == "" {
+			return "", false
+		}
+	}
+	p := filepath.Join(home, target)
+	if filepath.Dir(p) != filepath.Clean(home) {
+		return "", false
+	}
+	fi, err := t.stat(p)
+	if err != nil || !fi.IsDir() {
+		return "", false
+	}
+	return p, true
 }
 
 type launchCandidate struct {

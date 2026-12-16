@@ -55,6 +55,12 @@ const (
 	// (1000-10000000); the usage alert threshold stays a separate,
 	// info-only knob that never refuses a turn.
 	DefaultPerChatDailyTokenBudget = 0
+	// DefaultPerTurnTokenCeiling is the per-turn aggregate token
+	// ceiling (token contract D1 value, 65,536): one turn stops
+	// gracefully before further spend once its cumulative reported
+	// usage reaches the ceiling. Config per_turn_token_ceiling:
+	// 0 = this default, negative = off, else 1000-10000000.
+	DefaultPerTurnTokenCeiling = 65536
 	// DefaultAllowAllTelegramWindowMinutes is how long the
 	// allow_all_telegram_chats opt-in stays effective (P2-O5): 10
 	// minutes from daemon start, per the audit's suggestion — long
@@ -338,6 +344,14 @@ type Config struct {
 	// chat cannot spend the daemon's whole allowance, and it resets
 	// at UTC midnight.
 	PerChatDailyTokenBudget int `json:"per_chat_daily_token_budget"`
+	// PerTurnTokenCeiling caps the cumulative tokens one turn may
+	// spend across all its provider calls (main loop + side
+	// channel). 0 means DefaultPerTurnTokenCeiling (65,536); a
+	// negative value disables the ceiling; a positive value sets
+	// it explicitly (1000-10000000). Unlike the daily budget this
+	// binds every channel, CLI included: a runaway turn stops
+	// with an honest report instead of burning to max_steps.
+	PerTurnTokenCeiling int `json:"per_turn_token_ceiling,omitempty"`
 	// DailyBudgetAlertThresholdTokens is the per-chat daily usage
 	// threshold (F-A18-11, rc24) at which the owner is notified
 	// once per chat per day via Telegram: when a chat's recorded
@@ -1678,6 +1692,12 @@ func (c *Config) Validate() error {
 	// tuning choice, and is rejected rather than silently clamped.
 	if c.PerChatDailyTokenBudget != 0 && (c.PerChatDailyTokenBudget < 1000 || c.PerChatDailyTokenBudget > 10000000) {
 		return errors.New("config: per_chat_daily_token_budget must be 0 (unlimited) or between 1000 and 10000000")
+	}
+	// Per-turn ceiling: 0 = default, negative = off (the
+	// SoftStepBudget convention); a positive value outside
+	// 1000-10M is a typo, rejected rather than clamped.
+	if c.PerTurnTokenCeiling > 0 && (c.PerTurnTokenCeiling < 1000 || c.PerTurnTokenCeiling > 10000000) {
+		return errors.New("config: per_turn_token_ceiling must be negative (off), 0 (default 65536), or between 1000 and 10000000")
 	}
 	// F-A18-11: the daily usage alert threshold is 0 (disabled)
 	// or 1-10M tokens. It is an absolute count, independent of

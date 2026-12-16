@@ -3,6 +3,21 @@
 > Per-chat budget, USD cost tracking, and session storage.
 > Back to [README](../README.md).
 
+## Per-turn token ceiling
+
+One turn stops gracefully once its cumulative reported usage
+reaches the per-turn ceiling — **65,536 tokens by default**
+(`per_turn_token_ceiling` in `config.json`: 0 = the 65,536
+default, negative = off, positive 1,000–10,000,000 = explicit).
+The check runs after each provider response on every channel
+(Telegram and CLI): pending tool calls are not executed and no
+further provider call is made; the owner gets the partial
+findings plus the usual tokens+cache footer, never a fake ok.
+A final answer that itself crosses the ceiling is still
+delivered. The derived history budget is likewise capped at
+65,536 (half the provider window, explicit `max_history_tokens`
+override unchanged).
+
 ## Per-chat budget and USD cost
 
 Each chat gets its own daily token budget, **unlimited by default**

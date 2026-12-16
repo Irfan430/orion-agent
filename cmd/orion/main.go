@@ -390,12 +390,11 @@ after the flags are joined with spaces into a single prompt.
 		}
 	}
 	ctx, promptText := injectCLIOrigin(ctx, a.Origins, strings.Join(prompt, " "))
-	out, err := a.Handle(ctx, promptText)
-	if err != nil {
-		return err
+	out, stats, err := a.HandleWithStats(ctx, promptText)
+	if rendered := renderCLITurn(out, stats, err); rendered != "" {
+		fmt.Println(rendered)
 	}
-	fmt.Println(out)
-	return nil
+	return err
 }
 
 func cmdChat(ctx context.Context, args []string) error {
@@ -450,7 +449,11 @@ stdin is not a terminal. Safe tools never prompt.
 			return reply, nil
 		}
 		c, input = injectCLIOrigin(c, a.Origins, input)
-		return a.Handle(c, input)
+		out, stats, err := a.HandleWithStats(c, input)
+		if rendered := renderCLITurn(out, stats, err); rendered != "" {
+			return rendered, err
+		}
+		return out, err
 	})
 }
 

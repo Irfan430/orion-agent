@@ -1105,13 +1105,23 @@ func truncateRunes(s string, n int) string {
 // could cut a secret in half, leaving a fragment that no longer matches
 // any secret pattern and would land in the audit log in the clear.
 func (a *App) Handle(ctx context.Context, input string) (string, error) {
+	reply, _, err := a.HandleWithStats(ctx, input)
+	return reply, err
+}
+
+// HandleWithStats is Handle plus the turn's TurnStats, so the CLI
+// can render the same tokens+cache footer Telegram shows — a CLI
+// proof turn's token count is readable from the CLI output
+// itself, including on a ceiling/same-error stop (stats are
+// captured from TurnFinished, which fires on every exit path).
+func (a *App) HandleWithStats(ctx context.Context, input string) (string, *core.TurnStats, error) {
 	if a == nil || a.agent() == nil {
 		err := errors.New("app: Handle called on uninitialised App (nil Agent)")
 		// Global-path refusal (slice 7): the turn never ran, so
 		// it writes the refused record on chat 0 instead of
 		// vanishing from the failure baseline. Nil-safe.
 		a.logTurnRefused(0, err)
-		return "", err
+		return "", nil, err
 	}
 	// Re-assert the skill registry on the current agent: a provider
 	// switch rebuilds the agent (see SwitchProvider), and the
@@ -1199,7 +1209,7 @@ func (a *App) Handle(ctx context.Context, input string) (string, error) {
 	if a.Audit != nil {
 		_, _ = a.Audit.Append("user", "agent_run", truncateRunes(security.RedactSecrets(input), 200))
 	}
-	return reply, err
+	return reply, stats, err
 }
 
 // stampTrustState fills the trust-state fields (M-G5) from the

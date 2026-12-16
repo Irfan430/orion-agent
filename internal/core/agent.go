@@ -1087,6 +1087,20 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 			return "", berr
 		}
 
+		// Per-turn token ceiling: cumulative usage reached the
+		// ceiling and the model wants more work — stop before
+		// executing the pending calls or paying for another
+		// provider call, with partial findings for the owner.
+		// A final answer (no tool calls) is delivered even over
+		// the ceiling: that spend is already done.
+		if len(resp.Message.ToolCalls) > 0 {
+			if cerr := a.checkTurnCeiling(usage, messages); cerr != nil {
+				a.logf("step %d: %v", step+1, cerr)
+				finishTurn(cerr)
+				return "", cerr
+			}
+		}
+
 		if len(resp.Message.ToolCalls) == 0 {
 			// Final answer — unless tool calls were deferred
 			// from an earlier turn and the model never re-planned

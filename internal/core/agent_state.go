@@ -367,12 +367,15 @@ func (a *Agent) maxSteps() int {
 // this same rule for the old (incorrect) 64K DeepSeek window.
 const historyBudgetFraction = 1.0 / 2
 
-// historyBudgetMinTokens / historyBudgetMaxTokens clamp a derived
-// budget to the same bounds config validation uses for explicit
-// values (internal/config min/maxMaxHistoryTokens).
+// historyBudgetMinTokens floors a derived budget (config's
+// explicit minimum). historyBudgetDerivedCapTokens is the token
+// contract D1 ceiling on the DERIVED leg only: half a 1M window
+// derived 524,288, making in-turn trim and 80% auto-compaction
+// inert. An explicit owner override above the cap still wins
+// (contract B4); a small window still derives window/2 (B2).
 const (
-	historyBudgetMinTokens = 1024
-	historyBudgetMaxTokens = 1000000
+	historyBudgetMinTokens        = 1024
+	historyBudgetDerivedCapTokens = 65536
 )
 
 // maxHistoryTokens returns the token budget for the history fed to
@@ -380,7 +383,7 @@ const (
 //  1. an explicit cfg.MaxHistoryTokens > 0 is returned as-is
 //     (validated 1024–1M by config.Validate);
 //  2. otherwise half the active provider's declared window,
-//     clamped to [1024, 1000000];
+//     floored at 1024 and capped at 65536 (contract D1);
 //  3. otherwise config.DefaultMaxHistoryTokens (32768): the
 //     fail-closed legacy fallback for a provider that declares
 //     no window at all — exactly today's behaviour, never worse.
@@ -393,8 +396,8 @@ func (a *Agent) maxHistoryTokens() int {
 		if budget < historyBudgetMinTokens {
 			budget = historyBudgetMinTokens
 		}
-		if budget > historyBudgetMaxTokens {
-			budget = historyBudgetMaxTokens
+		if budget > historyBudgetDerivedCapTokens {
+			budget = historyBudgetDerivedCapTokens
 		}
 		return budget
 	}

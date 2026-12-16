@@ -98,7 +98,7 @@ func TestLastFailStoredTextBoundedUTF8Safe(t *testing.T) {
 	s := fix1State("")
 	// 600 bytes of a 3-byte rune: a naive 512-byte cut lands
 	// mid-rune.
-	s.recordOutcome("calculator", `{"x":1}`, true, strings.Repeat("€", 200))
+	s.recordOutcome("calculator", `{"x":1}`, true, true, strings.Repeat("€", 200))
 	stored := s.lastFail[failKey("calculator", `{"x":1}`)]
 	if len(stored) > 512 {
 		t.Errorf("stored lastFail = %d bytes, want <= 512", len(stored))
@@ -111,7 +111,7 @@ func TestLastFailStoredTextBoundedUTF8Safe(t *testing.T) {
 	}
 	// Short text is stored byte-identical (modulo the existing
 	// trim in boundFailText).
-	s.recordOutcome("calculator", `{"x":2}`, true, "boom exploded")
+	s.recordOutcome("calculator", `{"x":2}`, true, true, "boom exploded")
 	if got := s.lastFail[failKey("calculator", `{"x":2}`)]; got != "boom exploded" {
 		t.Errorf("stored short lastFail = %q, want %q", got, "boom exploded")
 	}

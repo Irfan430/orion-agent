@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/irfan/orion/internal/model"
 	"github.com/irfan/orion/internal/security"
 	"github.com/irfan/orion/internal/tools"
 )
@@ -39,7 +40,12 @@ func (e *MaxStepsError) PartialSummary() string {
 	if e == nil {
 		return ""
 	}
-	msgs := e.Transcript()
+	return partialSummary(e.Transcript())
+}
+
+// partialSummary is the shared extraction behind the max-steps
+// and per-turn-ceiling partial findings.
+func partialSummary(msgs []model.Message) string {
 	var findings []string
 	var toolResults []string
 	toolCounts := map[string]int{}

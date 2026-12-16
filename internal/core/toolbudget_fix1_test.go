@@ -122,8 +122,8 @@ func TestBudgetNoticeBoundsHugeToolName(t *testing.T) {
 
 	// FailLoopError tool name and message are bounded.
 	s3 := fix1State("")
-	s3.recordOutcome(huge, `{"x":1}`, true, "boom")
-	s3.recordOutcome(huge, `{"x":1}`, true, "boom")
+	s3.recordOutcome(huge, `{"x":1}`, true, true, "boom")
+	s3.recordOutcome(huge, `{"x":1}`, true, true, "boom")
 	loopErr := s3.checkRepeat(huge, `{"x":1}`)
 	if loopErr == nil {
 		t.Fatal("checkRepeat did not trip after two identical failures")

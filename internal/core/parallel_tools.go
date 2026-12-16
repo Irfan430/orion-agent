@@ -448,7 +448,7 @@ func (a *Agent) executeToolWave(ctx context.Context, step int, wave []model.Tool
 		// refusal) counts toward the guard only — toolErrors
 		// above stays driven by failed/gateDenied alone.
 		if !p.loopRefused {
-			state.recordOutcome(p.tc.Name, p.tc.Arguments, p.failed || p.gateDenied || p.loopCounted, p.result.Text)
+			state.recordOutcome(p.tc.Name, p.tc.Arguments, p.failed || p.gateDenied || p.loopCounted, p.failed || p.gateDenied, p.result.Text)
 		}
 		// P1 aggregate budget at the append seam: the text
 		// admitted here is what every later step re-sends.

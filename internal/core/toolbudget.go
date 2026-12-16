@@ -96,7 +96,10 @@ type toolTurnState struct {
 	// refused repeat ends the turn.
 	failures map[string]int
 	lastFail map[string]string
-	tripped  *FailLoopError
+	// errCounts counts identical normalised error texts across
+	// all tools/arguments this turn (same-error stop).
+	errCounts map[string]int
+	tripped   *FailLoopError
 }
 
 // FailLoopError stops a turn whose model kept retrying an
@@ -106,13 +109,22 @@ type toolTurnState struct {
 type FailLoopError struct {
 	Tool string
 	// Attempts is how many identical attempts failed before
-	// the refused repeat.
+	// the refused repeat (or, for SameError, how many times the
+	// identical error occurred).
 	Attempts int
 	// LastError is the bounded text of the last failure.
 	LastError string
+	// SameError marks the same-error stop: the identical error
+	// text repeated across varying arguments/tools, which the
+	// identical-call guard cannot see.
+	SameError bool
 }
 
 func (e *FailLoopError) Error() string {
+	if e.SameError {
+		return fmt.Sprintf("core: stopped a fail loop: the identical tool error occurred %d times this turn (last from tool %q); last failure: %s — change the approach or ask the owner how to proceed",
+			e.Attempts, e.Tool, e.LastError)
+	}
 	return fmt.Sprintf("core: stopped a fail loop: tool %q failed %d times with identical arguments and was about to be retried unchanged; last failure: %s — change the approach or ask the owner how to proceed",
 		e.Tool, e.Attempts, e.LastError)
 }
@@ -137,6 +149,7 @@ func (a *Agent) newToolTurnState() *toolTurnState {
 		turnBudget: scale(toolTurnBudgetBytes, toolTurnBudgetFloor),
 		failures:   map[string]int{},
 		lastFail:   map[string]string{},
+		errCounts:  map[string]int{},
 		logf:       a.logf,
 	}
 	if a.toolResultDir != "" {
@@ -436,15 +449,72 @@ func (s *toolTurnState) identicalAllowance(toolName, arguments string) int {
 // because the world changed. The stored last-failure text is
 // bounded here, at record time, so the map never holds a full
 // tool result per key for the rest of the turn.
-func (s *toolTurnState) recordOutcome(toolName, arguments string, countAsFailure bool, resultText string) {
+// countSameError is narrower than countAsFailure: the graceful
+// fetch-budget refusal (loopCounted) arms the identical-call
+// guard but is not a tool error, so repeating it with different
+// URLs must not trip the same-error stop — the model is told to
+// answer from what it has, and a batch of sibling fetches over
+// budget is one decision, not an error loop.
+func (s *toolTurnState) recordOutcome(toolName, arguments string, countAsFailure, countSameError bool, resultText string) {
 	key := failKey(toolName, arguments)
 	if countAsFailure {
 		s.failures[key]++
 		s.lastFail[key] = boundFailText(resultText)
+		if countSameError {
+			s.recordSameError(toolName, resultText)
+		}
 		return
 	}
 	delete(s.failures, key)
 	delete(s.lastFail, key)
+}
+
+// maxSameErrorRepeats is the same-error threshold: the identical
+// error text this many times in one turn stops the loop. Three,
+// not two: two identical failures can be a transient retry the
+// model then routes around; the third identical error with no
+// progress is a loop burning a full prompt resend per step.
+const maxSameErrorRepeats = 3
+
+// recordSameError counts one failure's normalised error text
+// across every tool and argument set this turn. Varying the
+// arguments (a new path, a new attempt number) does not evade
+// it — that evasion is exactly the loop class the identical-
+// call guard misses. On the threshold it trips the guard: the
+// batch returns the typed error after appending results, later
+// waves refuse without executing, and no further provider step
+// re-sends the prompt. An empty error text never counts (a
+// failure with no text carries no identical-error signal).
+func (s *toolTurnState) recordSameError(toolName, resultText string) {
+	sig := normaliseErrorSignature(resultText)
+	if sig == "" {
+		return
+	}
+	if s.errCounts == nil {
+		s.errCounts = map[string]int{}
+	}
+	s.errCounts[sig]++
+	if s.errCounts[sig] >= maxSameErrorRepeats && s.tripped == nil {
+		s.tripped = &FailLoopError{
+			Tool:      tools.BoundEchoedName(permissions.NormalizeToolName(toolName)),
+			Attempts:  s.errCounts[sig],
+			LastError: boundFailText(resultText),
+			SameError: true,
+		}
+	}
+}
+
+// normaliseErrorSignature folds case and whitespace runs so
+// trivially reformatted repeats still match, and bounds the
+// signature length. Digits are NOT folded: "failure 1" and
+// "failure 2" are different errors, and folding them would stop
+// legitimate varied-failure turns.
+func normaliseErrorSignature(s string) string {
+	s = strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(s))), " ")
+	if len(s) > maxFailTextBytes {
+		s = s[:maxFailTextBytes]
+	}
+	return s
 }
 
 // maxFailTextBytes bounds failure text stored for / carried in
