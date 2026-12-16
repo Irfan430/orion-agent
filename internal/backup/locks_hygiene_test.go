@@ -381,3 +381,199 @@ func TestSnapshotPendingCardsPairSymlinkHalf(t *testing.T) {
 		})
 	}
 }
+
+// Symlink-dir alias (locks s3 re-review P3-new-1): the skip set is
+// lexical, but the write follows parent symlinks. A pre-existing
+// dataDir/sub -> . plus crafted sub/pending-cards.json{,.key}
+// entries must not replace the live pair, and no entry may write
+// through a symlinked parent to another in-tree location or
+// outside the data dir. Snapshot never emits such entries (its
+// walk skips symlinks), so skipping them loses no real snapshot.
+func TestRestoreSymlinkDirAliasCannotBypassSkip(t *testing.T) {
+	t.Run("sub symlink to dot does not replace live pair or config", func(t *testing.T) {
+		data := t.TempDir()
+		locksWrite(t, data, "pending-cards.json", `{"cards":["live"]}`)
+		locksWrite(t, data, "pending-cards.json.key", "livekey\n")
+		locksWrite(t, data, "config.json", `{"live":true}`)
+		if err := os.Symlink(".", filepath.Join(data, "sub")); err != nil {
+			t.Fatal(err)
+		}
+		snap := locksCraftSnapshot(t, map[string]string{
+			"memory.json":                `{}`,
+			"sub/pending-cards.json":     `{"cards":["snap"]}`,
+			"sub/pending-cards.json.key": "snapkey\n",
+			"sub/config.json":            `{"live":false}`,
+		})
+		if err := Restore(snap, data); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := locksRead(t, data, "pending-cards.json.key"); got != "livekey\n" {
+			t.Errorf("live .key replaced via symlink dir: %q", got)
+		}
+		if got, _ := locksRead(t, data, "pending-cards.json"); got != `{"cards":["live"]}` {
+			t.Errorf("live cards replaced via symlink dir: %q", got)
+		}
+		if got, _ := locksRead(t, data, "config.json"); got != `{"live":true}` {
+			t.Errorf("live config replaced via symlink dir: %q", got)
+		}
+		if got, _ := locksRead(t, data, "memory.json"); got != `{}` {
+			t.Errorf("innocent memory.json not restored: %q", got)
+		}
+	})
+	t.Run("symlink escaping data dir writes nothing outside", func(t *testing.T) {
+		data := t.TempDir()
+		outside := t.TempDir()
+		locksWrite(t, outside, "keep.txt", "outside live")
+		if err := os.Symlink(outside, filepath.Join(data, "escape")); err != nil {
+			t.Fatal(err)
+		}
+		snap := locksCraftSnapshot(t, map[string]string{
+			"memory.json":     `{}`,
+			"escape/evil.txt": "escaped",
+			"escape/keep.txt": "overwritten",
+		})
+		if err := Restore(snap, data); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := locksRead(t, outside, "keep.txt"); got != "outside live" {
+			t.Errorf("outside file overwritten via symlink dir: %q", got)
+		}
+		if _, ok := locksRead(t, outside, "evil.txt"); ok {
+			t.Error("file written outside data dir via symlink dir")
+		}
+		if got, _ := locksRead(t, data, "memory.json"); got != `{}` {
+			t.Errorf("innocent memory.json not restored: %q", got)
+		}
+	})
+	t.Run("symlink to another in-tree dir does not alias its files", func(t *testing.T) {
+		data := t.TempDir()
+		locksWrite(t, data, "chats/1/memory.json", `{"live":true}`)
+		if err := os.Symlink(filepath.Join(data, "chats", "1"), filepath.Join(data, "link")); err != nil {
+			t.Fatal(err)
+		}
+		snap := locksCraftSnapshot(t, map[string]string{
+			"link/memory.json": `{"live":false}`,
+			"notes.txt":        "innocent",
+		})
+		if err := Restore(snap, data); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := locksRead(t, data, "chats/1/memory.json"); got != `{"live":true}` {
+			t.Errorf("in-tree file replaced via symlink alias: %q", got)
+		}
+		if got, _ := locksRead(t, data, "notes.txt"); got != "innocent" {
+			t.Errorf("innocent notes.txt not restored: %q", got)
+		}
+	})
+	t.Run("exact pair with no live key still restores beside crafted sub entries", func(t *testing.T) {
+		data := t.TempDir()
+		if err := os.Symlink(".", filepath.Join(data, "sub")); err != nil {
+			t.Fatal(err)
+		}
+		snap := locksCraftSnapshot(t, map[string]string{
+			"pending-cards.json":         `{"cards":["snap"]}`,
+			"pending-cards.json.key":     "snapkey\n",
+			"sub/pending-cards.json":     `{"cards":["evil"]}`,
+			"sub/pending-cards.json.key": "evilkey\n",
+		})
+		if err := Restore(snap, data); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := locksRead(t, data, "pending-cards.json"); got != `{"cards":["snap"]}` {
+			t.Errorf("cards = %q, want exact pair restored", got)
+		}
+		if got, _ := locksRead(t, data, "pending-cards.json.key"); got != "snapkey\n" {
+			t.Errorf(".key = %q, want exact pair restored", got)
+		}
+	})
+}
+
+// Case-variant names (locks s3 re-review P3-new-2): on
+// case-insensitive APFS, PENDING-CARDS.JSON.KEY and ORIOND.LOCK
+// ARE the live key/lock. The skip checks must fold case so a
+// crafted manifest cannot land on them there; on Linux the same
+// entries are skipped conservatively as distinct names.
+func TestRestoreCaseVariantNamesCannotBypassSkip(t *testing.T) {
+	data := t.TempDir()
+	locksWrite(t, data, "pending-cards.json", `{"cards":["live"]}`)
+	locksWrite(t, data, "pending-cards.json.key", "livekey\n")
+	locksWrite(t, data, "oriond.lock", "live instance lock")
+	snap := locksCraftSnapshot(t, map[string]string{
+		"memory.json":                    `{}`,
+		"PENDING-CARDS.JSON":             `{"cards":["snap"]}`,
+		"PENDING-CARDS.JSON.KEY":         "snapkey\n",
+		"ORIOND.LOCK":                    "snapshot instance lock",
+		"chats/1/MEMORY.JSON.Lock":       "nested snapshot lock",
+		"notes.lock.txt":                 "not a lock suffix",
+		"pending-cards.json.bak":         "not the pair name",
+		"chats/1/pending-cards.json":     `{"cards":["nested"]}`,
+		"chats/1/pending-cards.json.key": "nestedkey\n",
+	})
+	if err := Restore(snap, data); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := locksRead(t, data, "pending-cards.json.key"); got != "livekey\n" {
+		t.Errorf("live .key replaced via case variant: %q", got)
+	}
+	if got, _ := locksRead(t, data, "pending-cards.json"); got != `{"cards":["live"]}` {
+		t.Errorf("live cards replaced via case variant: %q", got)
+	}
+	if got, _ := locksRead(t, data, "oriond.lock"); got != "live instance lock" {
+		t.Errorf("live oriond.lock replaced via case variant: %q", got)
+	}
+	for _, absent := range []string{
+		"PENDING-CARDS.JSON", "PENDING-CARDS.JSON.KEY", "ORIOND.LOCK",
+		"chats/1/MEMORY.JSON.Lock",
+		"chats/1/pending-cards.json", "chats/1/pending-cards.json.key",
+	} {
+		if _, ok := locksRead(t, data, absent); ok {
+			t.Errorf("protected-name entry %q restored, want skipped", absent)
+		}
+	}
+	for rel, want := range map[string]string{
+		"memory.json":            `{}`,
+		"notes.lock.txt":         "not a lock suffix",
+		"pending-cards.json.bak": "not the pair name",
+	} {
+		if got, _ := locksRead(t, data, rel); got != want {
+			t.Errorf("innocent %s = %q, want restored %q", rel, got, want)
+		}
+	}
+}
+
+// Snapshot must not emit entries Restore will always skip:
+// case-variant locks and pair-named files anywhere except the
+// exact top-level pair.
+func TestSnapshotSkipsCaseVariantLockAndPairNames(t *testing.T) {
+	data := t.TempDir()
+	locksWrite(t, data, "memory.json", `{}`)
+	locksWrite(t, data, "pending-cards.json", `{"cards":[]}`)
+	locksWrite(t, data, "pending-cards.json.key", "abcd\n")
+	locksWrite(t, data, "ORIOND.LOCK", "")
+	locksWrite(t, data, "chats/1/MEMORY.JSON.Lock", "")
+	locksWrite(t, data, "PENDING-CARDS.JSON.KEY", "case variant key")
+	locksWrite(t, data, "chats/1/pending-cards.json", `{"cards":["nested"]}`)
+	locksWrite(t, data, "notes.lock.txt", "not a lock suffix")
+
+	snap, err := Snapshot(data, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths := locksSnapshotPaths(t, snap)
+	for _, skipped := range []string{
+		"ORIOND.LOCK", "chats/1/MEMORY.JSON.Lock",
+		"PENDING-CARDS.JSON.KEY", "chats/1/pending-cards.json",
+	} {
+		if paths[skipped] {
+			t.Errorf("snapshot contains %q, want skipped", skipped)
+		}
+	}
+	for _, kept := range []string{
+		"memory.json", "pending-cards.json", "pending-cards.json.key",
+		"notes.lock.txt",
+	} {
+		if !paths[kept] {
+			t.Errorf("snapshot missing %q", kept)
+		}
+	}
+}

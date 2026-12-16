@@ -88,6 +88,40 @@ const (
 	pendingCardsKeyFileName = "pending-cards.json.key"
 )
 
+// slashBase returns the final element of a slash-separated
+// data-dir-relative path.
+func slashBase(relSlash string) string {
+	if i := strings.LastIndexByte(relSlash, '/'); i >= 0 {
+		return relSlash[i+1:]
+	}
+	return relSlash
+}
+
+// hasFoldSuffix reports whether s ends with suffix under ASCII
+// case folding. Protected-name checks fold case because on a
+// case-insensitive filesystem (APFS, macOS supported)
+// ORIOND.LOCK and PENDING-CARDS.JSON.KEY ARE the live lock/key:
+// a case-sensitive check would let a crafted manifest rename
+// straight onto them (locks s3 re-review P3-new-2). On Linux
+// the folded names are distinct files skipped conservatively.
+func hasFoldSuffix(s, suffix string) bool {
+	return len(s) >= len(suffix) && strings.EqualFold(s[len(s)-len(suffix):], suffix)
+}
+
+// isPendingCardsName reports whether a basename names a
+// pending-cards pair half under case folding, at any depth. A
+// nested pair-named entry can alias the live top-level pair
+// through a symlinked parent dir (dataDir/sub -> . plus crafted
+// sub/pending-cards.json.key; locks s3 re-review P3-new-1), and
+// a top-level case variant aliases it on APFS, so only the
+// exact top-level names keep pair semantics — every other
+// pair-named entry is skipped, the same conservative shape as
+// *.lock at any depth.
+func isPendingCardsName(base string) bool {
+	return strings.EqualFold(base, pendingCardsFileName) ||
+		strings.EqualFold(base, pendingCardsKeyFileName)
+}
+
 // isRuntimeArtifact reports whether a data-dir-relative path is
 // a runtime artifact Snapshot must skip (locks contract r58 §2):
 // any *.lock (flock identity follows the inode — a restored
@@ -95,13 +129,11 @@ const (
 // both believe they hold the lock) and any in-flight atomic-
 // write temp .*.tmp (the stores' CreateTemp shape; a restored
 // temp is litter that can masquerade as state). A non-dot
-// *.tmp is operator data and is kept.
+// *.tmp is operator data and is kept. The .lock suffix folds
+// case (see hasFoldSuffix).
 func isRuntimeArtifact(relSlash string) bool {
-	base := relSlash
-	if i := strings.LastIndexByte(relSlash, '/'); i >= 0 {
-		base = relSlash[i+1:]
-	}
-	if strings.HasSuffix(base, ".lock") {
+	base := slashBase(relSlash)
+	if hasFoldSuffix(base, ".lock") {
 		return true
 	}
 	return strings.HasPrefix(base, ".") && strings.HasSuffix(base, ".tmp")
@@ -313,7 +345,13 @@ func Snapshot(dataDir, backupDir string) (string, error) {
 		if isRuntimeArtifact(relSlash) {
 			return nil
 		}
-		if skipPendingPair && (relSlash == pendingCardsFileName || relSlash == pendingCardsKeyFileName) {
+		// Pair-named files snapshot only as the exact top-level
+		// pair: Restore always skips nested/case-variant pair
+		// names (they can alias the live pair — see
+		// isPendingCardsName), so emitting them would put
+		// unrestorable entries in the manifest.
+		exactPairHalf := relSlash == pendingCardsFileName || relSlash == pendingCardsKeyFileName
+		if isPendingCardsName(slashBase(relSlash)) && (skipPendingPair || !exactPairHalf) {
 			return nil
 		}
 		fi, err := d.Info()
@@ -389,6 +427,61 @@ func copyFileHashed(src, dst string, mode fs.FileMode) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+// resolveExistingPrefix resolves symlinks in the longest
+// existing prefix of p and appends the not-yet-existing tail
+// lexically. Restore destinations routinely have parents that
+// do not exist yet (a nested file restoring into a fresh data
+// dir), and filepath.EvalSymlinks refuses those outright. A
+// prefix component that exists but cannot be resolved — a
+// dangling or looping symlink, a permission failure — is an
+// error, never silently treated as lexical: the caller fails
+// closed and skips the entry.
+func resolveExistingPrefix(p string) (string, error) {
+	var tail []string
+	for {
+		resolved, err := filepath.EvalSymlinks(p)
+		if err == nil {
+			parts := append([]string{resolved}, tail...)
+			return filepath.Join(parts...), nil
+		}
+		if _, lerr := os.Lstat(p); !os.IsNotExist(lerr) {
+			return "", err
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			return "", err
+		}
+		tail = append([]string{filepath.Base(p)}, tail...)
+		p = parent
+	}
+}
+
+// restoreDstAliases reports whether writing relSlash under the
+// resolved data dir would land somewhere other than its lexical
+// location: a symlinked parent component aliasing another
+// in-tree path (sub -> . landing on the live pending-cards
+// pair/config) or escaping the data dir entirely (sub ->
+// /elsewhere). The destination's final component is not
+// resolved — copyFileHashed renames a temp file over it, which
+// replaces a symlinked dst itself, never its target. Snapshot
+// never emits entries under a symlinked dir (its walk skips
+// symlinks), so no legitimate snapshot needs write-through;
+// a data dir whose subdir was replaced by a symlink after the
+// snapshot skips those files instead of writing through.
+// Resolution failure also reports true (fail closed).
+func restoreDstAliases(dataResolved, relSlash string) bool {
+	dst := filepath.Join(dataResolved, filepath.FromSlash(relSlash))
+	parentResolved, err := resolveExistingPrefix(filepath.Dir(dst))
+	if err != nil {
+		return true
+	}
+	rel, err := filepath.Rel(dataResolved, filepath.Join(parentResolved, filepath.Base(dst)))
+	if err != nil {
+		return true
+	}
+	return filepath.ToSlash(rel) != relSlash
+}
+
 // Restore copies a snapshot back into dataDir. Every file's hash
 // is verified against the manifest BEFORE anything is written,
 // so a corrupt snapshot is refused whole instead of restoring
@@ -402,7 +495,8 @@ func copyFileHashed(src, dst string, mode fs.FileMode) (string, error) {
 // inode — replacing a live lock file would silently drop that
 // lock (F-A18-2, generalised by locks contract r58 §2). The
 // pending-cards pair restores both-or-neither and never over a
-// live .key (see skip set in Restore).
+// live .key, and no entry writes through a symlinked parent
+// dir to a different location (see skip set in Restore).
 func Restore(snapshotPath, dataDir string) error {
 	if strings.TrimSpace(snapshotPath) == "" {
 		return fmt.Errorf("backup: snapshot path must not be empty")
@@ -444,21 +538,47 @@ func Restore(snapshotPath, dataDir string) error {
 	// both halves AND no live .key exists to replace. A lone
 	// half, or a pair over a live key, restores neither half:
 	// the live pair stays consistent, and a mismatched restored
-	// pair would only drop every card on MAC failure.
+	// pair would only drop every card on MAC failure. The
+	// lexical checks fold case and match the pair by basename
+	// (locks s3 re-review P3-new-1/P3-new-2: nested or
+	// case-variant pair names alias the live pair through a
+	// symlinked parent or a case-insensitive filesystem), and
+	// any entry whose destination parent resolves through a
+	// symlink to a different location is skipped whole — see
+	// restoreDstAliases. Skip is evaluated in both the verify
+	// and copy phases, so a symlink planted mid-restore is
+	// re-checked at write time.
 	inManifest := map[string]bool{}
 	for _, f := range man.Files {
 		inManifest[f.Path] = true
 	}
 	_, liveKeyErr := os.Stat(filepath.Join(dataDir, pendingCardsKeyFileName))
 	restorePendingPair := inManifest[pendingCardsFileName] && inManifest[pendingCardsKeyFileName] && liveKeyErr != nil
+	dataAbs, err := filepath.Abs(dataDir)
+	if err != nil {
+		return fmt.Errorf("backup: resolve data dir: %w", err)
+	}
+	// Resolve the data dir root the same way destinations are
+	// resolved, so a data dir under a symlinked prefix (macOS
+	// /var -> /private/var) compares equal on both sides. A
+	// root resolution error means an existing component is a
+	// dangling/looping symlink — refuse before writing.
+	dataResolved, err := resolveExistingPrefix(dataAbs)
+	if err != nil {
+		return fmt.Errorf("backup: resolve data dir %q: %w", dataAbs, err)
+	}
 	skip := func(relSlash string) bool {
-		if strings.HasSuffix(relSlash, ".lock") {
+		base := slashBase(relSlash)
+		if hasFoldSuffix(base, ".lock") {
 			return true
 		}
-		if relSlash == pendingCardsFileName || relSlash == pendingCardsKeyFileName {
-			return !restorePendingPair
+		if isPendingCardsName(base) {
+			if relSlash == pendingCardsFileName || relSlash == pendingCardsKeyFileName {
+				return !restorePendingPair
+			}
+			return true
 		}
-		return false
+		return restoreDstAliases(dataResolved, relSlash)
 	}
 	// Verify first, write second: hash every snapshot file and
 	// refuse the whole restore on the first mismatch.
