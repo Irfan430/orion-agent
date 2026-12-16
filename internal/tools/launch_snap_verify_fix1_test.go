@@ -319,7 +319,7 @@ func TestLaunchVerifySustainedAtDeadlineEdge(t *testing.T) {
 	lt.procScan = func() []launchProc { return nil }
 	lt.windowScan = func() ([]string, bool) { return nil, false }
 
-	res := lt.verify(4242, []string{"firefox"}, []string{"firefox"}, nil, false, nil, nil, false, 400*time.Millisecond)
+	res := lt.verify(4242, launchPIDTrust, []string{"firefox"}, []string{"firefox"}, nil, nil, false, nil, nil, false, 400*time.Millisecond)
 	if res.state == launchVerified {
 		t.Fatalf("evidence seen only at the deadline edge counted as sustained: %+v", res)
 	}

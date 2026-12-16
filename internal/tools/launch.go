@@ -265,6 +265,8 @@ func (t *launchTool) launchTarget(ctx context.Context, kind, target string, extr
 		}
 		var pid int
 		var err error
+		startedArgv := append([]string{c.cmd}, c.args...)
+		scope := c.directCmd != ""
 		if c.script != "" {
 			pid, err = t.startShell(ctx, c.script)
 		} else {
@@ -278,30 +280,61 @@ func (t *launchTool) launchTarget(ctx context.Context, kind, target string, extr
 			pid, err = t.start(c.directCmd, c.directArgs, c.env)
 			if err == nil {
 				c.mode = strings.Replace(c.mode, " via systemd-run --user --scope", " (systemd-run failed: direct launch)", 1)
-				c.directCmd = "" // pid is the direct program again, not a scope
+				startedArgv = append([]string{c.directCmd}, c.directArgs...)
+				scope = false // pid is the direct program again, not a scope
+				c.directCmd = ""
 			}
 		}
 		if err != nil {
 			fails = append(fails, launchFail{c.mode, err.Error()})
 			continue
 		}
-		bind := c.bind
-		if len(bind) == 0 {
-			bind = c.expect
+		bind, bindAlso := launchBindTokens(c)
+		// Pid evidence: a delegate pid proves nothing. A direct
+		// app binary / systemd scope / nohup pid sustained is
+		// process evidence. A wrapper/launcher pid (flatpak,
+		// snap, env, sh, brave-browser-stable) sustained is
+		// only honest unverified — the app itself must appear
+		// in the process scan to verify, and its absence must
+		// not read as died and repeat the open.
+		pidMode := launchPIDWrapper
+		switch {
+		case c.delegate:
+			pidMode = launchPIDNone
+		case c.script != "":
+			pidMode = launchPIDTrust
+		case scope && len(launchExpectForExec(startedArgv)) > 0:
+			// Scope supervisor exits with the app — unless the
+			// scoped command is not the app at all (snap run
+			// --shell), where its pid proves only a shell.
+			pidMode = launchPIDTrust
+		default:
+			if prog := launchEffectiveProgram(startedArgv); len(prog) > 0 {
+				base := strings.ToLower(filepath.Base(prog[0]))
+				channelWrapper := false
+				for _, suf := range []string{"-stable", "-beta", "-dev", "-nightly", "-esr", "-snapshot", "-developer-edition"} {
+					channelWrapper = channelWrapper || strings.HasSuffix(base, suf)
+				}
+				for _, tok := range c.expect {
+					if base == strings.ToLower(tok) {
+						pidMode = launchPIDTrust
+					}
+				}
+				// A real binary alias (google-chrome -> chrome)
+				// sustained is evidence; a channel wrapper
+				// script (brave-browser-stable) sustained is not.
+				if !channelWrapper {
+					for _, real := range launchWrapperExpect(base) {
+						for _, tok := range c.expect {
+							if real == strings.ToLower(tok) {
+								pidMode = launchPIDTrust
+							}
+						}
+					}
+				}
+			}
 		}
-		if c.note != "" {
-			bind = append(append([]string{}, bind...), c.note)
-		}
-		verifyPID := pid
-		if c.delegate {
-			// Delegate pid alone proves nothing — zero evidence
-			// regardless of scope: a snap-scoped gtk-launch scope
-			// pid staying alive is still only the delegate. A
-			// non-delegate scope pid (directCmd set) staying
-			// alive proves the app itself runs.
-			verifyPID = 0
-		}
-		v := t.verify(verifyPID, c.expect, bind, c.hostBind, c.requireHost, baseline, baseWindows, baseWindowsOK, time.Duration(waitMs)*time.Millisecond)
+		v := t.verify(pid, pidMode, c.expect, bind, bindAlso, c.hostBind, c.requireHost, baseline, baseWindows, baseWindowsOK, time.Duration(waitMs)*time.Millisecond)
 		if v.state == launchDied && v.windowTitle == "" {
 			// Started, then exited with no matching process and
 			// no new bound window: that method failed (the
@@ -437,7 +470,11 @@ type launchCandidate struct {
 	// mail, news) or unknown (IP host) — dropping it let a
 	// browser token alone bind any new browser window.
 	requireHost bool
-	note        string
+	// bindAlso: second independent token group a new window
+	// title must ALSO carry (disjoint from bind) — a generic
+	// file name alone binds unrelated windows.
+	bindAlso []string
+	note     string
 	// directCmd/directArgs: the unscoped form of a snap
 	// candidate, retried (labelled) if systemd-run fails to start.
 	directCmd  string
@@ -453,7 +490,13 @@ type launchCandidate struct {
 }
 
 // Browser process tokens (never delegates xdg-open/gio).
-var launchBrowserNames = []string{"google-chrome", "google-chrome-stable", "chrome", "chromium", "chromium-browser", "firefox", "brave", "vivaldi", "vivaldi-bin", "msedge", "zen", "zen-browser", "thorium", "thorium-browser", "librewolf"}
+// Backstop only: the resolved handler entry's own tokens
+// (launchEntryExpect) come first, so a browser in no list is
+// still recognised; this list covers a delegate handler whose
+// entry does not name the real browser behind it. A missing
+// token reads an already-running browser as "died" and the
+// chain multi-launches, so err wide.
+var launchBrowserNames = []string{"google-chrome", "google-chrome-stable", "chrome", "chromium", "chromium-browser", "firefox", "brave", "vivaldi", "vivaldi-bin", "msedge", "zen", "zen-browser", "thorium", "thorium-browser", "librewolf", "opera", "epiphany", "falkon", "qutebrowser", "waterfox", "floorp", "palemoon", "torbrowser", "midori", "konqueror", "seamonkey", "basilisk", "icecat", "netsurf", "dillo", "luakit", "nyxt", "vimb", "badwolf", "ladybird", "ungoogled-chromium"}
 
 func (t *launchTool) candidates(ctx context.Context, kind, target string, extra []string) []launchCandidate {
 	switch kind {
@@ -475,6 +518,11 @@ func (t *launchTool) candidates(ctx context.Context, kind, target string, extra 
 // `env BAMF_DESKTOP_FILE_HINT=... /snap/bin/firefox %u`, where
 // Exec[0]="env" is not the app). Returns the remaining argv.
 func launchEffectiveProgram(argv []string) []string {
+	// Leading VAR=value assignments without env (seen in real
+	// desktop Exec lines) are not the program either.
+	for len(argv) > 0 && launchIsEnvAssignment(argv[0]) {
+		argv = argv[1:]
+	}
 	if len(argv) == 0 || filepath.Base(argv[0]) != "env" {
 		return argv
 	}
@@ -491,8 +539,17 @@ func launchEffectiveProgram(argv []string) []string {
 				return nil
 			}
 			rest = rest[2:]
-		case tok == "-S" || tok == "--split-string" || strings.HasPrefix(tok, "--split-string="):
-			return nil // program is inside the split string: unknown
+		case tok == "-S" || tok == "--split-string":
+			// env -S 'firefox %u': the program is the split
+			// string's first field, remaining fields its args.
+			if len(rest) < 2 {
+				return nil
+			}
+			return append(strings.Fields(rest[1]), rest[2:]...)
+		case strings.HasPrefix(tok, "--split-string="):
+			return append(strings.Fields(strings.TrimPrefix(tok, "--split-string=")), rest[1:]...)
+		case strings.HasPrefix(tok, "-S") && len(tok) > 2:
+			return append(strings.Fields(tok[2:]), rest[1:]...)
 		case strings.HasPrefix(tok, "-"):
 			rest = rest[1:] // -i, -0, --ignore-environment, --unset=X, …
 		case launchIsEnvAssignment(tok):
@@ -502,6 +559,102 @@ func launchEffectiveProgram(argv []string) []string {
 		}
 	}
 	return nil
+}
+
+// Launcher programs that run another program: expect/match
+// must come from the inner command, never the launcher name
+// (its sustained pid/process is not the app).
+var launchLauncherPrograms = map[string]bool{
+	"systemd-run": true, "dbus-run-session": true,
+	"nohup": true, "setsid": true, "kstart": true,
+	"kstart5": true, "kstart6": true, "nice": true,
+	"stdbuf": true, "timeout": true, "ionice": true,
+	"chrt": true, "taskset": true, "flock": true,
+}
+
+// launchLauncherInner returns the command a launcher runs, or
+// nil when it cannot be located honestly. systemd-run /
+// dbus-run-session: after "--", else first non-option (options
+// with separate values are skipped only when known). Shells:
+// sh -c 'cmd …' → cmd fields. Others: first non-option token
+// (timeout's duration is skipped).
+func launchLauncherInner(prog []string) []string {
+	if len(prog) == 0 {
+		return nil
+	}
+	base := strings.ToLower(filepath.Base(prog[0]))
+	args := prog[1:]
+	switch base {
+	case "sh", "bash", "zsh", "dash", "fish", "ksh":
+		for i, a := range args {
+			if (a == "-c" || a == "-lc" || a == "-cl") && i+1 < len(args) {
+				return strings.Fields(args[i+1])
+			}
+		}
+		return nil
+	case "systemd-run", "dbus-run-session":
+		for i, a := range args {
+			if a == "--" {
+				return args[i+1:]
+			}
+		}
+		// No --: options may carry separate values; only a
+		// plain first non-option after known flags is safe.
+		for len(args) > 0 && strings.HasPrefix(args[0], "-") {
+			switch args[0] {
+			case "--user", "--system", "--scope", "--wait", "--collect", "--quiet", "-q":
+				args = args[1:]
+			default:
+				return nil
+			}
+		}
+		return args
+	case "timeout":
+		for len(args) > 0 && strings.HasPrefix(args[0], "-") {
+			args = args[1:]
+		}
+		if len(args) > 1 {
+			return args[1:] // skip duration
+		}
+		return nil
+	default:
+		if !launchLauncherPrograms[base] {
+			return nil
+		}
+		for len(args) > 0 {
+			a := args[0]
+			if a == "--" {
+				return args[1:]
+			}
+			if strings.HasPrefix(a, "-") {
+				args = args[1:]
+				continue
+			}
+			if launchIsEnvAssignment(a) {
+				args = args[1:]
+				continue
+			}
+			return args
+		}
+		return nil
+	}
+}
+
+func launchIsShell(base string) bool {
+	switch base {
+	case "sh", "bash", "zsh", "dash", "fish", "ksh":
+		return true
+	}
+	return false
+}
+
+func launchIsInterpreter(base string) bool {
+	for _, p := range []string{"python", "perl", "ruby", "node", "php", "lua", "tclsh", "wish"} {
+		if base == p || strings.HasPrefix(base, p+"3") || strings.HasPrefix(base, p+"2") {
+			return true
+		}
+	}
+	return false
 }
 
 func launchIsEnvAssignment(tok string) bool {
@@ -540,17 +693,37 @@ func launchExpectForExec(argv []string) []string {
 	switch base {
 	case "snap":
 		if len(prog) > 1 && prog[1] == "run" {
+			// snap run --shell <snap> opens a shell, not the
+			// app: no expect token (honest unverified).
+			for _, a := range prog[2:] {
+				if !strings.HasPrefix(a, "-") {
+					break
+				}
+				if a == "--shell" || strings.HasPrefix(a, "--shell=") {
+					return nil
+				}
+			}
 			if name := launchFirstNonOption(prog[2:]); name != "" {
 				// snap run <snap>[.<app>] — process is the snap name.
 				return launchWrapperExpect(strings.Split(name, ".")[0])
 			}
 			return nil
 		}
+		return nil
 	case "flatpak":
 		if len(prog) > 1 && prog[1] == "run" {
 			return launchFlatpakExpect(prog[2:])
 		}
 		return nil
+	}
+	if launchLauncherPrograms[base] || launchIsShell(base) {
+		if inner := launchLauncherInner(prog); len(inner) > 0 {
+			return launchExpectForExec(inner)
+		}
+		return nil // launcher with unknown inner: never its own name
+	}
+	if launchIsInterpreter(base) && len(prog) > 1 && !strings.HasPrefix(prog[1], "-") {
+		return launchWrapperExpect(filepath.Base(prog[1]))
 	}
 	return launchWrapperExpect(base)
 }
@@ -577,40 +750,65 @@ func launchIsDelegateExec(argv []string) bool {
 	return launchDelegatePrograms[strings.ToLower(filepath.Base(prog[0]))]
 }
 
-// launchWrapperExpect maps a wrapper/binary name to the process
-// name(s) it actually runs, wrapper first.
+// launchWrapperExpect maps a wrapper/binary name to the REAL
+// process name(s) it runs — never the wrapper name itself when
+// a mapping is known (a sustained brave-browser-stable wrapper
+// script is not Brave running). Unknown names map to
+// themselves; generic channel suffixes are stripped.
 func launchWrapperExpect(base string) []string {
 	base = strings.ToLower(filepath.Base(base))
-	var real []string
 	switch {
 	case strings.Contains(base, "chrome"):
-		real = []string{"chrome"}
-	case base == "brave" || strings.HasPrefix(base, "brave-browser") || base == "brave-bin":
-		real = []string{"brave"}
+		return []string{"chrome"}
+	case strings.HasPrefix(base, "brave"):
+		return []string{"brave"}
 	case strings.HasPrefix(base, "vivaldi"):
-		real = []string{"vivaldi", "vivaldi-bin"}
+		return []string{"vivaldi-bin", "vivaldi"}
 	case strings.HasPrefix(base, "microsoft-edge") || base == "msedge" || base == "edge":
-		real = []string{"msedge"}
-	case base == "chromium-browser":
-		real = []string{"chromium"}
-	case strings.HasPrefix(base, "firefox-"):
-		real = []string{"firefox"}
-	case strings.HasPrefix(base, "opera-"):
-		real = []string{"opera"}
-	case base == "zen" || strings.HasPrefix(base, "zen-browser") || strings.HasPrefix(base, "zen-"):
-		real = []string{"zen"}
+		return []string{"msedge"}
+	case strings.HasPrefix(base, "chromium"):
+		return []string{"chromium"}
+	case strings.HasPrefix(base, "firefox"):
+		return []string{"firefox"}
+	case base == "opera" || strings.HasPrefix(base, "opera-"):
+		return []string{"opera"}
+	case base == "zen" || strings.HasPrefix(base, "zen-"):
+		return []string{"zen"}
 	case strings.HasPrefix(base, "thorium"):
-		real = []string{"thorium"}
+		return []string{"thorium"}
 	case strings.HasPrefix(base, "librewolf"):
-		real = []string{"librewolf"}
+		return []string{"librewolf"}
+	case strings.HasPrefix(base, "epiphany"):
+		return []string{"epiphany"}
+	case strings.HasPrefix(base, "falkon"):
+		return []string{"falkon"}
+	case strings.HasPrefix(base, "qutebrowser"):
+		return []string{"qutebrowser"}
+	case strings.HasPrefix(base, "waterfox"):
+		return []string{"waterfox"}
+	case strings.HasPrefix(base, "floorp"):
+		return []string{"floorp"}
+	case strings.HasPrefix(base, "palemoon"):
+		return []string{"palemoon"}
+	case strings.HasPrefix(base, "tor-browser") || strings.HasPrefix(base, "torbrowser"):
+		return []string{"torbrowser"}
+	case strings.HasPrefix(base, "midori"):
+		return []string{"midori"}
+	case strings.HasPrefix(base, "konqueror"):
+		return []string{"konqueror"}
+	case strings.HasPrefix(base, "seamonkey"):
+		return []string{"seamonkey"}
+	case base == "telegram" || base == "telegram-desktop":
+		return []string{"telegramdesktop", "telegram"}
+	case base == "signal" || base == "signal-desktop":
+		return []string{"signal-desktop", "signal"}
 	}
-	out := []string{base}
-	for _, r := range real {
-		if r != base {
-			out = append(out, r)
+	for _, suf := range []string{"-developer-edition", "-stable", "-beta", "-dev", "-nightly", "-esr", "-snapshot", "-bin", "-browser"} {
+		if strings.HasSuffix(base, suf) && len(base) > len(suf) {
+			return launchWrapperExpect(strings.TrimSuffix(base, suf))
 		}
 	}
-	return out
+	return []string{base}
 }
 
 // launchFirstNonOption returns the first non-flag token.
@@ -667,6 +865,7 @@ var launchFlatpakFlagOptions = map[string]bool{
 // unverified, never a guessed token that reads as died).
 func launchFlatpakExpect(args []string) []string {
 	var command, appID string
+	commandSet := false
 	for i := 0; i < len(args) && appID == ""; i++ {
 		tok := args[i]
 		switch {
@@ -675,8 +874,9 @@ func launchFlatpakExpect(args []string) []string {
 				appID = args[i+1]
 			}
 		case strings.HasPrefix(tok, "--command="):
-			command = strings.TrimPrefix(tok, "--command=")
+			command, commandSet = strings.TrimPrefix(tok, "--command="), true
 		case tok == "--command":
+			commandSet = true
 			if i+1 < len(args) {
 				command = args[i+1]
 				i++
@@ -695,8 +895,15 @@ func launchFlatpakExpect(args []string) []string {
 			appID = tok
 		}
 	}
-	if command != "" {
-		return launchWrapperExpect(command)
+	if commandSet {
+		// --command names the real binary; an empty command
+		// (either form) is unknown, never the app-id guess.
+		// A command with arguments: first field is the binary.
+		fields := strings.Fields(command)
+		if len(fields) == 0 {
+			return nil
+		}
+		return launchWrapperExpect(fields[0])
 	}
 	if appID != "" {
 		return launchFlatpakIDExpect(appID)
@@ -735,6 +942,75 @@ func launchFlatpakIDExpect(id string) []string {
 		}
 	}
 	return launchWrapperExpect(name)
+}
+
+// launchMergeExpect dedupes expect token lists, order kept.
+func launchMergeExpect(lists ...[]string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, l := range lists {
+		for _, tok := range l {
+			if tok != "" && !seen[tok] {
+				seen[tok] = true
+				out = append(out, tok)
+			}
+		}
+	}
+	return out
+}
+
+// Generic entry id/name words that name no process: deriving
+// an expect token from them could match an unrelated baseline
+// process and stop the chain on a false "already running".
+var launchGenericEntryTokens = map[string]bool{
+	"handler": true, "browser": true, "web": true,
+	"default": true, "application": true, "app": true,
+	"client": true, "desktop": true, "stable": true,
+	"launcher": true, "open": true, "opener": true,
+	"internet": true, "gnome": true, "kde": true,
+	"webbrowser": true, "defaultbrowser": true,
+	"internetbrowser": true,
+}
+
+// launchEntryExpect derives process tokens from a desktop
+// entry itself — its id (org.gnome.Epiphany→epiphany,
+// google-chrome→chrome, snap firefox_firefox→firefox) and
+// its Name concatenated (Pale Moon→palemoon, Opera→opera) —
+// independent of the Exec line. This is what recognises the
+// real app when the Exec is a delegate (xdg-open %U) or a
+// hand-off wrapper: without it, an already-running browser
+// outside the hardcoded list read as "died" and the fallback
+// chain multi-launched (20 methods in the Opera probe).
+func launchEntryExpect(e launchDesktopEntry) []string {
+	var out []string
+	if id := strings.Split(e.ID, "_")[0]; id != "" {
+		for _, tok := range launchFlatpakIDExpect(id) {
+			if !launchGenericEntryTokens[tok] {
+				out = append(out, tok)
+			}
+		}
+	}
+	var name strings.Builder
+	for _, r := range strings.ToLower(e.Name) {
+		if ('a' <= r && r <= 'z') || ('0' <= r && r <= '9') {
+			name.WriteRune(r)
+		}
+	}
+	if n := name.String(); len(n) >= 3 && !launchGenericEntryTokens[n] {
+		out = launchMergeExpect(out, launchWrapperExpect(n))
+	}
+	return out
+}
+
+// launchEntryCandidateExpect: Exec-derived tokens merged with
+// entry-derived ones. A delegate Exec contributes nothing
+// (its pid/process is never the app); the entry names the app.
+func launchEntryCandidateExpect(e launchDesktopEntry) []string {
+	expect := launchExpectForExec(e.Exec)
+	if launchIsDelegateExec(e.Exec) {
+		expect = nil
+	}
+	return launchMergeExpect(expect, launchEntryExpect(e))
 }
 
 // launchIsSnapCmd reports whether a command line is a snap app:
@@ -820,6 +1096,15 @@ func (t *launchTool) handlerCandidate(e launchDesktopEntry, arg string, bind, ho
 	if delegate {
 		expect = fallbackExpect
 	}
+	if len(expect) > 0 || !delegate {
+		// The entry names the real app even when the Exec is
+		// a delegate/wrapper or its expect is underivable
+		// (env -S, launcher): merge its tokens so an
+		// already-running app is recognised, not read as
+		// died. A nil expect from a file delegate (fallback
+		// nil) stays nil — unverified-stop, never a guess.
+		expect = launchMergeExpect(expect, launchEntryExpect(e))
+	}
 	return t.maybeScope(launchCandidate{mode: "default handler " + e.ID, cmd: cmd,
 		args:   append(append([]string{}, e.Exec[1:]...), arg),
 		expect: expect, bind: bind, hostBind: hostBind, requireHost: requireHost, note: e.Name, snap: e.Snap, delegate: delegate})
@@ -884,13 +1169,20 @@ func (t *launchTool) urlCandidates(ctx context.Context, raw string) []launchCand
 	hostBind := launchHostBind(raw)
 	if e, ok := t.defaultHandler(ctx, "xdg-settings", "get", "default-web-browser"); ok {
 		note = e.Name
-		if exp := launchExpectForExec(e.Exec); len(exp) > 0 {
+		if launchIsDelegateExec(e.Exec) {
+			// Delegate Exec: the entry (id/name) names the
+			// browser; the wide list is only a backstop for
+			// an entry that does not. Either way an
+			// already-running Opera/Epiphany/… is recognised
+			// instead of reading as died and multi-launching.
+			expect = launchMergeExpect(launchEntryExpect(e), launchBrowserNames)
+		} else if exp := launchEntryCandidateExpect(e); len(exp) > 0 {
 			expect = exp
 		}
-		out = append(out, t.handlerCandidate(e, raw, nil, hostBind, true, launchBrowserNames))
+		out = append(out, t.handlerCandidate(e, raw, nil, hostBind, true, expect))
 	}
 	out = append(out, t.delegateCandidates(raw, expect, expect, hostBind, true, note)...)
-	for _, name := range []string{"google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "firefox", "brave-browser", "brave-browser-stable", "vivaldi", "vivaldi-stable", "microsoft-edge", "microsoft-edge-stable", "zen-browser", "zen", "thorium-browser", "thorium", "librewolf"} {
+	for _, name := range []string{"google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "firefox", "brave-browser", "brave-browser-stable", "vivaldi", "vivaldi-stable", "microsoft-edge", "microsoft-edge-stable", "zen-browser", "zen", "thorium-browser", "thorium", "librewolf", "opera", "epiphany", "falkon", "qutebrowser", "waterfox", "floorp", "palemoon", "midori", "konqueror", "seamonkey"} {
 		if p, err := t.lookPath(name); err == nil {
 			exp := launchWrapperExpect(name)
 			out = append(out, t.maybeScope(launchCandidate{mode: "browser " + name, cmd: p, args: []string{raw}, expect: exp, bind: exp, hostBind: hostBind, requireHost: true}))
@@ -935,13 +1227,33 @@ func (t *launchTool) fileCandidates(ctx context.Context, path string) []launchCa
 	var out []launchCandidate
 	if mime != "" {
 		if e, ok := t.defaultHandler(ctx, "xdg-mime", "query", "default", mime); ok {
-			expect, note = launchExpectForExec(e.Exec), e.Name
+			note = e.Name
+			if !launchIsDelegateExec(e.Exec) {
+				expect = launchEntryCandidateExpect(e)
+			}
 			out = append(out, t.handlerCandidate(e, resolved, bind, nil, false, nil))
 		}
 	}
-	out = append(out, t.delegateCandidates(resolved, expect, bind, nil, false, note)...)
+	// A generic/short file name alone binds unrelated windows:
+	// it must appear together with a handler token. With no
+	// handler token known, no window bind at all (honest).
+	var bindAlso []string
+	if launchFileBindWeak(bind[0]) {
+		bindAlso = launchMergeExpect(expect, []string{note})
+		if len(bindAlso) == 0 {
+			bind = nil
+		}
+	}
+	for i := range out {
+		out[i].bindAlso = bindAlso
+	}
+	delegates := t.delegateCandidates(resolved, expect, bind, nil, false, note)
+	for i := range delegates {
+		delegates[i].bindAlso = bindAlso
+	}
+	out = append(out, delegates...)
 	return append(out, launchCandidate{mode: "shell nohup", script: launchShellScript("xdg-open", []string{resolved}),
-		expect: expect, bind: bind, note: note, delegate: true})
+		expect: expect, bind: bind, bindAlso: bindAlso, note: note, delegate: true})
 }
 
 // launchBinaryCandidate: a helper binary (xdg-open & co) is a
@@ -998,28 +1310,37 @@ func (t *launchTool) appCandidates(ctx context.Context, target string, extra []s
 			}
 		}
 		args := append(append([]string{}, e.Exec[1:]...), extra...)
-		expect := launchExpectForExec(e.Exec)
+		// Hand-off Exec: expect the app named by the entry
+		// (org.mozilla.firefox→firefox), never the helper.
+		expect := launchEntryCandidateExpect(e)
 		delegate := launchIsDelegateExec(e.Exec)
-		if delegate {
-			// Hand-off Exec: expect the app named by the entry
-			// id (org.mozilla.firefox→firefox), never the helper.
-			expect = launchFlatpakIDExpect(strings.Split(e.ID, "_")[0])
-		}
 		out = append(out, t.maybeScope(launchCandidate{mode: "desktop entry " + e.ID, cmd: cmd, args: args, expect: expect, note: e.Name, snap: e.Snap, delegate: delegate}))
 	}
 	if len(entries) > 0 {
 		if p, err := t.lookPath("gtk-launch"); err == nil {
-			out = append(out, t.maybeScope(launchCandidate{mode: "gtk-launch", cmd: p, args: []string{entries[0].ID}, expect: launchExpectForExec(entries[0].Exec), note: entries[0].Name, snap: entries[0].Snap, delegate: true}))
+			out = append(out, t.maybeScope(launchCandidate{mode: "gtk-launch", cmd: p, args: []string{entries[0].ID}, expect: launchEntryCandidateExpect(entries[0]), note: entries[0].Name, snap: entries[0].Snap, delegate: true}))
 		}
 	}
 	if p, err := t.lookPath("flatpak"); err == nil {
 		if id := t.flatpakAppID(ctx, target); id != "" {
-			out = append(out, launchCandidate{mode: "flatpak run " + id, cmd: p, args: append([]string{"run", id}, extra...), expect: launchFlatpakIDExpect(id)})
+			// Merge entry/target tokens: the id-derived token
+			// alone misses real process names
+			// (org.gnome.TextEditor->texteditor vs
+			// gnome-text-editor), reading already-running as died.
+			exp := launchMergeExpect(launchFlatpakIDExpect(id), launchWrapperExpect(target))
+			if len(entries) > 0 {
+				exp = launchMergeExpect(exp, launchEntryExpect(entries[0]))
+			}
+			out = append(out, launchCandidate{mode: "flatpak run " + id, cmd: p, args: append([]string{"run", id}, extra...), expect: exp})
 		}
 	}
 	if p, err := t.lookPath("snap"); err == nil {
 		if name := t.snapName(ctx, target); name != "" {
-			out = append(out, t.maybeScope(launchCandidate{mode: "snap run " + name, cmd: p, args: append([]string{"run", name}, extra...), expect: launchWrapperExpect(name), snap: true}))
+			exp := launchMergeExpect(launchWrapperExpect(name), launchWrapperExpect(target))
+			if len(entries) > 0 {
+				exp = launchMergeExpect(exp, launchEntryExpect(entries[0]))
+			}
+			out = append(out, t.maybeScope(launchCandidate{mode: "snap run " + name, cmd: p, args: append([]string{"run", name}, extra...), expect: exp, snap: true}))
 		}
 	}
 	if p, err := t.lookPath(target); err == nil {
@@ -1055,23 +1376,37 @@ type launchVerifyResult struct {
 	windowUnbound string // a new title that does not bind to this app
 }
 
+// Pid evidence modes for verify.
+type launchPIDMode int
+
+const (
+	launchPIDNone    launchPIDMode = iota // delegate: pid proves nothing
+	launchPIDTrust                        // direct app/scope/nohup pid sustained = evidence
+	launchPIDWrapper                      // wrapper pid sustained = unverified stop only
+)
+
 // verify polls the started pid and /proc for up to wait. Process
-// evidence (pid alive, or a new process matching an expect
-// token) must still hold after a settle period — half the wait,
-// capped at 600ms — so a wrapper that exits immediately (snap,
-// xdg-open) is not "running". Evidence first seen at the
-// deadline edge is not sustained: polling extends up to one
-// settle period past the deadline to prove it, or it does not
-// count. A matching process that was already in the baseline is
-// "already running": unverified, not died, and not proof this
-// launch opened anything new.
+// evidence (trusted pid alive, or a new process whose effective
+// program matches an expect token) must hold for the SAME
+// identity (pid+cmdline) after a settle period — half the wait,
+// capped at 600ms — so a wrapper that exits immediately, an
+// identity swap, or a reused pid is not "running". Evidence
+// first seen at the deadline edge is not sustained: polling
+// extends up to one settle period past the deadline to prove
+// it, or it does not count. A matching process already in the
+// baseline (same pid AND cmdline) is "already running":
+// unverified, not died, and not proof this launch opened
+// anything. A wrapper pid sustained to the deadline with no
+// app process is unverified-stop, never verified and never
+// died (no false claim, no repeat open).
 //
 // Window evidence needs a successful baseline scan AND a new
-// title bound to this app (bind tokens); an unbound new title
-// is reported as such and grants no claim. The window scan
-// grace-polls briefly past the process check, because a snap
-// window can appear after the process evidence settles.
-func (t *launchTool) verify(pid int, expect, bind, hostBind []string, requireHost bool, baseline []launchProc, baseWindows []string, baseWindowsOK bool, wait time.Duration) launchVerifyResult {
+// title bound to this app (bind tokens, plus bindAlso when
+// set); an unbound new title is reported as such and grants no
+// claim. The window scan grace-polls briefly past the process
+// check, because a snap window can appear after the process
+// evidence settles.
+func (t *launchTool) verify(pid int, pidMode launchPIDMode, expect, bind, bindAlso, hostBind []string, requireHost bool, baseline []launchProc, baseWindows []string, baseWindowsOK bool, wait time.Duration) launchVerifyResult {
 	res := launchVerifyResult{state: launchUnverified}
 	if wait <= 0 {
 		return res
@@ -1082,31 +1417,84 @@ func (t *launchTool) verify(pid int, expect, bind, hostBind []string, requireHos
 	}
 	deadline := t.now().Add(wait)
 	hardDeadline := deadline.Add(settle)
-	basePIDs := make(map[int]bool, len(baseline))
+	baseIdentity := make(map[int]string, len(baseline))
 	baseMatch := false
 	for _, p := range baseline {
-		basePIDs[p.PID] = true
+		baseIdentity[p.PID] = p.Cmd
 		if launchProcMatches(p, expect) {
 			baseMatch = true
 		}
 	}
 	var firstSeen time.Time
+	pinned := ""      // identity of the evidence being sustained
+	pidIdentity := "" // last cmdline seen for the started pid
+	pidDistrust := false
+	var wrapperFirst time.Time
+	wrapperIdentity := ""
 	for {
-		who := ""
-		if pid > 0 && t.pidAlive(pid) {
-			who = fmt.Sprintf("pid %d", pid)
-		} else {
-			for _, p := range t.procScan() {
-				if basePIDs[p.PID] {
-					continue
-				}
-				if tok, ok := launchProcMatchToken(p, expect); ok {
-					who = fmt.Sprintf("%q (pid %d)", tok, p.PID)
-					break
+		procs := t.procScan()
+		byPID := make(map[int]launchProc, len(procs))
+		for _, p := range procs {
+			byPID[p.PID] = p
+		}
+		now := t.now()
+		type evidence struct{ who, identity string }
+		var cands []evidence
+		// New matching process (not baseline identity).
+		for _, p := range procs {
+			if cmd, ok := baseIdentity[p.PID]; ok && cmd == p.Cmd {
+				continue
+			}
+			if p.PID == pid && pidDistrust {
+				continue
+			}
+			if tok, ok := launchProcMatchToken(p, expect); ok {
+				cands = append(cands, evidence{fmt.Sprintf("%q (pid %d)", tok, p.PID), fmt.Sprintf("%d\x00%s", p.PID, p.Cmd)})
+			}
+		}
+		wrapperAlive := false
+		if pid > 0 && pidMode != launchPIDNone && t.pidAlive(pid) {
+			identity := fmt.Sprintf("%d\x00", pid)
+			if p, ok := byPID[pid]; ok {
+				identity = fmt.Sprintf("%d\x00%s", pid, p.Cmd)
+			}
+			if pidIdentity != "" && identity != pidIdentity && !strings.HasSuffix(pidIdentity, "\x00") {
+				// Started pid changed cmdline identity: pid
+				// reuse (or self-exec). Its liveness no longer
+				// proves anything; a matching app process in
+				// the scan still can.
+				pidDistrust = true
+			}
+			pidIdentity = identity
+			if !pidDistrust {
+				if pidMode == launchPIDTrust {
+					cands = append(cands, evidence{fmt.Sprintf("pid %d", pid), identity})
+				} else {
+					wrapperAlive = true
+					if wrapperIdentity != identity {
+						wrapperIdentity = identity
+						wrapperFirst = now
+					}
 				}
 			}
 		}
-		now := t.now()
+		if !wrapperAlive {
+			wrapperIdentity = ""
+			wrapperFirst = time.Time{}
+		}
+		who := ""
+		for _, c := range cands {
+			if c.identity == pinned {
+				who = c.who
+				break
+			}
+		}
+		if who == "" && len(cands) > 0 {
+			// New identity: settle clock restarts for it.
+			pinned = cands[0].identity
+			who = cands[0].who
+			firstSeen = now
+		}
 		if who != "" {
 			if firstSeen.IsZero() {
 				firstSeen = now
@@ -1120,9 +1508,11 @@ func (t *launchTool) verify(pid int, expect, bind, hostBind []string, requireHos
 				break // seen, but never sustained: unverified
 			}
 		} else {
+			pinned = ""
 			firstSeen = time.Time{}
 			if !now.Before(deadline) {
-				if len(expect) > 0 && !baseMatch {
+				wrapperSustained := wrapperAlive && !wrapperFirst.IsZero() && now.Sub(wrapperFirst) >= settle
+				if len(expect) > 0 && !baseMatch && !wrapperSustained {
 					res.state = launchDied
 				}
 				break
@@ -1143,7 +1533,7 @@ func (t *launchTool) verify(pid int, expect, bind, hostBind []string, requireHos
 		}
 		res.windowChecked = true
 		for _, title := range launchNewWindowTitles(baseWindows, titles) {
-			if launchWindowBinds(title, bind, hostBind, requireHost) {
+			if launchWindowBinds(title, bind, bindAlso, hostBind, requireHost) {
 				res.windowTitle = title
 				return res
 			}
@@ -1158,6 +1548,88 @@ func (t *launchTool) verify(pid int, expect, bind, hostBind []string, requireHos
 	}
 }
 
+// Generic/common words that cannot bind a window alone: any
+// unrelated new window may carry one ("Files - Something").
+var launchGenericBindTokens = map[string]bool{
+	"files": true, "file": true, "settings": true, "terminal": true,
+	"code": true, "notes": true, "note": true, "music": true,
+	"video": true, "videos": true, "photos": true, "photo": true,
+	"pictures": true, "documents": true, "document": true,
+	"home": true, "downloads": true, "download": true, "desktop": true,
+	"browser": true, "mail": true, "calendar": true, "maps": true,
+	"map": true, "weather": true, "clock": true, "calculator": true,
+	"camera": true, "gallery": true, "store": true, "news": true,
+	"chat": true, "messages": true, "contacts": true, "help": true,
+	"about": true, "search": true, "login": true, "account": true,
+	"profile": true, "dashboard": true, "editor": true, "viewer": true,
+	"player": true, "manager": true, "explorer": true, "finder": true,
+	"app": true, "application": true, "client": true, "web": true,
+	"internet": true, "cloud": true, "drive": true, "system": true,
+	"control": true, "panel": true, "center": true, "centre": true,
+	"main": true, "index": true, "default": true, "general": true,
+	"options": true, "preferences": true, "properties": true,
+	"info": true, "status": true, "monitor": true, "tasks": true,
+	"library": true, "media": true, "games": true, "tools": true,
+	"office": true, "data": true, "report": true, "untitled": true,
+	"new": true, "open": true, "save": true, "print": true,
+	"test": true, "demo": true, "sample": true, "example": true,
+	"tmp": true, "temp": true, "backup": true, "archive": true,
+	"software": true, "update": true, "updates": true, "user": true,
+	"users": true, "admin": true, "root": true, "work": true,
+	"personal": true, "shared": true, "public": true, "private": true,
+}
+
+func launchBindTokenWeak(tok string) bool {
+	joined := strings.Join(launchTitleWords(tok), "")
+	return len(joined) < 4 || launchGenericBindTokens[joined]
+}
+
+// launchFileBindWeak: a generic/short file stem (notes.txt,
+// Downloads, a.txt) cannot bind a window alone.
+func launchFileBindWeak(name string) bool {
+	stem := strings.TrimSuffix(name, filepath.Ext(name))
+	joined := strings.Join(launchTitleWords(stem), "")
+	return len(joined) < 5 || launchGenericBindTokens[joined]
+}
+
+// launchBindTokens resolves a candidate's window bind: strong
+// (distinctive) tokens bind alone; weak-only tokens need two
+// independent groups disjoint in the title, else no bind. URL
+// launches keep host+bind two-factor as before. An explicit
+// bindAlso (generic file name + handler) is kept as set.
+func launchBindTokens(c launchCandidate) (bind, bindAlso []string) {
+	bind = c.bind
+	if len(bind) == 0 {
+		bind = c.expect
+	}
+	if c.note != "" && len(c.bindAlso) == 0 {
+		bind = append(append([]string{}, bind...), c.note)
+	}
+	if c.requireHost || len(c.bindAlso) > 0 {
+		return bind, c.bindAlso
+	}
+	var strong, weak []string
+	seen := map[string]bool{}
+	for _, tok := range bind {
+		if tok == "" || seen[strings.ToLower(tok)] {
+			continue
+		}
+		seen[strings.ToLower(tok)] = true
+		if launchBindTokenWeak(tok) {
+			weak = append(weak, tok)
+		} else {
+			strong = append(strong, tok)
+		}
+	}
+	if len(strong) > 0 {
+		return strong, nil
+	}
+	if len(weak) >= 2 {
+		return weak[:1], weak[1:]
+	}
+	return nil, nil
+}
+
 // launchWindowBinds: a URL launch (requireHost) binds only
 // when the title carries BOTH the host label and a bind
 // (browser/handler) token as separate words — either alone
@@ -1166,27 +1638,67 @@ func (t *launchTool) verify(pid int, expect, bind, hostBind []string, requireHos
 // A host label that is part of a bind token (chrome/google in
 // google-chrome) must appear again outside the browser-name
 // phrase ("Chrome Web Store - Google Chrome"), so the browser
-// token alone never satisfies the host. No label (IP host)
-// binds nothing. Without requireHost, a bind token alone
-// binds (app/file).
-func launchWindowBinds(title string, bind, hostBind []string, requireHost bool) bool {
+// token alone never satisfies the host. A common/short host
+// label (mail, google, x) binds only as a whole title segment
+// ("Mail - Chrome", not "Mail settings - Chrome"); a hyphen
+// label must appear hyphenated or joined, not as split words
+// ("My-Bank"/"MyBank", not "My Bank" for my-bank.com). No
+// label (IP host) binds nothing. Without requireHost, bind
+// tokens bind, plus bindAlso disjoint when set (generic file
+// name + handler).
+func launchWindowBinds(title string, bind, bindAlso, hostBind []string, requireHost bool) bool {
+	words := launchTitleWords(title)
 	if !requireHost {
-		return launchTitleBinds(title, bind)
+		bindSpans := launchTitleMatchSpans(words, bind, 3)
+		if len(bindSpans) == 0 {
+			return false
+		}
+		if len(bindAlso) == 0 {
+			return true
+		}
+		for _, a := range launchTitleMatchSpans(words, bindAlso, 3) {
+			for _, b := range bindSpans {
+				if a[1] <= b[0] || b[1] <= a[0] {
+					return true
+				}
+			}
+		}
+		return false
 	}
 	if len(hostBind) == 0 {
 		return false
 	}
-	words := launchTitleWords(title)
-	hostSpans := launchTitleMatchSpans(words, hostBind, 1)
+	hostSpans := launchHostTitleSpans(title, words, hostBind[0])
 	bindSpans := launchTitleMatchSpans(words, bind, 3)
 	if len(hostSpans) == 0 || len(bindSpans) == 0 {
 		return false
 	}
 	hostWord := strings.Join(launchTitleWords(hostBind[0]), "")
 	for _, tok := range bind {
+		if strings.Join(launchTitleWords(tok), "") == hostWord {
+			continue // the token IS the host word, not a phrase containing it
+		}
 		for _, w := range launchTitleWords(tok) {
-			if w == hostWord && len(hostSpans) < 2 {
-				return false // host word only inside the browser name
+			if w != hostWord {
+				continue
+			}
+			// Host word is part of this phrase token: it must
+			// also appear outside that phrase's spans (not
+			// counting spans of the bare host token itself).
+			outside := false
+			for _, h := range hostSpans {
+				overlap := false
+				for _, b := range launchTitleMatchSpans(words, []string{tok}, 3) {
+					if h[0] < b[1] && b[0] < h[1] {
+						overlap = true
+					}
+				}
+				if !overlap {
+					outside = true
+				}
+			}
+			if !outside {
+				return false
 			}
 		}
 	}
@@ -1198,6 +1710,76 @@ func launchWindowBinds(title string, bind, hostBind []string, requireHost bool) 
 		}
 	}
 	return false
+}
+
+// Common host labels that appear in unrelated page titles:
+// they bind only as a whole title segment. Distinctive labels
+// (bbc, example, stackoverflow) keep word-span matching.
+var launchCommonHostLabels = map[string]bool{
+	"mail": true, "news": true, "home": true, "search": true,
+	"login": true, "account": true, "google": true, "youtube": true,
+	"facebook": true, "web": true, "online": true, "site": true,
+	"page": true, "blog": true, "shop": true, "store": true,
+	"video": true, "videos": true, "music": true, "maps": true,
+	"drive": true, "docs": true, "cloud": true, "app": true,
+	"apps": true, "api": true, "www": true, "free": true,
+	"top": true, "best": true, "world": true, "life": true,
+	"today": true, "times": true, "post": true, "press": true,
+	"media": true, "info": true, "help": true, "about": true,
+	"contact": true, "support": true, "download": true,
+	"downloads": true, "files": true, "file": true,
+	"documents": true, "photos": true, "calendar": true,
+	"weather": true, "chat": true, "messages": true,
+	"settings": true, "profile": true, "dashboard": true,
+	"admin": true, "user": true, "users": true, "work": true,
+	"personal": true, "shared": true, "public": true,
+	"private": true, "data": true, "report": true, "live": true,
+	"play": true, "watch": true, "read": true, "learn": true,
+}
+
+// launchHostTitleSpans: where the host label appears in the
+// title under the common/hyphen rules above.
+func launchHostTitleSpans(title string, words []string, label string) [][2]int {
+	label = strings.ToLower(label)
+	joined := strings.Join(launchTitleWords(label), "")
+	if strings.Contains(label, "-") {
+		// Hyphenated or single joined word in the raw title;
+		// split words ("My Bank") do not count.
+		var spans [][2]int
+		wordIdx := 0
+		for _, field := range strings.Fields(strings.ToLower(title)) {
+			fw := launchTitleWords(field)
+			trimmed := strings.Trim(field, ".,:;!?()[]{}\"'")
+			if trimmed == label || (len(fw) == 1 && fw[0] == joined) {
+				spans = append(spans, [2]int{wordIdx, wordIdx + len(fw)})
+			}
+			wordIdx += len(fw)
+		}
+		return spans
+	}
+	if len(joined) <= 2 || launchCommonHostLabels[joined] {
+		// Common/short label: whole title segment only
+		// (segments split on - — – | · :), segment words
+		// joined == label.
+		var spans [][2]int
+		segments := strings.FieldsFunc(title, func(r rune) bool {
+			switch r {
+			case '-', '—', '–', '|', '·', ':':
+				return true
+			}
+			return false
+		})
+		wordIdx := 0
+		for _, seg := range segments {
+			sw := launchTitleWords(seg)
+			if strings.Join(sw, "") == joined && len(sw) > 0 {
+				spans = append(spans, [2]int{wordIdx, wordIdx + len(sw)})
+			}
+			wordIdx += len(sw)
+		}
+		return spans
+	}
+	return launchTitleMatchSpans(words, []string{label}, 1)
 }
 
 // launchTitleMatchSpans returns every [start,end) word span
@@ -1241,27 +1823,55 @@ func launchTitleWords(s string) []string {
 }
 
 // launchProcMatchToken matches an expect token against a
-// process command line by token, not substring: the token is a
-// whole argv field, a field's basename, a path component, or a
-// dotted-id suffix ("gio" does not match "legion", "firefox"
-// does not match "firefox-helper" but matches the snap path
-// /snap/firefox/<rev>/usr/lib/firefox/firefox).
+// process's effective program only — argv0 basename, dotted
+// suffix, or argv0 path component; env/launcher/shell inner
+// command; snap/flatpak run derived expect; interpreter
+// script basename. Arguments mentioning the token never match
+// (grep -r firefox, vim ~/firefox/notes are not Firefox).
 func launchProcMatchToken(p launchProc, expect []string) (string, bool) {
-	for _, tok := range expect {
-		if tok == "" {
-			continue
-		}
-		lt := strings.ToLower(tok)
-		for _, field := range strings.Fields(p.Cmd) {
-			lf := strings.ToLower(field)
-			base := lf
-			if i := strings.LastIndex(lf, "/"); i >= 0 {
-				base = lf[i+1:]
+	if len(expect) == 0 {
+		return "", false
+	}
+	prog := launchEffectiveProgram(strings.Fields(p.Cmd))
+	if len(prog) == 0 {
+		return "", false
+	}
+	base := strings.ToLower(filepath.Base(prog[0]))
+	if (base == "snap" || base == "flatpak") && len(prog) > 1 && prog[1] == "run" {
+		derived := launchExpectForExec(prog)
+		for _, tok := range expect {
+			for _, d := range derived {
+				if strings.EqualFold(tok, d) {
+					return tok, true
+				}
 			}
-			if base == lt || strings.HasSuffix(base, "."+lt) || strings.Contains(lf, "/"+lt+"/") {
+		}
+		return "", false
+	}
+	if launchLauncherPrograms[base] || launchIsShell(base) {
+		inner := launchLauncherInner(prog)
+		if len(inner) == 0 {
+			return "", false
+		}
+		return launchProcMatchToken(launchProc{PID: p.PID, Cmd: strings.Join(inner, " ")}, expect)
+	}
+	matchName := func(name, path string) (string, bool) {
+		for _, tok := range expect {
+			if tok == "" {
+				continue
+			}
+			lt := strings.ToLower(tok)
+			if name == lt || strings.HasSuffix(name, "."+lt) || strings.Contains(path, "/"+lt+"/") {
 				return tok, true
 			}
 		}
+		return "", false
+	}
+	if tok, ok := matchName(base, strings.ToLower(prog[0])); ok {
+		return tok, true
+	}
+	if launchIsInterpreter(base) && len(prog) > 1 && !strings.HasPrefix(prog[1], "-") {
+		return matchName(strings.ToLower(filepath.Base(prog[1])), "")
 	}
 	return "", false
 }
