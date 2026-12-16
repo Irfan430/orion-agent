@@ -39,7 +39,11 @@
 // daemon's credentials do not — the browser auto fallback
 // reaches a real chrome/firefox through this path, so an
 // unscrubbed env here reopens audit P1-3); nothing is launched
-// with a model-supplied environment.
+// with a model-supplied environment. When Orion itself runs
+// outside the desktop session (CLI over SSH/systemd), missing
+// session vars are recovered from the user's runtime dir
+// (launchEnv/fillSessionEnv); with no session to recover, GUI
+// kinds fail fast instead of walking the chain unverifiably.
 //
 // Verification: a pid alive at the first instant proves nothing
 // (snap wrappers and xdg-open exit immediately — 2026-12-15 the
@@ -118,6 +122,12 @@ type launchTool struct {
 	now        func() time.Time
 	runQuery   func(ctx context.Context, name string, args ...string) (string, error)
 	getenv     func(string) string
+	// sessionEnv reports the effective graphical-session state
+	// after recovery (see fillSessionEnv): whether a display is
+	// reachable at all, and which vars had to be recovered
+	// because Orion's own environment lacked them (CLI run
+	// outside the desktop session).
+	sessionEnv func() launchSessionState
 }
 
 type launchProc struct {
@@ -138,6 +148,7 @@ func newLaunchTool() *launchTool {
 		now:        time.Now,
 		runQuery:   launchRunQuery,
 		getenv:     os.Getenv,
+		sessionEnv: func() launchSessionState { _, st := launchEnv(); return st },
 	}
 	lt.windowScan = lt.scanWindowTitles
 	return lt
@@ -166,6 +177,158 @@ func (t *launchTool) scanWindowTitles() ([]string, bool) {
 		}
 	}
 	return titles, true
+}
+
+// launchSessionState is the effective graphical-session state
+// for a launch: display reachable (DISPLAY or WAYLAND_DISPLAY
+// present after recovery) and the vars recovery had to supply.
+type launchSessionState struct {
+	display   bool
+	recovered []string
+}
+
+// launchSessionProbe abstracts the filesystem facts session-env
+// recovery reads, so the fill logic is testable without a real
+// desktop session.
+type launchSessionProbe struct {
+	uid     int
+	home    string
+	stat    func(string) (os.FileMode, bool)
+	readDir func(string) []string
+}
+
+func realLaunchSessionProbe() launchSessionProbe {
+	home, _ := os.UserHomeDir()
+	return launchSessionProbe{
+		uid:  os.Getuid(),
+		home: home,
+		stat: func(p string) (os.FileMode, bool) {
+			fi, err := os.Stat(p)
+			if err != nil {
+				return 0, false
+			}
+			return fi.Mode(), true
+		},
+		readDir: func(p string) []string {
+			ents, err := os.ReadDir(p)
+			if err != nil {
+				return nil
+			}
+			names := make([]string, 0, len(ents))
+			for _, e := range ents {
+				names = append(names, e.Name())
+			}
+			return names
+		},
+	}
+}
+
+// launchEnv is the environment every launch child and query
+// helper runs with: the scrubbed daemon env (audit P1-3) with
+// missing graphical-session vars recovered from the user's own
+// runtime dir. A CLI run outside the desktop session (SSH,
+// systemd, nohup) otherwise hands the handler and the wmctrl
+// window scan an env with no display and no session bus, so
+// both the open and its verification fail however healthy the
+// desktop is (CLI Downloads verify FAIL, 2026-12-16).
+func launchEnv() ([]string, launchSessionState) {
+	env, recovered := fillSessionEnv(scrubEnv(), realLaunchSessionProbe())
+	st := launchSessionState{recovered: recovered}
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "DISPLAY=") || strings.HasPrefix(kv, "WAYLAND_DISPLAY=") {
+			st.display = true
+		}
+	}
+	return env, st
+}
+
+// fillSessionEnv adds only allowlisted session vars that are
+// missing AND whose socket/file actually exists: the runtime
+// dir, its session bus and Wayland sockets, the lowest X11
+// socket, and an Xauthority file. A present var is never
+// overridden and nothing is invented without evidence; no
+// credential-shaped var is ever added.
+func fillSessionEnv(env []string, p launchSessionProbe) ([]string, []string) {
+	have := map[string]bool{}
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok && v != "" {
+			have[k] = true
+		}
+	}
+	out := append([]string{}, env...)
+	var recovered []string
+	add := func(k, v string) {
+		if have[k] || v == "" {
+			return
+		}
+		out = append(out, k+"="+v)
+		have[k] = true
+		recovered = append(recovered, k)
+	}
+	runtime := ""
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, "XDG_RUNTIME_DIR="); ok {
+			runtime = v
+		}
+	}
+	if runtime == "" && p.uid >= 0 {
+		cand := "/run/user/" + strconv.Itoa(p.uid)
+		if mode, ok := p.stat(cand); ok && mode.IsDir() {
+			runtime = cand
+			add("XDG_RUNTIME_DIR", runtime)
+		}
+	}
+	isSocket := func(path string) bool {
+		mode, ok := p.stat(path)
+		return ok && mode&os.ModeSocket != 0
+	}
+	if runtime != "" {
+		if isSocket(filepath.Join(runtime, "bus")) {
+			add("DBUS_SESSION_BUS_ADDRESS", "unix:path="+filepath.Join(runtime, "bus"))
+		}
+		names := p.readDir(runtime)
+		sort.Strings(names)
+		for _, name := range names {
+			if strings.HasPrefix(name, "wayland-") && !strings.HasSuffix(name, ".lock") &&
+				isSocket(filepath.Join(runtime, name)) {
+				add("WAYLAND_DISPLAY", name)
+				break
+			}
+		}
+	}
+	if !have["DISPLAY"] {
+		names := p.readDir("/tmp/.X11-unix")
+		sort.Strings(names)
+		for _, name := range names {
+			if len(name) > 1 && name[0] == 'X' && isSocket(filepath.Join("/tmp/.X11-unix", name)) {
+				if _, err := strconv.Atoi(name[1:]); err == nil {
+					add("DISPLAY", ":"+name[1:])
+					break
+				}
+			}
+		}
+	}
+	if have["DISPLAY"] && !have["XAUTHORITY"] {
+		if runtime != "" {
+			names := p.readDir(runtime)
+			sort.Strings(names)
+			for _, name := range names {
+				if strings.HasPrefix(name, "xauth_") {
+					if _, ok := p.stat(filepath.Join(runtime, name)); ok {
+						add("XAUTHORITY", filepath.Join(runtime, name))
+						break
+					}
+				}
+			}
+		}
+		if !have["XAUTHORITY"] && p.home != "" {
+			cand := filepath.Join(p.home, ".Xauthority")
+			if _, ok := p.stat(cand); ok {
+				add("XAUTHORITY", cand)
+			}
+		}
+	}
+	return out, recovered
 }
 
 func (t *launchTool) Name() string { return "launch" }
@@ -245,6 +408,21 @@ func (t *launchTool) launchTarget(ctx context.Context, kind, target string, extr
 		if _, err := t.stat(p); err != nil {
 			return "", fmt.Errorf("launch %q: file not found (%v) — next: check the path with file_list/file_read, then open it with kind=app and args=[<path>]; do not call launch again with the same target and kind", target, err)
 		}
+	}
+
+	// Session-env gate: a GUI open with no reachable display
+	// cannot succeed and cannot be verified — walking the
+	// fallback chain and then sending the model to
+	// screenshot/ground (which need the same env) is the token
+	// loop behind the CLI Downloads verify failures. Fail fast
+	// in one terminal message. kind=binary may be a headless
+	// program and is exempt.
+	sess := launchSessionState{display: true}
+	if t.sessionEnv != nil {
+		sess = t.sessionEnv()
+	}
+	if kind != "binary" && !sess.display {
+		return "", fmt.Errorf("launch %q: no graphical session environment — neither DISPLAY nor WAYLAND_DISPLAY is set for Orion and no desktop session was found to recover one from, so no window can open or be verified from here. do not retry this launch and do not check with screenshot, ground, wmctrl or shell probes: they need the same missing session env and will fail the same way. Tell the user plainly it could not be opened from this session; it needs Orion running inside the logged-in desktop session (or the desktop logged in first)", target)
 	}
 
 	t.mu.Lock()
@@ -358,6 +536,9 @@ func (t *launchTool) launchTarget(ctx context.Context, kind, target string, extr
 			fmt.Fprintf(&b, " (%s)", c.note)
 		}
 		b.WriteString(launchVerifyReport(v, waitMs))
+		if len(sess.recovered) > 0 {
+			fmt.Fprintf(&b, "; session env recovered from the desktop session (missing from Orion's own environment): %s", strings.Join(sess.recovered, ", "))
+		}
 		if len(fails) > 0 {
 			fmt.Fprintf(&b, "; skipped: %s", launchFormatFails(fails))
 		}
@@ -2294,7 +2475,7 @@ func launchShellScript(cmd string, args []string) string {
 // then returns; the started program is not waited on.
 func launchStartShell(ctx context.Context, script string) (int, error) {
 	c := exec.CommandContext(ctx, "/bin/sh", "-c", script)
-	c.Env = scrubEnv() // audit P1-3: no daemon credentials in the launched app (or its shell)
+	c.Env, _ = launchEnv() // scrubbed (audit P1-3) + recovered session env
 	out, err := c.Output()
 	if err != nil {
 		var ee *exec.ExitError
@@ -2341,7 +2522,8 @@ func launchStartDetached(cmd string, args []string, extraEnv []string) (int, err
 	// (full inheritance) and never os.Environ(). extraEnv is
 	// internal-only and appended after, so an explicit override
 	// wins over the scrubbed base.
-	c.Env = append(scrubEnv(), extraEnv...)
+	base, _ := launchEnv() // scrubbed (audit P1-3) + recovered session env
+	c.Env = append(base, extraEnv...)
 	if err := c.Start(); err != nil {
 		return 0, err
 	}
@@ -2396,7 +2578,7 @@ func launchRunQuery(ctx context.Context, name string, args ...string) (string, e
 		return "", err
 	}
 	c := exec.CommandContext(ctx, path, args...)
-	c.Env = scrubEnv() // audit P1-3: query helpers get no daemon credentials either
+	c.Env, _ = launchEnv() // scrubbed (audit P1-3) + session env, so wmctrl can reach the display
 	out, err := c.Output()
 	return string(out), err
 }

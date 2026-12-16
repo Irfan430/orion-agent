@@ -36,6 +36,9 @@ func launchTestTool() *launchTool {
 		return "", errors.New("no query in this test")
 	}
 	lt.windowScan = func() ([]string, bool) { return nil, false }
+	// Hermetic session: a display is reachable unless a test
+	// overrides this seam (the VM/CI env has none).
+	lt.sessionEnv = func() launchSessionState { return launchSessionState{display: true} }
 	lt.getenv = func(k string) string {
 		switch k {
 		case "XDG_DATA_HOME":
