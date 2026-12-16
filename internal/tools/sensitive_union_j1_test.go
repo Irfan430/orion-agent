@@ -185,6 +185,17 @@ func TestGroundPostCaptureKWinSensitiveRefuses(t *testing.T) {
 	if len(res.Images) != 0 {
 		t.Errorf("refusal returned %d image(s) — the capture must be discarded", len(res.Images))
 	}
+	// Slice 4 (D9): the inner screenshot file is deleted, no
+	// snapshot is registered, exactly one capture happened.
+	if files := scap4Files(t, env); len(files) != 0 {
+		t.Errorf("refusal left screenshot file(s) %v, want none", files)
+	}
+	if len(groundSnapshots.snapshots) != 0 {
+		t.Errorf("refusal registered %d snapshot(s), want none", len(groundSnapshots.snapshots))
+	}
+	if env.captures != 1 {
+		t.Errorf("captures = %d, want exactly 1", env.captures)
+	}
 }
 
 // --- P2-2: input windowInfo union ---

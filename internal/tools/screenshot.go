@@ -474,22 +474,103 @@ func (t *screenshotTool) ExecuteResult(ctx context.Context, args json.RawMessage
 	return t.executeResult(ctx, args, true)
 }
 
-// executeResult runs the capture. charge=false skips the shared
+// captureOutcome is the typed outcome of one capture
+// (sensitive-capture slice 4, contract D9): the result plus the
+// files written, present on the error path too whenever a file
+// was written, so the caller (ground's embedded call) can
+// always name the file a denial must delete. file is the final
+// capture under ~/.orion/screenshots; mediaFile the staged
+// send_to_user copy under ~/Pictures/orion-screenshots.
+type captureOutcome struct {
+	result    ToolResult
+	file      string
+	mediaFile string
+}
+
+// deleteCaptureFiles deletes a capture's final+staged files
+// under the D9 per-kind allowlists and returns a cleanup note
+// ("" when everything named was deleted or already gone). A
+// path outside its own allowlist — symlink, non-regular, or
+// canonicalising outside its root — is preserved and named in
+// the note; the caller's refusal stands either way. Roots
+// resolve through the homeDir seam, never the process home.
+func deleteCaptureFiles(homeDir func() (string, error), remove func(string) error, file, mediaFile string) string {
+	if file == "" && mediaFile == "" {
+		return ""
+	}
+	home, err := homeDir()
+	if err != nil || home == "" {
+		return " (cleanup failed: cannot determine the home directory to verify the capture files for deletion)"
+	}
+	var notes []string
+	for _, item := range []struct{ path, root string }{
+		{file, filepath.Join(home, ".orion", "screenshots")},
+		{mediaFile, filepath.Join(home, "Pictures", "orion-screenshots")},
+	} {
+		if item.path == "" {
+			continue
+		}
+		if note := deleteAllowlistedCapture(item.path, item.root, remove); note != "" {
+			notes = append(notes, note)
+		}
+	}
+	if len(notes) == 0 {
+		return ""
+	}
+	return " (" + strings.Join(notes, "; ") + ")"
+}
+
+// deleteAllowlistedCapture deletes path only when it is a
+// regular, non-symlink file canonicalising under root.
+func deleteAllowlistedCapture(path, root string, remove func(string) error) string {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "" // already gone: the goal state
+		}
+		return fmt.Sprintf("cleanup failed: could not inspect the capture %s: %v", path, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return fmt.Sprintf("cleanup: %s is not a regular file and was preserved", path)
+	}
+	canon, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return fmt.Sprintf("cleanup failed: could not resolve the capture %s: %v", path, err)
+	}
+	canonRoot, err := filepath.EvalSymlinks(root)
+	if err != nil || canon == canonRoot || !within(canon, canonRoot) {
+		return fmt.Sprintf("cleanup: %s is outside the deletion allowlist and was preserved", path)
+	}
+	if rerr := remove(path); rerr != nil && !os.IsNotExist(rerr) {
+		return fmt.Sprintf("cleanup failed: could not delete the capture %s: %v", path, rerr)
+	}
+	return ""
+}
+
+// executeResult runs the capture and returns only the result;
+// the typed outcome (executeCapture) is for ground's embedded
+// call, which must name the inner file on every denial (D9).
+func (t *screenshotTool) executeResult(ctx context.Context, args json.RawMessage, charge bool) (ToolResult, error) {
+	out, err := t.executeCapture(ctx, args, charge)
+	return out.result, err
+}
+
+// executeCapture runs the capture. charge=false skips the shared
 // budget charge: ground calls this for its embedded capture
 // after already charging the shared budget for the grounding —
 // one grounding is one capture, not two (F-A23W2-14). Everything
 // else (unattended refusal, sensitive check, backend probe,
 // min-interval) still runs: the embedded call is a real capture,
 // just already paid for.
-func (t *screenshotTool) executeResult(ctx context.Context, args json.RawMessage, charge bool) (ToolResult, error) {
-	invalid := func(format string, v ...any) (ToolResult, error) {
-		return ToolResult{}, &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: fmt.Errorf(format, v...)}
+func (t *screenshotTool) executeCapture(ctx context.Context, args json.RawMessage, charge bool) (captureOutcome, error) {
+	invalid := func(format string, v ...any) (captureOutcome, error) {
+		return captureOutcome{}, &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: fmt.Errorf(format, v...)}
 	}
-	denied := func(format string, v ...any) (ToolResult, error) {
-		return ToolResult{}, &ToolError{Tool: t.Name(), Kind: "denied", Err: fmt.Errorf(format, v...)}
+	denied := func(format string, v ...any) (captureOutcome, error) {
+		return captureOutcome{}, &ToolError{Tool: t.Name(), Kind: "denied", Err: fmt.Errorf(format, v...)}
 	}
-	failed := func(format string, v ...any) (ToolResult, error) {
-		return ToolResult{}, &ToolError{Tool: t.Name(), Kind: "execution", Err: fmt.Errorf(format, v...)}
+	failed := func(format string, v ...any) (captureOutcome, error) {
+		return captureOutcome{}, &ToolError{Tool: t.Name(), Kind: "execution", Err: fmt.Errorf(format, v...)}
 	}
 
 	// Computer-use is OFF in unattended turns, no exceptions
@@ -562,7 +643,8 @@ func (t *screenshotTool) executeResult(ctx context.Context, args json.RawMessage
 	}
 	candidates, tried := t.installedBackends(session)
 	if len(candidates) == 0 {
-		return t.noBackendError(session, tried)
+		res, nerr := t.noBackendError(session, tried)
+		return captureOutcome{result: res}, nerr
 	}
 
 	// Rate limits (plan §4.1): min 1s between captures, max 15
@@ -602,7 +684,7 @@ func (t *screenshotTool) executeResult(ctx context.Context, args json.RawMessage
 		pre := runSensitiveUnion(ctx, t.unionSources(session, a.Region))
 		preUnion = &pre
 		if pre.cancelled {
-			return ToolResult{}, &ToolError{Tool: t.Name(), Kind: "timeout",
+			return captureOutcome{}, &ToolError{Tool: t.Name(), Kind: "timeout",
 				Err: fmt.Errorf("screenshot interrupted during the sensitive-window check: %w", ctx.Err())}
 		}
 		if pre.unavailable != "" {
@@ -650,7 +732,8 @@ func (t *screenshotTool) executeResult(ctx context.Context, args json.RawMessage
 		// docs/screenshot-wayland.md (M-F6 re-review P3).
 		var noUsable *noUsableBackendError
 		if errors.As(captureErr, &noUsable) {
-			return t.noBackendError(session, noUsable.tried)
+			res, nerr := t.noBackendError(session, noUsable.tried)
+			return captureOutcome{result: res}, nerr
 		}
 		return failed("%v", captureErr)
 	}
@@ -667,12 +750,12 @@ func (t *screenshotTool) executeResult(ctx context.Context, args json.RawMessage
 	// error carries a cleanup note naming our own path.
 	if preUnion != nil {
 		post := runSensitiveUnion(ctx, t.unionSources(session, a.Region))
-		discard := func(kind, format string, v ...any) (ToolResult, error) {
+		discard := func(kind, format string, v ...any) (captureOutcome, error) {
 			msg := fmt.Sprintf(format, v...)
 			if rerr := t.removeFile(rawPath); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
 				msg += fmt.Sprintf(" (cleanup failed: could not delete the raw capture %s: %v)", rawPath, rerr)
 			}
-			return ToolResult{}, &ToolError{Tool: t.Name(), Kind: kind, Err: errors.New(msg)}
+			return captureOutcome{}, &ToolError{Tool: t.Name(), Kind: kind, Err: errors.New(msg)}
 		}
 		switch {
 		case post.cancelled:
@@ -779,6 +862,18 @@ func (t *screenshotTool) executeResult(ctx context.Context, args json.RawMessage
 	if err != nil {
 		return failed("cannot write the screenshot file: %v", err)
 	}
+	// Typed outcome (D9): from here on every return carries the
+	// written paths, and every post-write ERROR return deletes
+	// final+staged first (summary-marshal failures, the residual
+	// no-vision denial) — a capture nobody receives must not
+	// linger on disk. Kept on success, aux-description failure
+	// and staging failure (existing semantics).
+	outcome := captureOutcome{file: finalPath}
+	postWriteFailed := func(format string, v ...any) (captureOutcome, error) {
+		note := deleteCaptureFiles(t.homeDir, t.removeFile, outcome.file, outcome.mediaFile)
+		return outcome, &ToolError{Tool: t.Name(), Kind: "execution",
+			Err: fmt.Errorf(format+note, v...)}
+	}
 
 	// Focused window + numeric cursor position (best effort: the
 	// capture stands even when xdotool cannot answer).
@@ -804,6 +899,7 @@ func (t *screenshotTool) executeResult(ctx context.Context, args json.RawMessage
 		} else {
 			summary.MediaFile = mediaPath
 			summary.MediaTag = "MEDIA:" + mediaPath
+			outcome.mediaFile = mediaPath
 		}
 	}
 	if preUnion != nil {
@@ -819,28 +915,32 @@ func (t *screenshotTool) executeResult(ctx context.Context, args json.RawMessage
 		summary.VisionRoute = "main"
 		text, err := json.Marshal(summary)
 		if err != nil {
-			return failed("cannot encode the screenshot summary: %v", err)
+			return postWriteFailed("cannot encode the screenshot summary: %v", err)
 		}
-		return ToolResult{
+		outcome.result = ToolResult{
 			Text:   string(text),
 			Images: []ToolImage{{Data: encoded, MIMEType: mediaType}},
-		}, nil
+		}
+		return outcome, nil
 	}
 	// Text-only main model: describe via aux, return text only —
 	// image bytes never reach the main model or history.
 	if !t.aux.available() {
 		if summary.MediaTag == "" {
-			return denied("%v", noVisionRouteError(ctx, "screenshot"))
+			note := deleteCaptureFiles(t.homeDir, t.removeFile, outcome.file, outcome.mediaFile)
+			return outcome, &ToolError{Tool: t.Name(), Kind: "denied",
+				Err: fmt.Errorf("%v"+note, noVisionRouteError(ctx, "screenshot"))}
 		}
 		summary.VisionRoute = "none"
 		text, err := json.Marshal(summary)
 		if err != nil {
-			return failed("cannot encode the screenshot summary: %v", err)
+			return postWriteFailed("cannot encode the screenshot summary: %v", err)
 		}
 		// Failed: the user got the image but the model never saw
 		// the screen — the turn must not record outcome=ok for a
 		// capture the model cannot use (outcome-honesty slice 2).
-		return ToolResult{Text: string(text), Failed: true}, nil
+		outcome.result = ToolResult{Text: string(text), Failed: true}
+		return outcome, nil
 	}
 	summary.VisionRoute = "aux"
 	desc, usage, served, derr := describeWithAux(ctx, t.aux, encoded, mediaType, screenshotDescribePrompt)
@@ -850,7 +950,7 @@ func (t *screenshotTool) executeResult(ctx context.Context, args json.RawMessage
 		summary.DescriptionError = derr.Error()
 		text, err := json.Marshal(summary)
 		if err != nil {
-			return failed("cannot encode the screenshot summary: %v", err)
+			return postWriteFailed("cannot encode the screenshot summary: %v", err)
 		}
 		// Failed on both variants: the model never saw the screen,
 		// so the turn counts a tool error. A staged media_tag (the
@@ -859,16 +959,19 @@ func (t *screenshotTool) executeResult(ctx context.Context, args json.RawMessage
 		// alone is not Failed when the model saw the image or its
 		// description — staging is the partial leg there.
 		if summary.MediaTag != "" {
-			return ToolResult{Text: string(text), Usage: usage, Failed: true}, nil
+			outcome.result = ToolResult{Text: string(text), Usage: usage, Failed: true}
+			return outcome, nil
 		}
-		return ToolResult{Text: fmt.Sprintf("Error: screenshot captured but aux vision failed to describe it: %v\n%s", derr, text), Usage: usage, Failed: true}, nil
+		outcome.result = ToolResult{Text: fmt.Sprintf("Error: screenshot captured but aux vision failed to describe it: %v\n%s", derr, text), Usage: usage, Failed: true}
+		return outcome, nil
 	}
 	summary.Description = desc
 	text, err := json.Marshal(summary)
 	if err != nil {
-		return failed("cannot encode the screenshot summary: %v", err)
+		return postWriteFailed("cannot encode the screenshot summary: %v", err)
 	}
-	return ToolResult{Text: string(text), Usage: usage}, nil
+	outcome.result = ToolResult{Text: string(text), Usage: usage}
+	return outcome, nil
 }
 
 // --- capture backend chain (M-F6) ---

@@ -411,6 +411,11 @@ type groundWindowShift struct {
 	App string `json:"app"`
 	DX  int    `json:"dx"`
 	DY  int    `json:"dy"`
+	// win is the AT-SPI window index this shift belongs to
+	// (never marshaled): the D10 summary gate drops the entry
+	// for a proven-excluded sensitive window by index, not by
+	// app-name matching.
+	win int
 }
 
 // groundScreen is the grounded view: the returned image's
@@ -845,6 +850,94 @@ func groundSensitiveContentCategory(tree *atspiOutput, kwin []kwinWindow, reg *r
 		}
 	}
 	return category
+}
+
+// boxDisjointRegion reports whether a valid box is disjoint
+// from the capture region (touching edges are disjoint).
+func boxDisjointRegion(x, y, w, h int, reg *region) bool {
+	return x+w <= reg.X || reg.X+reg.Width <= x ||
+		y+h <= reg.Y || reg.Y+reg.Height <= y
+}
+
+// kwinSensExcluded is the D1 title-leg exclusion for a KWin
+// record: minimized, or region capture with a valid frame
+// geometry proven disjoint from the region (KWin FG is
+// screen-true by construction).
+func kwinSensExcluded(w kwinWindow, reg *region) bool {
+	if w.Minimized {
+		return true
+	}
+	if reg == nil {
+		return false
+	}
+	fg := w.FG
+	return fg[0] >= 0 && fg[1] >= 0 && fg[2] > 1 && fg[3] > 1 &&
+		boxDisjointRegion(fg[0], fg[1], fg[2], fg[3], reg)
+}
+
+// windowProvenExcluded is the D1 exclusion proof for one AT-SPI
+// window: proven minimized (KWin unique match), or region
+// capture with a valid window box, proven screen-true geometry
+// (X11 always; Plasma unique KWin candidate; NonPlasma never),
+// disjoint from the region. Nothing else excludes.
+func windowProvenExcluded(tree *atspiOutput, idx int, kwin []kwinWindow, reg *region, x11Session, nonPlasma bool) bool {
+	if tree == nil || idx < 0 || idx >= len(tree.Windows) {
+		return false
+	}
+	if kwinMinimizedWindowIndexes(tree, kwin)[idx] {
+		return true
+	}
+	if reg == nil {
+		return false
+	}
+	win := tree.Windows[idx]
+	if win.X < 0 || win.Y < 0 || win.W <= 1 || win.H <= 1 {
+		return false
+	}
+	screenTrue := false
+	switch {
+	case x11Session:
+		screenTrue = true
+	case nonPlasma:
+		screenTrue = false
+	default:
+		screenTrue = len(matchKWinCandidates(win, kwin)) == 1
+	}
+	return screenTrue && boxDisjointRegion(win.X, win.Y, win.W, win.H, reg)
+}
+
+// sensitiveTreeTitleCategory is the union's AT-SPI title leg
+// (contract D1 title paragraph): the refusal category for the
+// first sensitive window title not proven excluded, "" when
+// every sensitive title is proven excluded (or none exists).
+// Category only — the title never leaves this function.
+func sensitiveTreeTitleCategory(tree *atspiOutput, kwin []kwinWindow, reg *region, x11Session, nonPlasma bool) string {
+	if tree == nil {
+		return ""
+	}
+	for i, w := range tree.Windows {
+		if !TitleLooksSensitive(w.Title) {
+			continue
+		}
+		if windowProvenExcluded(tree, i, kwin, reg, x11Session, nonPlasma) {
+			continue
+		}
+		return SensitiveTitleCategory(w.Title)
+	}
+	return ""
+}
+
+// capAppName caps a summary app string at 60 runes with control
+// characters stripped (contract D10): app names are
+// desktop-controlled text leaving the process.
+func capAppName(app string) string {
+	clean := strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, app)
+	return capElementName(clean)
 }
 
 // treeContentComplete reports whether the content check ran on
@@ -1326,6 +1419,15 @@ type groundTool struct {
 	shot *screenshotTool
 	aux  AuxVisionDeps
 
+	// shotCapture is the embedded capture seam (contract D9):
+	// it returns the screenshot tool's typed outcome so every
+	// post-capture denial can name and delete the inner file.
+	// Tests inject malformed summaries / staged files here.
+	shotCapture func(ctx context.Context, args json.RawMessage) (captureOutcome, error)
+	// removeFile deletes the inner capture on discard (D9); a
+	// seam so tests can inject a cleanup failure.
+	removeFile func(path string) error
+
 	// Seams, overridable in tests. Defaults run the real helpers.
 	execCmd         func(ctx context.Context, name string, args ...string) (string, error)
 	lookPath        func(name string) (string, error)
@@ -1360,6 +1462,10 @@ func newGroundToolWithBudget(budget *CaptureBudget, owner bool) *groundTool {
 		homeDir:     os.UserHomeDir,
 		now:         time.Now,
 	}
+	t.shotCapture = func(ctx context.Context, args json.RawMessage) (captureOutcome, error) {
+		return t.shot.executeCapture(ctx, args, false)
+	}
+	t.removeFile = os.Remove
 	t.execCmd = defaultExecCmd
 	t.runHelper = t.defaultRunHelper
 	t.writeHelper = t.defaultWriteHelper
@@ -1513,144 +1619,120 @@ func (t *groundTool) ExecuteResult(ctx context.Context, args json.RawMessage) (T
 	}
 
 	// Screen locked (F-M2R-34): ground checks this itself, before
-	// the KWin query and the AT-SPI walk — the inner screenshot
-	// tool used to be the only check, so a locked screen still
-	// paid for a full window enumeration first. Same seam as the
-	// screenshot tool (loginctl LockedHint via shot.screenLocked).
-	// When the lock state cannot be determined (checked == false)
-	// the grounding proceeds, and a locked screen surfaces as a
-	// spectacle failure instead — never a silent capture. The
-	// checked flag feeds the D4 tuple: lock-unknown caps the
-	// label at "partial".
-	locked, lockChecked := t.shot.screenLocked(ctx)
+	// the union — the inner screenshot tool used to be the only
+	// check, so a locked screen still paid for a full window
+	// enumeration first. The union's own lock leg re-checks as
+	// part of the tuple (pre and post).
+	locked, _ := t.shot.screenLocked(ctx)
 	if locked {
 		return failed("the screen is locked (or the display is off): unlock it and ask again — I will not retry on my own")
 	}
 
-	// KWin geometry query FIRST (F-M2R-30): the compositor's window
-	// list is a cheap sensitive source, and the sensitive-window
-	// check runs on it BEFORE the AT-SPI walk. The old order walked
-	// the whole tree (and queried KWin) before refusing, so a
-	// refusal still enumerated every window. The KWin check is
-	// an early refusal, never the only check: the AT-SPI title
-	// check below still runs (a title KWin missed must refuse).
-	// The check reads only the Sens flag:
-	// the KWin script matches titles itself and reports only the
-	// matched pattern, never the title (F-M2R-15) — no KWin
-	// caption ever reaches Go. The raw KWin output is kept for
-	// the correction step after the walk, so the helper still
-	// runs once. Skipped outright where KWin cannot succeed
-	// (F-M2R-26): X11 sessions and KNOWN non-Plasma desktops
-	// never spawn the helper — but an unclassifiable desktop is
-	// queried, never skipped (M-J1 fix round 2, P2-3): it may
-	// be Plasma with a stripped env, exactly the case
-	// screenshot's desktopKind matrix fails closed on.
-	//
-	// Fail closed (P2-3): on Wayland where the desktop is
-	// Plasma or unknown, KWin is the only source that sees
-	// native Qt windows with no AT-SPI bridge, so its failure
-	// (helper error, malformed output, or a pre-check skip the
-	// session env forced) refuses the grounding — a clean tree
-	// alone must not capture a screen screenshot would refuse.
-	// Only a known non-Plasma desktop (documented partial
-	// policy) or X11 proceeds without KWin. Neither is
-	// tree-only (fix rounds 3–4): xdotool titles are unioned
-	// below whenever DISPLAY is set and KWin has not verified
-	// — every window on X11, the XWayland windows on Wayland.
-	kwinRequired := kwinVerificationRequired()
-	// X11 session by sessionKind's rule (WAYLAND_DISPLAY unset,
-	// DISPLAY set) — never XDG_SESSION_TYPE, which can disagree
-	// with the displays actually present.
+	// Shared sensitive union, pre-capture (sensitive-capture
+	// slice 4, contract D8): ground adopts the union with its
+	// post leg — one function, session x pre x post matrix, for
+	// both capture tools. Source order inside the union keeps
+	// ground's cheap-first shape (KWin, xdotool/active, AT-SPI
+	// walk, lock); the tree is KWin-offset-corrected before the
+	// title/content legs so the Plasma region-exclusion proof
+	// reads corrected boxes. Session class by displays present,
+	// never XDG_SESSION_TYPE alone.
 	x11Session := os.Getenv("WAYLAND_DISPLAY") == "" && os.Getenv("DISPLAY") != ""
-	var kwin []kwinWindow
-	if kwinPrecheck() {
-		// A nil list is the failure signal (helper error or
-		// malformed output — parseKWinWindows never returns a
-		// partial list); the error text itself is helper
-		// internals the refusal must not carry.
-		kwin, _ = t.kwinWindows(ctx)
+	nonPlasma := os.Getenv("WAYLAND_DISPLAY") != "" &&
+		desktopKind(os.Getenv("XDG_CURRENT_DESKTOP")) == "non-plasma"
+	class := sessionPlasma
+	switch {
+	case x11Session:
+		class = sessionX11
+	case nonPlasma:
+		class = sessionNonPlasma
 	}
-	if kwin != nil {
-		for _, w := range kwin {
-			if w.Sens != "" {
-				return denied("this screen shows a %s: I will not capture, ground or describe it", SensitiveTitleCategory(w.Sens))
+	var walkTime time.Duration
+	walkEnd := time.Now()
+	walkRecorded := false
+	var correction *groundCorrection
+	preWalkDone := false
+	src := sensitiveUnionSources{
+		class: class,
+		kwinWindows: func(ctx context.Context) ([]kwinWindow, error) {
+			// F-M2R-26 pre-check: never spawn the helper where
+			// KWin cannot answer; on Plasma that skip is a
+			// verification failure (unavailable), never a pass.
+			if !kwinPrecheck() {
+				return nil, errors.New("KWin query skipped on this session")
 			}
-		}
-	}
-	if kwinRequired && kwin == nil {
-		// A parent interruption is not a sensitive denial
-		// (P3): surface the cancellation/deadline as itself.
-		if perr := parentCtx.Err(); perr != nil {
-			return ToolResult{}, &ToolError{Tool: t.Name(), Kind: "timeout", Err: fmt.Errorf("ground interrupted during the KWin window query: %w", perr)}
-		}
-		if ctx.Err() == context.DeadlineExceeded {
-			return failed("ground time budget of %v exceeded during the KWin window query", groundTimeBudget)
-		}
-		return denied("cannot verify no sensitive window is visible (KWin window list unavailable on this Wayland desktop): I will not capture blind")
-	}
-
-	// xdotool union (M-J1 fix rounds 3–4): whenever DISPLAY is
-	// set and KWin has not verified, the tree alone is blind to
-	// a sensitive Qt window with no AT-SPI bridge, while
-	// xdotool enumerates the windows behind that DISPLAY —
-	// every window on X11, the XWayland windows on Wayland —
-	// and standalone screenshot refuses on exactly those
-	// titles. Union them before the walk (cheap source first,
-	// like KWin above) and refuse on a hit naming only the
-	// category. KWin-verified screens skip the union: KWin
-	// already saw every window, XWayland included.
-	//
-	// On Wayland the union is REFUSAL-ONLY: xdotool cannot see
-	// native Wayland windows, so a clean list verifies nothing
-	// about them — xdotoolChecked (the label/gate credit below)
-	// is set only on X11, where xdotool sees every window. A
-	// clean list on non-Plasma Wayland therefore stays
-	// "partial" and never rescues a tree-less grounding. An
-	// xdotool failure falls back to the active window alone,
-	// like screenshot: a sensitive active title refuses; with
-	// a clean tree the grounding otherwise proceeds labelled
-	// partial, and with no tree either the fail-closed gate
-	// below refuses — no source verified anything.
-	xdotoolChecked := false
-	var xdotoolTitles []string // X11 only: D4 reconciliation input
-	if os.Getenv("DISPLAY") != "" && kwin == nil {
-		titles, terr := t.shot.windowTitles(ctx)
-		if terr != nil {
-			if perr := parentCtx.Err(); perr != nil {
-				return ToolResult{}, &ToolError{Tool: t.Name(), Kind: "timeout", Err: fmt.Errorf("ground interrupted during the xdotool window query: %w", perr)}
+			return t.kwinWindows(ctx)
+		},
+		windowTitles: func(ctx context.Context) ([]string, error) {
+			if os.Getenv("DISPLAY") == "" {
+				return nil, errors.New("no DISPLAY for xdotool enumeration")
 			}
-			if ctx.Err() == context.DeadlineExceeded {
-				return failed("ground time budget of %v exceeded during the xdotool window query", groundTimeBudget)
+			return t.shot.windowTitles(ctx)
+		},
+		activeWindow: func(ctx context.Context) (string, error) {
+			if os.Getenv("DISPLAY") == "" {
+				return "", errors.New("no DISPLAY for xdotool active window")
 			}
-			if active, aerr := t.shot.activeWindow(ctx); aerr == nil && TitleLooksSensitive(active) {
-				return denied("this screen shows a %s: I will not capture, ground or describe it", SensitiveTitleCategory(active))
+			return t.shot.activeWindow(ctx)
+		},
+		screenLocked: t.shot.screenLocked,
+		tree: func(ctx context.Context) *atspiOutput {
+			tree, wt, _ := t.atspiTree(ctx)
+			if !walkRecorded {
+				walkTime, walkEnd, walkRecorded = wt, time.Now(), true
 			}
-		} else {
-			if x11Session {
-				xdotoolChecked = true
-				xdotoolTitles = titles
-				if xdotoolTitles == nil {
-					xdotoolTitles = []string{}
+			return tree
+		},
+		correctTree: func(tree *atspiOutput, kwin []kwinWindow) {
+			offsets := matchKWinWindows(tree, kwin)
+			if !preWalkDone && correction == nil {
+				// Tri-state correction status (F-M2R-19) from
+				// the pre-capture tree only; the post tree is
+				// corrected for its exclusion proofs but never
+				// rewrites the summary's correction record.
+				status := "unavailable"
+				if kwin != nil {
+					status = "no_match"
+					if len(offsets) > 0 {
+						status = "ok"
+					}
+				}
+				correction = &groundCorrection{Source: "kwin", Status: status, Windows: []groundWindowShift{}}
+				for i := range tree.Windows {
+					if off, ok := offsets[i]; ok && (off[0] != 0 || off[1] != 0) {
+						correction.Windows = append(correction.Windows, groundWindowShift{
+							App: tree.Windows[i].App, DX: off[0], DY: off[1], win: i,
+						})
+					}
 				}
 			}
-			if hit := FindSensitiveTitle(titles); hit != "" {
-				return denied("this screen shows a %s: I will not capture, ground or describe it", SensitiveTitleCategory(hit))
-			}
+			applyWindowOffsets(tree, offsets)
+		},
+		region: a.Region,
+		// Ground skips the refusal-only xdotool check alongside
+		// KWin: KWin saw every window, XWayland included (D8).
+		xdotoolWhenKWin: false,
+		// X11 + KWin-capable desktop: optional KWin leg for
+		// correction/minimized/geometry (pre-union behaviour).
+		kwinOptional: class == sessionX11 && kwinPrecheck(),
+	}
+	pre := runSensitiveUnion(ctx, src)
+	preWalkDone = true
+	switch {
+	case pre.cancelled:
+		if perr := parentCtx.Err(); perr != nil {
+			return ToolResult{}, &ToolError{Tool: t.Name(), Kind: "timeout", Err: fmt.Errorf("ground interrupted during the sensitive-window check: %w", perr)}
 		}
+		return failed("ground time budget of %v exceeded during the sensitive-window check", groundTimeBudget)
+	case pre.category != "":
+		return denied("this screen shows a %s: I will not capture, ground or describe it", pre.category)
+	case pre.unavailable != "":
+		return denied("cannot verify no sensitive window is visible (%s): I will not capture blind", pre.unavailable)
+	case pre.locked:
+		return failed("the screen is locked (or the display is off): unlock it and ask again — I will not retry on my own")
 	}
-
-	// AT-SPI backend probe at Execute start, never cached: python3
-	// present + gi.Atspi importable. A missing backend (or any
-	// helper failure) is not an error — grounding degrades to
-	// vision_only below — UNLESS the budget killed the walk, in
-	// which case the degrade would hide the timeout: that is a
-	// budget failure, reported as one. walkTime is the real
-	// probe + walk duration (F-M2R-11): the markers are that old.
-	tree, walkTime, _ := t.atspiTree(ctx)
-	walkEnd := time.Now()
-	if tree == nil && ctx.Err() == context.DeadlineExceeded {
-		return failed("ground time budget of %v exceeded during the accessibility walk", groundTimeBudget)
-	}
+	tree := pre.tree
+	kwin := pre.kwin
 
 	// vision_only is a coverage mode only for a model that can
 	// see: on a non-vision model the returned image is unusable,
@@ -1666,152 +1748,66 @@ func (t *groundTool) ExecuteResult(ctx context.Context, args json.RawMessage) (T
 			return denied("%v", noVisionRouteError(ctx, "ground"))
 		}
 	}
-
-	// KWin geometry correction (F2) + the KWin sensitive source
-	// (F-M2R-4): the compositor knows each window's true screen
-	// position AND sees every window — including Qt apps with no
-	// accessibility bridge, which are invisible to both the
-	// AT-SPI tree and xdotool. The KWin query therefore runs on
-	// EVERY grounding, not only when there is a tree: it is the
-	// sensitive check's second source, and the only one that
-	// sees Qt windows. A KWin failure (no KWin, no journal,
-	// timeout) leaves the tree uncorrected: the grounding still
-	// returns, with the correction reporting its status, rather
-	// than failing or faking coordinates. The correction status
-	// is tri-state (F-M2R-19): ok (matched >=1 window), no_match (KWin ran,
-	// nothing matched), or unavailable (no KWin list at all) —
-	// nil no longer conflates the three, so the model knows
-	// whether the coordinates were ever verified.
-	var correction *groundCorrection
-	if tree != nil {
-		switch {
-		case kwin == nil:
-			correction = &groundCorrection{Source: "kwin", Status: "unavailable", Windows: []groundWindowShift{}}
-		default:
-			offsets := matchKWinWindows(tree, kwin)
-			status := "no_match"
-			if len(offsets) > 0 {
-				status = "ok"
-			}
-			correction = &groundCorrection{Source: "kwin", Status: status, Windows: []groundWindowShift{}}
-			for i := range tree.Windows {
-				if off, ok := offsets[i]; ok && (off[0] != 0 || off[1] != 0) {
-					correction.Windows = append(correction.Windows, groundWindowShift{
-						App: tree.Windows[i].App, DX: off[0], DY: off[1],
-					})
-				}
-			}
-			applyWindowOffsets(tree, offsets)
-		}
-	}
-
-	// Sensitive-window refusal BEFORE grounding, on the AT-SPI
-	// window titles when there is a tree — AT-SPI sees native
-	// Wayland windows, which closes the xdotool gap the M1
-	// screenshot tool reports as "partial"/"unavailable" — plus
-	// the KWin sensitive flag, which sees the Qt windows the
-	// tree cannot (F-M2R-4). The KWin script matches titles
-	// itself and reports only the matched pattern, never the
-	// title (F-M2R-15). The refusal names the category only,
-	// never the title. This check stays even though KWin's Sens
-	// flag was checked above: KWin may be unavailable, and a
-	// title AT-SPI sees but KWin missed must still refuse.
-	if tree != nil {
-		titles := make([]string, 0, len(tree.Windows))
-		for _, w := range tree.Windows {
-			titles = append(titles, w.Title)
-		}
-		if hit := FindSensitiveTitle(titles); hit != "" {
-			return denied("this screen shows a %s: I will not capture, ground or describe it", SensitiveTitleCategory(hit))
-		}
-		// Content check (sensitive-capture slice 1, D3(a)):
-		// titles cannot see an innocent-titled sign-in form, so
-		// the tree's credential elements refuse here — after
-		// KWin offsets, before filter/capture/snapshot, and
-		// independent of requested roles/max_elements. A denial
-		// produces no image, no summary and no snapshot (the
-		// element list itself would name the form). Exclusion
-		// only on proof (D1=B): proven-minimized window, or
-		// proven out-of-region element.
-		nonPlasma := os.Getenv("WAYLAND_DISPLAY") != "" &&
-			desktopKind(os.Getenv("XDG_CURRENT_DESKTOP")) == "non-plasma"
-		if cat := groundSensitiveContentCategory(tree, kwin, a.Region, x11Session, nonPlasma); cat != "" {
-			return denied("this screen shows a %s: I will not capture, ground or describe it", cat)
-		}
-	}
-	if kwin != nil {
-		for _, kw := range kwin {
-			if kw.Sens != "" {
-				return denied("this screen shows a %s: I will not capture, ground or describe it", SensitiveTitleCategory(kw.Sens))
-			}
-		}
-	}
 	// Fail closed (F-M2R-5): with no AT-SPI tree, no KWin list
-	// and (on X11) no xdotool list, no source can say whether a
-	// sensitive window is visible — a Qt window, a native
-	// Wayland window, any window at all could be on screen
-	// unseen. The capture does NOT proceed on an unverified
-	// screen; the caller must fix a backend and ground again.
-	if tree == nil && kwin == nil && !xdotoolChecked {
+	// and no X11 xdotool list, no source can say whether a
+	// sensitive window is visible. The capture does NOT proceed
+	// on an unverified screen. (X11 active-only and NonPlasma
+	// advisory both land here tree-less, per the D8 matrix.)
+	if tree == nil && kwin == nil && pre.xdotoolTitles == nil {
 		if x11Session {
 			return denied("cannot verify no sensitive window is visible (no accessibility tree, no KWin window list and no xdotool window list): I will not capture blind")
 		}
 		return denied("cannot verify no sensitive window is visible (no accessibility tree and no KWin window list): I will not capture blind")
 	}
 
-	// The honest sensitive_check label (P2-3; contract D4 tuple
-	// since sensitive-capture slice 2): "ok" only when the tuple
-	// is (every-window title source, complete-reconciled
-	// content, known-unlocked) — see groundSensitiveLabel. Any
-	// weaker tuple that proceeded (skipped/failed enumerator
-	// where not required, missing/incomplete tree, unreconciled
-	// windows, lock unknown) is "partial": the capture proceeds
-	// under the documented partial policy but never claims a
-	// verification that did not happen. The label rides the
-	// verified mark into the embedded capture and the ground
-	// summary alike.
-	sensitiveCheck := groundSensitiveLabel(tree, kwin, xdotoolTitles, lockChecked)
+	// The honest sensitive_check label is the pre tuple's label
+	// (D4/D8): "ok" only for (every-window, complete-reconciled,
+	// known-unlocked); a stronger post tuple never upgrades it.
+	sensitiveCheck := pre.label()
 
 	// Capture with the M1 screenshot tool at full resolution
 	// (max_width 1920, scale 1.0): image pixels must BE screen
 	// pixels, or the markers would not land on the boxes. The
-	// screenshot tool still enforces its own sensitive check on
-	// top — but the capture is NOT charged to the shared budget
-	// again: this grounding already charged it once above, and
-	// one grounding is one capture (F-A23W2-14). The sensitive
-	// check is already done above, on sources at least as
-	// strong as the screenshot tool's own (AT-SPI + KWin, or
-	// AT-SPI + the same xdotool titles screenshot refuses on,
-	// whenever DISPLAY is set and KWin has not verified) — so the
-	// run context carries the verified mark and the
-	// screenshot tool skips its own check instead of refusing
-	// on a pure-Wayland session where xdotool sees nothing (its
-	// fail-closed "unavailable" refusal is for standalone
-	// captures with no verification at all).
+	// capture is NOT charged to the shared budget again (one
+	// grounding is one capture, F-A23W2-14), and the verified
+	// mark skips the inner union's both legs (D6) — ground owns
+	// pre+post verification. The typed outcome names the inner
+	// file(s) on every path (D9).
 	shotArgs, _ := json.Marshal(map[string]any{
 		"format":    "jpeg",
 		"scale":     1.0,
 		"max_width": 1920,
 		"region":    a.Region,
 	})
-	shotRes, err := t.shot.executeResult(withRawCapture(WithSensitiveVerified(ctx, sensitiveCheck)), shotArgs, false)
+	outcome, err := t.shotCapture(withRawCapture(WithSensitiveVerified(ctx, sensitiveCheck)), shotArgs)
+	shotRes := outcome.result
+	// discardOutcome deletes the inner final (+staged) under the
+	// per-kind allowlists; the returned note is "" on clean
+	// deletion. The refusal/failure stands either way (D9).
+	discardOutcome := func() string {
+		return deleteCaptureFiles(t.homeDir, t.removeFile, outcome.file, outcome.mediaFile)
+	}
 	var shotErr error
 	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
-			return failed("ground time budget of %v exceeded during capture", groundTimeBudget)
+			return failed("ground time budget of %v exceeded during capture%s", groundTimeBudget, discardOutcome())
 		}
 		// A denied screenshot (sensitive refusal, rate limit)
 		// propagates: a refusal must never become a partial
-		// result. An execution failure (spectacle missing or
-		// broken) with a good tree degrades to a tree-only
-		// partial result below (F-M2R-29) instead of throwing
-		// the tree away — and with no tree there is nothing to
-		// salvage, so the error stands.
+		// result. An execution failure with a good tree degrades
+		// to a tree-only partial result below (F-M2R-29) — after
+		// the post union and inner-file deletion (D9).
 		var terr *ToolError
 		if errors.As(err, &terr) && terr.Kind == "denied" {
+			if note := discardOutcome(); note != "" {
+				return ToolResult{}, &ToolError{Tool: t.Name(), Kind: "denied", Err: fmt.Errorf("%v%s", err, note)}
+			}
 			return ToolResult{}, err
 		}
 		if tree == nil {
+			if note := discardOutcome(); note != "" {
+				return ToolResult{}, fmt.Errorf("%w%s", err, note)
+			}
 			return ToolResult{}, err
 		}
 		shotErr = err
@@ -1819,53 +1815,85 @@ func (t *groundTool) ExecuteResult(ctx context.Context, args json.RawMessage) (T
 	// Tree age (F-M2R-11): from the end of the walk to the end
 	// of the capture — the bound on how stale the markers are.
 	treeAge := time.Since(walkEnd)
-	// Post-capture movement re-check (F-M2R-11): the walk is
-	// seconds old, so a window that moved between the walk and
-	// the capture misaligns every marker in it. KWin answers in
-	// ~0.1 s, so re-read the window geometries now and refuse
-	// the grounding when they differ from the pre-capture list
-	// — the provider must ground again for fresh markers. A
-	// KWin failure here cannot prove movement either way, so the
-	// grounding proceeds with geometry_verified false (the
-	// reported tree age is then the honest bound).
-	geometryVerified := false
-	if kwin != nil {
-		if kwinPath2, werr := t.writeKWinHelper(); werr == nil {
-			if raw2, rerr := t.runKWinHelper(ctx, kwinPath2); rerr == nil {
-				if wins2, jerr := parseKWinWindows(raw2); jerr == nil {
-					// A sensitive window that appeared between
-					// the pre-capture check and the capture is
-					// in the image: refuse and discard it —
-					// the pixels never leave this process
-					// (fix round 4 TOCTOU sweep).
-					for _, w := range wins2 {
-						if w.Sens != "" {
-							return denied("this screen shows a %s: I will not capture, ground or describe it", SensitiveTitleCategory(w.Sens))
-						}
-					}
-					if sameKWinGeometry(kwin, wins2) {
-						geometryVerified = true
-					} else {
-						return failed("the screen moved during grounding (a window changed geometry between the tree walk and the capture): ground again for fresh markers")
-					}
-				}
-			}
+
+	// Parse the inner summary FIRST, then image-count (D9): a
+	// malformed summary must not strand the inner file — the
+	// typed outcome names it either way, and both failures
+	// delete it.
+	var shotSummary screenshotSummary
+	if shotErr == nil {
+		if err := json.Unmarshal([]byte(shotRes.Text), &shotSummary); err != nil {
+			return failed("cannot parse the screenshot summary: %v%s", err, discardOutcome())
+		}
+		if len(shotRes.Images) != 1 {
+			return failed("screenshot returned %d images, want 1%s", len(shotRes.Images), discardOutcome())
 		}
 	}
-	if shotErr == nil && len(shotRes.Images) != 1 {
-		return failed("screenshot returned %d images, want 1", len(shotRes.Images))
+
+	// Post-capture union (D8 ground legs): the same union
+	// re-runs after capture — title sources, AT-SPI re-walk,
+	// lock — inside the same 30 s ground budget (no fresh
+	// budget; expiry is a timeout discard, never a partial
+	// proceed and never rescued by geometry_verified=false).
+	// A hit, a required source failing, any tuple downgrade vs
+	// pre, a mid-capture lock, or a cancel discards the capture
+	// and deletes the inner file before any summary, snapshot,
+	// stage or aux call. Tree-only salvage (shotErr) is gated
+	// by the same post union: a form that appeared during the
+	// failed capture must not be named by the salvaged list.
+	post := runSensitiveUnion(ctx, src)
+	postDiscard := func(kind, format string, v ...any) (ToolResult, error) {
+		return ToolResult{}, &ToolError{Tool: t.Name(), Kind: kind,
+			Err: fmt.Errorf(format+discardOutcome(), v...)}
 	}
-	var shotSummary screenshotSummary
+	switch {
+	case post.cancelled:
+		if perr := parentCtx.Err(); perr != nil {
+			return postDiscard("timeout", "ground interrupted during the post-capture sensitive re-check: %v", perr)
+		}
+		return postDiscard("timeout", "ground time budget of %v exceeded during the post-capture sensitive re-check", groundTimeBudget)
+	case post.category != "":
+		return postDiscard("denied", "this screen shows a %s: I will not capture, ground or describe it", post.category)
+	case post.unavailable != "":
+		return postDiscard("denied", "cannot verify no sensitive window is visible (%s) after capture: I will not keep this capture", post.unavailable)
+	case post.locked:
+		return postDiscard("execution", "the screen is locked (or the display is off): unlock it and ask again — I will not retry on my own")
+	case pre.tuple.downgradedBy(post.tuple):
+		return postDiscard("denied", "the visible windows could no longer be verified after capture: I will not keep this capture")
+	}
+	// Geometry re-check (F-M2R-11) on the post union's KWin
+	// list: a window that moved between walk and capture
+	// misaligns every marker — failed re-ground, inner file
+	// deleted. Where KWin answered neither leg (X11/NonPlasma)
+	// geometry is unverified and the tree age is the honest
+	// bound; on Plasma a KWin post failure already discarded
+	// above as a title-source downgrade, so it can never hide
+	// behind geometry wording.
+	geometryVerified := false
+	if kwin != nil && post.kwin != nil {
+		if sameKWinGeometry(kwin, post.kwin) {
+			geometryVerified = true
+		} else {
+			return postDiscard("execution", "the screen moved during grounding (a window changed geometry between the tree walk and the capture): ground again for fresh markers")
+		}
+	}
+	if shotErr != nil {
+		// Tree-only salvage (D9): any inner file the failed
+		// capture wrote is deleted before the elements are
+		// salvaged; a cleanup failure fails the grounding
+		// rather than leaving a screen copy behind silently.
+		if note := discardOutcome(); note != "" {
+			return failed("screenshot failed and its capture file could not be cleaned up%s", note)
+		}
+	}
+
 	var img image.Image
 	var imgW, imgH int
 	if shotErr == nil {
-		if err := json.Unmarshal([]byte(shotRes.Text), &shotSummary); err != nil {
-			return failed("cannot parse the screenshot summary: %v", err)
-		}
 		var err error
 		img, _, err = image.Decode(bytes.NewReader(shotRes.Images[0].Data))
 		if err != nil {
-			return failed("cannot decode the captured image: %v", err)
+			return failed("cannot decode the captured image: %v%s", err, discardOutcome())
 		}
 		imgW, imgH = img.Bounds().Dx(), img.Bounds().Dy()
 	} else {
@@ -1918,6 +1946,16 @@ func (t *groundTool) ExecuteResult(ctx context.Context, args json.RawMessage) (T
 	} else if shotSummary.FocusedWindow != "" {
 		summary.FocusedWindow = &groundWindowRef{Title: shotSummary.FocusedWindow}
 	}
+	// Summary title/app gate (contract D10 ground leg): a
+	// focused sensitive title discards + deletes (never
+	// omit-and-send — the title bar is in the pixels); a
+	// windows-list sensitive title is omitted with its app only
+	// when proven minimized/out-of-region, else discard; app
+	// strings capped. Defence in depth behind the union, same
+	// verdict, never a weaker one.
+	if cat := gateGroundSummary(&summary, tree, kwin, a.Region, x11Session, nonPlasma); cat != "" {
+		return postDiscard("denied", "this screen shows a %s: I will not capture, ground or describe it", cat)
+	}
 
 	// The registered elements carry their window's geometry
 	// (F-M2R-8): the input tool refuses the click when that
@@ -1937,7 +1975,7 @@ func (t *groundTool) ExecuteResult(ctx context.Context, args json.RawMessage) (T
 				continue
 			}
 			w := tree.Windows[wi]
-			elemWindows[i+1] = WindowGeometry{App: w.App, X: w.X, Y: w.Y, W: w.W, H: w.H}
+			elemWindows[i+1] = WindowGeometry{App: capAppName(w.App), X: w.X, Y: w.Y, W: w.W, H: w.H}
 		}
 	}
 
@@ -1967,11 +2005,14 @@ func (t *groundTool) ExecuteResult(ctx context.Context, args json.RawMessage) (T
 		} else {
 			summary.VisionRoute = "main"
 		}
-		groundSnapshots.register(summary.SnapshotID, chatIDFromContext(ctx), now, summary.Elements, elemWindows)
+		// Snapshot registration AFTER summary marshal succeeds
+		// (D9): a marshal failure must not leave a clickable
+		// snapshot for a result never returned.
 		text, err := json.Marshal(summary)
 		if err != nil {
 			return failed("cannot encode the grounding summary: %v", err)
 		}
+		groundSnapshots.register(summary.SnapshotID, chatIDFromContext(ctx), now, summary.Elements, elemWindows)
 		return ToolResult{Text: string(text)}, nil
 	}
 
@@ -1979,7 +2020,7 @@ func (t *groundTool) ExecuteResult(ctx context.Context, args json.RawMessage) (T
 	annotated := drawMarkers(img, summary.Elements, originX, originY, scaleX, scaleY)
 	encoded, err := encodeJPEG(annotated, 85)
 	if err != nil {
-		return failed("cannot encode the marked image: %v", err)
+		return failed("cannot encode the marked image: %v%s", err, discardOutcome())
 	}
 	// Shrink loop (same shape as the screenshot tool's): markers
 	// scale with the image, so relative alignment survives.
@@ -1987,36 +2028,42 @@ func (t *groundTool) ExecuteResult(ctx context.Context, args json.RawMessage) (T
 		if attempt < 2 {
 			encoded, err = encodeJPEG(annotated, 70-15*attempt)
 			if err != nil {
-				return failed("cannot encode the marked image: %v", err)
+				return failed("cannot encode the marked image: %v%s", err, discardOutcome())
 			}
 			continue
 		}
 		annotated = scaleImage(annotated, 0.5)
 		encoded, err = encodeJPEG(annotated, 85)
 		if err != nil {
-			return failed("cannot encode the marked image: %v", err)
+			return failed("cannot encode the marked image: %v%s", err, discardOutcome())
 		}
 	}
 	if len(encoded) > MaxImageBytes {
-		return failed("marked image is %d bytes even after shrinking, over the %d-byte cap", len(encoded), MaxImageBytes)
+		return failed("marked image is %d bytes even after shrinking, over the %d-byte cap%s", len(encoded), MaxImageBytes, discardOutcome())
 	}
 
-	// Register the snapshot BEFORE returning: the provider may
-	// click an element from this grounding immediately, and the
-	// registry is what makes that click valid. Registration is
-	// what the last-3 eviction applies to — a 4th grounding
-	// evicts the oldest snapshot here. The registered elements
-	// carry their centres, so the input tool clicks the
-	// registry's centre, never a model-typed coordinate. The
-	// snapshot is bound to this turn's chat (F-A23W2-19): a
-	// click from any other chat refuses, even on an id collision.
-	groundSnapshots.register(summary.SnapshotID, chatIDFromContext(ctx), now, summary.Elements, elemWindows)
+	// The provider may click an element from this grounding
+	// immediately, and the registry is what makes that click
+	// valid. Registration is what the last-3 eviction applies
+	// to — a 4th grounding evicts the oldest snapshot. The
+	// registered elements carry their centres, so the input
+	// tool clicks the registry's centre, never a model-typed
+	// coordinate. The snapshot is bound to this turn's chat
+	// (F-A23W2-19): a click from any other chat refuses, even
+	// on an id collision.
+	// Snapshot registration after summary marshal (D9), before
+	// return: a marshal failure deletes the inner file and
+	// leaves no clickable snapshot for a result never returned.
+	register := func() {
+		groundSnapshots.register(summary.SnapshotID, chatIDFromContext(ctx), now, summary.Elements, elemWindows)
+	}
 	if !mainModelBlind(ctx) {
 		summary.VisionRoute = "main"
 		text, err := json.Marshal(summary)
 		if err != nil {
-			return failed("cannot encode the grounding summary: %v", err)
+			return failed("cannot encode the grounding summary: %v%s", err, discardOutcome())
 		}
+		register()
 		return ToolResult{
 			Text:   string(text),
 			Images: []ToolImage{{Data: encoded, MIMEType: "image/jpeg"}},
@@ -2029,8 +2076,9 @@ func (t *groundTool) ExecuteResult(ctx context.Context, args json.RawMessage) (T
 		summary.VisionRouteDetail = "no-aux-configured"
 		text, err := json.Marshal(summary)
 		if err != nil {
-			return failed("cannot encode the grounding summary: %v", err)
+			return failed("cannot encode the grounding summary: %v%s", err, discardOutcome())
 		}
+		register()
 		return ToolResult{Text: string(text)}, nil
 	}
 	summary.VisionRoute = "aux"
@@ -2050,8 +2098,9 @@ func (t *groundTool) ExecuteResult(ctx context.Context, args json.RawMessage) (T
 	}
 	text, err := json.Marshal(summary)
 	if err != nil {
-		return failed("cannot encode the grounding summary: %v", err)
+		return failed("cannot encode the grounding summary: %v%s", err, discardOutcome())
 	}
+	register()
 	return ToolResult{Text: string(text), Usage: usage}, nil
 }
 
@@ -2357,6 +2406,53 @@ func (t *groundTool) checkRateLimit() error {
 	}
 	t.lastCall = now
 	return nil
+}
+
+// gateGroundSummary is the D10 summary title/app gate. It
+// returns a refusal category when the summary must not be sent
+// (focused sensitive title — never proven excluded — or a
+// windows-list sensitive title without exclusion proof); the
+// caller discards + deletes. A proven-excluded sensitive
+// window's title AND app are omitted and its correction entry
+// dropped, so the omission cannot leak the presence it
+// protects. Remaining app strings are capped (capAppName).
+func gateGroundSummary(summary *groundSummary, tree *atspiOutput, kwin []kwinWindow, reg *region, x11Session, nonPlasma bool) string {
+	if summary.FocusedWindow != nil {
+		if TitleLooksSensitive(summary.FocusedWindow.Title) {
+			return SensitiveTitleCategory(summary.FocusedWindow.Title)
+		}
+		summary.FocusedWindow.App = capAppName(summary.FocusedWindow.App)
+	}
+	omitted := map[int]bool{}
+	if tree != nil {
+		for i, w := range tree.Windows {
+			if i >= len(summary.Windows) {
+				break
+			}
+			if TitleLooksSensitive(w.Title) {
+				if !windowProvenExcluded(tree, i, kwin, reg, x11Session, nonPlasma) {
+					return SensitiveTitleCategory(w.Title)
+				}
+				summary.Windows[i].Title = ""
+				summary.Windows[i].App = ""
+				omitted[i] = true
+				continue
+			}
+			summary.Windows[i].App = capAppName(summary.Windows[i].App)
+		}
+	}
+	if summary.Correction != nil {
+		kept := summary.Correction.Windows[:0]
+		for _, shift := range summary.Correction.Windows {
+			if omitted[shift.win] {
+				continue
+			}
+			shift.App = capAppName(shift.App)
+			kept = append(kept, shift)
+		}
+		summary.Correction.Windows = kept
+	}
+	return ""
 }
 
 // buildGroundSummary numbers the filtered elements (ids from 1,

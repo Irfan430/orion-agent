@@ -120,14 +120,27 @@ func (r sensitiveUnionResult) label() string { return r.tuple.label() }
 // region is the capture region for content exclusion proofs.
 // xdotoolWhenKWin keeps screenshot's refusal-only xdotool hit
 // check alongside a clean KWin list (D8 matrix screenshot leg;
-// ground skips it — KWin saw XWayland).
+// ground skips it — KWin saw XWayland). correctTree, when set,
+// runs on the acquired tree with this run's KWin list before
+// the title/content legs (slice 4): ground applies KWin
+// geometry offsets there, so the Plasma region-exclusion proof
+// reads corrected boxes exactly as the pre-union ground path
+// did.
 type sensitiveUnionSources struct {
-	class           sessionClass
-	kwinWindows     func(ctx context.Context) ([]kwinWindow, error)
-	windowTitles    func(ctx context.Context) ([]string, error)
-	activeWindow    func(ctx context.Context) (string, error)
-	screenLocked    func(ctx context.Context) (locked bool, checked bool)
-	tree            func(ctx context.Context) *atspiOutput
+	class        sessionClass
+	kwinWindows  func(ctx context.Context) ([]kwinWindow, error)
+	windowTitles func(ctx context.Context) ([]string, error)
+	activeWindow func(ctx context.Context) (string, error)
+	screenLocked func(ctx context.Context) (locked bool, checked bool)
+	tree         func(ctx context.Context) *atspiOutput
+	correctTree  func(tree *atspiOutput, kwin []kwinWindow)
+	// kwinOptional (slice 4): ground on X11 with a KWin-capable
+	// desktop (precheck true) still queries KWin for geometry
+	// correction / minimized proof / Sens flags, as it did
+	// pre-union; failure there costs nothing (xdotool is the
+	// X11 every-window source), unlike Plasma where KWin
+	// failure is unavailable. Screenshot never sets it.
+	kwinOptional    bool
 	region          *region
 	xdotoolWhenKWin bool
 }
@@ -158,22 +171,31 @@ type sensitiveUnionSources struct {
 func runSensitiveUnion(ctx context.Context, src sensitiveUnionSources) sensitiveUnionResult {
 	var res sensitiveUnionResult
 
-	if src.class == sessionPlasma {
+	if src.class == sessionPlasma || src.kwinOptional {
 		wins, err := src.kwinWindows(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
 				res.cancelled = true
 				return res
 			}
-			res.unavailable = "KWin window enumeration failed on this Plasma/unclassified Wayland desktop: " + truncateForError(err.Error())
-			return res
-		}
-		res.kwin = wins
-		res.tuple.title = titleEvery
-		for _, w := range wins {
-			if w.Sens != "" {
-				res.category = SensitiveTitleCategory(w.Sens)
+			if src.class == sessionPlasma {
+				res.unavailable = "KWin window enumeration failed on this Plasma/unclassified Wayland desktop: " + truncateForError(err.Error())
 				return res
+			}
+			// Optional KWin (ground X11): failure costs
+			// nothing; xdotool below is the title source.
+		} else {
+			res.kwin = wins
+			res.tuple.title = titleEvery
+			for _, w := range wins {
+				// Title-leg exclusion (contract D1): a proven
+				// minimized KWin record, or one whose frame is
+				// proven disjoint from the capture region, is not
+				// in the pixels and does not refuse.
+				if w.Sens != "" && !kwinSensExcluded(w, src.region) {
+					res.category = SensitiveTitleCategory(w.Sens)
+					return res
+				}
 			}
 		}
 	}
@@ -236,12 +258,16 @@ func runSensitiveUnion(ctx context.Context, src sensitiveUnionSources) sensitive
 			return res
 		}
 		if res.tree != nil {
-			titles := make([]string, 0, len(res.tree.Windows))
-			for _, w := range res.tree.Windows {
-				titles = append(titles, w.Title)
+			if src.correctTree != nil {
+				src.correctTree(res.tree, res.kwin)
 			}
-			if hit := FindSensitiveTitle(titles); hit != "" {
-				res.category = SensitiveTitleCategory(hit)
+			// Tree title leg with the D1 exclusion proof: a
+			// sensitive window title refuses unless that window
+			// is proven minimized or proven out-of-region.
+			if cat := sensitiveTreeTitleCategory(res.tree, res.kwin,
+				src.region, src.class == sessionX11,
+				src.class == sessionNonPlasma); cat != "" {
+				res.category = cat
 				return res
 			}
 			if cat := groundSensitiveContentCategory(res.tree, res.kwin,
