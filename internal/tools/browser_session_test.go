@@ -39,6 +39,7 @@ type fakeSessionServer struct {
 	pausedURLs    []string
 	interceptOn   bool
 	pausedSent    bool
+	verdicts      int // network.fail/continueRequest calls recorded
 }
 
 func (f *fakeSessionServer) port(t *testing.T) int {
@@ -56,6 +57,9 @@ func (f *fakeSessionServer) record(method string, params json.RawMessage) {
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, method)
 	f.params = append(f.params, string(params))
+	if method == "network.failRequest" || method == "network.continueRequest" {
+		f.verdicts++
+	}
 }
 
 func (f *fakeSessionServer) joined() string {
@@ -128,9 +132,6 @@ func (f *fakeSessionServer) serveWS(w http.ResponseWriter, r *http.Request) {
 		if f.hangOn == msg.Method {
 			continue // never reply: client timeout must bound it
 		}
-		reply := func(result any) {
-			sendJSON(map[string]any{"id": msg.ID, "type": "success", "result": result})
-		}
 		// Simulate intercepted requests during navigate/click.
 		f.mu.Lock()
 		sendPaused := f.interceptOn && !f.pausedSent && len(f.pausedURLs) > 0 &&
@@ -139,6 +140,7 @@ func (f *fakeSessionServer) serveWS(w http.ResponseWriter, r *http.Request) {
 			f.pausedSent = true
 		}
 		paused := append([]string(nil), f.pausedURLs...)
+		verdictBase := f.verdicts
 		f.mu.Unlock()
 		if sendPaused {
 			for i, u := range paused {
@@ -146,6 +148,38 @@ func (f *fakeSessionServer) serveWS(w http.ResponseWriter, r *http.Request) {
 					"params": map[string]any{"context": "ctx-1", "isBlocked": true,
 						"request": map[string]any{"request": fmt.Sprintf("req-%d", i), "url": u}}})
 			}
+		}
+		reply := func(result any) {
+			send := func() {
+				sendJSON(map[string]any{"id": msg.ID, "type": "success", "result": result})
+			}
+			if !sendPaused {
+				send()
+				return
+			}
+			// SSRF teardown-race determinism (Nova ssrf-192,
+			// shape A): hold the navigate/evaluate reply until
+			// every paused request's verdict is recorded, so
+			// the action cannot reach conn.close()/quiesce
+			// (closing=true, late handlers fail-all) before
+			// classification. The wait runs in its own
+			// goroutine: this read loop must keep recording
+			// the verdict frames it is waiting for. Bounded,
+			// so a real verdict regression fails the exact
+			// count assertions instead of hanging.
+			go func() {
+				deadline := time.Now().Add(10 * time.Second)
+				for time.Now().Before(deadline) {
+					f.mu.Lock()
+					n := f.verdicts
+					f.mu.Unlock()
+					if n >= verdictBase+len(paused) {
+						break
+					}
+					time.Sleep(time.Millisecond)
+				}
+				send()
+			}()
 		}
 		switch msg.Method {
 		case "network.addIntercept":
