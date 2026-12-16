@@ -125,10 +125,7 @@
   // not which account on that origin is signed in), session
   // navigate is public https only, and
   // navigate/click requests are intercepted so redirects or form
-  // posts to loopback/private targets fail in-browser. The
-  // session is bound to one chat at a time (5-minute idle owner
-  // lease from its last admitted action); another chat is
-  // refused without learning who holds it.
+  // posts to loopback/private targets fail in-browser.
   // Residual risk, stated plainly: DNS rebinding (the browser
   // re-resolves after our check; interception validates each
   // request host, but a rebinding host can answer differently to
@@ -281,6 +278,13 @@ loopback, cloud-metadata, broader than /8 (IPv4) or /16
 can never be trusted, so the knob cannot disable the guard.
 Trusted ranges do not widen shell egress. See
 [SECURITY.md](../SECURITY.md), "Egress and script execution".
+
+`sandbox.spawn_task_budget` / `sandbox.spawn_task_ceiling` /
+`sandbox.disable_spawn_task_limit` configure the Linux spawn
+task limit (`RLIMIT_NPROC` via `prlimit`) for `shell_exec` and
+`code_exec`: default budget 512 tasks over the measured per-UID
+baseline, ceiling 2048 (0 means default). The keys apply even
+when the sandbox is off; see SECURITY.md, "Limits".
 
 Environment overrides: `ORION_PROVIDER`, `ORION_API_KEY`, `ORION_MODEL`,
 `ORION_TELEGRAM_TOKEN`, `ORION_TELEGRAM_BASE_URL` (Bot API endpoint —

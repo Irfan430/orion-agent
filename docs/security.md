@@ -24,7 +24,11 @@ established on the host, `shell_exec` refuses the command
 (fail-closed) instead of running it unsandboxed, unless
 `sandbox.allow_unsandboxed_fallback=true` is set explicitly; a
 missing seccomp filter is likewise refused unless
-`sandbox.allow_without_seccomp=true` is set.
+`sandbox.allow_without_seccomp=true` is set. Both `shell_exec`
+and `code_exec` also run under a Linux spawn task limit
+(`prlimit`/`RLIMIT_NPROC`, baseline+512, ceiling 2048,
+warn-and-run degraded when `prlimit` is absent or on macOS);
+see SECURITY.md, "Limits".
 
 With the sandbox **off**, the shell denylist's documented bypass
 classes are open (F-A23W2-16): the denylist is a static, string-level

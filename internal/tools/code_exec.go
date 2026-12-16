@@ -112,6 +112,9 @@ var codeExecLanguages = map[string]string{
 type codeExecTool struct {
 	sandboxCfg sandbox.Config
 	mode       accessmode.Mode
+	// spawn overrides the F-21 spawn task limiter (tests);
+	// nil means the production limiter from sandboxCfg.
+	spawn *spawnLimiter
 }
 
 func (t *codeExecTool) Name() string { return "code_exec" }
@@ -210,6 +213,15 @@ func (t *codeExecTool) Execute(ctx context.Context, args json.RawMessage) (strin
 	timeoutCtx, cancel := context.WithTimeout(ctx, timeoutSecondsToDuration(timeout))
 	defer cancel()
 
+	// F-21 resource leg: shared concurrency cap with shell_exec
+	// (queue wait counts against the timeout).
+	limiter := spawnLimiterFor(t.sandboxCfg, t.spawn)
+	releaseSpawn, err := limiter.acquire(timeoutCtx)
+	if err != nil {
+		return "", &ToolError{Tool: t.Name(), Kind: "timeout", Err: fmt.Errorf("waiting for a spawn slot (max %d concurrent shell_exec/code_exec): %w", maxConcurrentSpawnLimited, err)}
+	}
+	defer releaseSpawn()
+
 	command := bootstrap + " '" + base64.StdEncoding.EncodeToString([]byte(a.Code)) + "'"
 	cmd := exec.CommandContext(timeoutCtx, "/bin/sh", "-c", command)
 	cmd.Env = scrubEnv()
@@ -230,6 +242,18 @@ func (t *codeExecTool) Execute(ctx context.Context, args json.RawMessage) (strin
 		return "", &ToolError{Tool: t.Name(), Kind: "denied", Err: errors.New(msg)}
 	}
 
+	// F-21 resource leg: prlimit wrap around the final
+	// (sandbox-prepared) command, same helper as shell_exec.
+	// Atlas 7ddd6e0b warn+continue covers code_exec too when
+	// prlimit is absent (flagged in the r206 status note: this
+	// is a named degraded residual against this tool's
+	// fail-closed sandbox posture, not a silent deviation);
+	// baseline at the ceiling refuses.
+	spawnWarn, err := limiter.apply(cmd, t.Name())
+	if err != nil {
+		return "", &ToolError{Tool: t.Name(), Kind: "denied", Err: err}
+	}
+
 	cmd.Cancel = func() error {
 		if cmd.Process != nil {
 			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
@@ -243,7 +267,7 @@ func (t *codeExecTool) Execute(ctx context.Context, args json.RawMessage) (strin
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 
-	err := cmd.Run()
+	err = cmd.Run()
 
 	if timeoutCtx.Err() == context.DeadlineExceeded {
 		return "", &ToolError{Tool: t.Name(), Kind: "timeout", Err: fmt.Errorf("code timed out after %d seconds", timeout)}
@@ -280,6 +304,9 @@ func (t *codeExecTool) Execute(ctx context.Context, args json.RawMessage) (strin
 	}
 	if stderrExceeded {
 		sb.WriteString(fmt.Sprintf("[truncated] (stderr exceeded %d bytes; total stderr was %d bytes)\n", maxCodeExecOutput, stderrTotal))
+	}
+	if spawnWarn != "" {
+		sb.WriteString("[warning: " + spawnWarn + "]\n")
 	}
 	return strings.TrimRight(sb.String(), "\n"), nil
 }

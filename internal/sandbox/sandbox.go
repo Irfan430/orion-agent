@@ -292,6 +292,21 @@ type Config struct {
 	// without the isolation the operator opted into; opt into the
 	// fallback only when that degradation is acceptable.
 	AllowUnsandboxedFallback bool `json:"allow_unsandboxed_fallback"`
+	// SpawnTaskBudget / SpawnTaskCeiling / DisableSpawnTaskLimit
+	// configure the F-21 resource leg (RLIMIT_NPROC via prlimit,
+	// internal/tools/spawnlimit*.go). They live on this struct
+	// because it is the config already threaded to shell_exec and
+	// code_exec, but the limit applies on EVERY spawn path —
+	// sandboxed, unsandboxed fallback, sandbox disabled, and
+	// code_exec — not only when Enabled is true. Zero means the
+	// default (budget 512 tasks over the measured per-UID
+	// baseline, absolute ceiling 2048). DisableSpawnTaskLimit is
+	// the explicit operator off switch; the denylist and timeout
+	// remain, but no task bound is applied. Linux-only: on other
+	// platforms the leg is degraded (warn+continue) permanently.
+	SpawnTaskBudget       int  `json:"spawn_task_budget,omitempty"`
+	SpawnTaskCeiling      int  `json:"spawn_task_ceiling,omitempty"`
+	DisableSpawnTaskLimit bool `json:"disable_spawn_task_limit,omitempty"`
 }
 
 // DefaultRoot returns the default sandbox root under dataDir.
@@ -374,6 +389,12 @@ var systemRoots = []string{
 // Validate rejects a sandbox root that is unsafe or unusable. An
 // empty Root is allowed (it means "use the default" via Resolve).
 func (c Config) Validate() error {
+	if c.SpawnTaskBudget < 0 {
+		return fmt.Errorf("sandbox: spawn_task_budget %d must not be negative (0 means the default)", c.SpawnTaskBudget)
+	}
+	if c.SpawnTaskCeiling < 0 {
+		return fmt.Errorf("sandbox: spawn_task_ceiling %d must not be negative (0 means the default)", c.SpawnTaskCeiling)
+	}
 	root := strings.TrimSpace(c.Root)
 	if root == "" {
 		return nil

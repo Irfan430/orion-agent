@@ -329,6 +329,9 @@ func sandboxRefusalMessage(sandboxErr error, unavailable bool) string {
 type shellExecTool struct {
 	sandboxCfg sandbox.Config
 	mode       accessmode.Mode
+	// spawn overrides the F-21 spawn task limiter (tests);
+	// nil means the production limiter from sandboxCfg.
+	spawn *spawnLimiter
 	// resultCap is the configured global cap pushed by the
 	// registry (resultCapAware); zero means the default. Atomic:
 	// a cap push can land while a command is running.
@@ -435,6 +438,16 @@ func (t *shellExecTool) Execute(ctx context.Context, args json.RawMessage) (stri
 	timeoutCtx, cancel := context.WithTimeout(ctx, timeoutSecondsToDuration(timeout))
 	defer cancel()
 
+	// F-21 resource leg: at most 4 concurrent resource-limited
+	// spawns across shell_exec+code_exec; excess calls queue
+	// here and the queue wait counts against the timeout.
+	limiter := spawnLimiterFor(t.sandboxCfg, t.spawn)
+	releaseSpawn, err := limiter.acquire(timeoutCtx)
+	if err != nil {
+		return "", &ToolError{Tool: t.Name(), Kind: "timeout", Err: fmt.Errorf("waiting for a spawn slot (max %d concurrent shell_exec/code_exec): %w", maxConcurrentSpawnLimited, err)}
+	}
+	defer releaseSpawn()
+
 	cmd := exec.CommandContext(timeoutCtx, "/bin/sh", "-c", cmdStr)
 	// The child gets a scrubbed environment: no API keys, tokens, or
 	// passwords, so they can never leak into tool output.
@@ -518,6 +531,17 @@ func (t *shellExecTool) Execute(ctx context.Context, args json.RawMessage) (stri
 		// isolation.)
 		log.Printf("orion: shell_exec: sandbox disabled; running command without sandbox isolation — egress/script detection is heuristic friction + disclosure, not containment (enable with `orion sandbox on` to confine shell_exec)")
 	}
+	// F-21 resource leg: wrap the FINAL command (after sandbox
+	// Prepare rewrote it, or the plain /bin/sh on the
+	// unsandboxed/fallback paths) with prlimit RLIMIT_NPROC =
+	// baseline+budget, ceiling-clamped. prlimit absent / scan
+	// failure degrades warn+continue (Atlas 7ddd6e0b); baseline
+	// at the ceiling refuses. prlimit execs, so pid/pgid and
+	// the Cancel pgid-kill below are unchanged.
+	spawnWarn, err := limiter.apply(cmd, t.Name())
+	if err != nil {
+		return "", &ToolError{Tool: t.Name(), Kind: "denied", Err: err}
+	}
 	cmd.Cancel = func() error {
 		if cmd.Process != nil {
 			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
@@ -571,6 +595,9 @@ func (t *shellExecTool) Execute(ctx context.Context, args json.RawMessage) (stri
 	}
 	if sandboxWarn != "" {
 		sb.WriteString("\n[warning: " + sandboxWarn + "]")
+	}
+	if spawnWarn != "" {
+		sb.WriteString("\n[warning: " + spawnWarn + "]")
 	}
 	if scriptIdentityLine != "" {
 		sb.WriteString("\n[" + scriptIdentityLine + "]")

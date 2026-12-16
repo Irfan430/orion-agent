@@ -21,8 +21,11 @@ import (
 // loops, a condition list deciding on a compound command
 // (`while if check; then true; fi; do …`), $0 self-re-exec
 // outside a constant-true loop, xargs fan-out, eval-constructed
-// names, calls to functions defined outside the command), so F-21
-// stays open until the resource leg (RLIMIT class) lands. Known
+// names, calls to functions defined outside the command). The
+// resource leg (RLIMIT_NPROC via prlimit, internal/tools
+// spawnlimit*.go) now bounds spawns on Linux; F-21 stays open
+// where that leg is degraded (prlimit absent, macOS) and for
+// aggregate memory. Known
 // FP classes: legit bounded parallel recursion (parallel tree
 // walk, parallel fib with a base case) — a base-case exemption is
 // unsafe because a decorative guard with non-decrementing calls

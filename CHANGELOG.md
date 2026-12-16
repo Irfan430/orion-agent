@@ -6,6 +6,20 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### F-21 resource leg: spawn task limit (2026-12-17)
+
+- **`shell_exec`/`code_exec` spawn bound (Linux).** Children run
+  under `RLIMIT_NPROC` via a `prlimit` wrapper around the final
+  command on every path (sandboxed, unsandboxed, fallback,
+  sandbox off): cap = measured per-UID baseline (daemon-descendant
+  trees excluded) + 512-task budget, absolute ceiling 2048 with
+  refusal at the ceiling, max 4 concurrent resource-limited
+  spawns. `prlimit` absent / baseline-scan failure / non-Linux
+  degrades warn+continue for both tools with the warning in the
+  result; aggregate memory remains unbounded by this leg.
+  Config: `sandbox.spawn_task_budget`, `sandbox.spawn_task_ceiling`,
+  `sandbox.disable_spawn_task_limit`.
+
 ### Docs-truth slice A: prose pinned to code (2026-12-17)
 
 - **Stale documentation corrected and pinned.** The subagent
