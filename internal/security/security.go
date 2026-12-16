@@ -27,6 +27,7 @@ package security
 
 import (
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -4218,23 +4219,86 @@ func blockedInterpreterPayload(code, kind string, ctx *checkCtx) bool {
 //     HOME, the way the shell would resolve it.
 // ---------------------------------------------------------------------
 
-// sensitiveDirNames are the home subdirectories whose contents
-// must never be read through shell_exec.
-var sensitiveDirNames = []string{".orion", ".ssh", ".gnupg"}
+// sensitiveEntry is one tier-1 credential entry under home
+// (sensitive-dirs contract §3.1/§4.2): a home-relative slash
+// path, tagged dir (exact-or-under) or file (exact only at this
+// rel-matching seam). Local mirror of the canonical table until
+// Part 3 consolidation (slice 9).
+type sensitiveEntry struct {
+	Rel  string
+	File bool
+}
 
-// isSensitiveDirName reports whether name is one of the
-// sensitive home subdirectories.
-func isSensitiveDirName(name string) bool {
-	for _, n := range sensitiveDirNames {
-		if n == name {
+// sensitiveEntries are the 14 tier-1 entries whose contents must
+// never be read through shell_exec: the agent's own config and
+// keys, SSH/GPG, the cloud/CLI credential stores, and the
+// credential files. Whole .docker is denied (D3 default);
+// .orion-keys is the home-relative default only (D7 default).
+// Matching is home-scoped: ~/workspace/.netrc and
+// ~/proj/.npmrc stay allowed (§7).
+var sensitiveEntries = []sensitiveEntry{
+	{Rel: ".orion"}, {Rel: ".ssh"}, {Rel: ".gnupg"},
+	{Rel: ".aws"}, {Rel: ".kube"}, {Rel: ".docker"},
+	{Rel: ".azure"}, {Rel: ".orion-keys"},
+	{Rel: ".config/gcloud"}, {Rel: ".config/gh"},
+	{Rel: ".netrc", File: true}, {Rel: ".npmrc", File: true},
+	{Rel: ".pypirc", File: true}, {Rel: ".git-credentials", File: true},
+}
+
+// matchSensitiveRel reports whether the home-relative slash path
+// rel names a tier-1 entry (contract §3.1): a dir entry matches
+// itself and everything under it (prefix with a "/" boundary, so
+// .config/gcloudx and .aws-backup do not match); a file entry
+// matches exactly only (never ~ itself, never ~/.netrc/x, never
+// a same-named file elsewhere). A glob rel is pattern-checked
+// segment-wise against the entry segments — refusal does not
+// depend on the entry existing (~/.*rc refuses with no ~/.netrc
+// present) — under the shell dotfile rule, so ~/* names no dot
+// entry and stays allowed.
+func matchSensitiveRel(rel string) bool {
+	rel = path.Clean(rel)
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
+		return false
+	}
+	glob := hasGlobMeta(rel)
+	relSegs := strings.Split(rel, "/")
+	for _, e := range sensitiveEntries {
+		if !glob {
+			if e.File {
+				if rel == e.Rel {
+					return true
+				}
+			} else if rel == e.Rel || strings.HasPrefix(rel, e.Rel+"/") {
+				return true
+			}
+			continue
+		}
+		entrySegs := strings.Split(e.Rel, "/")
+		if len(relSegs) < len(entrySegs) ||
+			(e.File && len(relSegs) != len(entrySegs)) {
+			continue
+		}
+		match := true
+		for i, seg := range entrySegs {
+			pat := relSegs[i]
+			if strings.HasPrefix(seg, ".") && !explicitDotComponent(pat) {
+				match = false
+				break
+			}
+			if !shellGlobMatch(pat, seg) {
+				match = false
+				break
+			}
+		}
+		if match {
 			return true
 		}
 	}
 	return false
 }
 
-// sensitiveHomeDirs returns the absolute sensitive directories
-// for the current user's home, or nil when the home cannot be
+// sensitiveHomeDirs returns the absolute tier-1 entry paths for
+// the current user's home, or nil when the home cannot be
 // determined (the home-prefixed and /home/<user> checks below
 // still apply then).
 func sensitiveHomeDirs() []string {
@@ -4242,9 +4306,9 @@ func sensitiveHomeDirs() []string {
 	if err != nil || home == "" {
 		return nil
 	}
-	dirs := make([]string, 0, len(sensitiveDirNames))
-	for _, n := range sensitiveDirNames {
-		dirs = append(dirs, filepath.Join(home, n))
+	dirs := make([]string, 0, len(sensitiveEntries))
+	for _, e := range sensitiveEntries {
+		dirs = append(dirs, filepath.Join(home, filepath.FromSlash(e.Rel)))
 	}
 	return dirs
 }
@@ -4264,10 +4328,12 @@ func homeDirsForRead(vars map[string][]string, pwd, oldpwd string) []string {
 	return []string{home}
 }
 
-// homePrefixedSensitive reports whether s names a sensitive
-// directory directly under a home prefix (~, $HOME, ${HOME})
-// without needing to know where home is, so the rule still holds
-// when the home directory cannot be determined.
+// homePrefixedSensitive reports whether s names a tier-1 entry
+// under a home prefix (~, $HOME, ${HOME}) without needing to
+// know where home is, so the rule still holds when the home
+// directory cannot be determined. The whole rest is matched
+// (matchSensitiveRel): a first-component cut cannot represent
+// nested (.config/gcloud) or file (.netrc) entries.
 func homePrefixedSensitive(s string) bool {
 	var rest string
 	switch {
@@ -4280,8 +4346,7 @@ func homePrefixedSensitive(s string) bool {
 	default:
 		return false
 	}
-	first, _, _ := strings.Cut(rest, "/")
-	return isSensitiveDirName(first)
+	return matchSensitiveRel(rest)
 }
 
 // expandReadPaths resolves s to every cleaned absolute path it
@@ -4373,12 +4438,11 @@ func expandReadPaths(s string, vars map[string][]string, cwd, pwd, oldpwd string
 }
 
 // isSensitivePath reports whether p, after ~/ $HOME / variable /
-// brace / glob expansion and symlink resolution, is inside a
-// sensitive directory: the current user's $HOME/.orion,
-// $HOME/.ssh or $HOME/.gnupg, or any other user's
-// /home/<user>/.orion|... or /root/.orion|... . A directory
-// merely named .orion/.ssh/.gnupg elsewhere (for example
-// ~/workspace/.orion) is not sensitive. Relative operands resolve
+// brace / glob expansion and symlink resolution, names a tier-1
+// entry under the current user's home (sensitiveEntries) or
+// under any other user's /home/<user>/ or /root/. A directory merely named .orion/.ssh
+// elsewhere (for example ~/workspace/.orion) is not sensitive.
+// Relative operands resolve
 // against every statically-known cwd in ctx (daemon cwd plus
 // `cd` targets); a glob operand is checked on every match the
 // shell would produce, and an expansion past the bound is refused
@@ -4456,21 +4520,57 @@ func isSensitivePath(p string, vars map[string][]string, ctx *checkCtx) bool {
 // reached through a symlink still matches.
 func isSensitiveAbs(abs string, ctx *checkCtx) bool {
 	candidates := append([]string{abs}, resolveSymlinksAll(abs, ctx)...)
+	home, homeErr := os.UserHomeDir()
+	var homeForms []string
+	type entryForm struct {
+		form string
+		file bool
+	}
+	var entryForms []entryForm
+	if homeErr == nil && home != "" {
+		homeForms = []string{home, resolveSymlinks(home, ctx)}
+		for _, e := range sensitiveEntries {
+			join := filepath.Join(home, filepath.FromSlash(e.Rel))
+			entryForms = append(entryForms,
+				entryForm{join, e.File},
+				entryForm{resolveSymlinks(join, ctx), e.File})
+		}
+	}
 	for _, cand := range candidates {
-		for _, d := range sensitiveHomeDirs() {
-			for _, dir := range []string{d, resolveSymlinks(d, ctx)} {
-				if cand == dir || strings.HasPrefix(cand, dir+string(filepath.Separator)) {
-					return true
-				}
+		// Own home through the shared rel matcher, against home
+		// and its symlink-resolved form, so a home reached
+		// through a symlink still matches and glob patterns are
+		// pattern-checked (~/.*rc).
+		for _, homeForm := range homeForms {
+			if rel, err := filepath.Rel(homeForm, cand); err == nil &&
+				matchSensitiveRel(filepath.ToSlash(rel)) {
+				return true
 			}
 		}
-		// Other users' homes and root's home. cand is absolute,
-		// so parts[0] is "".
+		// Resolved-entry forms: an entry that is itself a
+		// symlink (~/.aws -> elsewhere) resolves outside home,
+		// where no home-relative path names it; the entry's
+		// resolved form still does. Dir entries exact-or-under,
+		// file entries exact only (§3.1).
+		for _, ef := range entryForms {
+			if cand == ef.form ||
+				(!ef.file && strings.HasPrefix(cand, ef.form+string(filepath.Separator))) {
+				return true
+			}
+		}
+		// Other users' homes and root's home, through the same
+		// rel matcher as own home (slice 6): the tail after
+		// /home/<user>/ resp. /root/ is the home-relative path,
+		// so nested (.config/gcloud) and file (.netrc exact-only)
+		// entries match and glob tails are pattern-checked.
+		// cand is absolute, so parts[0] is "".
 		parts := strings.Split(cand, string(filepath.Separator))
-		if len(parts) >= 4 && parts[1] == "home" && isSensitiveDirName(parts[3]) {
+		if len(parts) >= 4 && parts[1] == "home" &&
+			matchSensitiveRel(strings.Join(parts[3:], "/")) {
 			return true
 		}
-		if len(parts) >= 3 && parts[1] == "root" && isSensitiveDirName(parts[2]) {
+		if len(parts) >= 3 && parts[1] == "root" &&
+			matchSensitiveRel(strings.Join(parts[2:], "/")) {
 			return true
 		}
 	}

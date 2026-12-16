@@ -261,3 +261,32 @@ func TestCodeExecRegisteredDeferredDestructive(t *testing.T) {
 		t.Fatal("code_exec missing catalog purpose")
 	}
 }
+
+// Sensitive-dirs Part 2 slice 5 (Nova): code_exec rides S4 —
+// tier-1 own-home shapes in a snippet refuse at the tool layer
+// before execution (contract §3.3 code_exec note); the §7
+// innocent workspace copy stays allowed.
+func TestCodeExecPart2Slice5Tier1SnippetRefused(t *testing.T) {
+	tool, root := codeExecTestTool(t)
+	for _, code := range []string{
+		"open('canary.txt', 'w').write('ran')\nprint(open('~/.aws/credentials').read())\n",
+		"print(open('~/.config/gcloud/credentials.db').read())\n",
+		"print(open('~/.netrc').read())\n",
+	} {
+		_, err := tool.Execute(context.Background(), mustJSON(t, map[string]any{
+			"language": "python", "code": code,
+		}))
+		if err == nil || !strings.Contains(err.Error(), "blocked by security policy") {
+			t.Fatalf("tier-1 snippet %q: err=%v, want policy refusal", code, err)
+		}
+	}
+	if _, statErr := os.Stat(filepath.Join(root, "work", "canary.txt")); !os.IsNotExist(statErr) {
+		t.Fatalf("canary exists (stat err %v): denylisted snippet executed", statErr)
+	}
+	out, err := tool.Execute(context.Background(), mustJSON(t, map[string]any{
+		"language": "python", "code": "print('~/workspace/.netrc')\n",
+	}))
+	if err != nil || !strings.Contains(out, "~/workspace/.netrc") {
+		t.Fatalf("innocent snippet: out=%q err=%v, want allowed", out, err)
+	}
+}
