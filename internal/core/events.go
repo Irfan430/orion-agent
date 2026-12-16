@@ -205,6 +205,37 @@ type ProgressEvent struct {
 	// the per-step/per-turn budget (persisted to disk and
 	// previewed instead). TurnFinished only.
 	ToolBytesSaved int
+	// FirstCall carries the first successful main-loop response
+	// (set on TurnFinished only; see FirstCallStats). Callers
+	// copy it into TurnStats for the journal's fc_* tags.
+	FirstCall FirstCallStats
+}
+
+// FirstCallStats is the first successful main-loop provider
+// response of a turn (token-remainder slice A): the values turn
+// aggregation otherwise discards, journalled as fc_* tags so D4
+// cache measurement and leg-4 P_head = fc_prompt - fc_hist_tok
+// are computable from the turn log. Present is false when no
+// provider call succeeded — the journal then omits the tags
+// (absence = unknown, never present-but-zero). Model is the
+// provider-REPORTED serving model only, never the configured
+// fallback: empty means unreported (journal fc_model=unreported)
+// and the turn is ineligible for same-model claims. Provider is
+// the route that served the first call, which a mid-turn
+// failover makes different from the turn's final provider.
+// HistoryTokens (fc_hist_tok) estimates the history portion
+// actually sent on that call — stored recent window plus the
+// current user unit, excluding system prompt, skill catalogue,
+// recall sections and tool schemas — unlike hist_tok, which
+// excludes the current user unit.
+type FirstCallStats struct {
+	Present        bool
+	PromptTokens   int
+	CacheHitTokens int
+	CacheReported  bool
+	HistoryTokens  int
+	Provider       string
+	Model          string
 }
 
 // EventHandler receives ProgressEvents from an Agent run.
@@ -314,8 +345,11 @@ type TurnStats struct {
 	// ToolBytesSaved copied from TurnFinished (P1 budget
 	// saving), logged as bytes_saved=.
 	ToolBytesSaved int
-	TrustState     bool
-	SandboxOn      bool
+	// FirstCall copied from TurnFinished (see FirstCallStats),
+	// logged as the fc_* journal tags when Present.
+	FirstCall  FirstCallStats
+	TrustState bool
+	SandboxOn  bool
 	// SandboxUnavailable: sandbox enabled in config but the host
 	// probe failed (M-G5 fix round 1, P3) — the turn log must say
 	// sandbox=unavailable, not claim "on" for a mechanism that

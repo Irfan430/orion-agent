@@ -592,6 +592,13 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 	var servingUsage []ServingUsageBucket
 	servingBucketIndex := map[string]int{}
 	var servingModels []string
+	// firstCall captures the first successful main-loop response
+	// (slice A); firstCallHistTok is the fc_hist_tok candidate
+	// computed from step 1's request copy before the call, so a
+	// failover retry of the same step journals the same history
+	// portion the serving provider actually received.
+	var firstCall FirstCallStats
+	firstCallHistTok := 0
 	usageByProvider := map[string]model.Usage{}
 	attempted := map[string]bool{}
 	// The provider the turn starts on (after any restore) counts
@@ -717,6 +724,7 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 			ToolResultMaxBytes: turnToolResultMaxBytes,
 			ToolCapHits:        turnToolCapHits,
 			ToolBytesSaved:     turnState.bytesSaved,
+			FirstCall:          firstCall,
 		})
 		// Stop hooks (rc9, audit P0 #6): fire once per turn, after
 		// the outcome is known. They observe only — a Stop hook
@@ -943,6 +951,17 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 		// replaced by a text summary in the copy only — the
 		// in-flight transcript keeps its images.
 		reqMessages = evictOldScreenshotImages(reqMessages)
+		if step == 0 {
+			// fc_hist_tok candidate: non-system messages actually
+			// sent on call 1 (history + current user unit);
+			// system prompt and recall/handoff sections excluded.
+			firstCallHistTok = 0
+			for _, m := range reqMessages {
+				if m.Role != "system" {
+					firstCallHistTok += messageTokens(m)
+				}
+			}
+		}
 		toolDefs, stableTools := a.toolDefinitionsWithStable()
 		req := model.ChatRequest{
 			Messages:    append([]model.Message(nil), reqMessages...),
@@ -1041,6 +1060,27 @@ func (a *Agent) run(ctx context.Context, input string, images []model.ImageConte
 		// provider instead of lumping the whole turn on the one
 		// that answered last.
 		servingModel = strings.TrimSpace(resp.ServingModel)
+		if !firstCall.Present {
+			fcProvider := ""
+			if provider != nil {
+				fcProvider = strings.ToLower(strings.TrimSpace(provider.Name()))
+			}
+			fcPrompt := resp.Usage.PromptTokens
+			if fcPrompt < 0 {
+				fcPrompt = 0
+			}
+			firstCall = FirstCallStats{
+				Present:        true,
+				PromptTokens:   fcPrompt,
+				CacheHitTokens: resp.Usage.CacheHit(),
+				CacheReported:  resp.Usage.CacheReported,
+				HistoryTokens:  firstCallHistTok,
+				Provider:       fcProvider,
+				// Reported only: empty stays empty (unreported),
+				// never servingModelOr's configured fallback.
+				Model: servingModel,
+			}
+		}
 		usage.Add(resp.Usage)
 		if provider != nil {
 			name := strings.ToLower(strings.TrimSpace(provider.Name()))

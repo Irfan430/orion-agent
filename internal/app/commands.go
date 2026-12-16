@@ -146,6 +146,7 @@ func (a *App) HandleStream(ctx context.Context, input string, emit func(core.Pro
 				ToolResultMaxBytes: ev.ToolResultMaxBytes,
 				ToolCapHits:        ev.ToolCapHits,
 				ToolBytesSaved:     ev.ToolBytesSaved,
+				FirstCall:          ev.FirstCall,
 			}
 		}
 		if emit != nil {

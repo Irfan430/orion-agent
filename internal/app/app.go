@@ -1243,6 +1243,7 @@ func (a *App) HandleWithStats(ctx context.Context, input string) (string, *core.
 				ToolResultMaxBytes: ev.ToolResultMaxBytes,
 				ToolCapHits:        ev.ToolCapHits,
 				ToolBytesSaved:     ev.ToolBytesSaved,
+				FirstCall:          ev.FirstCall,
 			}
 		}
 	})
