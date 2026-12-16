@@ -18,6 +18,7 @@ import (
 	"github.com/irfan/orion/internal/app"
 	"github.com/irfan/orion/internal/backup"
 	"github.com/irfan/orion/internal/budget"
+	"github.com/irfan/orion/internal/accessmode"
 	"github.com/irfan/orion/internal/config"
 	"github.com/irfan/orion/internal/controlui"
 	"github.com/irfan/orion/internal/core"
@@ -883,6 +884,39 @@ func run(args []string) int {
 	// request-location keyboard (telegram_location.go).
 	env.Origins = a.Origins
 	env.RequestLocation = gw.SendLocationRequest
+	// /access card (owner order 2026-12-16): Default/Full buttons.
+	// Tap persists access_mode then uses the existing restart path.
+	accessCard := messaging.NewAccessCard(messaging.AccessCardDeps{
+		Current: func() accessmode.Mode { return a.Config.AccessMode.Normalize() },
+		Set: func(mode accessmode.Mode) error {
+			path, err := config.DefaultPath()
+			if err != nil {
+				return err
+			}
+			cfg, err := config.Load(path)
+			if err != nil {
+				return err
+			}
+			cfg.AccessMode = mode
+			if err := cfg.Save(path); err != nil {
+				return err
+			}
+			a.Config.AccessMode = mode
+			return nil
+		},
+		Restart: restart,
+	}, ownerID)
+	if err := gw.RegisterCallbackHandler(accessCard.CallbackPrefix(), accessCard); err != nil {
+		fmt.Fprintf(os.Stderr, "oriond: %v\n", err)
+		return 1
+	}
+	gw.SetAccessCardFor(func(ctx context.Context, chatID, senderID int64) error {
+		return accessCard.Show(ctx, gw, chatID, senderID)
+	})
+	env.ShowAccessCard = func(ctx context.Context, chatID int64) error {
+		senderID, _ := messaging.SenderIDFromContext(ctx)
+		return accessCard.Show(ctx, gw, chatID, senderID)
+	}
 	env.ShowModelPicker = func(ctx context.Context, chatID int64) error {
 		senderID, _ := messaging.SenderIDFromContext(ctx)
 		return picker.Show(ctx, gw, chatID, senderID)

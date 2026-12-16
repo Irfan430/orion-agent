@@ -726,6 +726,21 @@ func (g *TelegramGateway) PollStream(ctx context.Context, handler TurnFunc) erro
 			}
 		}
 
+		// /access fast-path: the card answers before the per-chat
+		// lock, even mid-turn (owner order 2026-12-16).
+		if name, _, _, ok := parseCommandToken(upd.Message.Text); ok && (name == "access" || name == "access-mode") {
+			if hook := g.accessCardFor(); hook != nil {
+				var senderID int64
+				if upd.Message.From != nil {
+					senderID = upd.Message.From.ID
+				}
+				if err := hook(ctx, chatID, senderID); err != nil {
+					g.logf("telegram poll: /access card to chat %d failed: %v", chatID, err)
+				}
+				return
+			}
+		}
+
 		// Busy-input handling (before the per-chat lock): a new
 		// message arriving while this chat's turn runs gets an
 		// immediate ack and its mode's action (see busy.go).

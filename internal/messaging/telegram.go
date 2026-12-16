@@ -360,6 +360,7 @@ type TelegramGateway struct {
 	// race polling; each accessor copies the hook under mu and
 	// calls it without holding mu. Guarded by mu.
 	busyModeHook       func(chatID int64) BusyMode
+	accessCardHook     func(ctx context.Context, chatID, senderID int64) error
 	planPendingHook    func(chatID int64) bool
 	steerHook          func(chatID int64, text string, updateID int64) (accepted bool)
 	steerLeftoversHook func(chatID int64) []core.SteeredMessage

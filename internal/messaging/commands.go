@@ -125,6 +125,8 @@ type CommandEnv struct {
 	// reply: the handler returns "" (an empty reply sends
 	// nothing) so the user sees exactly one message.
 	ShowModelPicker func(ctx context.Context, chatID int64) error
+	// ShowAccessCard sends the /access Default/Full card.
+	ShowAccessCard func(ctx context.Context, chatID int64) error
 	// Usage returns daemon-wide token/turn totals (all chats).
 	Usage func() (tokens int, turns int)
 	// UsageForChat renders the per-chat, per-day usage block for
@@ -1411,6 +1413,21 @@ func DefaultRegistry(env *CommandEnv) *Registry {
 			return fmt.Sprintf("💾 Saved %d message(s) to %s", count, path), nil
 		},
 	})
+
+	accessHandler := func(ctx context.Context, env *CommandEnv, args string) (string, error) {
+		if !env.isOwner(ctx) {
+			return "🔐 /access is owner-only.", nil
+		}
+		if env.ShowAccessCard == nil {
+			return "Access card is unavailable on this path.", nil
+		}
+		if err := env.ShowAccessCard(ctx, env.ChatID); err != nil {
+			return "", err
+		}
+		return "", nil
+	}
+	r.Register(Command{Name: "access", Description: "Access mode card: Default / Full (owner only)", Handler: accessHandler})
+	r.Register(Command{Name: "access-mode", Description: "Access mode card: Default / Full (owner only)", Handler: accessHandler})
 
 	r.Register(Command{
 		Name:        "restart",
