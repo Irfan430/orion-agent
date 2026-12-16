@@ -417,6 +417,16 @@ func (t *shellExecTool) Execute(ctx context.Context, args json.RawMessage) (stri
 		return "", &ToolError{Tool: t.Name(), Kind: "denied", Err: fmt.Errorf("destination is in the absolute-refusal set (%s destination) and cannot be approved", v.Category)}
 	}
 
+	// D5 hash-bound identity re-check (egress slice 4): script
+	// forms re-resolve + re-scan before spawn; a bound identity
+	// that no longer matches (edited/unreadable script, posture
+	// or cwd change) denies with no spawn, and blocked/metadata/
+	// network-stdin forms refuse even without a bound identity.
+	scriptIdentityLine, err := t.verifyScriptIdentity(ctx, cmdStr)
+	if err != nil {
+		return "", err
+	}
+
 	// Never run if the context is already cancelled.
 	if err := ctx.Err(); err != nil {
 		return "", &ToolError{Tool: t.Name(), Kind: "timeout", Err: fmt.Errorf("context cancelled before execution: %w", err)}
@@ -517,7 +527,7 @@ func (t *shellExecTool) Execute(ctx context.Context, args json.RawMessage) (stri
 	cmd.Stdout = out
 	cmd.Stderr = out
 
-	err := cmd.Run()
+	err = cmd.Run()
 	output, truncated, total := out.snapshot()
 	if len(output) > outputLimit {
 		output = output[:outputLimit]
@@ -553,6 +563,9 @@ func (t *shellExecTool) Execute(ctx context.Context, args json.RawMessage) (stri
 	}
 	if sandboxWarn != "" {
 		sb.WriteString("\n[warning: " + sandboxWarn + "]")
+	}
+	if scriptIdentityLine != "" {
+		sb.WriteString("\n[" + scriptIdentityLine + "]")
 	}
 	return sb.String(), nil
 }

@@ -52,7 +52,37 @@ type EgressIdentity struct {
 	Line        string
 	Forms       []security.EgressForm
 	CommandHash string
+	// Scripts is the D5 bound set (slice 4): one entry per
+	// resolved script form (per possible cwd / named file), in
+	// segment order. The exec seam re-resolves and compares the
+	// whole set; an entry with Bound=false is a labelled unbound
+	// form (module, remote code, stdin) that claims no hash.
+	Scripts []BoundScript
 }
+
+// BoundScript is one D5 per-form identity entry. Hash is the full
+// SHA-256 hex of the bound bytes (empty when unbound); Path is
+// the canonical resolved path (empty for inline/heredoc/unbound);
+// Verdict is the scan/label wording the card showed.
+type BoundScript struct {
+	Label   string
+	Path    string
+	Hash    string
+	Size    int64
+	Verdict string
+	Bound   bool
+}
+
+// IdentityRefusal is a resolver refusal with its decision-record
+// source (contract §6: `script-scan` for blocked/metadata/
+// network-stdin refusals, `identity-unresolved` otherwise). Msg
+// is category-only: it never echoes a destination literal.
+type IdentityRefusal struct {
+	Source string
+	Msg    string
+}
+
+func (e *IdentityRefusal) Error() string { return e.Msg }
 
 // egressIdentityContextKey carries the bound identity in
 // approvedCtx. Unexported: no env var, file or model-visible
@@ -218,6 +248,75 @@ const maxIdentityDestinations = 8
 // binary with no literal destination names the binary. The line
 // is `shell network: <destinations>` — identity first on the
 // card, before the command (D6).
+// DestinationEntries renders the network-destination identity
+// entries (URL/host/package/network-binary) for the tools-layer
+// script resolver to combine with D5 script entries in one line.
+func DestinationEntries(forms []security.EgressForm) []string {
+	var dests []string
+	seen := map[string]bool{}
+	add := func(s string) {
+		if s != "" && !seen[s] {
+			seen[s] = true
+			dests = append(dests, s)
+		}
+	}
+	for _, f := range forms {
+		switch f.Kind {
+		case security.EgressFormURL:
+			add(hygienicURL(f.URL))
+		case security.EgressFormHost:
+			add(hygienicHost(f.Host))
+		case security.EgressFormPackage:
+			add(f.Binary + " " + f.Detail + " (package install)")
+		}
+	}
+	if len(dests) == 0 {
+		for _, f := range forms {
+			if f.Kind == security.EgressFormNetworkBinary {
+				add(f.Binary + " (no literal destination)")
+			}
+		}
+	}
+	return dests
+}
+
+// PathDisplay renders a path for identity lines (D6 amend2):
+// secret-redacted segment-wise, capped at 160 runes by marked
+// middle elision keeping the basename whole when it fits, with
+// the full byte length shown when elided. One rendering for the
+// live card, persisted summary, --yes log and result line.
+func PathDisplay(p string) string {
+	redacted := security.RedactSecrets(p)
+	r := []rune(redacted)
+	if len(r) <= 160 {
+		return cleanSummaryText(redacted)
+	}
+	base := redacted
+	if j := len(redacted) - 1; j >= 0 {
+		if k := lastSlash(redacted); k >= 0 {
+			base = redacted[k+1:]
+		}
+	}
+	br := []rune(base)
+	var out string
+	if len(br) <= 100 {
+		head := 160 - len(br) - 1
+		out = string(r[:head]) + "…" + base
+	} else {
+		out = string(r[:80]) + "…" + string(r[len(r)-79:])
+	}
+	return cleanSummaryText(fmt.Sprintf("path(%dB): %s", len(p), out))
+}
+
+func lastSlash(s string) int {
+	for i := len(s) - 1; i >= 0; i-- {
+		if s[i] == '/' {
+			return i
+		}
+	}
+	return -1
+}
+
 func renderEgressIdentity(tool string, forms []security.EgressForm) EgressIdentity {
 	var dests []string
 	seen := map[string]bool{}
@@ -316,4 +415,56 @@ func hygienicHost(raw string) string {
 		s = s[j+1:]
 	}
 	return capRunes(security.RedactSecrets(cleanSummaryText(s)), 120)
+}
+
+// fileCardSummary renders file_write/file_edit cards with labelled
+// hashes first (D6 exact operands, slice 4): file_write binds
+// SHA-256 of the decoded content bytes — comparable to a later
+// script-run hash; file_edit shows old/new operand hashes and
+// claims no resulting-file hash (the gate cannot know the
+// pre-image). ok is false for other tools or unparseable args
+// (the generic summary then applies).
+func fileCardSummary(tool, argsJSON string) (string, bool) {
+	tool = NormalizeToolName(tool)
+	if tool != "file_write" && tool != "file_edit" {
+		return "", false
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(argsJSON), &raw); err != nil {
+		return "", false
+	}
+	str := func(key string) (string, bool) {
+		v, ok := raw[key]
+		if !ok {
+			return "", false
+		}
+		var s string
+		if err := json.Unmarshal(v, &s); err != nil {
+			return "", false
+		}
+		return s, true
+	}
+	path, ok := str("path")
+	if !ok {
+		return "", false
+	}
+	hash16 := func(s string) string {
+		sum := sha256.Sum256([]byte(s))
+		return hex.EncodeToString(sum[:])[:16]
+	}
+	if tool == "file_write" {
+		content, ok := str("content")
+		if !ok {
+			return "", false
+		}
+		return sanitizeSummaryText(fmt.Sprintf("%s (%s): sha256:%s %dB %s",
+			tool, Classify(tool), hash16(content), len(content), PathDisplay(path))), true
+	}
+	oldText, ok1 := str("old_text")
+	newText, ok2 := str("new_text")
+	if !ok1 || !ok2 {
+		return "", false
+	}
+	return sanitizeSummaryText(fmt.Sprintf("%s (%s): old sha256:%s %dB, new sha256:%s %dB (operand hashes, not a resulting-file hash) %s",
+		tool, Classify(tool), hash16(oldText), len(oldText), hash16(newText), len(newText), PathDisplay(path))), true
 }

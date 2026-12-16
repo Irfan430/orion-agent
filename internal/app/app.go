@@ -1362,6 +1362,10 @@ func (a *App) newPermissionGate(prompter permissions.Prompter, telegram bool) (*
 	}
 	gate := permissions.NewGate(ruleStore, prompter)
 	gate.SetAccessMode(a.Config.AccessMode)
+	// Egress slice 4 (D5): script forms resolve/hash/scan at gate
+	// time in the tools layer (sandbox view owner) so the card
+	// binds the exact bytes and the exec seam can re-check them.
+	gate.SetIdentityResolver(tools.NewEgressIdentityResolver(a.Config.Sandbox, a.Config.AccessMode))
 	if !telegram && a.Tools != nil {
 		gate.SetToolClasses(a.Tools.ToolClasses())
 	}

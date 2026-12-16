@@ -58,6 +58,7 @@ package permissions
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/url"
@@ -548,6 +549,9 @@ func RequestSummary(tool, argsJSON string) string {
 		// injected resolver.
 		id := renderEgressIdentity(NormalizeToolName(tool), forms)
 		return identitySummary(tool, argsJSON, &id)
+	}
+	if summary, ok := fileCardSummary(tool, argsJSON); ok {
+		return summary
 	}
 	class := Classify(tool)
 	detail := ""
@@ -1665,6 +1669,10 @@ func (g *Gate) check(ctx context.Context, tool, args string) (bool, string, stri
 	if forms, detected := egressFormsFor(tool, args); detected {
 		id, err := g.resolveIdentity(tool, args, forms)
 		if err != nil {
+			var refusal *IdentityRefusal
+			if errors.As(err, &refusal) {
+				return false, "denied: " + refusal.Msg, refusal.Source, nil
+			}
 			return false, fmt.Sprintf("denied: could not resolve egress identity for tool %q: %v", tool, err), "identity-unresolved", nil
 		}
 		identity = &id
