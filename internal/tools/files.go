@@ -251,7 +251,7 @@ func verifyParentDir(dir string, roots []string) error {
 	if err != nil {
 		return err
 	}
-	for _, d := range sensitiveDirs() {
+	for _, d := range sensitivePaths() {
 		if within(resolved, d) {
 			return fmt.Errorf("path %q is in a protected directory", dir)
 		}
@@ -484,19 +484,55 @@ func defaultFileRoots() []string {
 	return roots
 }
 
-// sensitiveDirs are never reachable through file tools, even when they
-// sit under an allowed root (e.g. cwd == $HOME): the agent's own config
-// (Telegram token, API keys), SSH keys, and GPG keys.
-func sensitiveDirs() []string {
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
+// sensitiveDirRels are the tier-1 credential dirs under home
+// (sensitive-dirs contract §4.2: the agent's own config and keys,
+// SSH/GPG, and the cloud/CLI credential stores), as home-relative
+// slash paths. They are never reachable through file tools, even
+// when they sit under an allowed root (e.g. cwd == $HOME). The
+// tier-1 file entries (.netrc etc.) are slice 4, not this list.
+// Whole .docker is denied (D3 default); .orion-keys is the
+// home-relative default only (D7 default).
+var sensitiveDirRels = []string{
+	".orion", ".ssh", ".gnupg",
+	".aws", ".kube", ".docker", ".azure", ".orion-keys",
+	".config/gcloud", ".config/gh",
+}
+
+// sensitivePathsFor returns the denied path set for the given home
+// (contract §3.2.1): for each tier-1 dir, the unresolved join plus
+// its longest-existing-ancestor resolved form, consumed by within()
+// exact-or-under — so .config/gcloud denies itself and descendants
+// while .config/gcloudx and .config/other-app stay allowed. The
+// resolved form (F2) closes the symlinked-HOME, symlinked-entry,
+// and symlinked-.config spellings, where the resolved candidate
+// would otherwise match no unresolved join. If resolving an entry
+// errors (dangling link, loop, permission), that entry falls back
+// to its unresolved form only — never a wider denial; a candidate
+// that itself fails resolution is refused by confinePath before
+// comparison. Resolved variants are computed from the passed home,
+// never a second os.UserHomeDir() lookup. Nil for empty home.
+func sensitivePathsFor(home string) []string {
+	if home == "" {
 		return nil
 	}
-	return []string{
-		filepath.Join(home, ".orion"),
-		filepath.Join(home, ".ssh"),
-		filepath.Join(home, ".gnupg"),
+	out := make([]string, 0, len(sensitiveDirRels))
+	for _, rel := range sensitiveDirRels {
+		join := filepath.Join(home, filepath.FromSlash(rel))
+		out = append(out, join)
+		if resolved, err := resolveSymlinks(join); err == nil && resolved != join {
+			out = append(out, resolved)
+		}
 	}
+	return out
+}
+
+// sensitivePaths is sensitivePathsFor at the process home.
+func sensitivePaths() []string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return sensitivePathsFor("")
+	}
+	return sensitivePathsFor(home)
 }
 
 // within reports whether path is dir itself or inside it.
@@ -548,7 +584,7 @@ func confinePath(p string, roots []string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	for _, d := range sensitiveDirs() {
+	for _, d := range sensitivePaths() {
 		if within(resolved, d) {
 			return "", fmt.Errorf("path %q is in a protected directory", p)
 		}

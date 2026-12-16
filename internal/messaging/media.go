@@ -154,10 +154,10 @@ func mediaWithin(path, dir string) bool {
 // (F-M1: /proc/self/environ carries the daemon's environment,
 // including any secret passed via env vars, and proc files report
 // size 0 so the size cap never binds). It mirrors
-// internal/tools sensitiveDirs() (files.go) — which denies ~/.orion,
-// ~/.ssh and ~/.gnupg for the file tools — plus /etc, /proc, /sys
-// and /dev. If sensitiveDirs() ever gains an entry, this list must
-// gain it too (pinned by TestMediaDenylistSupersetOfSensitiveDirs).
+// internal/tools sensitivePaths() (files.go) plus /etc, /proc, /sys
+// and /dev. Slice 3 widened the file-tools list to the tier-1 dirs;
+// this MEDIA list gains them in slice 7 (contract §5.1), so until
+// then it is the old three only — interim gap, stated plainly.
 // The denylist is absolute: no override, no approval can lift it,
 // not even the owner.
 func mediaDenylistDirs() []string {

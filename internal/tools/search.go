@@ -424,8 +424,8 @@ func (t *grepTool) Execute(ctx context.Context, args json.RawMessage) (string, e
 	return out, nil
 }
 
-// inSensitiveDir reports whether path sits inside a sensitive
-// directory ($HOME/.orion, .ssh, .gnupg). Used as defence in depth
+// inSensitiveDir reports whether path sits inside a tier-1
+// sensitive dir (sensitiveDirRels). Used as defence in depth
 // for symlink targets grep resolves itself: the walk root is
 // already outside them, but a target must be checked on its own
 // terms too.
@@ -433,21 +433,13 @@ func inSensitiveDir(path string) bool {
 	return inSensitiveDirs(path, sensitiveWalkDirs())
 }
 
-// sensitiveWalkDirs returns the protected dirs for one walk, plus
-// the symlink-resolved form of each entry that resolves. The walk
-// root is symlink-resolved by confinePath, so entries under a
-// symlinked $HOME arrive resolved and would miss the unresolved
-// join; the resolved variant closes that spelling gap for the
-// walk. A dangling entry keeps only its unresolved form.
+// sensitiveWalkDirs returns the protected dirs for one walk,
+// hoisted once per walk. sensitivePaths already carries each
+// entry's unresolved join and F2 resolved form, so walk entries
+// under a symlinked $HOME (the walk root is symlink-resolved by
+// confinePath) match the resolved variant.
 func sensitiveWalkDirs() []string {
-	dirs := sensitiveDirs()
-	out := append([]string(nil), dirs...)
-	for _, d := range dirs {
-		if resolved, err := filepath.EvalSymlinks(d); err == nil && resolved != d {
-			out = append(out, resolved)
-		}
-	}
-	return out
+	return sensitivePaths()
 }
 
 func inSensitiveDirs(path string, dirs []string) bool {
@@ -920,8 +912,14 @@ func (t *globTool) Execute(ctx context.Context, args json.RawMessage) (string, e
 			return nil
 		}
 		if len(matches) >= maxResults {
+			// Count-only past the result cap (P2-1): do not stop
+			// the walk here. Protected (and symlink) entries later
+			// in walk order must still be pruned and counted, or
+			// the footer count would depend on the pattern and cap
+			// — an existence oracle (§6.1). Collect nothing further;
+			// the scan cap above still bounds the walk.
 			capped = true
-			return filepath.SkipAll
+			return nil
 		}
 		display := p
 		if d.IsDir() {

@@ -501,21 +501,20 @@ func TestValidateMediaPathAllowlist(t *testing.T) {
 }
 
 // TestMediaDenylistSupersetOfSensitiveDirs pins that the media
-// denylist contains every entry of internal/tools sensitiveDirs()
-// (files.go: ~/.orion, ~/.ssh, ~/.gnupg) plus /etc and the virtual
+// denylist contains the old three file-tools entries
+// (~/.orion, ~/.ssh, ~/.gnupg) plus /etc and the virtual
 // filesystems /proc, /sys and /dev (F-M1: /proc/self/environ must
-// never be sendable). sensitiveDirs()
-// is unexported in another package, so the three literals are
-// asserted here with a comment pointing at it; if the file-tools
-// list ever gains an entry, this test must gain it too.
+// never be sendable). Slice 3 widened internal/tools
+// sensitivePaths() to the tier-1 dirs; this MEDIA list gains them
+// in slice 7 (contract §5.1), and this pin widens with it then.
 func TestMediaDenylistSupersetOfSensitiveDirs(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	got := mediaDenylistDirs()
 	want := []string{
-		filepath.Join(home, ".orion"), // sensitiveDirs() in internal/tools/files.go
-		filepath.Join(home, ".ssh"),   // sensitiveDirs() in internal/tools/files.go
-		filepath.Join(home, ".gnupg"), // sensitiveDirs() in internal/tools/files.go
+		filepath.Join(home, ".orion"), // old-three entry; tier-1 widening is slice 7
+		filepath.Join(home, ".ssh"),   // old-three entry; tier-1 widening is slice 7
+		filepath.Join(home, ".gnupg"), // old-three entry; tier-1 widening is slice 7
 		"/etc",
 		"/proc", // F-M1: /proc/self/environ exposes daemon env secrets
 		"/sys",  // F-M1: kernel state, same class as /proc

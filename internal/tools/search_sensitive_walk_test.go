@@ -12,7 +12,7 @@ import (
 // three Part 1 protected dirs (.orion, .ssh, .gnupg) plus innocent
 // canaries that must stay reachable: a workspace copy of .ssh, a
 // .config/other-app file, and a .ssh-backup sibling. It points HOME
-// at the tree so sensitiveDirs() resolves into it.
+// at the tree so sensitivePaths() resolves into it.
 func seedSensitiveHome(t *testing.T) string {
 	t.Helper()
 	home := t.TempDir()
@@ -215,5 +215,57 @@ func TestGrepWalkSkipsSensitiveDirsSymlinkedHomeSpelling(t *testing.T) {
 	assertNoProtectedCanary(t, home, out)
 	if !strings.Contains(out, "[skipped 3 protected path(s) during the search]") {
 		t.Errorf("protected footer missing:\n%s", out)
+	}
+}
+
+// P2-1 / §6.1: the protected count stays pattern-invariant at the
+// glob result cap. Matches under .aaa sort before every protected
+// dir, so a walk that stops at the cap never encounters them; the
+// count-only walk past the cap must still footer all 3, exactly as
+// a disjoint pattern that never reaches the cap does.
+func TestGlobProtectedCountInvariantAtResultCap(t *testing.T) {
+	home := seedSensitiveHome(t)
+	for _, name := range []string{"f1.txt", "f2.txt", "f3.txt", "f4.txt", "f5.txt"} {
+		writeSeedFile(t, filepath.Join(home, ".aaa", name), "innocent\n")
+	}
+	tool := &globTool{roots: []string{home}}
+
+	cappedOut, err := tool.Execute(context.Background(), mustJSON(t, map[string]any{
+		"pattern": "**/*.txt", "path": home, "max_results": 2,
+	}))
+	if err != nil {
+		t.Fatalf("capped glob failed: %v", err)
+	}
+	if !strings.Contains(cappedOut, "showing first 2 matches") {
+		t.Errorf("capped note missing:\n%s", cappedOut)
+	}
+	if !strings.Contains(cappedOut, "skipped 3 protected path(s) during the search") {
+		t.Errorf("protected count not invariant at result cap:\n%s", cappedOut)
+	}
+	// Only the first 2 matches are listed; nothing past the cap and
+	// no protected name is disclosed.
+	listed := 0
+	for _, line := range strings.Split(cappedOut, "\n") {
+		if strings.HasPrefix(line, home+string(filepath.Separator)) {
+			listed++
+			for _, banned := range []string{".orion", ".gnupg", filepath.Join(home, ".ssh")} {
+				if strings.Contains(line, banned) {
+					t.Errorf("protected path listed past cap: %q", line)
+				}
+			}
+		}
+	}
+	if listed != 2 {
+		t.Errorf("listed %d matches, want exactly 2:\n%s", listed, cappedOut)
+	}
+
+	disjointOut, err := tool.Execute(context.Background(), mustJSON(t, map[string]any{
+		"pattern": "*.zzz", "path": home, "max_results": 2,
+	}))
+	if err != nil {
+		t.Fatalf("disjoint glob failed: %v", err)
+	}
+	if !strings.Contains(disjointOut, "skipped 3 protected path(s) during the search") {
+		t.Errorf("disjoint pattern protected count differs:\n%s", disjointOut)
 	}
 }
