@@ -3,7 +3,7 @@
 Orion is MIT-licensed (see [LICENSE](LICENSE)); the repository is
 public at https://github.com/irfan420x/orion-agent.
 
-39 packages (`go list ./...`):
+40 packages (`go list ./...`):
 
 ```
 .              Root package (test-only, orion_test): repo-level
@@ -46,6 +46,10 @@ internal/coststats  Aggregate cost baseline: per-turn usage from
                turn distribution, steps/turn, cache-hit rate,
                side-call share, top expensive turn shapes.
 internal/debug  Optional pprof/debug endpoint.
+internal/egress  Trusted-egress CIDR bounds (D4): the shared rule
+               function config load and the tools parse seam both
+               enforce, so a trusted range can never disable the
+               SSRF guard.
 internal/errlog  Dedicated error log.
 internal/filelock  Shared cross-process flock helper for data stores
                (locks S6): <file>.lock 0600, NB+retry+10s bound,

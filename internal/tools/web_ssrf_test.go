@@ -209,10 +209,7 @@ func TestFetchRedirectToPrivateRefusedWithPinnedDial(t *testing.T) {
 
 	// Trust only 127.0.0.1/32: the initial host passes validation,
 	// the redirect target (127.0.0.2, loopback, untrusted) must not.
-	tool, err := newWebFetchTool([]string{"127.0.0.1/32"})
-	if err != nil {
-		t.Fatalf("newWebFetchTool: %v", err)
-	}
+	tool := &webFetchTool{trusted: []*net.IPNet{directTrustedNet(t, "127.0.0.1/32")}}
 	_, err = tool.Execute(context.Background(), mustJSON(t, map[string]any{
 		"url": "http://public.example:" + publicPort + "/",
 	}))
@@ -375,10 +372,7 @@ func TestFetchViaProxyKeepsPreCheckAndDoesNotPin(t *testing.T) {
 	useScriptedResolver(t, resolver)
 
 	// Trust 127.0.0.1/32 so the pre-check validation is real.
-	tool, err := newWebFetchTool([]string{"127.0.0.1/32"})
-	if err != nil {
-		t.Fatalf("newWebFetchTool: %v", err)
-	}
+	tool := &webFetchTool{trusted: []*net.IPNet{directTrustedNet(t, "127.0.0.1/32")}}
 	out, err := tool.Execute(context.Background(), mustJSON(t, map[string]any{
 		"url": "http://proxy-target.example:" + targetPort + "/",
 	}))
@@ -463,7 +457,12 @@ func TestNewWebFetchToolRejectsBadTrustedCIDR(t *testing.T) {
 // TestFetchTrustedEgressCIDRAllowsFetch: a trusted CIDR actually
 // flows into the fetch path — a host resolving into the trusted
 // range is fetchable, while the same fetch with the strict default
-// tool is refused.
+// tool is refused. The trusted net is constructed directly, not via
+// config: since D4 bounds landed, loopback can no longer be made
+// trusted through trusted_egress_cidrs (asserted in
+// egress_s1_test.go), and the only dialable test server is loopback.
+// This test pins fetch plumbing only; the config/parse seam pins
+// what may be trusted.
 func TestFetchTrustedEgressCIDRAllowsFetch(t *testing.T) {
 	noFetchProxy(t)
 
@@ -483,10 +482,7 @@ func TestFetchTrustedEgressCIDRAllowsFetch(t *testing.T) {
 	useScriptedResolver(t, resolver)
 
 	url := "http://trusted.example:" + port + "/"
-	trustedTool, err := newWebFetchTool([]string{"127.0.0.1/32"})
-	if err != nil {
-		t.Fatalf("newWebFetchTool: %v", err)
-	}
+	trustedTool := &webFetchTool{trusted: []*net.IPNet{directTrustedNet(t, "127.0.0.1/32")}}
 	out, err := trustedTool.Execute(context.Background(), mustJSON(t, map[string]any{"url": url}))
 	if err != nil {
 		t.Fatalf("trusted web_fetch: %v", err)

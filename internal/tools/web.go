@@ -35,6 +35,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/irfan/orion/internal/egress"
 	"github.com/irfan/orion/internal/model"
 	"github.com/irfan/orion/internal/permissions"
 )
@@ -399,22 +400,14 @@ func fetchCheckRedirect(req *http.Request, via []*http.Request) error {
 	return nil
 }
 
-// parseTrustedEgressCIDRs parses trusted egress CIDRs; an empty or
-// malformed entry is an error, never silently skipped.
+// parseTrustedEgressCIDRs parses trusted egress CIDRs through the
+// shared D4 bounds (internal/egress) — the same rule function config
+// load uses, re-checked here as defence in depth so a caller that
+// bypasses config validation still cannot trust a guard-disabling
+// range. An empty, malformed, or out-of-bounds entry is an error,
+// never silently skipped.
 func parseTrustedEgressCIDRs(cidrs []string) ([]*net.IPNet, error) {
-	var nets []*net.IPNet
-	for _, c := range cidrs {
-		c = strings.TrimSpace(c)
-		if c == "" {
-			return nil, fmt.Errorf("trusted egress CIDR must not be empty")
-		}
-		_, n, err := net.ParseCIDR(c)
-		if err != nil {
-			return nil, fmt.Errorf("invalid trusted egress CIDR %q: %w", c, err)
-		}
-		nets = append(nets, n)
-	}
-	return nets, nil
+	return egress.ParseTrustedCIDRs(cidrs)
 }
 
 // ----------------------------------------------------------------

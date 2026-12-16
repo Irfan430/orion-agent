@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -19,6 +18,7 @@ import (
 	"github.com/irfan/orion/internal/accessmode"
 	"github.com/irfan/orion/internal/controlui"
 	"github.com/irfan/orion/internal/debug"
+	"github.com/irfan/orion/internal/egress"
 	"github.com/irfan/orion/internal/sandbox"
 )
 
@@ -439,7 +439,14 @@ type Config struct {
 	// otherwise be refused. Empty (the default) is strict: no
 	// exception, and 198.18.0.0/15 is treated as non-public. Only
 	// list ranges the deployment actually controls: anything listed
-	// here becomes fetchable by the model.
+	// here becomes fetchable by the model. Bounds (enforced at load,
+	// internal/egress): no /0, nothing intersecting loopback,
+	// cloud-metadata, 0.0.0.0/8 or ::/128, link-local, or multicast,
+	// and nothing broader than /8 (IPv4) or /16 (IPv6) — a trusted
+	// range must never be able to disable the SSRF guard. Private
+	// LAN subnets, narrow ULA subnets, and 198.18.0.0/15 subnets
+	// remain listable; an IPv4-mapped spelling (::ffff:192.168.1.0/120)
+	// is normalised to its IPv4 range.
 	TrustedEgressCIDRs []string `json:"trusted_egress_cidrs"`
 
 	// ImageGeneration configures the image_generate tool (P2-8a).
@@ -2156,13 +2163,13 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("config: aux_vision: %w", err)
 		}
 	}
-	// Every trusted egress CIDR must parse: a typo here would
-	// otherwise silently leave the range untrusted (fetch failures)
-	// or, worse, be ignored while the operator believes it applies.
-	for _, cidr := range c.TrustedEgressCIDRs {
-		if _, _, err := net.ParseCIDR(strings.TrimSpace(cidr)); err != nil {
-			return fmt.Errorf("config: trusted_egress_cidrs entry %q is not a valid CIDR: %v", cidr, err)
-		}
+	// Every trusted egress CIDR must parse AND pass the D4 bounds
+	// (internal/egress): a typo here would otherwise silently leave
+	// the range untrusted (fetch failures), and an out-of-bounds
+	// range such as 0.0.0.0/0 would disable the SSRF guard the
+	// trusted list is checked before. Fail loud at load.
+	if _, err := egress.ParseTrustedCIDRs(c.TrustedEgressCIDRs); err != nil {
+		return fmt.Errorf("config: trusted_egress_cidrs: %w", err)
 	}
 	return nil
 }

@@ -75,3 +75,31 @@ func TestTrustedEgressCIDRsSaveLoadRoundTrip(t *testing.T) {
 		t.Fatalf("round-trip empty TrustedEgressCIDRs = %v, want []", loadedEmpty.TrustedEgressCIDRs)
 	}
 }
+
+// D4 bounds (egress/script slice 1, S5): config load rejects trusted
+// ranges that would disable the SSRF guard, naming entry and rule.
+func TestValidateTrustedEgressCIDRBounds(t *testing.T) {
+	for _, bad := range []string{
+		"0.0.0.0/0", "127.0.0.0/8", "::/0", "::1/128",
+		"169.254.0.0/16", "169.254.1.0/24", "fe80::/10",
+		"fc00::/7", "fd00::/16", "0.1.0.0/16", "224.0.0.0/4",
+		"::ffff:127.0.0.0/104", "::ffff:192.168.0.0/95", "10.0.0.0/4",
+	} {
+		cfg := Default()
+		cfg.TrustedEgressCIDRs = []string{bad}
+		err := cfg.Validate()
+		if err == nil {
+			t.Errorf("trusted_egress_cidrs %q: expected Validate error, got nil", bad)
+		}
+	}
+	for _, good := range []string{
+		"198.18.0.0/15", "192.168.1.0/24", "10.0.0.0/8",
+		"fd00:abcd::/48", "::ffff:192.168.1.0/120",
+	} {
+		cfg := Default()
+		cfg.TrustedEgressCIDRs = []string{good}
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("trusted_egress_cidrs %q: %v, want allowed", good, err)
+		}
+	}
+}

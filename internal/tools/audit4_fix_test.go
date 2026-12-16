@@ -14,8 +14,10 @@ import (
 
 // TestAudit4SearchRedirectToPrivateRefused: a DuckDuckGo stand-in
 // that 302-redirects to a local server must not leak the private
-// body as a search result. The initial host is trusted
-// (127.0.0.1/32, like the web_fetch redirect test); the redirect
+// body as a search result. The initial host is trusted via a
+// directly-constructed net (127.0.0.1/32 — since D4 bounds, loopback
+// cannot be trusted through config; this pins redirect plumbing
+// only, like the web_fetch trusted test); the redirect
 // target (127.0.0.2, loopback, untrusted) must be refused before
 // any dial, and the private server must never be hit.
 func TestAudit4SearchRedirectToPrivateRefused(t *testing.T) {
@@ -53,10 +55,7 @@ func TestAudit4SearchRedirectToPrivateRefused(t *testing.T) {
 	searchAPIBase, searchLiteBase, searchHTMLBase = "http://public.example:"+apiPort, "http://public.example:"+apiPort, "http://public.example:"+apiPort
 	defer func() { searchAPIBase, searchLiteBase, searchHTMLBase = oldAPI, oldLite, oldHTML }()
 
-	tool, err := newWebSearchTool([]string{"127.0.0.1/32"})
-	if err != nil {
-		t.Fatalf("newWebSearchTool: %v", err)
-	}
+	tool := &webSearchTool{trusted: []*net.IPNet{directTrustedNet(t, "127.0.0.1/32")}}
 	// Direct API path: the redirect must be refused.
 	if _, err := tool.searchViaAPI(context.Background(), "x", 5); err == nil {
 		t.Fatal("searchViaAPI followed a redirect to a private address, want refusal")
