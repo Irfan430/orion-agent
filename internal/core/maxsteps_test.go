@@ -107,3 +107,20 @@ func TestPartialSummaryHugeToolNameBounded(t *testing.T) {
 		t.Fatalf("huge tool name echoed unbounded:\n%.300s", got)
 	}
 }
+
+
+func TestPartialSummaryOnlyCurrentTurn(t *testing.T) {
+	msgs := []model.Message{
+		{Role: "user", Content: "old q"},
+		{Role: "assistant", Content: "OLD ANSWER"},
+		{Role: "user", Content: "new q"},
+		{Role: "assistant", Content: "new finding"},
+	}
+	got := (&MaxStepsError{Messages: msgs}).PartialSummary()
+	if strings.Contains(got, "OLD ANSWER") {
+		t.Fatalf("PartialSummary dumped previous turn: %q", got)
+	}
+	if !strings.Contains(got, "new finding") {
+		t.Fatalf("PartialSummary missing current finding: %q", got)
+	}
+}

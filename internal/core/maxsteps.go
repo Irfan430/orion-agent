@@ -46,6 +46,16 @@ func (e *MaxStepsError) PartialSummary() string {
 // partialSummary is the shared extraction behind the max-steps
 // and per-turn-ceiling partial findings.
 func partialSummary(msgs []model.Message) string {
+	// Only the current turn: transcript carries full history, and
+	// taking the last assistant texts across it dumped previous
+	// turns answers on ceiling/max-steps stops (owner bug
+	// 2026-12-17). Start after the last user message.
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == "user" {
+			msgs = msgs[i+1:]
+			break
+		}
+	}
 	var findings []string
 	var toolResults []string
 	toolCounts := map[string]int{}
