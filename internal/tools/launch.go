@@ -512,7 +512,7 @@ func (t *launchTool) launchTarget(ctx context.Context, kind, target string, extr
 				}
 			}
 		}
-		v := t.verify(pid, pidMode, c.expect, bind, bindAlso, c.hostBind, c.requireHost, baseline, baseWindows, baseWindowsOK, time.Duration(waitMs)*time.Millisecond)
+		v := t.verify(pid, pidMode, c.expect, bind, bindAlso, c.hostBind, c.requireHost, c.exactTitle, baseline, baseWindows, baseWindowsOK, time.Duration(waitMs)*time.Millisecond)
 		if v.state == launchDied && v.windowTitle == "" {
 			// Started, then exited with no matching process and
 			// no new bound window: that method failed (the
@@ -535,7 +535,7 @@ func (t *launchTool) launchTarget(ctx context.Context, kind, target string, extr
 		if c.note != "" {
 			fmt.Fprintf(&b, " (%s)", c.note)
 		}
-		b.WriteString(launchVerifyReport(v, waitMs))
+		b.WriteString(launchVerifyReport(v, waitMs, sess))
 		if len(sess.recovered) > 0 {
 			fmt.Fprintf(&b, "; session env recovered from the desktop session (missing from Orion's own environment): %s", strings.Join(sess.recovered, ", "))
 		}
@@ -656,6 +656,12 @@ type launchCandidate struct {
 	// file name alone binds unrelated windows.
 	bindAlso []string
 	note     string
+	// exactTitle: directory targets only — a NEW window whose
+	// title is exactly the folder basename binds (the real
+	// Files/Dolphin/Thunar folder title). The generic-token
+	// bindAlso rule still governs every non-exact title, so
+	// "Downloads - Firefox" never binds a Downloads launch.
+	exactTitle string
 	// directCmd/directArgs: the unscoped form of a snap
 	// candidate, retried (labelled) if systemd-run fails to start.
 	directCmd  string
@@ -1425,16 +1431,22 @@ func (t *launchTool) fileCandidates(ctx context.Context, path string) []launchCa
 			bind = nil
 		}
 	}
+	exactTitle := ""
+	if mime == "inode/directory" {
+		exactTitle = filepath.Base(resolved)
+	}
 	for i := range out {
 		out[i].bindAlso = bindAlso
+		out[i].exactTitle = exactTitle
 	}
 	delegates := t.delegateCandidates(resolved, expect, bind, nil, false, note)
 	for i := range delegates {
 		delegates[i].bindAlso = bindAlso
+		delegates[i].exactTitle = exactTitle
 	}
 	out = append(out, delegates...)
 	return append(out, launchCandidate{mode: "shell nohup", script: launchShellScript("xdg-open", []string{resolved}),
-		expect: expect, bind: bind, bindAlso: bindAlso, note: note, delegate: true})
+		expect: expect, bind: bind, bindAlso: bindAlso, note: note, exactTitle: exactTitle, delegate: true})
 }
 
 // launchBinaryCandidate: a helper binary (xdg-open & co) is a
@@ -1587,7 +1599,7 @@ const (
 // claim. The window scan grace-polls briefly past the process
 // check, because a snap window can appear after the process
 // evidence settles.
-func (t *launchTool) verify(pid int, pidMode launchPIDMode, expect, bind, bindAlso, hostBind []string, requireHost bool, baseline []launchProc, baseWindows []string, baseWindowsOK bool, wait time.Duration) launchVerifyResult {
+func (t *launchTool) verify(pid int, pidMode launchPIDMode, expect, bind, bindAlso, hostBind []string, requireHost bool, exactTitle string, baseline []launchProc, baseWindows []string, baseWindowsOK bool, wait time.Duration) launchVerifyResult {
 	res := launchVerifyResult{state: launchUnverified}
 	if wait <= 0 {
 		return res
@@ -1714,7 +1726,8 @@ func (t *launchTool) verify(pid int, pidMode launchPIDMode, expect, bind, bindAl
 		}
 		res.windowChecked = true
 		for _, title := range launchNewWindowTitles(baseWindows, titles) {
-			if launchWindowBinds(title, bind, bindAlso, hostBind, requireHost) {
+			if (exactTitle != "" && strings.EqualFold(strings.TrimSpace(title), exactTitle)) ||
+				launchWindowBinds(title, bind, bindAlso, hostBind, requireHost) {
 				res.windowTitle = title
 				return res
 			}
@@ -2084,7 +2097,21 @@ func launchNewWindowTitles(base, now []string) []string {
 // and the claim limit the model must obey. Tab/media playback
 // is never verified by launch, so it is always in the not-claim
 // list; an unverified launch forbids the open claim outright.
-func launchVerifyReport(v launchVerifyResult, waitMs int) string {
+// sess carries the session-env state: when DISPLAY /
+// WAYLAND_DISPLAY had to be recovered for this launch,
+// Orion's own environment still lacks them, so screenshot /
+// ground / shell probes (which read that environment) will
+// hard-fail — directing the model to them is the CLI
+// Downloads verify loop (79,063 tokens at 6295dab). The
+// claim limit is then terminal: same claim bounds, no
+// impossible verification direction.
+func launchVerifyReport(v launchVerifyResult, waitMs int, sess launchSessionState) string {
+	recoveredDisplay := false
+	for _, k := range sess.recovered {
+		if k == "DISPLAY" || k == "WAYLAND_DISPLAY" {
+			recoveredDisplay = true
+		}
+	}
 	var b strings.Builder
 	switch {
 	case v.state == launchVerified:
@@ -2108,10 +2135,16 @@ func launchVerifyReport(v launchVerifyResult, waitMs int) string {
 	}
 	b.WriteString("; tab/media playback: not verified")
 	switch {
+	case v.state != launchVerified && v.windowTitle == "" && recoveredDisplay:
+		b.WriteString("; claim limit: do NOT claim it opened and do NOT claim success — Do NOT relaunch the same target and do not check with screenshot, ground or shell probes: the display was recovered for this launch only and those tools read Orion's own environment, which still lacks it, so they will fail the same way; tell the user plainly it could not be confirmed from this session")
 	case v.state != launchVerified && v.windowTitle == "":
 		b.WriteString("; claim limit: do NOT claim it opened and do NOT claim success — Do NOT relaunch the same target; check once with screenshot or ground first, then tell the user it could not be confirmed")
+	case v.windowTitle == "" && recoveredDisplay:
+		b.WriteString("; claim limit: you may say the process is running; do NOT claim a window/tab is open or media is playing, and do not check with screenshot, ground or shell probes: the display was recovered for this launch only and those tools read Orion's own environment, which still lacks it; tell the user plainly only the process is confirmed")
 	case v.windowTitle == "":
 		b.WriteString("; claim limit: you may say the process is running; do NOT claim a window/tab is open or media is playing — verify with screenshot or ground first")
+	case recoveredDisplay:
+		b.WriteString("; claim limit: you may say that window is open; do NOT claim media is playing, and do not check with screenshot, ground or shell probes: the display was recovered for this launch only and those tools read Orion's own environment, which still lacks it; tell the user plainly playback is unconfirmed")
 	default:
 		b.WriteString("; claim limit: you may say that window is open; do NOT claim media is playing — verify playback with screenshot or ground first")
 	}
