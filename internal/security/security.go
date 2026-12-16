@@ -5159,19 +5159,27 @@ func isBlockedCommand(cmd string, outer map[string][]string, ctx *checkCtx) bool
 		return true
 	}
 	segs := splitSegmentInfos(tokens)
+	// Heredoc bodies are recovered from the raw text and matched
+	// to the read segments that consume them (assignment_capture.go).
+	heredocs := parseHeredocs(trimmed)
 	// F-21 denylist leg: recursive-function / spawn-loop fork
 	// bombs. Checked on segments here so eval, `sh -c` and
 	// substitution recursion re-enter and hit the same leg.
-	if blockedForkBombShape(segs) {
+	// Quoted-heredoc bodies are literal data, not code, so their
+	// lines are dropped for this leg; unquoted bodies stay
+	// checked because expansions in them execute.
+	forkSegs := segs
+	if filtered, ok := dropLiteralHeredocBodies(trimmed, heredocs); ok {
+		forkSegs = splitSegmentInfos(tokenize(filtered))
+	}
+	if blockedForkBombShape(forkSegs) {
 		return true
 	}
 	vars := make(map[string][]string, len(outer))
 	for k, v := range outer {
 		vars[k] = v
 	}
-	// Heredoc bodies are recovered from the raw text and matched
-	// to the read segments that consume them (assignment_capture.go).
-	readAssoc := scanReadAssociations(segs, parseHeredocs(trimmed))
+	readAssoc := scanReadAssociations(segs, heredocs)
 	// Command / process substitution executes even when it hides
 	// inside an otherwise innocent command; check it before the
 	// segment loop, with every statically-known capture and cd

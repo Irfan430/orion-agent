@@ -666,6 +666,11 @@ type heredoc struct {
 	lines   []string
 	literal bool
 	strip   bool // <<- strips leading tabs
+	// bodyStart/bodyEnd are the inclusive line indices of the
+	// body in the command text, -1 when the body is empty. The
+	// fork-bomb leg drops literal body lines (data, not code).
+	bodyStart int
+	bodyEnd   int
 }
 
 // parseHeredocs extracts heredoc bodies from the raw command text.
@@ -678,7 +683,7 @@ type heredoc struct {
 func parseHeredocs(cmd string) []heredoc {
 	var docs []heredoc
 	var pending []int // indices into docs awaiting a body
-	for _, rawLine := range strings.Split(cmd, "\n") {
+	for lineIdx, rawLine := range strings.Split(cmd, "\n") {
 		line := strings.TrimSuffix(rawLine, "\r")
 		if len(pending) > 0 {
 			doc := &docs[pending[0]]
@@ -690,6 +695,10 @@ func parseHeredocs(cmd string) []heredoc {
 				pending = pending[1:]
 				continue
 			}
+			if doc.bodyStart < 0 {
+				doc.bodyStart = lineIdx
+			}
+			doc.bodyEnd = lineIdx
 			doc.lines = append(doc.lines, body)
 			continue
 		}
@@ -718,7 +727,7 @@ func parseHeredocs(cmd string) []heredoc {
 					i = j // herestring: skip the operator
 					continue
 				}
-				doc := heredoc{}
+				doc := heredoc{bodyStart: -1, bodyEnd: -1}
 				if j < len(line) && line[j] == '-' {
 					doc.strip = true
 					j++
