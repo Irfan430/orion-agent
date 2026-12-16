@@ -1,15 +1,14 @@
 package permissions
 
-// Egress identity plumbing (egress/script contract r61, D6 slice
-// 2): a detected network form is fresh-approved with its
-// destination named FIRST on the card, and the approved identity
-// travels to the tool in approvedCtx — never via model-visible
-// arguments — so later slices can bind execution to what was
-// approved (D5 hash-binding, slice 4) and refuse absent identity
-// at the exec seam (slice 5, with the child-contained marker).
-// This slice is plumbing + disclosure, labelled heuristic: it is
-// not containment, and until slice 5 a nil-gate detected form
-// still runs unbound.
+// Egress identity plumbing (egress/script contract r61, D6):
+// a detected network/script form (shell_exec, and launch argv
+// since slice 5 D7c) is fresh-approved with its destination
+// named FIRST on the card, and the approved identity travels to
+// the tool in approvedCtx — never via model-visible arguments —
+// so execution binds to what was approved (D5 hash-binding) and
+// absent identity refuses at the exec seam (slice 5, with the
+// child-contained marker for M1 child shell). Friction +
+// disclosure, labelled heuristic: it is not containment.
 
 import (
 	"context"
@@ -20,15 +19,15 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/irfan/orion/internal/accessmode"
+	"github.com/irfan/orion/internal/launchargs"
 	"github.com/irfan/orion/internal/security"
 )
 
 // EgressIdentityState is the three-state identity value D6
 // decided: a bound set (prompt/--yes approved), a child-contained
-// marker (minted only by the child gate's shell allow path,
-// slice 5), or absent (no value in ctx). Slice 2 mints only the
-// bound state; the marker state exists so slice 5 needs no type
-// churn.
+// marker (minted only by the child gate's shell allow path), or
+// absent (no value in ctx).
 type EgressIdentityState int
 
 const (
@@ -36,8 +35,7 @@ const (
 	// approved this call.
 	EgressIdentityBound EgressIdentityState = iota
 	// EgressIdentityChildContained: no approver exists (child
-	// turn); M1 sandbox containment is the control. Minted in
-	// slice 5 only.
+	// turn); M1 sandbox containment is the control.
 	EgressIdentityChildContained
 )
 
@@ -174,6 +172,11 @@ func (g *Gate) resolveIdentity(tool, argsJSON string, forms []security.EgressFor
 		sum := sha256.Sum256([]byte(cmd))
 		id.CommandHash = hex.EncodeToString(sum[:])
 	}
+	if NormalizeToolName(tool) == "launch" {
+		if a, err := launchargs.Parse([]byte(argsJSON)); err == nil {
+			id.CommandHash = a.IdentityHash()
+		}
+	}
 	return id, nil
 }
 
@@ -197,37 +200,83 @@ func shellCommandArg(argsJSON string) (string, bool) {
 }
 
 // egressFormsFor returns the detected forms for a call, or nil
-// when the call carries none. Only shell_exec is detected in
-// slice 2 (launch argv is slice 5, D7c). Unparseable shell args
-// fail closed as detected with no forms: the gate cannot prove
-// the call innocent, so it prompts fresh and the tool then
+// when the call carries none. shell_exec commands and the
+// canonical launch segment (D7c) are detected. Unparseable shell
+// args fail closed as detected with no forms: the gate cannot
+// prove the call innocent, so it prompts fresh and the tool then
 // refuses the invalid call (browser-session precedent).
+// Unparseable launch args form no segment (D7d): the existing
+// launchRestrictedCall fresh prompt stands and the tool's
+// identical parse refuses before exec. A plain public http/https
+// launch URL carries no forms (D7a: today's rule behaviour; only
+// the D2 absolute set judges it).
 func egressFormsFor(tool, argsJSON string) (forms []security.EgressForm, detected bool) {
-	if NormalizeToolName(tool) != "shell_exec" {
-		return nil, false
+	switch NormalizeToolName(tool) {
+	case "shell_exec":
+		cmd, ok := shellCommandArg(argsJSON)
+		if !ok {
+			return nil, true
+		}
+		forms = security.DetectEgress(cmd).Forms
+		return forms, len(forms) > 0
+	case "launch":
+		a, err := launchargs.Parse([]byte(argsJSON))
+		if err != nil {
+			return nil, false
+		}
+		seg, ok := a.Segment()
+		if !ok {
+			return nil, false
+		}
+		forms = security.DetectEgressArgv(seg).Forms
+		return forms, len(forms) > 0
 	}
-	cmd, ok := shellCommandArg(argsJSON)
-	if !ok {
-		return nil, true
-	}
-	forms = security.DetectEgress(cmd).Forms
-	return forms, len(forms) > 0
+	return nil, false
 }
 
-// egressAbsoluteFor reports the D2 category when a shell_exec
-// call's destination is in the absolute-refusal set. Unparseable
-// args are not absolute here: they stay fresh-detected formless
-// (egressFormsFor) and the tool refuses the invalid call.
+// launchDenylisted reports whether a launch call's canonical
+// segment is denylisted token-wise (D7d parity). Unparseable
+// args form no segment and are not denylisted here; the tool
+// parse refuses them before exec.
+func launchDenylisted(argsJSON string, mode accessmode.Mode) bool {
+	a, err := launchargs.Parse([]byte(argsJSON))
+	if err != nil {
+		return false
+	}
+	seg, ok := a.Segment()
+	return ok && security.IsBlockedArgvMode(seg, mode)
+}
+
+// egressAbsoluteFor reports the D2 category when a call's
+// destination is in the absolute-refusal set: shell_exec
+// destinations, launch segment destinations (D7c) and launch URL
+// targets (D7). Unparseable args are not absolute here: shell
+// stays fresh-detected formless (egressFormsFor), launch stays
+// restricted-fresh, and the tool refuses the invalid call.
 func egressAbsoluteFor(tool, argsJSON string) (string, bool) {
-	if NormalizeToolName(tool) != "shell_exec" {
-		return "", false
+	switch NormalizeToolName(tool) {
+	case "shell_exec":
+		cmd, ok := shellCommandArg(argsJSON)
+		if !ok {
+			return "", false
+		}
+		v := security.DetectEgress(cmd)
+		return v.Category, v.Absolute
+	case "launch":
+		a, err := launchargs.Parse([]byte(argsJSON))
+		if err != nil {
+			return "", false
+		}
+		if seg, ok := a.Segment(); ok {
+			v := security.DetectEgressArgv(seg)
+			return v.Category, v.Absolute
+		}
+		if a.IsURLTarget() {
+			v := security.DetectEgressArgv([]string{a.Target})
+			return v.Category, v.Absolute
+		}
 	}
-	cmd, ok := shellCommandArg(argsJSON)
-	if !ok {
-		return "", false
-	}
-	v := security.DetectEgress(cmd)
-	return v.Category, v.Absolute
+	return "", false
 }
 
 // egressFreshCall reports whether a call is a detected egress
@@ -359,9 +408,13 @@ func renderEgressIdentity(tool string, forms []security.EgressForm) EgressIdenti
 		// uncertainty, never a guessed destination.
 		dests = append(dests, "unparseable shell call (destination unknown)")
 	}
-	line := "shell network: "
+	kind := "network"
 	if scriptOnly {
-		line = "shell script: "
+		kind = "script"
+	}
+	line := NormalizeToolName(tool) + " " + kind + ": "
+	if NormalizeToolName(tool) == "shell_exec" {
+		line = "shell " + kind + ": "
 	}
 	if extra := len(dests) - maxIdentityDestinations; extra > 0 {
 		line += fmt.Sprintf("+%d more; ", extra)

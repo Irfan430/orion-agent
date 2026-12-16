@@ -103,6 +103,83 @@ func DetectEgress(cmd string) EgressVerdict {
 	return detectEgress(cmd, 0)
 }
 
+// DetectEgressArgv returns the D2/D3 verdict for one argv segment
+// (egress slice 5, D7c): the canonical launch segment is judged
+// token-wise exactly as a shell segment, never joined and
+// reparsed — shell grammar inside one argv element is inert data
+// the launched program receives, not syntax. The URL-literal scan
+// matches the shell path (a URL literal detects wherever written;
+// a D2 host in it is absolute).
+func DetectEgressArgv(tokens []string) EgressVerdict {
+	var v EgressVerdict
+	add := func(f EgressForm) {
+		for _, e := range v.Forms {
+			if e == f {
+				return
+			}
+		}
+		v.Forms = append(v.Forms, f)
+	}
+	abs := func(cat string) {
+		if cat != "" && !v.Absolute {
+			v.Absolute = true
+			v.Category = cat
+		}
+	}
+	if len(tokens) == 0 {
+		return v
+	}
+	detectSegment(tokens, 0, add, abs)
+	for _, tok := range tokens {
+		for _, u := range extractURLs(tok) {
+			add(EgressForm{Kind: EgressFormURL, URL: u})
+			abs(classifyURLHost(u))
+		}
+	}
+	return v
+}
+
+// shellOpenForm reports the D7b shell-open form: xdg-open /
+// gio open with an operand delegates to a handler/browser, and a
+// browser binary with a URL operand opens that destination. A
+// bare browser (no URL) is an app launch, not an egress form.
+// The D2 host check rides the URL-literal scan, as in shell.
+func shellOpenForm(base string, args []string) (string, bool) {
+	operand := ""
+	for _, a := range args {
+		a = strings.Trim(a, `"'`)
+		if a == "--" {
+			continue
+		}
+		if !strings.HasPrefix(a, "-") {
+			operand = a
+			break
+		}
+	}
+	switch base {
+	case "xdg-open":
+		if operand != "" {
+			return base, true
+		}
+	case "gio":
+		if len(args) > 1 && strings.Trim(args[0], `"'`) == "open" {
+			for _, a := range args[1:] {
+				if a = strings.Trim(a, `"'`); a != "" && !strings.HasPrefix(a, "-") {
+					return "gio open", true
+				}
+			}
+		}
+	case "firefox", "chromium", "chromium-browser", "google-chrome",
+		"google-chrome-stable", "brave-browser":
+		for _, a := range args {
+			if len(extractURLs(strings.Trim(a, `"'`))) > 0 {
+				return base, true
+			}
+		}
+	}
+	return "", false
+}
+
 func detectEgress(cmd string, depth int) EgressVerdict {
 	if strings.TrimSpace(cmd) == "" || depth > maxSubstDepth {
 		return EgressVerdict{}
@@ -207,6 +284,12 @@ func detectSegment(toks []string, depth int, add func(EgressForm), abs func(stri
 		}
 		add(EgressForm{Kind: EgressFormNetworkBinary, Binary: binary})
 		scanDestinationOperands(binary, args, add, abs)
+		return
+	}
+	if binary, ok := shellOpenForm(base, args); ok {
+		// D7b: shell-open delegates to handler/browser; the
+		// destination identity is the URL literal scan's job.
+		add(EgressForm{Kind: EgressFormNetworkBinary, Binary: binary})
 		return
 	}
 	if form, ok := packageForm(base, args); ok {

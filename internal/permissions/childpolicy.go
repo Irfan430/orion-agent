@@ -12,7 +12,12 @@
 // layer — there is no fallback to a less-guarded mode.
 package permissions
 
-import "fmt"
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"strings"
+)
 
 // ChildPolicy is the S6a child allowlist + scope policy.
 type ChildPolicy struct {
@@ -50,9 +55,14 @@ func (g *Gate) childPolicyFor() *ChildPolicy {
 }
 
 // childDecide is the policy decision body: (approved, reason,
-// source, identity). Identity is always nil in slice 2: the
-// child-contained marker (D6 cell iii) mints here in slice 5,
-// together with the exec-seam absent-identity deny it waives.
+// source, identity). The child-contained marker (D6 cell iii,
+// egress slice 5) mints ONLY on the shell_exec allow path below:
+// ShellCheck passing asserts M1 posture (sandbox active, writable
+// view in scope, and — since D9a — allow_network=false; if
+// ShellCheck's meaning ever widens, marker minting must be
+// re-decided, because the marker asserts M1). No env var, file or
+// model-visible argument can mint it; it travels only in
+// approvedCtx, bound to this tool and the exact command hash.
 func (g *Gate) childDecide(p *ChildPolicy, tool, args string) (bool, string, string, *EgressIdentity) {
 	if !p.AllowTools[tool] {
 		return false, fmt.Sprintf("denied: tool %q is not in this child role's allowlist", tool), "child-allowlist", nil
@@ -76,7 +86,16 @@ func (g *Gate) childDecide(p *ChildPolicy, tool, args string) (bool, string, str
 		}
 		ok, reason := p.ShellCheck()
 		if ok {
-			return true, "", "child-shell", nil
+			var marker *EgressIdentity
+			if cmd, hasCmd := shellCommandArg(args); hasCmd {
+				sum := sha256.Sum256([]byte(strings.TrimSpace(cmd))) // exec seam hashes the trimmed command
+				marker = &EgressIdentity{
+					State:       EgressIdentityChildContained,
+					Tool:        "shell_exec",
+					CommandHash: hex.EncodeToString(sum[:]),
+				}
+			}
+			return true, "", "child-shell", marker
 		}
 		if reason == "" {
 			reason = "denied: shell_exec needs the sandbox active with its writable view inside the role's scopes"

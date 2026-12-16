@@ -15,6 +15,7 @@ import (
 	"errors"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -64,7 +65,16 @@ func TestLaunchSnapDesktopEntryUsesSystemdScope(t *testing.T) {
 		"target": "firefox", "kind": "app", "wait_ms": 400,
 		"args": []string{"https://youtube.example/watch"},
 	})
-	msg, err := lt.Execute(context.Background(), args)
+	// Launch approval through the gate (egress D7b/D7c detected
+	// forms bind identity; production path, not direct Execute).
+	var prompted atomic.Int32
+	var card atomic.Value
+	g := egressGate(t, &prompted, &card)
+	ok, reason, actx := g.Check(context.Background(), "launch", string(args))
+	if !ok {
+		t.Fatalf("gate denied snap firefox launch: %s", reason)
+	}
+	msg, err := lt.Execute(actx, args)
 	if err != nil {
 		t.Fatalf("launch snap firefox: %v", err)
 	}
@@ -118,7 +128,16 @@ func TestLaunchSnapRunCandidateUsesSystemdScope(t *testing.T) {
 	lt.windowScan = func() ([]string, bool) { return nil, false }
 
 	args, _ := json.Marshal(map[string]any{"target": "firefox", "kind": "app", "wait_ms": 300})
-	msg, err := lt.Execute(context.Background(), args)
+	// Launch approval through the gate (egress D7b/D7c detected
+	// forms bind identity; production path, not direct Execute).
+	var prompted atomic.Int32
+	var card atomic.Value
+	g := egressGate(t, &prompted, &card)
+	ok, reason, actx := g.Check(context.Background(), "launch", string(args))
+	if !ok {
+		t.Fatalf("gate denied snap firefox launch: %s", reason)
+	}
+	msg, err := lt.Execute(actx, args)
 	if err != nil {
 		t.Fatalf("launch snap run firefox: %v", err)
 	}
@@ -150,7 +169,16 @@ func TestLaunchSnapWithoutSystemdRunFailsHonestly(t *testing.T) {
 	lt.windowScan = func() ([]string, bool) { return nil, false }
 
 	args, _ := json.Marshal(map[string]any{"target": "firefox", "kind": "app", "wait_ms": 300})
-	msg, err := lt.Execute(context.Background(), args)
+	// Launch approval through the gate (egress D7b/D7c detected
+	// forms bind identity; production path, not direct Execute).
+	var prompted atomic.Int32
+	var card atomic.Value
+	g := egressGate(t, &prompted, &card)
+	ok, reason, actx := g.Check(context.Background(), "launch", string(args))
+	if !ok {
+		t.Fatalf("gate denied snap firefox launch: %s", reason)
+	}
+	msg, err := lt.Execute(actx, args)
 	if err == nil {
 		t.Fatalf("a snap launch that died must not report success, got %q", msg)
 	}
@@ -198,7 +226,16 @@ func TestLaunchTransientPidIsNotVerification(t *testing.T) {
 	lt.windowScan = func() ([]string, bool) { return nil, false }
 
 	args, _ := json.Marshal(map[string]any{"target": "firefox", "kind": "app", "wait_ms": 400})
-	msg, err := lt.Execute(context.Background(), args)
+	// Launch approval through the gate (egress D7b/D7c detected
+	// forms bind identity; production path, not direct Execute).
+	var prompted atomic.Int32
+	var card atomic.Value
+	g := egressGate(t, &prompted, &card)
+	ok, reason, actx := g.Check(context.Background(), "launch", string(args))
+	if !ok {
+		t.Fatalf("gate denied snap firefox launch: %s", reason)
+	}
+	msg, err := lt.Execute(actx, args)
 	if err != nil {
 		t.Fatalf("launch: %v", err)
 	}
@@ -235,7 +272,16 @@ func TestLaunchWindowVerifiedStillGatesPlaybackClaim(t *testing.T) {
 	}
 
 	args, _ := json.Marshal(map[string]any{"target": "firefox", "kind": "app", "wait_ms": 300})
-	msg, err := lt.Execute(context.Background(), args)
+	// Launch approval through the gate (egress D7b/D7c detected
+	// forms bind identity; production path, not direct Execute).
+	var prompted atomic.Int32
+	var card atomic.Value
+	g := egressGate(t, &prompted, &card)
+	ok, reason, actx := g.Check(context.Background(), "launch", string(args))
+	if !ok {
+		t.Fatalf("gate denied snap firefox launch: %s", reason)
+	}
+	msg, err := lt.Execute(actx, args)
 	if err != nil {
 		t.Fatalf("launch: %v", err)
 	}
@@ -266,7 +312,16 @@ func TestLaunchUnverifiedResultForbidsOpenClaim(t *testing.T) {
 	// startShell stays the launchTestTool default: it errors.
 
 	args, _ := json.Marshal(map[string]any{"target": "/tmp/report.pdf", "kind": "file", "wait_ms": 200})
-	msg, err := lt.Execute(context.Background(), args)
+	// Launch approval through the gate (egress D7b/D7c detected
+	// forms bind identity; production path, not direct Execute).
+	var prompted atomic.Int32
+	var card atomic.Value
+	g := egressGate(t, &prompted, &card)
+	ok, reason, actx := g.Check(context.Background(), "launch", string(args))
+	if !ok {
+		t.Fatalf("gate denied snap firefox launch: %s", reason)
+	}
+	msg, err := lt.Execute(actx, args)
 	if err != nil {
 		t.Fatalf("launch file: %v", err)
 	}

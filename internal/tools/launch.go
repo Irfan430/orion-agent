@@ -79,13 +79,18 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/irfan/orion/internal/accessmode"
 	"github.com/irfan/orion/internal/launchargs"
 	"github.com/irfan/orion/internal/model"
 	"github.com/irfan/orion/internal/permissions"
 )
 
 func init() {
-	RegisterFactory("launch", func(deps ToolDeps) (Tool, error) { return newLaunchTool(), nil })
+	RegisterFactory("launch", func(deps ToolDeps) (Tool, error) {
+		lt := newLaunchTool()
+		lt.mode = deps.AccessMode
+		return lt, nil
+	})
 }
 
 const (
@@ -99,6 +104,8 @@ const (
 
 type launchTool struct {
 	mu sync.Mutex // serialises attempts (a launch is a user-visible action)
+	// mode is the owner access mode for the D7d denylist seam.
+	mode accessmode.Mode
 
 	// Seams, overridable in tests. Defaults run the real system.
 	start func(cmd string, args []string, extraEnv []string) (int, error)
@@ -364,6 +371,11 @@ func (t *launchTool) Execute(ctx context.Context, args json.RawMessage) (string,
 	a, perr := launchargs.Parse(args)
 	if perr != nil {
 		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: perr}
+	}
+	// Egress seam (slice 5, D7c/D7d): denylist + D2 + bound
+	// identity re-checked before any candidate is built.
+	if err := t.verifyLaunchIdentity(ctx, a); err != nil {
+		return "", err
 	}
 	if err := ctx.Err(); err != nil {
 		return "", &ToolError{Tool: t.Name(), Kind: "timeout", Err: err}

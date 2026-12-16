@@ -62,6 +62,21 @@ func ScriptForms(cmd string) []ScriptForm {
 	return out
 }
 
+// ScriptFormsArgv returns the script forms in one argv segment
+// (egress slice 5, D7c launch binary/app argv): same extraction
+// as the shell path, token-wise. Argv carries no redirections,
+// heredocs or pipe producer, so stdin forms are unbound by
+// construction and redirection-shaped tokens are ordinary
+// operands, never stripped.
+func ScriptFormsArgv(tokens []string) []ScriptForm {
+	if len(tokens) == 0 {
+		return nil
+	}
+	var out []ScriptForm
+	scriptSegment(tokens, nil, nil, 0, []string{""}, &out, true)
+	return out
+}
+
 type cdPending struct {
 	prev    []string
 	targets []string
@@ -127,7 +142,7 @@ func scriptForms(cmd string, depth int, cwds []string, out *[]ScriptForm) {
 			pending = &cdPending{prev: cwds, targets: cdTargets(cwds, *cd)}
 			continue
 		}
-		scriptSegment(seg.toks, producer, doc, depth, cwds, out)
+		scriptSegment(seg.toks, producer, doc, depth, cwds, out, false)
 	}
 	for _, inner := range substitutionBodies(cleaned) {
 		scriptForms(inner, depth+1, cwds, out)
@@ -306,9 +321,13 @@ func stdinSource(toks, producer []string, doc *heredoc) (form, operand, code str
 	return "", "", ""
 }
 
-func scriptSegment(toks, producer []string, doc *heredoc, depth int, cwds []string, out *[]ScriptForm) {
-	stdinForm, stdinOperand, stdinCode := stdinSource(toks, producer, doc)
-	toks, inners := resolveWrappers(stripAllRedirections(toks))
+func scriptSegment(toks, producer []string, doc *heredoc, depth int, cwds []string, out *[]ScriptForm, argv bool) {
+	var stdinForm, stdinOperand, stdinCode string
+	if !argv {
+		stdinForm, stdinOperand, stdinCode = stdinSource(toks, producer, doc)
+		toks = stripAllRedirections(toks)
+	}
+	toks, inners := resolveWrappers(toks)
 	for _, inner := range inners {
 		scriptForms(inner, depth+1, cwds, out)
 	}
@@ -348,7 +367,7 @@ func scriptSegment(toks, producer []string, doc *heredoc, depth int, cwds []stri
 				if j := indexOf(inner, "+"); j >= 0 {
 					inner = inner[:j]
 				}
-				scriptSegment(inner, nil, nil, depth, cwds, out)
+				scriptSegment(inner, nil, nil, depth, cwds, out, argv)
 			}
 		}
 		return

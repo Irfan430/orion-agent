@@ -138,11 +138,19 @@ func (a *App) roleSandbox() (active bool, workDir string, network bool, reason s
 // roleShellAllowed is the S6a condition-3 rule: child shell_exec is
 // allowed only when the sandbox is active AND its writable work dir is
 // inside the effective write scopes. Nothing is narrowed implicitly —
-// a narrower role simply gets no shell.
+// a narrower role simply gets no shell. Egress D9a: sandbox
+// allow_network=true denies child shell naming the flag — a child
+// has no approver, so host network must never be silent, and
+// forced-off network would make the spawn card lie. Child shell
+// is M1-only (empty netns); the child-contained marker minted on
+// this allow path asserts exactly that posture.
 func (a *App) roleShellAllowed(scopes []string) (bool, string) {
-	active, workDir, _, reason := a.roleSandbox()
+	active, workDir, network, reason := a.roleSandbox()
 	if !active {
 		return false, fmt.Sprintf("denied: child shell_exec needs the sandbox active (%s)", reason)
+	}
+	if network {
+		return false, "denied: child shell_exec requires sandbox allow_network=false (allow_network=true would give the child host network with no approver)"
 	}
 	for _, sc := range scopes {
 		if roles.InsideScope(workDir, sc) {

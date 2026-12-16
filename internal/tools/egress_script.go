@@ -1,14 +1,18 @@
 package tools
 
-// Egress slice 4 (contract r61 D5): the filesystem identity
-// resolver. The gate (permissions) must not grow FS/cwd knowledge,
-// so the tools layer — which owns sandbox config — resolves each
-// detected script form to its bound identity at gate time (card
-// shows path/hash/verdict, approval binds them) and the shell
-// exec seam re-resolves and compares before spawn. Approve-X-
-// run-Y, blind approval of an unresolvable script, and script-
-// carried blocked/metadata payloads are refused, never carded.
-// This is friction + disclosure, labelled heuristic, not
+// Egress identity resolver + exec seams (contract r61 D5/D6/D7c):
+// the gate (permissions) must not grow FS/cwd knowledge, so the
+// tools layer — which owns sandbox config — resolves each
+// detected script form (shell_exec, and launch argv since slice
+// 5) to its bound identity at gate time (card shows
+// path/hash/verdict, approval binds them) and the shell/launch
+// exec seams re-resolve and compare before spawn/candidate.
+// Approve-X-run-Y, blind approval of an unresolvable script,
+// script-carried blocked/metadata payloads, and detected forms
+// with absent identity are refused, never carded/run. The one
+// unbound run is the child-contained marker under re-verified
+// M1 posture (no approver exists; the empty netns is the
+// control). Friction + disclosure, labelled heuristic, not
 // containment: unbound forms (module, remote code, stdin,
 // make includes, go package) are labelled as such on the card.
 
@@ -24,6 +28,7 @@ import (
 	"strings"
 
 	"github.com/irfan/orion/internal/accessmode"
+	"github.com/irfan/orion/internal/launchargs"
 	"github.com/irfan/orion/internal/permissions"
 	"github.com/irfan/orion/internal/sandbox"
 	"github.com/irfan/orion/internal/security"
@@ -45,6 +50,9 @@ type scriptResolver struct {
 func NewEgressIdentityResolver(cfg sandbox.Config, mode accessmode.Mode) permissions.IdentityResolver {
 	r := scriptResolver{cfg: cfg, mode: mode}
 	return func(tool, argsJSON string, forms []security.EgressForm) (permissions.EgressIdentity, error) {
+		if permissions.NormalizeToolName(tool) == "launch" {
+			return r.resolveLaunch(argsJSON, forms)
+		}
 		cmd := ""
 		var raw map[string]json.RawMessage
 		if err := json.Unmarshal([]byte(argsJSON), &raw); err == nil {
@@ -61,7 +69,24 @@ func refusal(source, format string, args ...any) error {
 // resolve maps detected forms + the command's script forms to the
 // bound identity. A refusal error denies with no card.
 func (r scriptResolver) resolve(tool, cmd string, forms []security.EgressForm) (permissions.EgressIdentity, error) {
-	scriptForms := security.ScriptForms(cmd)
+	return r.resolveForms(tool, "shell", forms, security.ScriptForms(cmd))
+}
+
+// resolveLaunch is the D7c launch row: script argv forms resolve
+// in launch's cwd/FS view (daemon cwd, unsandboxed — launch never
+// runs in the shell sandbox), hash-bound and re-checked at the
+// launch exec seam before any candidate is tried.
+func (r scriptResolver) resolveLaunch(argsJSON string, forms []security.EgressForm) (permissions.EgressIdentity, error) {
+	a, err := launchargs.Parse([]byte(argsJSON))
+	if err != nil {
+		return permissions.EgressIdentity{}, refusal("identity-unresolved", "launch identity unresolvable: invalid launch arguments; cannot approve blind")
+	}
+	seg, _ := a.Segment()
+	daemon := scriptResolver{cfg: sandbox.Config{}, mode: r.mode}
+	return daemon.resolveForms("launch", "launch", forms, security.ScriptFormsArgv(seg))
+}
+
+func (r scriptResolver) resolveForms(tool, prefix string, forms []security.EgressForm, scriptForms []security.ScriptForm) (permissions.EgressIdentity, error) {
 	var scripts []permissions.BoundScript
 	for _, f := range scriptForms {
 		entries, err := r.resolveForm(f)
@@ -79,11 +104,11 @@ func (r scriptResolver) resolve(tool, cmd string, forms []security.EgressForm) (
 	if len(entries) == 0 {
 		// Detected but formless (unparseable args): name the
 		// uncertainty, never a guessed destination (slice 2).
-		entries = append(entries, "unparseable shell call (destination unknown)")
+		entries = append(entries, "unparseable "+prefix+" call (destination unknown)")
 	}
-	line := "shell network: "
+	line := prefix + " network: "
 	if len(dests) == 0 && len(scripts) > 0 {
-		line = "shell script: "
+		line = prefix + " script: "
 	}
 	if extra := len(entries) - 8; extra > 0 {
 		line += fmt.Sprintf("+%d more; ", extra)
@@ -472,40 +497,80 @@ func (r scriptResolver) bindGoMod(f security.ScriptForm) ([]permissions.BoundScr
 	return out, nil
 }
 
-// verifyScriptIdentity is the exec seam (D5): re-detect,
-// re-resolve, re-scan, and compare against the bound identity in
-// ctx. Blocked/metadata/network-stdin refuse even with absent
-// identity (denylist class). Absent identity with a clean or
-// unresolvable script still runs until slice 5 lands the
-// absent-identity deny + child-contained marker (stated residual).
-// Returns the bound-hash result line ("" when nothing bound).
-func (t *shellExecTool) verifyScriptIdentity(ctx context.Context, cmdStr string) (string, error) {
+// verifyEgressIdentity is the shell exec seam (D5/D6): re-detect,
+// re-resolve, re-scan, and judge the identity in ctx. Three
+// states (contract D6 cells): bound ⇒ hash-set comparison;
+// child-contained marker ⇒ run unbound iff tool+command hash
+// match AND posture re-verifies M1 (sandbox active,
+// allow_network=false; establishment-fallback voids it in
+// Execute, reported via the contained result); absent ⇒ detected
+// form denied identity-absent (nil-gate/direct Execute breaking
+// change, stated in D10). Blocked/metadata/network-stdin refuse
+// in every state — the marker waives only identity binding, never
+// denylist/D2/scan. Innocent forms (and clean inline code, scan
+// passed) run without identity. Returns the bound-hash result
+// line and whether this run rides the child-contained marker.
+func (t *shellExecTool) verifyEgressIdentity(ctx context.Context, cmdStr string) (string, bool, error) {
+	verdict := security.DetectEgress(cmdStr)
+	if verdict.Absolute {
+		return "", false, &ToolError{Tool: t.Name(), Kind: "denied", Err: fmt.Errorf("destination is in the absolute-refusal set (%s destination) and cannot be approved", verdict.Category)}
+	}
+	detected := len(verdict.Forms) > 0
 	scriptForms := security.ScriptForms(cmdStr)
-	if len(scriptForms) == 0 {
-		return "", nil
+	if !detected && len(scriptForms) == 0 {
+		return "", false, nil
 	}
 	bound, hasBound := permissions.EgressIdentityFrom(ctx)
 	r := scriptResolver{cfg: t.sandboxCfg, mode: t.mode}
-	id, err := r.resolve("shell_exec", cmdStr, security.DetectEgress(cmdStr).Forms)
+	deny := func(format string, args ...any) (string, bool, error) {
+		return "", false, &ToolError{Tool: t.Name(), Kind: "denied", Err: fmt.Errorf(format, args...)}
+	}
+	if hasBound && bound.State == permissions.EgressIdentityChildContained {
+		sum := sha256.Sum256([]byte(cmdStr))
+		if bound.Tool != "shell_exec" || bound.CommandHash != hex.EncodeToString(sum[:]) {
+			return deny("identity absent: child-contained marker does not match this command; re-request approval")
+		}
+		if !t.sandboxCfg.Enabled || t.sandboxCfg.AllowNetwork {
+			return deny("identity absent: child-contained marker void — sandbox posture is not M1 (sandbox active with allow_network=false required)")
+		}
+		// Scan still applies: a readable blocked/metadata script
+		// refuses even contained. An unresolvable script is a
+		// contained failure in the empty netns, not an identity
+		// denial (no approver exists to re-ask).
+		if _, err := r.resolve("shell_exec", cmdStr, verdict.Forms); err != nil {
+			var refusalErr *permissions.IdentityRefusal
+			if asIdentityRefusal(err, &refusalErr) && refusalErr.Source == "script-scan" {
+				return deny("%s", refusalErr.Msg)
+			}
+		}
+		return "", true, nil
+	}
+	id, err := r.resolve("shell_exec", cmdStr, verdict.Forms)
 	if err != nil {
 		var refusalErr *permissions.IdentityRefusal
-		if ok := asIdentityRefusal(err, &refusalErr); ok && refusalErr.Source == "script-scan" {
-			return "", &ToolError{Tool: t.Name(), Kind: "denied", Err: fmt.Errorf("%s", refusalErr.Msg)}
+		if asIdentityRefusal(err, &refusalErr) && refusalErr.Source == "script-scan" {
+			return deny("%s", refusalErr.Msg)
 		}
 		if hasBound && bound.State == permissions.EgressIdentityBound {
-			return "", &ToolError{Tool: t.Name(), Kind: "denied", Err: fmt.Errorf("script identity changed since approval; re-request approval")}
+			return deny("script identity changed since approval; re-request approval")
 		}
-		return "", nil // absent identity: slice 5 closes this
+		if detected {
+			return deny("identity absent: detected network/script form has no bound approval identity")
+		}
+		return "", false, nil
 	}
-	if !hasBound || bound.State != permissions.EgressIdentityBound {
-		return "", nil // absent/child-contained: scan above already refused blocked forms
+	if !hasBound || bound.State != permissions.EgressIdentityBound || bound.Tool != "shell_exec" {
+		if detected {
+			return deny("identity absent: detected network/script form has no bound approval identity")
+		}
+		return "", false, nil // clean inline, scan passed
 	}
 	sum := sha256.Sum256([]byte(cmdStr))
 	if bound.CommandHash != "" && bound.CommandHash != hex.EncodeToString(sum[:]) {
-		return "", &ToolError{Tool: t.Name(), Kind: "denied", Err: fmt.Errorf("script identity does not match this command; re-request approval")}
+		return deny("script identity does not match this command; re-request approval")
 	}
 	if !sameBoundScripts(bound.Scripts, id.Scripts) {
-		return "", &ToolError{Tool: t.Name(), Kind: "denied", Err: fmt.Errorf("script identity changed since approval; re-request approval")}
+		return deny("script identity changed since approval; re-request approval")
 	}
 	var parts []string
 	for _, s := range id.Scripts {
@@ -514,9 +579,65 @@ func (t *shellExecTool) verifyScriptIdentity(ctx context.Context, cmdStr string)
 		}
 	}
 	if len(parts) == 0 {
-		return "", nil
+		return "", false, nil
 	}
-	return "script identity: " + strings.Join(parts, ", "), nil
+	return "script identity: " + strings.Join(parts, ", "), false, nil
+}
+
+// verifyLaunchIdentity is the launch exec seam (D7c/D7d):
+// denylist token-wise + D2 absolute re-checked before any
+// candidate is built (nil-gate/direct Execute parity), detected
+// segment forms require the bound identity the card showed
+// (absent — including a child-contained marker, which can never
+// authorise launch — denies), and script argv hash-binding is
+// re-resolved in the daemon cwd. Plain public URL and innocent
+// app/binary launches carry no detected form and run as before
+// (D7a). The browser-auto internal fallback does not pass here:
+// its URL was already guard-judged.
+func (t *launchTool) verifyLaunchIdentity(ctx context.Context, a launchargs.Args) error {
+	deny := func(format string, args ...any) error {
+		return &ToolError{Tool: t.Name(), Kind: "denied", Err: fmt.Errorf(format, args...)}
+	}
+	seg, hasSeg := a.Segment()
+	if hasSeg && security.IsBlockedArgvMode(seg, t.mode) {
+		return deny("launch target is blocked by the shell denylist and cannot be approved")
+	}
+	var forms []security.EgressForm
+	if hasSeg {
+		v := security.DetectEgressArgv(seg)
+		if v.Absolute {
+			return deny("destination is in the absolute-refusal set (%s destination) and cannot be approved", v.Category)
+		}
+		forms = v.Forms
+	} else if a.IsURLTarget() {
+		v := security.DetectEgressArgv([]string{a.Target})
+		if v.Absolute {
+			return deny("destination is in the absolute-refusal set (%s destination) and cannot be approved", v.Category)
+		}
+	}
+	if len(forms) == 0 {
+		return nil
+	}
+	bound, hasBound := permissions.EgressIdentityFrom(ctx)
+	if !hasBound || bound.State != permissions.EgressIdentityBound || bound.Tool != "launch" {
+		return deny("identity absent: detected launch form has no bound approval identity")
+	}
+	if bound.CommandHash != a.IdentityHash() {
+		return deny("launch identity does not match this call; re-request approval")
+	}
+	r := scriptResolver{mode: t.mode}
+	id, err := r.resolveForms("launch", "launch", forms, security.ScriptFormsArgv(seg))
+	if err != nil {
+		var refusalErr *permissions.IdentityRefusal
+		if asIdentityRefusal(err, &refusalErr) && refusalErr.Source == "script-scan" {
+			return deny("%s", refusalErr.Msg)
+		}
+		return deny("launch script identity changed since approval; re-request approval")
+	}
+	if !sameBoundScripts(bound.Scripts, id.Scripts) {
+		return deny("launch script identity changed since approval; re-request approval")
+	}
+	return nil
 }
 
 func asIdentityRefusal(err error, out **permissions.IdentityRefusal) bool {

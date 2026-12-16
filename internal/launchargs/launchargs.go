@@ -8,6 +8,8 @@ package launchargs
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -191,4 +193,70 @@ func hasControl(s string) bool {
 		}
 	}
 	return false
+}
+
+// Segment returns the canonical launch segment (egress contract
+// r61 D7d): the model-chosen tokens verbatim, in order, that the
+// denylist and egress detector judge token-wise. kind=binary/app
+// and kind=auto whose target is not a URL/file:// /path form =>
+// [target]+args (auto app candidates fall through to a direct
+// binary, so target=bash can exec bash). kind=url/file (incl.
+// auto-detected) => no segment: the target is an operand to
+// internal xdg-open/gio/browser candidates, governed by the D2
+// URL check, and a URL/path containing ";rm" is one argv element,
+// never syntax. Internal/operator tokens (desktop-entry Exec,
+// systemd-run scope wrapper, xdg-open/gio/gtk-launch/flatpak/snap
+// wrappers, nohup script) are never part of the segment.
+func (a Args) Segment() ([]string, bool) {
+	switch a.Kind {
+	case "binary", "app":
+		return append([]string{a.Target}, a.Args...), true
+	case "auto", "":
+		if a.IsURLTarget() || strings.HasPrefix(a.Target, "file://") ||
+			strings.HasPrefix(a.Target, "/") || strings.HasPrefix(a.Target, "~/") ||
+			strings.HasPrefix(a.Target, "./") {
+			return nil, false
+		}
+		return append([]string{a.Target}, a.Args...), true
+	}
+	return nil, false
+}
+
+// IsURLTarget reports whether the call opens an http/https URL
+// target (explicit kind=url, or kind=auto with a URL target —
+// the same rule detectKind uses in the tool).
+func (a Args) IsURLTarget() bool {
+	if a.Kind == "url" {
+		return true
+	}
+	if a.Kind != "auto" && a.Kind != "" {
+		return false
+	}
+	i := strings.Index(a.Target, "://")
+	if i <= 0 {
+		return false
+	}
+	scheme := strings.ToLower(a.Target[:i])
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	rest := a.Target[i+3:]
+	return rest != "" && !strings.HasPrefix(rest, "/")
+}
+
+// IdentityHash binds an approved launch identity to this exact
+// canonical call (kind, target, argv; wait_ms is not identity).
+// The gate stamps it into the bound identity and the launch exec
+// seam recomputes it, so approval for one argv can never run
+// another.
+func (a Args) IdentityHash() string {
+	h := sha256.New()
+	h.Write([]byte(a.Kind))
+	h.Write([]byte{0})
+	h.Write([]byte(a.Target))
+	for _, arg := range a.Args {
+		h.Write([]byte{0})
+		h.Write([]byte(arg))
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }

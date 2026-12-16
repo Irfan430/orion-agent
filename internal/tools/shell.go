@@ -417,12 +417,12 @@ func (t *shellExecTool) Execute(ctx context.Context, args json.RawMessage) (stri
 		return "", &ToolError{Tool: t.Name(), Kind: "denied", Err: fmt.Errorf("destination is in the absolute-refusal set (%s destination) and cannot be approved", v.Category)}
 	}
 
-	// D5 hash-bound identity re-check (egress slice 4): script
-	// forms re-resolve + re-scan before spawn; a bound identity
-	// that no longer matches (edited/unreadable script, posture
-	// or cwd change) denies with no spawn, and blocked/metadata/
-	// network-stdin forms refuse even without a bound identity.
-	scriptIdentityLine, err := t.verifyScriptIdentity(ctx, cmdStr)
+	// D5/D6 identity re-check (egress slices 4-5): detected forms
+	// re-resolve + re-scan before spawn; a bound identity that no
+	// longer matches denies with no spawn, absent identity denies
+	// detected forms, and a child-contained marker runs unbound
+	// only under re-verified M1 posture (fallback below voids it).
+	scriptIdentityLine, childContained, err := t.verifyEgressIdentity(ctx, cmdStr)
 	if err != nil {
 		return "", err
 	}
@@ -489,6 +489,14 @@ func (t *shellExecTool) Execute(ctx context.Context, args json.RawMessage) (stri
 				// launcher, the refusal, and the opt-in; repeat
 				// none of it here.
 				msg := sandboxErr.Error()
+				log.Printf("orion: shell_exec: %s", msg)
+				return "", &ToolError{Tool: t.Name(), Kind: "denied", Err: errors.New(msg)}
+			}
+			if t.sandboxCfg.AllowUnsandboxedFallback && childContained {
+				// Establishment-fallback voids the marker: the
+				// empty netns was the control, and an unconfined
+				// run has none (contract D6 cell iii).
+				msg := fmt.Sprintf("%v; child-contained marker void: refusing detected form without sandbox isolation", sandboxErr)
 				log.Printf("orion: shell_exec: %s", msg)
 				return "", &ToolError{Tool: t.Name(), Kind: "denied", Err: errors.New(msg)}
 			}

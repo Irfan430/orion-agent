@@ -64,7 +64,7 @@ func TestGateLaunchRestrictedClassification(t *testing.T) {
 func TestGateLaunchArgsAlwaysAllowNeverPersists(t *testing.T) {
 	for _, args := range []string{
 		`{"target":"firefox","args":["--new-window"]}`,
-		`{"target":"sh","kind":"binary"}`,
+		`{"target":"ls","kind":"binary"}`, // sh is denylist-denied since egress s5 D7d
 	} {
 		rules := NewRuleStore("")
 		g := NewGate(rules, nil)

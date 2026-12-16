@@ -2281,6 +2281,20 @@ func blockedChmod(args []string, vars map[string][]string, ctx *checkCtx) bool {
 // own. Flag parsing stops at "--", so operands after it (e.g. a file
 // literally named "-rf") are not mistaken for flags. Plain `rm file`
 // with an explicit target is allowed.
+// isShortFlagCluster reports whether a is a valid short-option
+// cluster (-rf, -v): dash plus letters only.
+func isShortFlagCluster(a string) bool {
+	if len(a) < 2 || a[0] != '-' {
+		return false
+	}
+	for _, c := range a[1:] {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z') {
+			return false
+		}
+	}
+	return true
+}
+
 func destructiveRmArgs(args []string) bool {
 	endOfFlags := false
 	for _, a := range args {
@@ -2295,7 +2309,10 @@ func destructiveRmArgs(args []string) bool {
 		case a == "--recursive":
 			return true
 		case strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--"):
-			if strings.ContainsAny(a, "rR") {
+			// Letters-only cluster: "-rf /" as one argv/quoted
+			// token is an invalid option (rm errors, deletes
+			// nothing), not recursive (D7d token-vs-join seed).
+			if isShortFlagCluster(a) && strings.ContainsAny(a, "rR") {
 				return true
 			}
 		}
@@ -5274,3 +5291,37 @@ func checkSegments(segs []segmentInfo, capture *captureState, vars map[string][]
 
 // IsBlocked is an alias kept for readability at call sites.
 func IsBlocked(cmd string) bool { return IsBlockedCommand(cmd) }
+
+// IsBlockedArgv reports whether one argv segment is denylisted
+// (egress slice 5, D7d launch denylist parity). Token-wise,
+// never joined: launch execs argv directly, so shell grammar
+// inside one argv element (`echo ["a; rm -rf /"]`,
+// `chmod ["'777'",file]`, `rm ["-rf /"]`) is inert data, and
+// joining + reparsing would false-block it. The existing segment
+// checker runs on the token slice as-is (basename resolution,
+// wrapper stripping, interpreter inline analysis, rm/chmod
+// handlers), plus the sensitive-path legs; redirect/substitution
+// tokens in argv are ordinary arguments, not findings, so
+// blockedRedirect/blockedSubstitution do not apply. Parity: the
+// verdict equals the shell verdict for the same token segment —
+// neither stronger (no launch-only bans) nor weaker. An empty
+// segment is not blocked (no segment was formed).
+func IsBlockedArgv(tokens []string) bool {
+	return IsBlockedArgvMode(tokens, accessmode.Default)
+}
+
+// IsBlockedArgvMode is IsBlockedArgv under an access mode (full
+// access skips only the readsSensitivePath leg, as in
+// IsBlockedCommandMode).
+func IsBlockedArgvMode(tokens []string, mode accessmode.Mode) bool {
+	if len(tokens) == 0 {
+		return false
+	}
+	ctx := newCheckCtx()
+	ctx.accessMode = mode.Normalize()
+	seg := append([]string{}, tokens...)
+	vars := map[string][]string{}
+	return blockedSegment(seg, vars, ctx) ||
+		(!ctx.accessMode.Full() && readsSensitivePath(seg, vars, ctx)) ||
+		readsProcSensitivePath(seg, vars, ctx)
+}

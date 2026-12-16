@@ -520,6 +520,11 @@ const maxEgressSummaryRunes = 4096
 func identitySummary(tool, argsJSON string, id *EgressIdentity) string {
 	prefix := fmt.Sprintf("%s (%s): %s", tool, Classify(tool), id.Line)
 	cmd, _ := shellCommandArg(argsJSON)
+	if NormalizeToolName(tool) == "launch" {
+		// Identity first, then the canonical kind/target/argv
+		// the approver is authorising (D7c).
+		cmd = launchSummary(argsJSON)
+	}
 	cmd = strings.TrimSpace(security.RedactSecrets(cmd))
 	if cmd == "" {
 		return sanitizeSummaryText(prefix)
@@ -1579,6 +1584,14 @@ func (g *Gate) check(ctx context.Context, tool, args string) (bool, string, stri
 	if tool == "code_exec" && isDenylistedCodeMode(args, g.accessMode) {
 		return false, "denied: code is blocked by the shell denylist and cannot be approved", "denylist", nil
 	}
+	// Launch denylist parity (egress slice 5, D7d): the canonical
+	// launch segment goes through the same denylist token-wise,
+	// absolute pre-prompt — bash/ssh/nc/rm-rf/chmod-777 via launch
+	// are refused exactly as via shell. The launch tool re-checks
+	// at its exec seam (nil-gate parity).
+	if tool == "launch" && launchDenylisted(args, g.accessMode) {
+		return false, "denied: launch target is blocked by the shell denylist and cannot be approved", "denylist", nil
+	}
 	// D2 absolute-refusal set (egress slice 3): a metadata or
 	// loopback destination in destination position is refused
 	// before any rule, prompt, child policy or --yes path, typed
@@ -1828,7 +1841,7 @@ func (g *Gate) applyResult(tool, args string, chatID int64, res pendingResult) (
 		// re-check here anyway, so a future refactor
 		// that reorders Check cannot create an approval
 		// bypass through a persisted rule.
-		if *res.persist == ActionAllow && ((tool == "shell_exec" && isDenylistedCommandMode(args, g.accessMode)) || (tool == "code_exec" && isDenylistedCodeMode(args, g.accessMode))) {
+		if *res.persist == ActionAllow && ((tool == "shell_exec" && isDenylistedCommandMode(args, g.accessMode)) || (tool == "code_exec" && isDenylistedCodeMode(args, g.accessMode)) || (tool == "launch" && launchDenylisted(args, g.accessMode))) {
 			return false, "denied: command is blocked by the shell denylist and cannot be approved", "denylist"
 		}
 		// An "always allow" tapped on a session-sensitive call
