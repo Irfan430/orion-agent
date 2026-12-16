@@ -68,6 +68,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/irfan/orion/internal/accessmode"
 	"github.com/irfan/orion/internal/browserargs"
 	"github.com/irfan/orion/internal/launchargs"
 	"github.com/irfan/orion/internal/security"
@@ -1057,6 +1058,12 @@ type Gate struct {
 	// rule lookup or prompt: a child never prompts and never honours a
 	// persisted rule. Guarded by mu.
 	childPolicy *ChildPolicy
+	// accessMode is the shared owner security mode. Zero =
+	// default. Full lets the sensitive-home read leg enter the
+	// approval prompt instead of the denylist pre-deny;
+	// destructive//proc legs stay denylist-denied and gated
+	// classes still ask. Child gates never get full set.
+	accessMode accessmode.Mode
 }
 
 // DecisionRecord is one permission-gate decision (M-G5): the tool,
@@ -1221,6 +1228,15 @@ func NewGate(rules *RuleStore, prompter Prompter) *Gate {
 		pending:  map[string]*pendingRequest{},
 		logger:   log.New(os.Stderr, "orion/permissions: ", log.LstdFlags),
 	}
+}
+
+// SetAccessMode installs the shared owner security mode (config
+// access_mode). Call at construction, before checks. Nil-safe.
+func (g *Gate) SetAccessMode(mode accessmode.Mode) {
+	if g == nil {
+		return
+	}
+	g.accessMode = mode.Normalize()
 }
 
 // SetSourcePrefix sets the audit-source prefix prepended to
@@ -1479,7 +1495,7 @@ func (g *Gate) check(ctx context.Context, tool, args string) (bool, string, stri
 	// the comparison below is on the normalised name, so
 	// SHELL_EXEC is denylisted exactly like shell_exec and can
 	// never reach the user as an approval question.
-	if tool == "shell_exec" && isDenylistedCommand(args) {
+	if tool == "shell_exec" && isDenylistedCommandMode(args, g.accessMode) {
 		return false, "denied: command is blocked by the shell denylist and cannot be approved", "denylist"
 	}
 	// code_exec (P2-8d) gets the same absolute treatment: a
@@ -1487,7 +1503,7 @@ func (g *Gate) check(ctx context.Context, tool, args string) (bool, string, stri
 	// offered as an approval question, and an "always allow"
 	// rule for code_exec can never rescue it. The tool layer
 	// re-checks underneath.
-	if tool == "code_exec" && isDenylistedCode(args) {
+	if tool == "code_exec" && isDenylistedCodeMode(args, g.accessMode) {
 		return false, "denied: code is blocked by the shell denylist and cannot be approved", "denylist"
 	}
 	// Fail-closed for unclassified names (F-A21-1): a tool the
@@ -1701,7 +1717,7 @@ func (g *Gate) applyResult(tool, args string, chatID int64, res pendingResult) (
 		// re-check here anyway, so a future refactor
 		// that reorders Check cannot create an approval
 		// bypass through a persisted rule.
-		if *res.persist == ActionAllow && ((tool == "shell_exec" && isDenylistedCommand(args)) || (tool == "code_exec" && isDenylistedCode(args))) {
+		if *res.persist == ActionAllow && ((tool == "shell_exec" && isDenylistedCommandMode(args, g.accessMode)) || (tool == "code_exec" && isDenylistedCodeMode(args, g.accessMode))) {
 			return false, "denied: command is blocked by the shell denylist and cannot be approved", "denylist"
 		}
 		// An "always allow" tapped on a session-sensitive call
@@ -1924,7 +1940,7 @@ func (g *Gate) removePending(id string) {
 // rejects malformed arguments before the gate runs, and the tool
 // layer enforces the denylist again on the real command, so a
 // malformed call can never slip through by this path.
-func isDenylistedCommand(args string) bool {
+func isDenylistedCommandMode(args string, mode accessmode.Mode) bool {
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(args), &raw); err != nil {
 		return false
@@ -1938,7 +1954,7 @@ func isDenylistedCommand(args string) bool {
 	if strings.TrimSpace(cmd) == "" {
 		return false
 	}
-	return security.IsBlockedCommand(cmd)
+	return security.IsBlockedCommandMode(cmd, mode)
 }
 
 // isDenylistedCode is isDenylistedCommand for code_exec: it
@@ -1946,7 +1962,7 @@ func isDenylistedCommand(args string) bool {
 // denylist blocks. Same contract: unparseable arguments are
 // not denylisted here; the tool layer enforces the denylist
 // again on the real snippet.
-func isDenylistedCode(args string) bool {
+func isDenylistedCodeMode(args string, mode accessmode.Mode) bool {
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(args), &raw); err != nil {
 		return false
@@ -1960,5 +1976,5 @@ func isDenylistedCode(args string) bool {
 	if strings.TrimSpace(code) == "" {
 		return false
 	}
-	return security.IsBlockedCommand(code)
+	return security.IsBlockedCommandMode(code, mode)
 }

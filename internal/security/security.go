@@ -33,6 +33,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/irfan/orion/internal/accessmode"
 )
 
 // blockedBinaries are commands that are never allowed, by basename.
@@ -139,7 +141,10 @@ func isSystemPath(p string) bool {
 // exist on disk yet at check time, so EvalSymlinks cannot see
 // them). Relative operands are resolved against every known cwd.
 type checkCtx struct {
-	cwds []string
+	// accessMode: full skips ONLY the sensitive-home read leg
+	// (readsSensitivePath); destructive and /proc legs stay.
+	accessMode accessmode.Mode
+	cwds       []string
 	// oldPwds is the set of possible $OLDPWD values ("" = unset,
 	// plus any inherited value, plus every cwd a `cd` may have
 	// left). $PWD resolves against cwds, $OLDPWD against these:
@@ -197,6 +202,7 @@ func (c *checkCtx) clone() *checkCtx {
 		return newCheckCtx()
 	}
 	out := &checkCtx{
+		accessMode:  c.accessMode,
 		cwds:        append([]string(nil), c.cwds...),
 		oldPwds:     append([]string(nil), c.oldPwds...),
 		cwdOverflow: c.cwdOverflow,
@@ -1930,6 +1936,9 @@ func lnTargetSensitive(operands []string, targetDir string, vars map[string][]st
 	}
 	if ctx == nil {
 		ctx = newCheckCtx()
+	}
+	if ctx.accessMode.Full() {
+		return false // full access enters sensitive paths (gate still asks)
 	}
 	for _, target := range targets {
 		// The target as written, every expansion branch.
@@ -3880,9 +3889,11 @@ func blockedInterpreterPayload(code, kind string, ctx *checkCtx) bool {
 	// A path built by concatenation or read from a variable is
 	// not visible here — the same known limit as the other
 	// interpreter checks — and is left to the sandbox.
-	for _, s := range a.strings {
-		if isSensitivePath(s, nil, ctx) {
-			return true
+	if ctx == nil || !ctx.accessMode.Full() {
+		for _, s := range a.strings {
+			if isSensitivePath(s, nil, ctx) {
+				return true
+			}
 		}
 	}
 	// Destructive operations in the code itself.
@@ -4970,7 +4981,19 @@ func wrapperChdirCtx(seg []string, vars map[string][]string, ctx *checkCtx) *che
 // stripped, command substitution is checked recursively, and destructive
 // patterns are checked per segment. Empty commands are blocked.
 func IsBlockedCommand(cmd string) bool {
-	return isBlockedCommand(cmd, nil, newCheckCtx())
+	return IsBlockedCommandMode(cmd, accessmode.Default)
+}
+
+// IsBlockedCommandMode is IsBlockedCommand under an access mode.
+// Full access enters sensitive home paths (the owner is the
+// laptop's main user), so only the readsSensitivePath leg is
+// skipped; destructive patterns and /proc-sensitive reads stay
+// hard-blocked in both modes, and the permission gate still asks
+// before shell_exec/code_exec runs at all (critical asks).
+func IsBlockedCommandMode(cmd string, mode accessmode.Mode) bool {
+	ctx := newCheckCtx()
+	ctx.accessMode = mode.Normalize()
+	return isBlockedCommand(cmd, nil, ctx)
 }
 
 // maxCommandBytes bounds the checker cost: it is linear in
@@ -5091,7 +5114,7 @@ func checkSegments(segs []segmentInfo, capture *captureState, vars map[string][]
 				return true
 			}
 		}
-		if blockedSegment(seg.toks, vars, segCtx) || blockedRedirect(seg.toks, vars, segCtx) || readsSensitivePath(seg.toks, vars, segCtx) || readsProcSensitivePath(seg.toks, vars, segCtx) {
+		if blockedSegment(seg.toks, vars, segCtx) || blockedRedirect(seg.toks, vars, segCtx) || (!segCtx.accessMode.Full() && readsSensitivePath(seg.toks, vars, segCtx)) || readsProcSensitivePath(seg.toks, vars, segCtx) {
 			return true
 		}
 		if blockedFunctionCall(i, seg, capture, vars, ctx) {
@@ -5115,7 +5138,7 @@ func checkSegments(segs []segmentInfo, capture *captureState, vars map[string][]
 		seg := segs[idx]
 		segCtx := wrapperChdirCtx(seg.toks, vars, ctx)
 		if blockedSegment(seg.toks, vars, segCtx) || blockedRedirect(seg.toks, vars, segCtx) ||
-			readsSensitivePath(seg.toks, vars, segCtx) || readsProcSensitivePath(seg.toks, vars, segCtx) {
+			(!segCtx.accessMode.Full() && readsSensitivePath(seg.toks, vars, segCtx)) || readsProcSensitivePath(seg.toks, vars, segCtx) {
 			return true
 		}
 		if blockedFunctionCall(idx, seg, capture, vars, ctx) {

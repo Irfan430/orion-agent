@@ -73,6 +73,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/irfan/orion/internal/accessmode"
 	"github.com/irfan/orion/internal/model"
 	"github.com/irfan/orion/internal/permissions"
 	"github.com/irfan/orion/internal/sandbox"
@@ -81,7 +82,7 @@ import (
 
 func init() {
 	RegisterFactory("code_exec", func(deps ToolDeps) (Tool, error) {
-		return &codeExecTool{sandboxCfg: deps.SandboxCfg}, nil
+		return &codeExecTool{sandboxCfg: deps.SandboxCfg, mode: deps.AccessMode}, nil
 	})
 }
 
@@ -110,6 +111,7 @@ var codeExecLanguages = map[string]string{
 
 type codeExecTool struct {
 	sandboxCfg sandbox.Config
+	mode       accessmode.Mode
 }
 
 func (t *codeExecTool) Name() string { return "code_exec" }
@@ -191,7 +193,7 @@ func (t *codeExecTool) Execute(ctx context.Context, args json.RawMessage) (strin
 	// Denylist screen first — the same canonical check
 	// shell_exec applies, over the snippet text. A refused
 	// snippet never reaches the sandbox, let alone runs.
-	if security.IsBlockedCommand(a.Code) {
+	if security.IsBlockedCommandMode(a.Code, t.mode) {
 		return "", &ToolError{Tool: t.Name(), Kind: "denied", Err: fmt.Errorf("code blocked by security policy")}
 	}
 	if err := ctx.Err(); err != nil {

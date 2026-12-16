@@ -44,6 +44,7 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/irfan/orion/internal/accessmode"
 	"github.com/irfan/orion/internal/permissions"
 	"github.com/irfan/orion/internal/sandbox"
 )
@@ -55,6 +56,11 @@ import (
 // PlanningStore gets a fresh in-memory store (see
 // DefaultRegistryWithDeps).
 type ToolDeps struct {
+	// AccessMode is the shared owner security mode (config
+	// access_mode). Zero = default (secure). Full widens file/
+	// search confinement and lets sensitive paths enter;
+	// critical tools still ask at the permission gate.
+	AccessMode         accessmode.Mode
 	SandboxCfg         sandbox.Config
 	FileRoots          []string
 	TrustedEgressCIDRs []string

@@ -25,6 +25,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/irfan/orion/internal/accessmode"
 	"github.com/irfan/orion/internal/model"
 	"github.com/irfan/orion/internal/permissions"
 	"github.com/irfan/orion/internal/sandbox"
@@ -34,7 +35,7 @@ import (
 // The factory for this file's tool (framework auto-discovery).
 func init() {
 	RegisterFactory("shell_exec", func(deps ToolDeps) (Tool, error) {
-		return &shellExecTool{sandboxCfg: deps.SandboxCfg}, nil
+		return &shellExecTool{sandboxCfg: deps.SandboxCfg, mode: deps.AccessMode}, nil
 	})
 }
 
@@ -327,6 +328,7 @@ func sandboxRefusalMessage(sandboxErr error, unavailable bool) string {
 
 type shellExecTool struct {
 	sandboxCfg sandbox.Config
+	mode       accessmode.Mode
 	// resultCap is the configured global cap pushed by the
 	// registry (resultCapAware); zero means the default. Atomic:
 	// a cap push can land while a command is running.
@@ -403,7 +405,7 @@ func (t *shellExecTool) Execute(ctx context.Context, args json.RawMessage) (stri
 	}
 
 	// Denylist check first — delegate to the canonical implementation.
-	if security.IsBlockedCommand(cmdStr) {
+	if security.IsBlockedCommandMode(cmdStr, t.mode) {
 		return "", &ToolError{Tool: t.Name(), Kind: "denied", Err: fmt.Errorf("command blocked by security policy")}
 	}
 

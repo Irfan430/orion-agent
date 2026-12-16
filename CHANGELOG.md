@@ -6,6 +6,19 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Access mode slice 1: default/full sensitive gate (2026-12-16)
+
+- **One shared `access_mode` setting** (`default`|`full`, absent =
+  default; `orion access-mode default|full|status`, restart to
+  apply). Default keeps strong security with a plain full-access
+  fallback message on protected-path refusal. Full lets Orion act
+  as the laptop's main user: file/search confinement widens and
+  tier-1 sensitive paths enter, shell/code sensitive reads reach
+  the approval prompt. Critical actions still ask; destructive
+  and `/proc` denylist legs stay hard-blocked in both modes;
+  subagent children stay default.
+
+
 ### Portal screenshot backend + advisory window list on GNOME (2026-12-14)
 
 - **Screenshot works on GNOME Wayland again (owner live failure):**

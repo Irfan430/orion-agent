@@ -26,6 +26,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/irfan/orion/internal/accessmode"
 	"github.com/irfan/orion/internal/model"
 	"github.com/irfan/orion/internal/permissions"
 )
@@ -33,8 +34,8 @@ import (
 // The factories for this file's tools (framework auto-discovery):
 // each tool self-registers here, so adding a tool is one file.
 func init() {
-	RegisterFactory("grep", func(deps ToolDeps) (Tool, error) { return &grepTool{roots: deps.FileRoots}, nil })
-	RegisterFactory("glob", func(deps ToolDeps) (Tool, error) { return &globTool{roots: deps.FileRoots}, nil })
+	RegisterFactory("grep", func(deps ToolDeps) (Tool, error) { return &grepTool{roots: deps.FileRoots, mode: deps.AccessMode}, nil })
+	RegisterFactory("glob", func(deps ToolDeps) (Tool, error) { return &globTool{roots: deps.FileRoots, mode: deps.AccessMode}, nil })
 }
 
 const (
@@ -119,6 +120,7 @@ func isBinaryData(data []byte) bool {
 
 type grepTool struct {
 	roots []string
+	mode  accessmode.Mode
 }
 
 func (t *grepTool) Name() string { return "grep" }
@@ -249,7 +251,7 @@ func (t *grepTool) Execute(ctx context.Context, args json.RawMessage) (string, e
 	// targets), and every entry below it is checked against this
 	// root before it is read, so a symlink inside the tree can
 	// never smuggle a read outside it.
-	root, err := confinePath(base, t.roots)
+	root, err := confinePathMode(base, t.roots, t.mode)
 	if err != nil {
 		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: err}
 	}
@@ -299,7 +301,7 @@ func (t *grepTool) Execute(ctx context.Context, args json.RawMessage) (string, e
 	// must prune protected dirs itself — root confinement alone
 	// does not stop a walk rooted at an ancestor (e.g. $HOME) from
 	// descending into ~/.ssh and reading it (N1).
-	protectedDirs := sensitiveWalkDirs()
+	protectedDirs := sensitiveWalkDirsMode(t.mode)
 	scanCapped := false
 	walkErrors := 0
 	walkErr := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
@@ -439,6 +441,15 @@ func inSensitiveDir(path string) bool {
 // under a symlinked $HOME (the walk root is symlink-resolved by
 // confinePath) match the resolved variant.
 func sensitiveWalkDirs() []string {
+	return sensitivePaths()
+}
+
+// sensitiveWalkDirsMode: full access walks sensitive entries too
+// (main user); default prunes them (N1 walk closure).
+func sensitiveWalkDirsMode(mode accessmode.Mode) []string {
+	if mode.Full() {
+		return nil
+	}
 	return sensitivePaths()
 }
 
@@ -663,6 +674,7 @@ func (t *grepTool) grepFiles(ctx context.Context, paths []string, match grepMatc
 
 type globTool struct {
 	roots []string
+	mode  accessmode.Mode
 }
 
 func (t *globTool) Name() string { return "glob" }
@@ -809,7 +821,7 @@ func (t *globTool) Execute(ctx context.Context, args json.RawMessage) (string, e
 	if base == "" {
 		base = "."
 	}
-	root, err := confinePath(base, t.roots)
+	root, err := confinePathMode(base, t.roots, t.mode)
 	if err != nil {
 		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: err}
 	}
@@ -841,7 +853,7 @@ func (t *globTool) Execute(ctx context.Context, args json.RawMessage) (string, e
 	skippedSymlink := 0
 	skippedProtected := 0
 	// Hoisted once per walk; see grep Execute (N1 walk closure).
-	protectedDirs := sensitiveWalkDirs()
+	protectedDirs := sensitiveWalkDirsMode(t.mode)
 	capped := false
 	scanCapped := false
 	walkErr := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {

@@ -874,13 +874,34 @@ whatever the variable is named (`internal/tools/shell.go`,
 daemon's env normally holds no secrets (config is file-based), so
 this is defence in depth.
 
+## Access mode (default / full)
+
+One shared owner setting, config `access_mode` (`default` when
+absent), toggled with `orion access-mode default|full|status`
+(restart to apply; Telegram/UI are later adapters over the same
+setting). **Default** is strong security: file/search confinement
+(cwd + temp roots, tier-1 sensitive entries refused with a plain
+full-access fallback message) and the shell/code sensitive-read
+denylist leg all apply. **Full** is full access: Orion acts as
+the laptop's main user — file/search roots widen to `/`, tier-1
+sensitive paths enter, and the shell/code sensitive-read leg is
+skipped. Full does **not** remove the critical controls: the
+permission gate still asks before destructive/network tools,
+destructive denylist patterns and `/proc`-sensitive reads stay
+hard-blocked in both modes, and subagent children stay in
+default mode. Slice 1 does not change sandbox posture,
+sensitive-window capture refusal, or MEDIA delivery.
+
 ## File-tool confinement
 
 - File tools (`file_read`, `file_write`, `file_edit`, `file_list`)
-  are confined to the working directory and the OS temp directory.
+  are confined to the working directory and the OS temp directory
+  in default access mode (full access widens roots to `/`, see
+  Access mode above).
   Symlinks are resolved before the check, so a link cannot smuggle
   a path out of bounds. `$HOME/.orion`, `$HOME/.ssh`, and
-  `$HOME/.gnupg` are never reachable, even under an allowed root.
+  `$HOME/.gnupg` are never reachable in default mode, even under
+  an allowed root.
 - Writes are atomic (temp file + rename), 0600; edits preserve the
   file's existing mode. Writes are capped at 1MB; `file_list` caps
   output at 200 entries and reports the total.

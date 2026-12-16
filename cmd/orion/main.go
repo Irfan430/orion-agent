@@ -69,6 +69,8 @@ func main() {
 		err = cmdConfig(os.Args[2:])
 	case "sandbox":
 		err = cmdSandbox(os.Args[2:])
+	case "access-mode":
+		err = cmdAccessMode(os.Args[2:])
 	case "status":
 		err = cmdStatus(os.Args[2:])
 	case "tools":
@@ -254,6 +256,7 @@ Usage:
                                --yes auto-approves, non-TTY stdin denies)
   orion config show           show config (secrets masked)
   orion sandbox on|off|status shell_exec sandbox toggle (default on when bwrap is available)
+  orion access-mode default|full|status shared access mode (default: strong security; full: main user, critical still asks)
   orion config set-provider <openai|anthropic|ollama|deepseek|openrouter|or-free|custom>
   orion config set-model <model>
   orion config set-api-key <openai|anthropic|ollama|deepseek|openrouter|or-free|custom> <key>
@@ -706,6 +709,7 @@ func cmdConfig(args []string) error {
 		} else {
 			fmt.Printf("error_log: disabled (errors go to stderr/journal only)\n")
 		}
+		fmt.Printf("access_mode: %s\n", cfg.AccessMode.Normalize())
 		fmt.Printf("sandbox_enabled: %v\n", cfg.Sandbox.Enabled)
 		// KA: where the enabled state came from — explicit file
 		// choice, env override, or the bwrap-dependent default —

@@ -343,6 +343,7 @@ func Build(path string) (built *App, buildErr error) {
 	// subagent executor below receive the same instance.
 	captureBudget := tools.NewCaptureBudget()
 	registry, err := tools.DefaultRegistryWithDeps(tools.ToolDeps{
+		AccessMode:         cfg.AccessMode,
 		SandboxCfg:         cfg.Sandbox,
 		TrustedEgressCIDRs: cfg.TrustedEgressCIDRs,
 		PlanningStore:      planningStore,
@@ -902,6 +903,7 @@ func BuildLocal(path string) (built *Local, buildErr error) {
 		return nil, fmt.Errorf("app: planning store: %w", err)
 	}
 	registry, err := tools.DefaultRegistryWithDeps(tools.ToolDeps{
+		AccessMode:            cfg.AccessMode,
 		SandboxCfg:            cfg.Sandbox,
 		TrustedEgressCIDRs:    cfg.TrustedEgressCIDRs,
 		PlanningStore:         planningStore,
@@ -1317,6 +1319,7 @@ func (a *App) newPermissionGate(prompter permissions.Prompter, telegram bool) (*
 		}
 	}
 	gate := permissions.NewGate(ruleStore, prompter)
+	gate.SetAccessMode(a.Config.AccessMode)
 	if !telegram && a.Tools != nil {
 		gate.SetToolClasses(a.Tools.ToolClasses())
 	}

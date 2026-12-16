@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/irfan/orion/internal/accessmode"
 	"github.com/irfan/orion/internal/controlui"
 	"github.com/irfan/orion/internal/debug"
 	"github.com/irfan/orion/internal/sandbox"
@@ -254,7 +255,15 @@ type Config struct {
 	// not shadow a real provider name, and its target must be a
 	// known, configured provider (Validate enforces both).
 	ProviderAliases map[string]string `json:"provider_aliases"`
-	TelegramToken   string            `json:"telegram_token"`
+	// AccessMode is the one shared owner security mode
+	// (access_mode: "default"|"full"; absent = default). Default
+	// is strong security: sensitive paths blocked/gated with a
+	// plain fallback message. Full is full access: Orion is the
+	// laptop's main user, sensitive paths enter, critical
+	// actions still ask (permission gate unchanged). Toggle with
+	// `orion access-mode default|full|status`; restart to apply.
+	AccessMode    accessmode.Mode `json:"access_mode,omitempty"`
+	TelegramToken string          `json:"telegram_token"`
 	// TelegramAllowedChats is the allowlist of Telegram chat IDs that
 	// may drive the agent. When non-empty, the gateway drops messages
 	// from any other chat before the handler runs: without it, anyone
@@ -1642,6 +1651,9 @@ func DefaultPath() (string, error) {
 // default (active) provider is checked for a model and an API key: the
 // other entries are spares and may legitimately be key-less until used.
 func (c *Config) Validate() error {
+	if _, err := accessmode.Parse(string(c.AccessMode)); err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
 	// M-F8: error-log bounds — 0 means default; absurd values are
 	// typos (a 10-byte file rotates every line, a 1 TiB cap defeats
 	// rotation), rejected rather than clamped like the caps below.

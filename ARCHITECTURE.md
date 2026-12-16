@@ -3,7 +3,7 @@
 Orion is MIT-licensed (see [LICENSE](LICENSE)); the repository is
 public at https://github.com/irfan420x/orion-agent.
 
-38 packages (`go list ./...`):
+39 packages (`go list ./...`):
 
 ```
 .              Root package (test-only, orion_test): repo-level
@@ -12,6 +12,8 @@ public at https://github.com/irfan420x/orion-agent.
 cmd/orion      CLI: run, chat, config, status, tools, memory, skills,
                subagent, agents, telegram, daemon, sessions, version
 cmd/oriond     Daemon: Telegram polling until interrupted
+internal/accessmode  Shared owner access mode (default|full):
+               one setting, surface-agnostic adapters.
 internal/app   Wiring: config -> provider -> tools -> memory -> agent
                -> subagents -> skills -> audit. Built exactly once,
                used by both entrypoints. Per-chat agents, sessions

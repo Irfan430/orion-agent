@@ -30,6 +30,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/irfan/orion/internal/accessmode"
 	"github.com/irfan/orion/internal/model"
 	"github.com/irfan/orion/internal/permissions"
 )
@@ -37,10 +38,18 @@ import (
 // The factories for this file's tools (framework auto-discovery):
 // each tool self-registers here, so adding a tool is one file.
 func init() {
-	RegisterFactory("file_read", func(deps ToolDeps) (Tool, error) { return &fileReadTool{roots: deps.FileRoots}, nil })
-	RegisterFactory("file_write", func(deps ToolDeps) (Tool, error) { return &fileWriteTool{roots: deps.FileRoots}, nil })
-	RegisterFactory("file_edit", func(deps ToolDeps) (Tool, error) { return &fileEditTool{roots: deps.FileRoots}, nil })
-	RegisterFactory("file_list", func(deps ToolDeps) (Tool, error) { return &fileListTool{roots: deps.FileRoots}, nil })
+	RegisterFactory("file_read", func(deps ToolDeps) (Tool, error) {
+		return &fileReadTool{roots: deps.FileRoots, mode: deps.AccessMode}, nil
+	})
+	RegisterFactory("file_write", func(deps ToolDeps) (Tool, error) {
+		return &fileWriteTool{roots: deps.FileRoots, mode: deps.AccessMode}, nil
+	})
+	RegisterFactory("file_edit", func(deps ToolDeps) (Tool, error) {
+		return &fileEditTool{roots: deps.FileRoots, mode: deps.AccessMode}, nil
+	})
+	RegisterFactory("file_list", func(deps ToolDeps) (Tool, error) {
+		return &fileListTool{roots: deps.FileRoots, mode: deps.AccessMode}, nil
+	})
 }
 
 const (
@@ -247,17 +256,25 @@ func checkWriteTarget(path string) error {
 // the same way confinePath does, and applies the same roots and
 // sensitive-directory rules.
 func verifyParentDir(dir string, roots []string) error {
+	return verifyParentDirMode(dir, roots, accessmode.Default)
+}
+
+func verifyParentDirMode(dir string, roots []string, mode accessmode.Mode) error {
 	resolved, err := resolveSymlinks(dir)
 	if err != nil {
 		return err
 	}
-	for _, d := range sensitivePaths() {
-		if within(resolved, d) {
-			return fmt.Errorf("path %q is in a protected directory", dir)
+	if mode.Full() {
+		roots = []string{string(filepath.Separator)}
+	} else {
+		for _, d := range sensitivePaths() {
+			if within(resolved, d) {
+				return fmt.Errorf("path %q is in a protected directory: default security setting-এ এটা পারবে না, full access লাগবে (orion access-mode full)", dir)
+			}
 		}
-	}
-	if len(roots) == 0 {
-		roots = defaultFileRoots()
+		if len(roots) == 0 {
+			roots = defaultFileRoots()
+		}
 	}
 	for _, r := range roots {
 		if within(resolved, r) {
@@ -578,6 +595,16 @@ func resolveSymlinks(abs string) (string, error) {
 // the temp directory by default — and must not be inside a sensitive
 // directory. It returns the resolved absolute path.
 func confinePath(p string, roots []string) (string, error) {
+	return confinePathMode(p, roots, accessmode.Default)
+}
+
+// confinePathMode is confinePath under an access mode. Full
+// access is the laptop's main user: roots widen to / and the
+// tier-1 sensitive check is off, so sensitive paths enter.
+// Default is exactly the historical confinement, except the
+// protected refusal says plainly that full access is needed
+// (owner fallback rule: never silent, never fail-loop).
+func confinePathMode(p string, roots []string, mode accessmode.Mode) (string, error) {
 	if strings.TrimSpace(p) == "" {
 		return "", fmt.Errorf("path must not be empty")
 	}
@@ -590,13 +617,17 @@ func confinePath(p string, roots []string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	for _, d := range sensitivePaths() {
-		if within(resolved, d) {
-			return "", fmt.Errorf("path %q is in a protected directory", p)
+	if mode.Full() {
+		roots = []string{string(filepath.Separator)}
+	} else {
+		for _, d := range sensitivePaths() {
+			if within(resolved, d) {
+				return "", fmt.Errorf("path %q is in a protected directory: default security setting-এ এটা পারবে না, full access লাগবে (orion access-mode full)", p)
+			}
 		}
-	}
-	if len(roots) == 0 {
-		roots = defaultFileRoots()
+		if len(roots) == 0 {
+			roots = defaultFileRoots()
+		}
 	}
 	for _, r := range roots {
 		if within(resolved, r) {
@@ -687,6 +718,7 @@ type fileReadTool struct {
 	// roots confines the tool; nil means the default roots (working
 	// directory and temp directory).
 	roots []string
+	mode  accessmode.Mode
 	// resultCap is the configured global cap pushed by the
 	// registry (resultCapAware); zero means the default. Atomic:
 	// a cap push can land while a read is in flight.
@@ -762,7 +794,7 @@ func (t *fileReadTool) Execute(ctx context.Context, args json.RawMessage) (strin
 	if a.StartLine != nil && a.EndLine != nil && *a.EndLine < *a.StartLine {
 		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: fmt.Errorf("end_line %d is before start_line %d", *a.EndLine, *a.StartLine)}
 	}
-	path, err := confinePath(a.Path, t.roots)
+	path, err := confinePathMode(a.Path, t.roots, t.mode)
 	if err != nil {
 		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: err}
 	}
@@ -971,6 +1003,7 @@ func renderFileRead(tool string, data []byte, info os.FileInfo, a fileReadArgs, 
 
 type fileWriteTool struct {
 	roots []string
+	mode  accessmode.Mode
 }
 
 func (t *fileWriteTool) Name() string { return "file_write" }
@@ -1007,7 +1040,7 @@ func (t *fileWriteTool) Execute(ctx context.Context, args json.RawMessage) (stri
 	if err := decodeArgs(t.Name(), args, &a); err != nil {
 		return "", err
 	}
-	path, err := confinePath(a.Path, t.roots)
+	path, err := confinePathMode(a.Path, t.roots, t.mode)
 	if err != nil {
 		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: err}
 	}
@@ -1050,7 +1083,7 @@ func (t *fileWriteTool) Execute(ctx context.Context, args json.RawMessage) (stri
 		// creating anything under it (see verifyParentDir): a
 		// parent swapped after confinePath must not receive the
 		// new directories or the temp file.
-		if err := verifyParentDir(dir, t.roots); err != nil {
+		if err := verifyParentDirMode(dir, t.roots, t.mode); err != nil {
 			return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: err}
 		}
 		if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -1076,6 +1109,7 @@ func (t *fileWriteTool) Execute(ctx context.Context, args json.RawMessage) (stri
 
 type fileEditTool struct {
 	roots []string
+	mode  accessmode.Mode
 }
 
 func (t *fileEditTool) Name() string { return "file_edit" }
@@ -1114,7 +1148,7 @@ func (t *fileEditTool) Execute(ctx context.Context, args json.RawMessage) (strin
 	if err := decodeArgs(t.Name(), args, &a); err != nil {
 		return "", err
 	}
-	path, err := confinePath(a.Path, t.roots)
+	path, err := confinePathMode(a.Path, t.roots, t.mode)
 	if err != nil {
 		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: err}
 	}
@@ -1237,6 +1271,7 @@ func (t *fileEditTool) Execute(ctx context.Context, args json.RawMessage) (strin
 
 type fileListTool struct {
 	roots []string
+	mode  accessmode.Mode
 }
 
 func (t *fileListTool) Name() string { return "file_list" }
@@ -1267,7 +1302,7 @@ func (t *fileListTool) Execute(ctx context.Context, args json.RawMessage) (strin
 	if err := decodeArgs(t.Name(), args, &a); err != nil {
 		return "", err
 	}
-	path, err := confinePath(a.Path, t.roots)
+	path, err := confinePathMode(a.Path, t.roots, t.mode)
 	if err != nil {
 		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: err}
 	}
