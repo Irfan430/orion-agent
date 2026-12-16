@@ -6,19 +6,23 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-### F-21 resource leg: spawn task limit (2026-12-17)
+### Docs-truth slice B: permission classes pinned to code (2026-12-17)
 
-- **`shell_exec`/`code_exec` spawn bound (Linux).** Children run
-  under `RLIMIT_NPROC` via a `prlimit` wrapper around the final
-  command on every path (sandboxed, unsandboxed, fallback,
-  sandbox off): cap = measured per-UID baseline (daemon-descendant
-  trees excluded) + 512-task budget, absolute ceiling 2048 with
-  refusal at the ceiling, max 4 concurrent resource-limited
-  spawns. `prlimit` absent / baseline-scan failure / non-Linux
-  degrades warn+continue for both tools with the warning in the
-  result; aggregate memory remains unbounded by this leg.
-  Config: `sandbox.spawn_task_budget`, `sandbox.spawn_task_ceiling`,
-  `sandbox.disable_spawn_task_limit`.
+- **SECURITY.md permission-class lists corrected and pinned.**
+  The permission-gate paragraph now states the full classes —
+  destructive (9), network (12, plus every MCP tool), safe (24,
+  an explicit allowlist) — and that a name in none of the maps
+  is not safe: it classifies destructive (fail-closed) and
+  cannot be registered. The `Class` godoc summaries state the
+  same derived counts. The `launch` map comment no longer
+  claims child-registry exclusion: `launch` stays in the child
+  registry, where the deny-by-default child gate denies it;
+  the gating-note banner states the 14 named registry
+  exclusions. Two `TestDocsTruth*` pins derive the partition
+  (`KnownTools` + `Classify`) and the exclusion set
+  (`app.ChildExcludedToolNames`, a zero-behaviour export
+  refactor) from code, so the next drift fails the suite. No
+  behaviour change.
 
 ### Docs-truth slice A: prose pinned to code (2026-12-17)
 

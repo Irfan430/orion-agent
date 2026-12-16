@@ -1,7 +1,7 @@
 # Subagent gating — design note (SUPERSEDED)
 
 > **SUPERSEDED — subagent children now run under the
-> deny-by-default child gate with named registry exclusions;
+> deny-by-default child gate with 14 named registry exclusions;
 > see SECURITY.md. The design record below is historical and
 > describes the pre-gate state.**
 

@@ -80,14 +80,17 @@ import (
 type Class int
 
 const (
-	// ClassSafe tools run without approval (calculator, file_read,
-	// subagent list/result/stop, ...).
+	// ClassSafe tools run without approval: 24 tools on the
+	// explicit safeTools allowlist below (calculator, file_read,
+	// subagent list/result/stop, ...). Safe is never a default.
 	ClassSafe Class = iota
 	// ClassDestructive tools mutate the machine or spawn an agent
-	// that can: shell_exec, file_write, file_edit, subagent_spawn.
+	// that can: 9 tools in the destructiveTools map below. A name
+	// in none of the maps also classifies destructive (fail-closed).
 	ClassDestructive
 	// ClassNetwork tools send data off the machine or fetch remote
-	// content the model then acts on: web_fetch, web_search.
+	// content the model then acts on: 12 tools in the networkTools
+	// map below, plus every mcp__<server>__<tool> by prefix rule.
 	ClassNetwork
 )
 
@@ -127,7 +130,9 @@ var destructiveTools = map[string]bool{
 	"browser": true,
 	// launch (owner order 2026-12-14) execs local programs /
 	// desktop entries on the owner's session — the shell_exec class
-	// (plan mode refuses it, the child registry excludes it).
+	// (plan mode refuses it; it stays in the child registry, where
+	// the deny-by-default child gate denies it — ClassDestructive
+	// with no approval surface in a child turn).
 	"launch": true,
 	// code_exec (P2-8d) execs an interpreter running
 	// model-supplied code — always inside the sandbox with

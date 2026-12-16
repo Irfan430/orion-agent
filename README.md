@@ -100,11 +100,7 @@ destinations are refused outright, and script approvals are
 hash-bound — a **heuristic** friction + disclosure layer,
 **not containment**: only the sandbox contains egress, and
 public curl/git via shell fails contained while it is on with
-`allow_network=false`. Independently of the sandbox, both
-`shell_exec` and `code_exec` run under a Linux spawn task limit
-(`prlimit`/`RLIMIT_NPROC`, baseline+512 tasks, ceiling 2048;
-warn-and-run without the bound when `prlimit` is absent, and
-permanently degraded on non-Linux platforms). Detail: [SECURITY.md](SECURITY.md)
+`allow_network=false`. Detail: [SECURITY.md](SECURITY.md)
 ("Sandbox mode (shell_exec)" and "Egress and script
 execution") and [docs/security.md](docs/security.md).
 

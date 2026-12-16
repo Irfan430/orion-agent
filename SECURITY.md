@@ -508,28 +508,6 @@ between runs; `/tmp` does not.
   (then it runs with namespace/pivot_root containment only and
   every degraded run is logged) or disabled the filter outright
   with `sandbox.disable_seccomp=true`.
-- **Spawn task limit (F-21 resource leg, Linux only).**
-  `shell_exec` and `code_exec` children run under
-  `RLIMIT_NPROC` (soft=hard) set by a `prlimit` wrapper around
-  the final command, after sandbox preparation, on every path —
-  sandboxed, unsandboxed, fallback, and sandbox-disabled. The
-  wrapper sits outside any user namespace, so the limit counts
-  host per-real-UID tasks: the cap is a loose
-  baseline+budget bound (default budget 512 tasks over the
-  measured UID baseline, which excludes the daemon's own
-  descendant trees; absolute ceiling 2048, at which spawns are
-  refused; at most 4 concurrent resource-limited spawns across
-  both tools). Config: `sandbox.spawn_task_budget`,
-  `sandbox.spawn_task_ceiling`, `sandbox.disable_spawn_task_limit`
-  (0 means default; the keys live under `sandbox` but apply
-  even when the sandbox is off). When `prlimit` is absent or
-  the baseline scan fails, both tools warn and run without the
-  bound (warning in the result and log) — F-21 stays open on
-  that host; on macOS/non-Linux the leg is permanently
-  degraded that way. Aggregate memory is not bounded by this
-  leg, setsid survivors are bounded only by the ceiling, and a
-  daemon running as root gets no binding bound on unsandboxed
-  children (root bypasses `RLIMIT_NPROC`).
 
 ### Seccomp filter
 
@@ -868,12 +846,24 @@ starting fresh.
 ### Permission gate (`internal/permissions`, `internal/app`)
 
 Destructive and network tools never run on Telegram without approval
-when a gate is installed. Tools are classified (`permissions.Classify`):
-**destructive** — `shell_exec`, `file_write`, `file_edit`,
-`subagent_spawn`; **network** — `web_fetch`, `web_search`, and every
+when a gate is installed. Tools are classified (`permissions.Classify`)
+into three explicit classes (45 built-in tools): **destructive** (9) —
+`browser`, `code_exec`, `file_edit`, `file_write`, `input`, `launch`,
+`shell_exec`, `subagent_spawn`, `text_to_speech`; **network** (12) —
+`cron_once`, `cron_schedule`, `geocode`, `ground`, `image_generate`,
+`place_nearby`, `place_search`, `reverse_geocode`, `route`,
+`screenshot`, `web_fetch`, `web_search`, and every
 `mcp__<server>__<tool>` (an MCP server is an external process with
-unknown capabilities); everything else is **safe** and runs without
-prompting. When the model calls a gated tool, the daemon sends a
+unknown capabilities); **safe** (24) — an explicit allowlist:
+`ask_user_question`, `calculator`, `cron_cancel`, `cron_enable`,
+`cron_list`, `datetime`, `enter_plan_mode`, `exit_plan_mode`,
+`file_list`, `file_read`, `glob`, `grep`, `process_list`, `self_setup`,
+`skill`, `subagent_list`, `subagent_result`, `subagent_stop`,
+`task_create`, `task_get`, `task_list`, `task_update`, `todo_write`,
+`tool_search` — these run without prompting. A name in none of the
+three maps is not safe: it classifies destructive (fail-closed) and
+cannot be registered, so an unclassified tool can neither register
+nor run. When the model calls a gated tool, the daemon sends a
 Telegram card with Approve / Deny / Always / Never buttons and blocks
 the turn for up to **90 s** (`permissions.DefaultTimeout`). Approve
 runs the call once; Always/Deny persist a per-tool rule in

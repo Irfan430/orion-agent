@@ -112,6 +112,20 @@ func (a *App) childTypedSource() *readOnlyTypedSource {
 	return &readOnlyTypedSource{src: a.typedAdapter}
 }
 
+// childExcludedTools are the parent-registry tools removed from
+// every subagent child registry by newChildRegistryRooted (the
+// reasons are in its doc comment and at the removal loop). The
+// list is a package var, not an inline slice, so the docs-truth
+// pin can derive the exclusion set from code instead of a
+// hand-copied list (docs-truth slice B, item 3).
+var childExcludedTools = []string{"enter_plan_mode", "exit_plan_mode", "cron_schedule", "cron_once", "cron_list", "cron_cancel", "cron_enable", "input", "ground", "screenshot", "image_generate", "text_to_speech", "browser", "code_exec"}
+
+// ChildExcludedToolNames returns a copy of childExcludedTools:
+// the tools a subagent child registry never lists.
+func ChildExcludedToolNames() []string {
+	return append([]string(nil), childExcludedTools...)
+}
+
 // newChildRegistry builds the tool registry for a subagent child:
 // the same tools, sandbox mode and trusted egress CIDRs as the
 // parent — but WITHOUT the subagent tools, which are only registered
@@ -245,7 +259,7 @@ func newChildRegistryRooted(cfg *config.Config, captureBudget *tools.CaptureBudg
 	// interpreter (always sandboxed, ClassDestructive, so
 	// the child gate would deny it). A subagent must never
 	// run code unseen.
-	for _, name := range []string{"enter_plan_mode", "exit_plan_mode", "cron_schedule", "cron_once", "cron_list", "cron_cancel", "cron_enable", "input", "ground", "screenshot", "image_generate", "text_to_speech", "browser", "code_exec"} {
+	for _, name := range childExcludedTools {
 		if !reg.Remove(name) {
 			return nil, fmt.Errorf("app: newChildRegistry: default registry has no %q to exclude from the child registry", name)
 		}

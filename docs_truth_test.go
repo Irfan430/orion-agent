@@ -1,6 +1,6 @@
-// docs_truth_test.go — docs-truth slice A pins (items 1, 4–15;
-// item 16's seccomp pin lives in internal/sandbox, items 2–3 are
-// slice B, item 17 is fenced). Root cause: hand-copied counts and
+// docs_truth_test.go — docs-truth pins: slice A (items 1, 4–15;
+// item 16's seccomp pin lives in internal/sandbox) and slice B
+// (items 2–3, below); item 17 is fenced. Root cause: hand-copied counts and
 // lists in prose drifted from code because nothing failed when
 // code moved. Each pin derives the expected truth from a code
 // seam — never from the doc it pins — and asserts the doc states
@@ -17,6 +17,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/irfan/orion/internal/app"
 	"github.com/irfan/orion/internal/config"
 	"github.com/irfan/orion/internal/cost"
 	"github.com/irfan/orion/internal/messaging"
@@ -51,8 +52,8 @@ func docsTruthForbid(t *testing.T, doc, text, needle string) {
 	}
 }
 
-// Item 1 (D1 banner, no exclusion numeral — the numeral enters in
-// slice B, pinned, so A cannot go stale when B lands).
+// Item 1 (D1 banner; the exclusion numeral entered in slice B and
+// is asserted exactly by TestDocsTruthChildExclusions below).
 func TestDocsTruthGatingNoteBanner(t *testing.T) {
 	note := docsTruthDoc(t, filepath.Join("docs", "subagent-gating-note.md"))
 	lines := strings.Split(note, "\n")
@@ -64,9 +65,6 @@ func TestDocsTruthGatingNoteBanner(t *testing.T) {
 	docsTruthWant(t, "docs/subagent-gating-note.md head", head, "deny-by-default child gate")
 	docsTruthWant(t, "docs/subagent-gating-note.md head", head, "historical")
 	docsTruthForbid(t, "docs/subagent-gating-note.md head", head, "children run ungated")
-	if regexp.MustCompile(`(?i)\d+\s+(named\s+)?(registry\s+)?exclusions`).MatchString(head) {
-		t.Errorf("gating-note banner carries an exclusion numeral; slice A must not (slice B adds it pinned)")
-	}
 }
 
 // Item 4 (D3: title drops the rc version; counts-pin owns currency).
@@ -300,4 +298,167 @@ func TestDocsTruthSandboxHeading(t *testing.T) {
 	}
 	docsTruthWant(t, "README.md", readme, "SECURITY.md")
 	docsTruthWant(t, "README.md", readme, "docs/security.md")
+}
+
+// --- Slice B pins ---
+
+// Item 2: SECURITY.md permission-class paragraph + gate.go Class
+// godoc summaries. Partition derived from KnownTools()+Classify(),
+// never from the doc; every name must appear under its own class
+// segment, the stated counts must equal the derived counts, and
+// unknown tools must be stated fail-closed, not safe.
+func TestDocsTruthClassLists(t *testing.T) {
+	byClass := map[permissions.Class][]string{}
+	for _, name := range permissions.KnownTools() {
+		class := permissions.Classify(name)
+		byClass[class] = append(byClass[class], name)
+	}
+	for _, class := range []permissions.Class{
+		permissions.ClassDestructive, permissions.ClassNetwork, permissions.ClassSafe,
+	} {
+		if len(byClass[class]) == 0 {
+			t.Fatalf("derived %s class is empty; KnownTools/Classify seam changed", class)
+		}
+		sort.Strings(byClass[class])
+	}
+
+	sec := docsTruthNorm(docsTruthDoc(t, "SECURITY.md"))
+	docsTruthForbid(t, "SECURITY.md", sec, "everything else is **safe**")
+	start := strings.Index(sec, "Tools are classified")
+	end := strings.Index(sec, "When the model calls a gated tool")
+	if start < 0 || end < 0 || end <= start {
+		t.Fatal("SECURITY.md permission-gate class paragraph not found")
+	}
+	para := sec[start:end]
+	segments := map[permissions.Class]string{}
+	markers := []struct {
+		class  permissions.Class
+		marker string
+	}{
+		{permissions.ClassDestructive, "**destructive**"},
+		{permissions.ClassNetwork, "**network**"},
+		{permissions.ClassSafe, "**safe**"},
+	}
+	for i, m := range markers {
+		at := strings.Index(para, m.marker)
+		if at < 0 {
+			t.Fatalf("SECURITY.md class paragraph lacks %s segment", m.marker)
+		}
+		segEnd := len(para)
+		if i+1 < len(markers) {
+			next := strings.Index(para[at:], markers[i+1].marker)
+			if next < 0 {
+				t.Fatalf("SECURITY.md class paragraph lacks %s after %s", markers[i+1].marker, m.marker)
+			}
+			segEnd = at + next
+		}
+		segments[m.class] = para[at:segEnd]
+	}
+	for class, names := range byClass {
+		seg := segments[class]
+		docsTruthWant(t, "SECURITY.md "+class.String()+" segment", seg,
+			fmt.Sprintf("(%d)", len(names)))
+		for _, name := range names {
+			if !strings.Contains(seg, "`"+name+"`") {
+				t.Errorf("SECURITY.md %s segment omits `%s` (derived from KnownTools+Classify)", class, name)
+			}
+		}
+	}
+	if !strings.Contains(segments[permissions.ClassNetwork], "mcp__<server>__<tool>") {
+		t.Errorf("SECURITY.md network segment omits the mcp__ prefix rule")
+	}
+	docsTruthWant(t, "SECURITY.md class paragraph", para, "fail-closed")
+	docsTruthWant(t, "SECURITY.md class paragraph", para, "not safe")
+	docsTruthWant(t, "SECURITY.md class paragraph", para, "cannot be registered")
+
+	// Godoc summaries state the derived counts and point at the
+	// maps (the maps are the truth; a second hand-copied list in
+	// the summary is the drift this slice removes).
+	gate := docsTruthDoc(t, filepath.Join("internal", "permissions", "gate.go"))
+	godocStart := strings.Index(gate, "// ClassSafe")
+	godocEnd := strings.Index(gate, "// String renders the class")
+	if godocStart < 0 || godocEnd < 0 || godocEnd <= godocStart {
+		t.Fatal("gate.go Class godoc summaries not found")
+	}
+	godoc := docsTruthNorm(gate[godocStart:godocEnd])
+	for class, names := range byClass {
+		docsTruthWant(t, "gate.go Class godoc", godoc,
+			fmt.Sprintf("%d tools", len(names)))
+		_ = class
+	}
+	docsTruthForbid(t, "gate.go Class godoc", godoc,
+		"shell_exec, file_write, file_edit, subagent_spawn.")
+	docsTruthForbid(t, "gate.go Class godoc", godoc,
+		"content the model then acts on: web_fetch, web_search.")
+}
+
+// Item 3 (D2 comment-only): every destructive tool whose gate.go
+// map comment claims child-registry exclusion must actually be in
+// app.ChildExcludedToolNames(); launch is not excluded, so its
+// comment must not claim exclusion (the child gate denies it).
+// The gating-note banner numeral must equal the derived count.
+func TestDocsTruthChildExclusions(t *testing.T) {
+	excluded := app.ChildExcludedToolNames()
+	if len(excluded) == 0 {
+		t.Fatal("ChildExcludedToolNames is empty; export seam changed")
+	}
+	excludedSet := map[string]bool{}
+	known := map[string]bool{}
+	for _, name := range permissions.KnownTools() {
+		known[name] = true
+	}
+	for _, name := range excluded {
+		if excludedSet[name] {
+			t.Errorf("ChildExcludedToolNames lists %q twice", name)
+		}
+		excludedSet[name] = true
+		if !known[name] {
+			t.Errorf("excluded tool %q is not a classified known tool", name)
+		}
+	}
+
+	gate := docsTruthDoc(t, filepath.Join("internal", "permissions", "gate.go"))
+	entry := regexp.MustCompile(`^\s*"([a-z_]+)":\s+true,`)
+	var comment []string
+	claimed := map[string]bool{}
+	for _, line := range strings.Split(gate, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "//") {
+			comment = append(comment, trimmed)
+			continue
+		}
+		if m := entry.FindStringSubmatch(line); m != nil {
+			joined := strings.Join(comment, " ")
+			if strings.Contains(joined, "child registry excludes") {
+				claimed[m[1]] = true
+			}
+		}
+		comment = nil
+	}
+	if len(claimed) == 0 {
+		t.Fatal("no gate.go exclusion claims parsed; parser or comment wording changed — update the pin, do not drop it")
+	}
+	for name := range claimed {
+		if permissions.Classify(name) != permissions.ClassDestructive {
+			continue
+		}
+		if !excludedSet[name] {
+			t.Errorf("gate.go comment claims child registry excludes %q, but ChildExcludedToolNames does not list it", name)
+		}
+	}
+	if excludedSet["launch"] {
+		t.Errorf("launch is in ChildExcludedToolNames; D2 was comment-only — if exclusion was chosen deliberately, update this pin and the banner in the same change")
+	}
+	if claimed["launch"] {
+		t.Errorf("gate.go launch comment still claims child-registry exclusion; launch reaches the child registry and the child gate denies it")
+	}
+
+	note := docsTruthDoc(t, filepath.Join("docs", "subagent-gating-note.md"))
+	lines := strings.Split(note, "\n")
+	if len(lines) > 10 {
+		lines = lines[:10]
+	}
+	head := strings.Join(lines, "\n")
+	docsTruthWant(t, "docs/subagent-gating-note.md banner", head,
+		fmt.Sprintf("%d named registry exclusions", len(excluded)))
 }
