@@ -15,10 +15,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/irfan/orion/internal/accessmode"
 	"github.com/irfan/orion/internal/app"
 	"github.com/irfan/orion/internal/backup"
 	"github.com/irfan/orion/internal/budget"
-	"github.com/irfan/orion/internal/accessmode"
 	"github.com/irfan/orion/internal/config"
 	"github.com/irfan/orion/internal/controlui"
 	"github.com/irfan/orion/internal/core"

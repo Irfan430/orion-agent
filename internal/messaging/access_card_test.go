@@ -39,12 +39,12 @@ type fakeAccessQ struct {
 	sender, chat int64
 }
 
-func (q fakeAccessQ) CallbackData() string  { return q.data }
-func (q fakeAccessQ) CallbackID() string    { return q.id }
-func (q fakeAccessQ) SenderID() int64       { return q.sender }
-func (q fakeAccessQ) HasMessage() bool      { return true }
-func (q fakeAccessQ) MessageChatID() int64  { return q.chat }
-func (q fakeAccessQ) MessageID() int64      { return 9 }
+func (q fakeAccessQ) CallbackData() string { return q.data }
+func (q fakeAccessQ) CallbackID() string   { return q.id }
+func (q fakeAccessQ) SenderID() int64      { return q.sender }
+func (q fakeAccessQ) HasMessage() bool     { return true }
+func (q fakeAccessQ) MessageChatID() int64 { return q.chat }
+func (q fakeAccessQ) MessageID() int64     { return 9 }
 
 func TestAccessCardShowOwnerAndRefuseNonOwner(t *testing.T) {
 	card := NewAccessCard(AccessCardDeps{Current: func() accessmode.Mode { return accessmode.Full }}, 42)
