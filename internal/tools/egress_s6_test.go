@@ -42,4 +42,17 @@ func TestEgressS6FallbackAndDisabledWordingNamesEgress(t *testing.T) {
 	if d := (&fileWriteTool{}).Description(); !strings.Contains(d, "default access mode") {
 		t.Errorf("file_write Description lacks access-mode qualifier: %q", d)
 	}
+
+	// Fix-forward r205 (review P3): launch description carries the
+	// egress/fresh/hash qualifier, short (deferred tool, wire-sent
+	// when revealed; core wire bound unaffected).
+	ld := (&launchTool{}).Description()
+	for _, want := range []string{"Egress:", "refused outright", "fresh approval", "hash-bound", "heuristic, not containment", "plain public URL keeps normal rule behaviour"} {
+		if !strings.Contains(ld, want) {
+			t.Errorf("launch Description lacks %q: %q", want, ld)
+		}
+	}
+	if len(ld) > 960 {
+		t.Errorf("launch Description = %d chars, want <= 960 (wire bound)", len(ld))
+	}
 }

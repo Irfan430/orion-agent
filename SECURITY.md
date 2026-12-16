@@ -652,11 +652,15 @@ What landed:
   A script carrying a blocked payload or a metadata literal is
   refused; a loopback literal inside a script is disclosed on
   the card. Forms that cannot be bound — module (`-m`), stdin,
-  remote code, `make` includes, Go packages, oversize unscanned
-  files (identity-only past the 1 MiB scan cap) — are labelled
-  **unbound** on the card, never silently claimed bound.
-  `file_write`/`file_edit` cards show the labelled content hash,
-  so write → run hash comparison is possible.
+  remote code, `make` includes, Go packages — are labelled
+  **unbound** on the card, never silently claimed bound. An
+  oversize file past the 1 MiB scan cap is still hash-bound
+  (streamed SHA-256, re-checked at exec) with verdict
+  `oversize unscanned`: the scan is skipped, the identity is
+  bound. The `file_write` card shows the labelled content hash
+  of the resulting file, so write → run hash comparison is
+  possible; the `file_edit` card shows old/new operand hashes,
+  not a resulting-file hash.
 - **Launch parity.** `launch` binary/app argv is judged as a
   detector segment token-wise (never joined): the absolute set
   refuses, script argv is hash-bound, and the denylist applies

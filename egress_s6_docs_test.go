@@ -79,4 +79,21 @@ func TestEgressS6DocsWording(t *testing.T) {
 	} {
 		docsTruthWant(t, "docs/egress-proof.md", proof, want)
 	}
+
+	// Fix-forward r205 (review P2/P3): oversize files are hash-bound
+	// with verdict "oversize unscanned" (bindFile Bound:true), never
+	// unbound; file_write/file_edit hash claims split (resulting-file
+	// vs operand hashes); every --yes help surface in main.go names
+	// the absolute-refusal qualifier.
+	docsTruthWant(t, "SECURITY.md", sec, "oversize file past the 1 MiB scan cap is still hash-bound")
+	docsTruthWant(t, "SECURITY.md", sec, "`oversize unscanned`: the scan is skipped, the identity is bound")
+	docsTruthForbid(t, "SECURITY.md", sec, "oversize unscanned files (identity-only")
+	docsTruthWant(t, "SECURITY.md", sec, "`file_write` card shows the labelled content hash of the resulting file")
+	docsTruthWant(t, "SECURITY.md", sec, "`file_edit` card shows old/new operand hashes, not a resulting-file hash")
+	docsTruthForbid(t, "SECURITY.md", sec, "`file_write`/`file_edit` cards show the labelled content hash")
+
+	mainGo := docsTruthDoc(t, filepath.Join("cmd", "orion", "main.go"))
+	if n := strings.Count(docsTruthNorm(mainGo), "egress absolute-refusal set still applies"); n != 5 {
+		t.Errorf("cmd/orion/main.go --yes help: absolute-refusal qualifier appears %d times, want 5 (usage x2, run, chat, tools exec)", n)
+	}
 }

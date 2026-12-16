@@ -253,7 +253,8 @@ Usage:
   orion run [--config <path>] [--yes] "prompt"   run one prompt through the agent
   orion chat [--yes]          interactive CLI chat (same agent, same memory)
                               (destructive/network tools prompt for approval;
-                               --yes auto-approves, non-TTY stdin denies)
+                               --yes auto-approves, non-TTY stdin denies;
+                               the egress absolute-refusal set still applies)
   orion config show           show config (secrets masked)
   orion sandbox on|off|status shell_exec sandbox toggle (default on when bwrap is available)
   orion access-mode default|full|status shared access mode (default: strong security; full: main user, critical still asks)
@@ -265,7 +266,8 @@ Usage:
   orion tools                 list tools
   orion tools exec [--yes] <name> '<json args>'
                               run one tool (destructive/network tools prompt;
-                               --yes auto-approves, non-TTY stdin denies)
+                               --yes auto-approves, non-TTY stdin denies;
+                               the egress absolute-refusal set still applies)
   orion memory list           list remembered facts
   orion memory add <key> <value>
   orion memory get <key>
@@ -379,7 +381,9 @@ after the flags are joined with spaces into a single prompt.
                     scripts; each approval is logged to stderr). Without
                     --yes, gated calls prompt on the terminal, and are
                     denied when stdin is not a terminal. Safe tools
-                    never prompt. The shell denylist always applies.
+                    never prompt. The shell denylist always applies,
+                    and the egress absolute-refusal set still applies
+                    under --yes.
 `)
 		return nil
 	}
@@ -443,7 +447,8 @@ nearby searches (30 minutes, memory only); /location clear
 forgets it. Destructive/network tool calls prompt for
 approval on the terminal ([y/N]); --yes auto-approves them
 (logged to stderr), and without --yes they are denied when
-stdin is not a terminal. Safe tools never prompt.
+stdin is not a terminal. Safe tools never prompt. The egress
+absolute-refusal set still applies under --yes.
 `)
 		return nil
 	}
@@ -911,7 +916,9 @@ func toolsUsage() {
                                        and without --yes they are denied when
                                        stdin is not a terminal. Safe tools
                                        never prompt. The shell denylist
-                                       always applies. Every exec is
+                                       always applies, and the egress
+                                       absolute-refusal set still applies
+                                       under --yes. Every exec is
                                        audit-logged (tool + outcome).
 `)
 }
