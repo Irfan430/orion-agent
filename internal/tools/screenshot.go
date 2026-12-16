@@ -510,7 +510,7 @@ func deleteCaptureFiles(homeDir func() (string, error), remove func(string) erro
 		if item.path == "" {
 			continue
 		}
-		if note := deleteAllowlistedCapture(item.path, item.root, remove); note != "" {
+		if note := deleteAllowlistedCapture(item.path, item.root, home, remove); note != "" {
 			notes = append(notes, note)
 		}
 	}
@@ -521,11 +521,14 @@ func deleteCaptureFiles(homeDir func() (string, error), remove func(string) erro
 }
 
 // deleteAllowlistedCapture deletes path only when it is a
-// regular, non-symlink file canonicalising under a root that is
-// not itself a symlink (s4 review P3: EvalSymlinks(root) alone
-// would make a symlinked root's outside target "inside" by
-// construction; mirrors stageForUser's staging-dir refusal).
-func deleteAllowlistedCapture(path, root string, remove func(string) error) string {
+// regular, non-symlink file canonicalising under a root that
+// resolves to exactly canonical-home + the root's lexical path
+// under home (s4 review P3 + ff198 re-review residual:
+// EvalSymlinks(root) alone would make a symlinked root's — or
+// a symlinked parent's, e.g. Pictures or .orion — outside
+// target "inside" by construction; home itself may
+// legitimately be symlinked, so it is canonicalised first).
+func deleteAllowlistedCapture(path, root, home string, remove func(string) error) string {
 	info, err := os.Lstat(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -546,6 +549,12 @@ func deleteAllowlistedCapture(path, root string, remove func(string) error) stri
 	canonRoot, err := filepath.EvalSymlinks(root)
 	if err != nil || canon == canonRoot || !within(canon, canonRoot) {
 		return fmt.Sprintf("cleanup: %s is outside the deletion allowlist and was preserved", path)
+	}
+	rel, rerr := filepath.Rel(home, root)
+	canonHome, herr := filepath.EvalSymlinks(home)
+	if rerr != nil || herr != nil || rel == "." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) ||
+		canonRoot != filepath.Join(canonHome, rel) {
+		return fmt.Sprintf("cleanup: %s is outside the deletion allowlist (deletion root %s does not resolve under the home directory) and was preserved", path, root)
 	}
 	if rerr := remove(path); rerr != nil && !os.IsNotExist(rerr) {
 		return fmt.Sprintf("cleanup failed: could not delete the capture %s: %v", path, rerr)

@@ -770,6 +770,74 @@ func TestDeleteCaptureFilesSymlinkedFinalRootPreserved(t *testing.T) {
 	}
 }
 
+func TestDeleteCaptureFilesSymlinkedStagedParentPreserved(t *testing.T) {
+	// P3-1 residual (ff198 re-review): Pictures itself is a
+	// symlink to Documents, so the staged root's final
+	// component is a real dir — but under Documents. Deleting
+	// through it must preserve Documents/orion-screenshots/
+	// keep.txt and note the cleanup.
+	home := t.TempDir()
+	keep := scap4WriteFile(t, filepath.Join(home, "Documents", "orion-screenshots", "keep.txt"))
+	if err := os.Symlink(filepath.Join(home, "Documents"),
+		filepath.Join(home, "Pictures")); err != nil {
+		t.Fatal(err)
+	}
+	media := filepath.Join(home, "Pictures", "orion-screenshots", "keep.txt")
+	note := deleteCaptureFiles(
+		func() (string, error) { return home, nil }, os.Remove, "", media)
+	if !strings.Contains(note, "cleanup") || !strings.Contains(note, media) {
+		t.Errorf("note = %q, want cleanup note naming preserved %s", note, media)
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Errorf("symlinked staged parent: %s was deleted: %v", keep, err)
+	}
+}
+
+func TestDeleteCaptureFilesSymlinkedFinalParentPreserved(t *testing.T) {
+	// P3-1 residual, final root: .orion itself symlinked to
+	// Documents must preserve Documents/screenshots/keep.txt.
+	home := t.TempDir()
+	keep := scap4WriteFile(t, filepath.Join(home, "Documents", "screenshots", "keep.txt"))
+	if err := os.Symlink(filepath.Join(home, "Documents"),
+		filepath.Join(home, ".orion")); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(home, ".orion", "screenshots", "keep.txt")
+	note := deleteCaptureFiles(
+		func() (string, error) { return home, nil }, os.Remove, file, "")
+	if !strings.Contains(note, "cleanup") || !strings.Contains(note, file) {
+		t.Errorf("note = %q, want cleanup note naming preserved %s", note, file)
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Errorf("symlinked final parent: %s was deleted: %v", keep, err)
+	}
+}
+
+func TestDeleteCaptureFilesSymlinkedHomeStillDeletes(t *testing.T) {
+	// Innocent guard for the parent-symlink fix: home itself
+	// may legitimately be reached through a symlink; captures
+	// under the real roots must still delete, note "".
+	real := t.TempDir()
+	alias := filepath.Join(t.TempDir(), "home-alias")
+	if err := os.Symlink(real, alias); err != nil {
+		t.Fatal(err)
+	}
+	file := scap4WriteFile(t, filepath.Join(real, ".orion", "screenshots", "cap.png"))
+	media := scap4WriteFile(t, filepath.Join(real, "Pictures", "orion-screenshots", "cap.png"))
+	note := deleteCaptureFiles(
+		func() (string, error) { return alias, nil }, os.Remove,
+		filepath.Join(alias, ".orion", "screenshots", "cap.png"),
+		filepath.Join(alias, "Pictures", "orion-screenshots", "cap.png"))
+	if note != "" {
+		t.Errorf("note = %q, want empty for symlinked-home captures", note)
+	}
+	for _, p := range []string{file, media} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Errorf("symlinked home: %s not deleted: %v", p, err)
+		}
+	}
+}
+
 func TestGroundLongAppGeometryBindingRawApp(t *testing.T) {
 	// P3-2: app over the 60-rune summary cap (plus a control
 	// char) grounds fine and the unmoved window, named by its
