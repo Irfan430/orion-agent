@@ -277,12 +277,12 @@ func TestSkillsReloadCommandUnwired(t *testing.T) {
 func TestRegistryCountsAndMenu(t *testing.T) {
 	s := newStubBudgetEnv()
 	r := DefaultRegistry(s.env)
-	if got := len(r.Commands()); got != 27 {
-		t.Errorf("registry has %d commands, want 27 (19 + budget + বাজেট + skills + rules + busy + voice + watch + location)", got)
+	if got := len(r.Commands()); got != 29 {
+		t.Errorf("registry has %d commands, want 29 (27 + access + access-mode)", got)
 	}
 	// /help lists the new commands, including the Bengali alias.
 	reply := dispatchBudget(t, s, nil, "/help")
-	for _, want := range []string{"/budget", "/বাজেট", "/skills", "/busy", "/voice", "/watch", "/location"} {
+	for _, want := range []string{"/budget", "/বাজেট", "/skills", "/busy", "/voice", "/watch", "/location", "/access"} {
 		if !strings.Contains(reply, want) {
 			t.Errorf("/help missing %s:\n%s", want, reply)
 		}
@@ -301,11 +301,11 @@ func TestRegistryCountsAndMenu(t *testing.T) {
 	// names the Bot API rejects, so both the absolute count and
 	// the relation to the registry are pinned, plus the dropped
 	// set itself (computed as the difference, not assumed).
-	if got := len(r.BotCommands()); got != 26 {
-		t.Errorf("BotCommands (Telegram \"/\" menu) has %d commands, want 26 (27 registered minus the Bengali alias /বাজেট, which the Bot API rejects)", got)
+	if got := len(r.BotCommands()); got != 27 {
+		t.Errorf("BotCommands (Telegram \"/\" menu) has %d commands, want 27 (29 registered minus /বাজেট and /access-mode, which the Bot API rejects)", got)
 	}
-	if got, want := len(r.BotCommands()), len(r.Commands())-1; got != want {
-		t.Errorf("BotCommands has %d commands, want len(Commands())-1 = %d (exactly one registered name must be dropped for the menu)", got, want)
+	if got, want := len(r.BotCommands()), len(r.Commands())-2; got != want {
+		t.Errorf("BotCommands has %d commands, want len(Commands())-1 = %d (exactly two registered names must be dropped for the menu)", got, want)
 	}
 	inMenu := map[string]bool{}
 	for _, n := range names {
@@ -317,10 +317,10 @@ func TestRegistryCountsAndMenu(t *testing.T) {
 			dropped = append(dropped, c.Name)
 		}
 	}
-	if len(dropped) != 1 || dropped[0] != "বাজেট" {
-		t.Errorf("BotCommands drops %q, want exactly [\"বাজেট\"] (every other registered command must reach the menu)", dropped)
+	if len(dropped) != 2 {
+		t.Errorf("BotCommands drops %q, want exactly [access-mode বাজেট] in some order (every other registered command must reach the menu)", dropped)
 	}
-	for _, want := range []string{"budget", "skills"} {
+	for _, want := range []string{"budget", "skills", "access"} {
 		found := false
 		for _, n := range names {
 			if n == want {

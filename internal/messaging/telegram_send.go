@@ -110,9 +110,20 @@ func (g *TelegramGateway) SetMyCommands(ctx context.Context, cmds []BotCommand) 
 	if cmds == nil {
 		cmds = []BotCommand{}
 	}
-	_, err := g.call(ctx, "setMyCommands", nil, struct {
+	type scope struct {
+		Type string `json:"type"`
+	}
+	type payload struct {
 		Commands []BotCommand `json:"commands"`
-	}{Commands: cmds})
+		Scope    *scope       `json:"scope,omitempty"`
+	}
+	if _, err := g.call(ctx, "setMyCommands", nil, payload{Commands: cmds}); err != nil {
+		return err
+	}
+	// A stale all_private_chats scoped list shadows the default
+	// scope in private chats (owner saw /access missing from the
+	// menu button list), so publish the same list there too.
+	_, err := g.call(ctx, "setMyCommands", nil, payload{Commands: cmds, Scope: &scope{Type: "all_private_chats"}})
 	return err
 }
 

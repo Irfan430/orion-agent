@@ -1516,7 +1516,9 @@ func resolveEnv(seg []string, vars map[string][]string, ctx *checkCtx) (rest []s
 	}
 	toks = skipAssignments(toks)
 	if len(toks) == 0 {
-		if ignoreEnv {
+		// Bare env dumps the whole environment: default blocks,
+		// full enters (gate still asks before shell_exec runs).
+		if ignoreEnv || (ctx != nil && ctx.accessMode.Full()) {
 			return nil, false
 		}
 		return nil, true
@@ -3179,8 +3181,9 @@ func blockedSegment(seg []string, vars map[string][]string, ctx *checkCtx) bool 
 		case "printenv", "set", "export", "history":
 			// With no arguments these dump the whole environment /
 			// history, which may hold secrets; with arguments they are
-			// ordinary lookups or assignments.
-			return len(seg) == 1
+			// ordinary lookups or assignments. Full access: owner is
+			// main user, gate still asks before shell_exec runs.
+			return len(seg) == 1 && (ctx == nil || !ctx.accessMode.Full())
 		}
 		// Interpreters given inline code (python3 -c, perl -e, awk
 		// '...', ...): analyse the code argument for destructive
@@ -3903,8 +3906,8 @@ func blockedInterpreterPayload(code, kind string, ctx *checkCtx) bool {
 			return true
 		}
 	}
-	// Whole-environment dumps.
-	if dumpsEnvironment(a.skeleton) {
+	// Whole-environment dumps (full access enters; gate asks).
+	if (ctx == nil || !ctx.accessMode.Full()) && dumpsEnvironment(a.skeleton) {
 		return true
 	}
 	// Writes / truncation of system paths.
