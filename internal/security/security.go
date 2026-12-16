@@ -5159,6 +5159,12 @@ func isBlockedCommand(cmd string, outer map[string][]string, ctx *checkCtx) bool
 		return true
 	}
 	segs := splitSegmentInfos(tokens)
+	// F-21 denylist leg: recursive-function / spawn-loop fork
+	// bombs. Checked on segments here so eval, `sh -c` and
+	// substitution recursion re-enter and hit the same leg.
+	if blockedForkBombShape(segs) {
+		return true
+	}
 	vars := make(map[string][]string, len(outer))
 	for k, v := range outer {
 		vars[k] = v

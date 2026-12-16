@@ -5,7 +5,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Go-1.27%2B-00ADD8?style=for-the-badge&logo=go&logoColor=white" alt="Go 1.27+">
   <img src="https://img.shields.io/badge/version-v0.2.0--rc25-8B5CF6?style=for-the-badge" alt="v0.2.0-rc25">
-  <img src="https://img.shields.io/badge/tests-3%2C897-22D3EE?style=for-the-badge" alt="3,897 tests">
+  <img src="https://img.shields.io/badge/tests-3%2C900-22D3EE?style=for-the-badge" alt="3,900 tests">
   <img src="https://img.shields.io/badge/packages-40%2F40-3B82F6?style=for-the-badge" alt="40/40 packages">
   <a href="https://github.com/irfan420x/orion-agent/actions/workflows/ci.yml"><img src="https://github.com/irfan420x/orion-agent/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
   <img src="https://img.shields.io/badge/license-MIT-EC4899?style=for-the-badge" alt="MIT">
@@ -93,23 +93,15 @@ When the sandbox is on but cannot be established on the host,
 `shell_exec` refuses the command (fail-closed) instead of
 running it unsandboxed, unless
 `sandbox.allow_unsandboxed_fallback=true` is set explicitly.
-Detected network/script forms (curl/git/package installs,
-script files, launch argv) need fresh approval every time with
-the destination/script named first, metadata/loopback
-destinations are refused outright, and script approvals are
-hash-bound — a **heuristic** friction + disclosure layer,
-**not containment**: only the sandbox contains egress, and
-public curl/git via shell fails contained while it is on with
-`allow_network=false`. Detail: [SECURITY.md](SECURITY.md)
-("Sandbox mode (shell_exec)" and "Egress and script
-execution") and [docs/security.md](docs/security.md).
+Detail: [SECURITY.md](SECURITY.md) ("Sandbox mode
+(shell_exec)") and [docs/security.md](docs/security.md).
 
 ## 📊 By the numbers
 
 | | |
 |---|---|
 | **Language** | Go (single static binaries: `orion` + `oriond`) |
-| **Tests** | 3,897 total · 40/40 packages |
+| **Tests** | 3,900 total · 40/40 packages |
 | **Providers** | DeepSeek · OpenRouter · Anthropic · OpenAI · Ollama · any OpenAI-compatible |
 | **Channels** | Telegram · Discord · CLI · localhost control UI |
 | **Memory** | Typed, provenance-tracked, per-chat isolated (JSONL sessions) |
@@ -117,7 +109,7 @@ execution") and [docs/security.md](docs/security.md).
 
 > **Status: v0.2.0-rc25.** The Go core, agent loop, tools, memory, security,
 > Telegram gateway, CLI channel, subagents, skills, and CLI are fully built
-> and tested (3,897 tests total — 3,893 pass, 0 fail, 4 skip in the reference environment; 40/40 packages). The TypeScript desktop/web UI is v0.2 only
+> and tested (3,900 tests total — 3,896 pass, 0 fail, 4 skip in the reference environment; 40/40 packages). The TypeScript desktop/web UI is v0.2 only
 > (see [LANGUAGE_DECISION.md](LANGUAGE_DECISION.md)).
 
 ---
@@ -137,7 +129,7 @@ execution") and [docs/security.md](docs/security.md).
 
 ## Tests
 
-40/40 packages, 3,897 tests total (3,893 passing, 0 failing, 4 skipped in the reference environment).
+40/40 packages, 3,900 tests total (3,896 passing, 0 failing, 4 skipped in the reference environment).
 The reference environment is the CI shape: ubuntu-latest, Go taken
 from `go.mod`, `TMPDIR=/tmp`, `DISPLAY`/`WAYLAND_DISPLAY` unset. The
 pass/skip split varies by host (extra tests skip where optional
