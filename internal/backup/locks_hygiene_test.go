@@ -236,3 +236,23 @@ func TestRestorePendingCardsPair(t *testing.T) {
 		}
 	})
 }
+
+// Post-promotion review P2: alias spellings in a crafted manifest
+// must not bypass the skip set onto live lock/key files.
+func TestRestoreRejectsAliasManifestPaths(t *testing.T) {
+	for _, alias := range []string{"./pending-cards.json.key", "oriond.lock/", "pending-cards.json/.", "sub/../oriond.lock"} {
+		snap := locksCraftSnapshot(t, map[string]string{alias: "evil"})
+		dataDir := t.TempDir()
+		locksWrite(t, dataDir, "pending-cards.json.key", "live-key")
+		locksWrite(t, dataDir, "oriond.lock", "live-lock")
+		if err := Restore(snap, dataDir); err == nil {
+			t.Errorf("Restore with alias %q succeeded, want refusal", alias)
+		}
+		if got, _ := locksRead(t, dataDir, "pending-cards.json.key"); got != "live-key" {
+			t.Errorf("alias %q replaced live key: %q", alias, got)
+		}
+		if got, _ := locksRead(t, dataDir, "oriond.lock"); got != "live-lock" {
+			t.Errorf("alias %q replaced live lock: %q", alias, got)
+		}
+	}
+}

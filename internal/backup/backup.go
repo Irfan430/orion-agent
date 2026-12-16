@@ -59,6 +59,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -417,6 +418,18 @@ func Restore(snapshotPath, dataDir string) error {
 	}
 	if man.Version != manifestVersion {
 		return fmt.Errorf("backup: unsupported manifest version %d in %q (want %d)", man.Version, snapAbs, manifestVersion)
+	}
+	// Canonicalise manifest paths once (post-promotion review
+	// P2): an alias spelling (./pending-cards.json.key,
+	// oriond.lock/, pending-cards.json/.) must not bypass the
+	// skip set below while filepath.Join resolves it onto the
+	// live file. Non-canonical, absolute, dot, or escaping
+	// paths refuse the whole restore.
+	for _, f := range man.Files {
+		clean := path.Clean(f.Path)
+		if f.Path == "" || clean != f.Path || clean == "." || path.IsAbs(f.Path) || clean == ".." || strings.HasPrefix(clean, "../") {
+			return fmt.Errorf("backup: manifest in %q has unsafe path %q", snapAbs, f.Path)
+		}
 	}
 	// Skip set (locks contract r58 §2): every *.lock at any
 	// depth (F-A18-2 generalised — flock follows the inode, so
