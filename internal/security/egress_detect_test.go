@@ -18,9 +18,10 @@ func TestDetectEgressFormsStub(t *testing.T) {
 		{"/usr/bin/curl example.com", []EgressForm{
 			{Kind: EgressFormNetworkBinary, Binary: "curl"},
 		}},
-		// ./curl is a local file form (slice 4), not the network
-		// binary; the URL literal still detects.
+		// ./curl is a direct-exec script form (slice 3 D3), not
+		// the network binary; the URL literal still detects.
 		{"./curl https://example.com/", []EgressForm{
+			{Kind: EgressFormScript, Binary: "./curl"},
 			{Kind: EgressFormURL, URL: "https://example.com/"},
 		}},
 		{"echo curl", nil},
@@ -38,6 +39,7 @@ func TestDetectEgressFormsStub(t *testing.T) {
 		}},
 		{"openssl s_client -connect example.com:443", []EgressForm{
 			{Kind: EgressFormNetworkBinary, Binary: "openssl"},
+			{Kind: EgressFormHost, Host: "example.com:443"},
 		}},
 		{"openssl version", nil},
 		{"ls -la", nil},

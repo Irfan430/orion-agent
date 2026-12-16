@@ -180,8 +180,24 @@ func egressFormsFor(tool, argsJSON string) (forms []security.EgressForm, detecte
 	if !ok {
 		return nil, true
 	}
-	forms = security.DetectEgressForms(cmd)
+	forms = security.DetectEgress(cmd).Forms
 	return forms, len(forms) > 0
+}
+
+// egressAbsoluteFor reports the D2 category when a shell_exec
+// call's destination is in the absolute-refusal set. Unparseable
+// args are not absolute here: they stay fresh-detected formless
+// (egressFormsFor) and the tool refuses the invalid call.
+func egressAbsoluteFor(tool, argsJSON string) (string, bool) {
+	if NormalizeToolName(tool) != "shell_exec" {
+		return "", false
+	}
+	cmd, ok := shellCommandArg(argsJSON)
+	if !ok {
+		return "", false
+	}
+	v := security.DetectEgress(cmd)
+	return v.Category, v.Absolute
 }
 
 // egressFreshCall reports whether a call is a detected egress
@@ -211,12 +227,28 @@ func renderEgressIdentity(tool string, forms []security.EgressForm) EgressIdenti
 			dests = append(dests, s)
 		}
 	}
+	scriptOnly := len(forms) > 0
 	for _, f := range forms {
-		if f.Kind == security.EgressFormURL {
+		switch f.Kind {
+		case security.EgressFormURL:
 			add(hygienicURL(f.URL))
+			scriptOnly = false
+		case security.EgressFormHost:
+			add(f.Host)
+			scriptOnly = false
+		case security.EgressFormScript:
+			entry := "script " + f.Binary
+			if f.Detail != "" {
+				entry += " " + capRunes(security.RedactSecrets(cleanSummaryText(f.Detail)), 120)
+			}
+			add(entry)
+		case security.EgressFormPackage:
+			add(f.Binary + " " + f.Detail + " (package install)")
+			scriptOnly = false
 		}
 	}
 	if len(dests) == 0 {
+		scriptOnly = false
 		for _, f := range forms {
 			if f.Kind == security.EgressFormNetworkBinary {
 				add(f.Binary + " (no literal destination)")
@@ -229,6 +261,9 @@ func renderEgressIdentity(tool string, forms []security.EgressForm) EgressIdenti
 		dests = append(dests, "unparseable shell call (destination unknown)")
 	}
 	line := "shell network: "
+	if scriptOnly {
+		line = "shell script: "
+	}
 	if extra := len(dests) - maxIdentityDestinations; extra > 0 {
 		line += fmt.Sprintf("+%d more; ", extra)
 		dests = dests[:maxIdentityDestinations]
@@ -261,4 +296,12 @@ func hygienicURL(raw string) string {
 		out += "?query-redacted"
 	}
 	return cleanSummaryText(out)
+}
+
+// capRunes truncates s to n runes with a marked elision.
+func capRunes(s string, n int) string {
+	if r := []rune(s); len(r) > n {
+		return string(r[:n]) + "…"
+	}
+	return s
 }

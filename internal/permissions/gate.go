@@ -1575,6 +1575,15 @@ func (g *Gate) check(ctx context.Context, tool, args string) (bool, string, stri
 	if tool == "code_exec" && isDenylistedCodeMode(args, g.accessMode) {
 		return false, "denied: code is blocked by the shell denylist and cannot be approved", "denylist", nil
 	}
+	// D2 absolute-refusal set (egress slice 3): a metadata or
+	// loopback destination in destination position is refused
+	// before any rule, prompt, child policy or --yes path, typed
+	// denied with a category-only reason (the destination literal
+	// is never echoed). No approval can authorise it, exactly
+	// like the denylist above.
+	if cat, absolute := egressAbsoluteFor(tool, args); absolute {
+		return false, fmt.Sprintf("denied: destination is in the absolute-refusal set (%s destination) and cannot be approved", cat), "egress-absolute", nil
+	}
 	// Fail-closed for unclassified names (F-A21-1): a tool the
 	// gate cannot classify — in none of the maps and not an MCP
 	// tool — is denied outright, BEFORE any persisted rule is

@@ -409,6 +409,14 @@ func (t *shellExecTool) Execute(ctx context.Context, args json.RawMessage) (stri
 		return "", &ToolError{Tool: t.Name(), Kind: "denied", Err: fmt.Errorf("command blocked by security policy")}
 	}
 
+	// D2 absolute-refusal re-check (egress slice 3) under the
+	// gate: a metadata/loopback destination is refused before
+	// spawn even on a nil-gate/direct Execute path. Category
+	// only — the destination literal is never echoed.
+	if v := security.DetectEgress(cmdStr); v.Absolute {
+		return "", &ToolError{Tool: t.Name(), Kind: "denied", Err: fmt.Errorf("destination is in the absolute-refusal set (%s destination) and cannot be approved", v.Category)}
+	}
+
 	// Never run if the context is already cancelled.
 	if err := ctx.Err(); err != nil {
 		return "", &ToolError{Tool: t.Name(), Kind: "timeout", Err: fmt.Errorf("context cancelled before execution: %w", err)}
