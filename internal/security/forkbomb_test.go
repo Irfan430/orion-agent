@@ -82,6 +82,45 @@ var forkBombBlocked = []string{
 	`my-func(){ my-func|my-func& }; my-func`,
 	// Real bomb after a quoted heredoc still blocks.
 	"cat <<'EOF'\nhello\nEOF\nf(){ f|f& }; f",
+	// Fix-forward 2 (re-review FAIL P2x2 P3x4). P2-1: condition
+	// list up to `do` — deciding segment constant, or ||/&&
+	// constant folding, makes the loop unconditional.
+	`while check; :; do worker & done`,
+	`while check; true; do worker & done`,
+	`until check; false; do worker & done`,
+	`while check || true; do worker & done`,
+	`while true || check; do worker & done`,
+	`while false || true; do worker & done`,
+	`until true && false; do worker & done`,
+	`until check && false; do worker & done`,
+	`until false && check; do worker & done`,
+	`while check | true; do worker & done`,
+	`until ! check | true; do worker & done`,
+	`while check; check2 || true; do worker & done`,
+	// P2-2: `function f <compound>` body must span nested
+	// compound closers, not end at the first one.
+	`function f if a; then if b; then echo; fi; f|f&; fi; f`,
+	`function f for i in 1; do for j in 2; do echo; done; f|f&; done; f`,
+	`function f while check; do while read -r x; do echo "$x"; done; f&; done; f`,
+	// P3-1: exec combined flags still unwrap to the target.
+	`f(){ exec -cl f|exec -lc f& }; f`,
+	// P3-2: sleep 0 / conditional sleep / inner-loop sleep pace
+	// nothing.
+	`while true; do worker & sleep 0; done`,
+	`while true; do worker & sleep 0.0s; done`,
+	`while true; do if check; then sleep 60; fi; worker & done`,
+	`while true; do while read -r x; do sleep 60; done < list.txt; worker & done`,
+	`f(){ sleep 0; f&; }; f`,
+	`f(){ if check; then sleep 60; fi; f&; }; f`,
+	`f(){ check && sleep 60; f&; }; f`,
+	// P3-3: assignment-only and command -v of a builtin are
+	// constant-true conditions.
+	`while X=1; do worker & done`,
+	`while command -v true; do worker & done`,
+	`while check; X=1; do worker & done`,
+	// P3-4 reverse order: last definition is the bomb.
+	`f(){ echo hi; }; f(){ f|f& }; f`,
+	`f(){ f|f& }; f; f(){ echo hi; }`,
 }
 
 // forkBombAllowed is the FP corpus: legitimate function
@@ -144,6 +183,38 @@ var forkBombAllowed = []string{
 	// Quoted-heredoc body is literal data, not code.
 	"cat <<'EOF'\n:(){ :|:& };:\nEOF",
 	"cat <<'EOF'\nwhile :; do worker & done\nEOF",
+	// Fix-forward 2 innocent pairs. P2-1: deciding segment
+	// non-constant, or folding stays unknown / never runs.
+	`while check; check2; do worker & done`,
+	`until check; true; do worker & done`,
+	`while check || false; do worker & done`,
+	`while false || check; do worker & done`,
+	`while check && true; do worker & done`,
+	`while true && check; do worker & done`,
+	`while check && false; do worker & done`,
+	`while true | check; do worker & done`,
+	`while ! check | true; do worker & done`,
+	`while check; true; do worker & wait; sleep 5; done`,
+	// P2-2 innocent: nested compound body, no spawn recursion.
+	`function f if a; then if b; then echo; fi; echo ok; fi; f`,
+	`function count if [ "$1" -le 0 ]; then return; else if true; then count $(($1-1)); fi; fi; count 3`,
+	// P3-1 innocent: exec combined flags to an external program.
+	`f(){ exec -cl ls; }; f`,
+	// P3-2 innocent: real unconditional pacing still counts.
+	`while true; do worker & sleep 0.5; done`,
+	`while true; do worker & sleep 1m; done`,
+	`poll(){ sleep 5; check; poll & }; poll`,
+	// P3-3 innocent: assignment prefix on a real command,
+	// command -v of an unknown name, assignment from a
+	// substitution (status is the substitution's), until with
+	// constant-true never runs.
+	`while X=1 check; do worker & done`,
+	`while command -v nonexistent-xyz; do worker & done`,
+	`while X=$(check); do worker & done`,
+	`until X=1; do worker & done`,
+	// P3-4: last definition wins when nothing called the bomb
+	// definition first.
+	`f(){ f|f& }; f(){ echo hi; }; f`,
 }
 
 func TestIsBlockedCommandForkBombShapes(t *testing.T) {

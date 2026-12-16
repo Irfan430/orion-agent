@@ -1,6 +1,9 @@
 package security
 
-import "strings"
+import (
+	"strconv"
+	"strings"
+)
 
 // F-21 denylist leg (round 205, fix-forward after review
 // FAIL/HOLD): plain-shell fork-bomb shapes.
@@ -15,16 +18,25 @@ import "strings"
 //
 // This is a denylist leg only. It cannot enumerate every spelling
 // (for ((;;)) / while ((1)) / while (true) / while [ 1 ] constant
-// loops, $0 self-re-exec outside a constant-true loop, xargs
-// fan-out, eval-constructed names, calls to functions defined
-// outside the command), so F-21 stays open until the resource leg
-// (RLIMIT class) lands. Known FP class: legit bounded parallel
-// recursion (parallel tree walk, parallel fib with a base case) —
-// a base-case exemption is unsafe because a decorative guard with
-// non-decrementing calls is indistinguishable without proving the
-// guard variable and decrement. Unquoted-heredoc body text also
-// stays checked (expansions in it execute); quoted-heredoc bodies
-// are literal data and are dropped before this leg (security.go).
+// loops, a condition list deciding on a compound command
+// (`while if check; then true; fi; do …`), $0 self-re-exec
+// outside a constant-true loop, xargs fan-out, eval-constructed
+// names, calls to functions defined outside the command), so F-21
+// stays open until the resource leg (RLIMIT class) lands. Known
+// FP classes: legit bounded parallel recursion (parallel tree
+// walk, parallel fib with a base case) — a base-case exemption is
+// unsafe because a decorative guard with non-decrementing calls
+// is indistinguishable without proving the guard variable and
+// decrement; a spawn paced only by a conditional or inner-loop
+// sleep in the same branch (pacing credit requires an
+// unconditional sleep, because a conditional sleep beside an
+// unconditional spawn paces nothing); a redefined function whose
+// earlier definition could have run before the redefinition.
+// Bounded pacing model: a sleep of unknown duration (variable,
+// flags) still paces; only a statically-zero duration does not.
+// Unquoted-heredoc body text also stays checked (expansions in it
+// execute); quoted-heredoc bodies are literal data and are
+// dropped before this leg (security.go).
 
 // blockedForkBombShape reports whether the segments contain a
 // recursive-function self-pipe/background shape or a
@@ -202,7 +214,11 @@ func segmentSpawnContext(segs []segmentInfo, i int) bool {
 // `f() for …; do …; done`, `function f case … esac`).
 func functionBodySegs(segs []segmentInfo, header int, compoundKw string) []int {
 	if compoundKw != "" {
-		return compoundBodySegs(segs, header)
+		// The header segment itself carries the compound
+		// opener (`function f if …`): its lead keyword is
+		// "function", so depth starts at 1 or the first
+		// nested closer would end the body early.
+		return compoundBodySegs(segs, header, 1)
 	}
 	var opener, closer string
 	seenOpen, seenClose := false, false
@@ -229,7 +245,7 @@ func functionBodySegs(segs []segmentInfo, header int, compoundKw string) []int {
 		// Compound body in the following segment:
 		// `f() if true; then …; fi`.
 		if header+1 < len(segs) && compoundOpeners[segmentLeadKeyword(segs[header+1])] {
-			return compoundBodySegs(segs, header+1)
+			return compoundBodySegs(segs, header+1, 0)
 		}
 		return nil
 	}
@@ -252,13 +268,16 @@ func functionBodySegs(segs []segmentInfo, header int, compoundKw string) []int {
 	return body
 }
 
-// compoundBodySegs returns segment indices from the compound
-// opener at segs[start] through its matching closer, counting
-// nested compound commands by lead keyword. Properly nested
-// shell keeps one depth counter exact across if/while/for/case.
-func compoundBodySegs(segs []segmentInfo, start int) []int {
+// compoundBodySegs returns segment indices from segs[start]
+// through the matching closer of the compound command that opens
+// there, counting nested compound commands by lead keyword.
+// initDepth is 1 when segs[start] is a `function f <compound>`
+// header whose lead keyword is "function" rather than the opener
+// itself. Properly nested shell keeps one depth counter exact
+// across if/while/for/case.
+func compoundBodySegs(segs []segmentInfo, start, initDepth int) []int {
 	var body []int
-	depth := 0
+	depth := initDepth
 	for j := start; j < len(segs); j++ {
 		body = append(body, j)
 		lead := segmentLeadKeyword(segs[j])
@@ -311,11 +330,20 @@ func segmentCallTarget(seg segmentInfo) (target string, indirection bool) {
 	case "command":
 		rest := toks[1:]
 		for len(rest) > 0 {
-			switch rest[0] {
-			case "-p", "--":
+			switch {
+			case rest[0] == "--":
 				rest = rest[1:]
-			case "-v", "-V":
+				if len(rest) > 0 {
+					return rest[0], true
+				}
 				return "", false
+			case isFlagCluster(rest[0], "pvV"):
+				if strings.ContainsAny(rest[0], "vV") {
+					return "", false // query, not a call
+				}
+				rest = rest[1:]
+			case strings.HasPrefix(rest[0], "-") && rest[0] != "-":
+				return "", true // unknown flag: no target
 			default:
 				return rest[0], true
 			}
@@ -330,10 +358,24 @@ func segmentCallTarget(seg segmentInfo) (target string, indirection bool) {
 		rest := toks[1:]
 		for len(rest) > 0 {
 			switch {
-			case rest[0] == "-a" && len(rest) > 1:
-				rest = rest[2:]
-			case rest[0] == "-c" || rest[0] == "-l" || rest[0] == "--":
+			case rest[0] == "--":
 				rest = rest[1:]
+				if len(rest) > 0 {
+					return rest[0], true
+				}
+				return "", false
+			case isFlagCluster(rest[0], "cla"):
+				// Combined flags (`exec -cl f`); a trailing
+				// -a consumes the next token as argv[0].
+				cluster := rest[0]
+				rest = rest[1:]
+				if strings.HasSuffix(cluster, "a") && len(rest) > 0 {
+					rest = rest[1:]
+				}
+			case strings.HasPrefix(rest[0], "-a") && len(rest[0]) > 2:
+				rest = rest[1:] // -aname attached argv[0]
+			case strings.HasPrefix(rest[0], "-") && rest[0] != "-":
+				return "", true // unknown flag: no target
 			default:
 				return rest[0], true
 			}
@@ -341,6 +383,99 @@ func segmentCallTarget(seg segmentInfo) (target string, indirection bool) {
 		return "", false
 	}
 	return toks[0], false
+}
+
+// isFlagCluster reports whether tok is a combined short-flag
+// cluster using only letters from allowed (`-cl`, `-pv`).
+func isFlagCluster(tok, allowed string) bool {
+	if len(tok) < 2 || tok[0] != '-' {
+		return false
+	}
+	for i := 1; i < len(tok); i++ {
+		if !strings.ContainsRune(allowed, rune(tok[i])) {
+			return false
+		}
+	}
+	return true
+}
+
+// sleepPaces reports whether a sleep segment actually delays:
+// a statically-zero total duration (`sleep 0`, `sleep 0.0s`)
+// paces nothing. Unknown durations (variables, flags) pace —
+// the bounded model in the file header.
+func sleepPaces(seg segmentInfo) bool {
+	toks := stripLeadingKeywords(seg.toks)
+	for len(toks) > 0 && isAssignmentPrefix(toks[0]) {
+		toks = toks[1:]
+	}
+	if len(toks) == 0 || toks[0] != "sleep" {
+		return false
+	}
+	total := 0.0
+	seen := false
+	for _, arg := range toks[1:] {
+		if arg == "inf" || arg == "infinity" {
+			return true
+		}
+		num := arg
+		if n := len(num); n > 0 {
+			switch num[n-1] {
+			case 's', 'm', 'h', 'd':
+				num = num[:n-1]
+			}
+		}
+		v, err := strconv.ParseFloat(num, 64)
+		if err != nil {
+			return true // unknown duration: bounded, paces
+		}
+		seen = true
+		total += v
+	}
+	return !seen || total > 0
+}
+
+// pacingContext tracks conditional nesting while scanning a body:
+// a sleep/wait earns pacing credit only at the top level of the
+// body (not inside an if/case branch or a nested loop, where it
+// may never run) and not joined by &&/|| (conditional). A sleep
+// in a compound header itself (`if sleep 60; then …`) is
+// evaluated unconditionally, so credit is checked before the
+// header's depth increment.
+type pacingContext struct {
+	loopDepth int
+	condDepth int
+}
+
+// observe updates depths for seg's lead keyword. Call creditOK
+// before observe for the same segment, except closers, which
+// observe handles first via closeFirst.
+func (p *pacingContext) closeFirst(lead string) {
+	switch lead {
+	case "fi", "esac":
+		if p.condDepth > 0 {
+			p.condDepth--
+		}
+	case "done":
+		if p.loopDepth > 0 {
+			p.loopDepth--
+		}
+	}
+}
+
+func (p *pacingContext) open(lead string) {
+	switch lead {
+	case "if", "case":
+		p.condDepth++
+	case "while", "until", "for", "select":
+		p.loopDepth++
+	}
+}
+
+func (p *pacingContext) creditOK(segs []segmentInfo, j int) bool {
+	return p.loopDepth == 0 && p.condDepth == 0 &&
+		!hasSep(segs[j].sepsBefore, "&&") &&
+		!hasSep(segs[j].sepsBefore, "||") &&
+		!segmentBackgrounded(segs, j)
 }
 
 // blockedRecursiveFunction builds the defined-function call graph
@@ -358,9 +493,15 @@ func segmentCallTarget(seg segmentInfo) (target string, indirection bool) {
 //     formatter), foreground mutual recursion, and a paced
 //     self-reschedule (`poll(){ sleep 60; poll & }`) stay allowed.
 //     `wait` does not pace: the child spawns before the wait.
+type forkBombDef struct {
+	header int
+	body   []int
+}
+
 func blockedRecursiveFunction(segs []segmentInfo) bool {
-	bodies := map[string][][]int{}
+	defs := map[string][]forkBombDef{}
 	var names []string
+	inBody := map[int]bool{}
 	for i, seg := range segs {
 		name, compoundKw, ok := forkBombFuncDef(seg)
 		if !ok {
@@ -370,41 +511,85 @@ func blockedRecursiveFunction(segs []segmentInfo) bool {
 		if body == nil {
 			continue
 		}
-		if _, seen := bodies[name]; !seen {
+		if _, seen := defs[name]; !seen {
 			names = append(names, name)
 		}
-		bodies[name] = append(bodies[name], body)
+		defs[name] = append(defs[name], forkBombDef{header: i, body: body})
+		for _, j := range body {
+			inBody[j] = true
+		}
 	}
 	if len(names) == 0 {
 		return false
 	}
+	// Redefinition: the last definition wins in shell, so an
+	// earlier bomb-shaped body is dead — unless something could
+	// have called a defined function (or eval'd) at top level
+	// before the redefinition, in which case every body stays
+	// analysed (bounded; see file header).
+	for _, name := range names {
+		ds := defs[name]
+		if len(ds) < 2 {
+			continue
+		}
+		last := ds[len(ds)-1]
+		calledBefore := false
+		for j := 0; j < last.header && !calledBefore; j++ {
+			if inBody[j] {
+				continue
+			}
+			if _, _, isDef := forkBombFuncDef(segs[j]); isDef {
+				continue
+			}
+			target, _ := segmentCallTarget(segs[j])
+			if _, defined := defs[target]; defined || target == "eval" {
+				calledBefore = true
+			}
+		}
+		if !calledBefore {
+			defs[name] = ds[len(ds)-1:]
+		}
+	}
 	var calls []forkBombCall
 	adj := map[string][]string{}
 	for _, from := range names {
-		for _, body := range bodies[from] {
+		for _, def := range defs[from] {
 			slept := false
-			for _, j := range body {
-				if _, _, isDef := forkBombFuncDef(segs[j]); isDef {
-					continue // nested definition header, not a call
+			var pace pacingContext
+			skip := map[int]bool{}
+			for _, j := range def.body {
+				if skip[j] {
+					continue
 				}
+				if j == def.header {
+					continue // compound body includes its header
+				}
+				if _, compoundKw, isDef := forkBombFuncDef(segs[j]); isDef {
+					// Nested definition: its body is
+					// analysed under its own name, not
+					// attributed to this function.
+					for _, k := range functionBodySegs(segs, j, compoundKw) {
+						skip[k] = true
+					}
+					continue
+				}
+				lead := segmentLeadKeyword(segs[j])
+				pace.closeFirst(lead)
 				if segmentCommandWord(segs[j]) == "sleep" &&
-					!segmentBackgrounded(segs, j) {
+					pace.creditOK(segs, j) && sleepPaces(segs[j]) {
 					slept = true
-					continue
+				} else if target, indirection := segmentCallTarget(segs[j]); defs[target] != nil {
+					calls = append(calls, forkBombCall{
+						from:        from,
+						to:          target,
+						spawn:       segmentSpawnContext(segs, j),
+						background:  segmentBackgrounded(segs, j),
+						indirection: indirection,
+						pacedBefore: slept,
+					})
+					adj[from] = append(adj[from], target)
 				}
-				target, indirection := segmentCallTarget(segs[j])
-				if _, defined := bodies[target]; !defined {
-					continue
-				}
-				calls = append(calls, forkBombCall{
-					from:        from,
-					to:          target,
-					spawn:       segmentSpawnContext(segs, j),
-					background:  segmentBackgrounded(segs, j),
-					indirection: indirection,
-					pacedBefore: slept,
-				})
-				adj[from] = append(adj[from], target)
+				pace.open(lead)
 			}
 		}
 	}
@@ -507,117 +692,359 @@ func stronglyConnected(names []string, adj map[string][]string) [][]string {
 	return sccs
 }
 
-// constantTrueLoopHeader reports whether a segment is a
-// while/until header whose condition is a constant builtin
-// (:/true/false, arguments ignored) under optional assignments,
-// `!` negation, time, or command/builtin prefix, making the loop
-// unconditional: `while : x`, `until false x`, `while ! false`.
-func constantTrueLoopHeader(seg segmentInfo) bool {
+// constVal is the three-valued truth of a condition element:
+// statically true, statically false, or unknown.
+type constVal int
+
+const (
+	constUnknown constVal = iota
+	constTrue
+	constFalse
+)
+
+func (v constVal) negate() constVal {
+	switch v {
+	case constTrue:
+		return constFalse
+	case constFalse:
+		return constTrue
+	}
+	return constUnknown
+}
+
+// foldAnd/foldOr are three-valued && / ||: `check || true` and
+// `check && false` are constant whatever check does; short-circuit
+// makes the fold exact for a left-associative AND-OR list.
+func foldAnd(a, b constVal) constVal {
+	if a == constFalse || b == constFalse {
+		return constFalse
+	}
+	if a == constTrue && b == constTrue {
+		return constTrue
+	}
+	return constUnknown
+}
+
+func foldOr(a, b constVal) constVal {
+	if a == constTrue || b == constTrue {
+		return constTrue
+	}
+	if a == constFalse && b == constFalse {
+		return constFalse
+	}
+	return constUnknown
+}
+
+// knownBuiltins are names `command -v` always resolves, so the
+// query exits 0. External programs are excluded: their presence
+// is not statically known.
+var knownBuiltins = map[string]bool{
+	":": true, ".": true, "break": true, "continue": true,
+	"eval": true, "exec": true, "exit": true, "export": true,
+	"readonly": true, "return": true, "set": true, "shift": true,
+	"times": true, "trap": true, "unset": true, "alias": true,
+	"bg": true, "cd": true, "command": true, "fc": true,
+	"fg": true, "getopts": true, "hash": true, "jobs": true,
+	"kill": true, "newgrp": true, "pwd": true, "read": true,
+	"test": true, "[": true, "type": true, "ulimit": true,
+	"umask": true, "unalias": true, "wait": true, "true": true,
+	"false": true, "echo": true, "printf": true, "local": true,
+	"declare": true, "typeset": true, "let": true, "source": true,
+	"builtin": true, "help": true, "enable": true,
+}
+
+// segmentConstant evaluates one condition segment: the constant
+// builtins (:/true/false, arguments ignored) under optional
+// assignments, `!` negation, time, or command/builtin prefix;
+// an assignment-only segment (status 0, unless a substitution
+// supplies the status); and `command -v <builtin>` (status 0).
+// header=true for the segment carrying the while/until keyword.
+func segmentConstant(seg segmentInfo, header bool) constVal {
 	toks := seg.toks
-	// Only body keywords may lead the loop header; the
-	// while/until itself must stay.
-	for len(toks) > 0 && (toks[0] == "then" || toks[0] == "else" || toks[0] == "do") {
-		toks = toks[1:]
-	}
-	if len(toks) < 2 || (toks[0] != "while" && toks[0] != "until") {
-		return false
-	}
-	// The header must end the condition list: `while true && x`
-	// or `while true | cat` is not constant.
-	for _, s := range seg.sepsAfter {
-		if s != ";" && s != "\n" && s != "\r" {
-			return false
+	for len(toks) > 0 {
+		switch toks[0] {
+		case "then", "else", "do", "elif":
+			toks = toks[1:]
+		default:
+			goto leaders
 		}
 	}
+leaders:
+	if header && len(toks) > 0 && (toks[0] == "while" || toks[0] == "until") {
+		toks = toks[1:]
+	}
 	negated := false
-	rest := toks[1:]
-	for len(rest) > 0 {
+	sawAssignment, sawSubst := false, false
+	for len(toks) > 0 {
 		switch {
-		case rest[0] == "!":
+		case toks[0] == "!":
 			negated = !negated
-			rest = rest[1:]
-		case isAssignmentPrefix(rest[0]):
-			rest = rest[1:]
-		case rest[0] == "time":
-			rest = rest[1:]
-			if len(rest) > 0 && rest[0] == "-p" {
+			toks = toks[1:]
+		case isAssignmentPrefix(toks[0]):
+			sawAssignment = true
+			if strings.Contains(toks[0], "$(") || strings.Contains(toks[0], "`") {
+				sawSubst = true
+			}
+			toks = toks[1:]
+		case toks[0] == "time":
+			toks = toks[1:]
+			if len(toks) > 0 && toks[0] == "-p" {
+				toks = toks[1:]
+			}
+		case toks[0] == "command":
+			rest := toks[1:]
+			query := false
+			for len(rest) > 0 && isFlagCluster(rest[0], "pvV") {
+				if strings.ContainsAny(rest[0], "vV") {
+					query = true
+				}
 				rest = rest[1:]
 			}
-		case rest[0] == "command" || rest[0] == "builtin":
-			rest = rest[1:]
-			for len(rest) > 0 && (rest[0] == "-p" || rest[0] == "--") {
+			if len(rest) > 0 && rest[0] == "--" && !query {
 				rest = rest[1:]
 			}
+			if query {
+				if len(rest) > 0 && knownBuiltins[rest[0]] {
+					return applyNegation(constTrue, negated)
+				}
+				return constUnknown
+			}
+			toks = rest
+		case toks[0] == "builtin":
+			toks = toks[1:]
 		default:
 			goto constant
 		}
 	}
 constant:
-	if len(rest) == 0 {
-		return false
+	if len(toks) == 0 {
+		if sawAssignment && !sawSubst {
+			return applyNegation(constTrue, negated)
+		}
+		return constUnknown
 	}
-	var truth bool
-	switch rest[0] {
+	switch toks[0] {
 	case ":", "true":
-		truth = true
+		return applyNegation(constTrue, negated)
 	case "false":
-		truth = false
-	default:
-		return false
+		return applyNegation(constFalse, negated)
 	}
-	if negated {
-		truth = !truth
-	}
-	return toks[0] == "while" && truth || toks[0] == "until" && !truth
+	return constUnknown
 }
 
-// blockedSpawnLoop catches a constant-true loop spawning a
+func applyNegation(v constVal, negated bool) constVal {
+	if negated {
+		return v.negate()
+	}
+	return v
+}
+
+// pipelineNegated counts leading `!` on a pipeline's first
+// segment (negation binds the whole pipeline, whose status is
+// its last command's).
+func pipelineNegated(seg segmentInfo, header bool) bool {
+	toks := seg.toks
+	for len(toks) > 0 {
+		switch toks[0] {
+		case "then", "else", "do", "elif":
+			toks = toks[1:]
+		default:
+			goto leaders
+		}
+	}
+leaders:
+	if header && len(toks) > 0 && (toks[0] == "while" || toks[0] == "until") {
+		toks = toks[1:]
+	}
+	negated := false
+	for len(toks) > 0 {
+		switch toks[0] {
+		case "!":
+			negated = !negated
+			toks = toks[1:]
+		case "time":
+			toks = toks[1:]
+		case "-p":
+			toks = toks[1:]
+		default:
+			return negated
+		}
+	}
+	return negated
+}
+
+// segmentStartsDo reports whether a segment begins with the
+// `do` keyword. segmentLeadKeyword strips do, so it cannot be
+// used to find a loop body.
+func segmentStartsDo(seg segmentInfo) bool {
+	return len(seg.toks) > 0 && seg.toks[0] == "do"
+}
+
+// loopCondition finds the `do` belonging to the while/until
+// header at segs[i] and evaluates the whole condition list up to
+// it: `;`-separated AND-OR lists, only the last deciding
+// (`while check; :; do …` is unconditional, `while :; check; do
+// …` is not), with ||/&& constant folding and pipeline status
+// from the last command. A backgrounded deciding list exits 0.
+// ok=false when segs[i] is not a loop header or no matching `do`
+// exists. unconditional reports a loop that can never exit by
+// its condition.
+func loopCondition(segs []segmentInfo, i int) (doIdx int, unconditional, ok bool) {
+	toks := segs[i].toks
+	for len(toks) > 0 && (toks[0] == "then" || toks[0] == "else" || toks[0] == "do") {
+		toks = toks[1:]
+	}
+	if len(toks) == 0 || (toks[0] != "while" && toks[0] != "until") {
+		return 0, false, false
+	}
+	until := toks[0] == "until"
+	// A compound command opening inside the header segment
+	// (`while if check; …`) nests its own do/then/fi.
+	depth := 0
+	if len(toks) > 1 && compoundOpeners[toks[1]] {
+		depth = 1
+	}
+	doIdx = -1
+	for j := i + 1; j < len(segs); j++ {
+		lead := segmentLeadKeyword(segs[j])
+		switch {
+		case segmentStartsDo(segs[j]) && depth == 0:
+			doIdx = j
+		case compoundOpeners[lead]:
+			depth++
+		case compoundClosers[lead]:
+			depth--
+			if depth < 0 {
+				return 0, false, false
+			}
+		}
+		if doIdx >= 0 {
+			break
+		}
+	}
+	if doIdx < 0 {
+		return 0, false, false
+	}
+	// Evaluate condition segments i..doIdx-1. Elements are
+	// pipelines (joined by |); elements join into AND-OR lists
+	// by && / ||; lists separate by ; / newline / & / braces.
+	// Only the last list decides.
+	deciding := constUnknown
+	listVal := constUnknown
+	listStarted := false
+	var elem []int // pipeline segment indices
+	flushElem := func(joiner string) {
+		if len(elem) == 0 {
+			return
+		}
+		last := elem[len(elem)-1]
+		v := segmentConstant(segs[last], last == i)
+		if len(elem) > 1 {
+			v = applyNegation(v, pipelineNegated(segs[elem[0]], elem[0] == i))
+		}
+		if !listStarted {
+			listVal = v
+			listStarted = true
+		} else if joiner == "&&" {
+			listVal = foldAnd(listVal, v)
+		} else {
+			listVal = foldOr(listVal, v)
+		}
+		elem = nil
+	}
+	joiner := ""
+	for j := i; j < doIdx; j++ {
+		elem = append(elem, j)
+		seps := segs[j].sepsAfter
+		switch {
+		case hasSep(seps, "|"):
+			// pipeline continues
+		case hasSep(seps, "&&"):
+			flushElem(joiner)
+			joiner = "&&"
+		case hasSep(seps, "||"):
+			flushElem(joiner)
+			joiner = "||"
+		default:
+			flushElem(joiner)
+			joiner = ""
+			deciding = listVal
+			if hasSep(seps, "&") {
+				deciding = constTrue // async list exits 0
+			}
+			listVal = constUnknown
+			listStarted = false
+		}
+	}
+	flushElem(joiner)
+	if listStarted {
+		deciding = listVal
+	}
+	unconditional = !until && deciding == constTrue ||
+		until && deciding == constFalse
+	return doIdx, unconditional, true
+}
+
+// blockedSpawnLoop catches an unconditional loop spawning a
 // background job every iteration with no pacing:
 // `while :; do cmd & done`. Input-bounded loops
 // (`while read …; do process "$line" & done`) and paced loops
-// (foreground sleep or wait in the body) stay allowed.
+// (unconditional foreground sleep or wait in the body) stay
+// allowed.
 func blockedSpawnLoop(segs []segmentInfo) bool {
-	for i, seg := range segs {
-		if !constantTrueLoopHeader(seg) {
+	var inDefBody map[int]bool // lazy: sleep inside a def paces nothing
+	for i := range segs {
+		doIdx, unconditional, ok := loopCondition(segs, i)
+		if !ok || !unconditional {
 			continue
 		}
-		// The do segment must immediately follow the header; an
-		// intervening segment is part of the condition list
-		// (`while :; check; do …` exits when check fails).
-		doIdx := i + 1
-		if doIdx >= len(segs) || len(segs[doIdx].toks) == 0 ||
-			segs[doIdx].toks[0] != "do" {
-			continue
+		if inDefBody == nil {
+			inDefBody = map[int]bool{}
+			for j, seg := range segs {
+				if _, compoundKw, isDef := forkBombFuncDef(seg); isDef {
+					for _, k := range functionBodySegs(segs, j, compoundKw) {
+						inDefBody[k] = true
+					}
+				}
+			}
 		}
 		spawns := false
 		paced := false
 		depth := 1
+		var pace pacingContext
+		pace.loopDepth = 1 // credit only at this loop's own level
 		for j := doIdx; j < len(segs); j++ {
 			// Depth by lead keyword, including the do segment
 			// itself when it carries a nested header
 			// ([do,while,read,x]). segmentCommandWord strips
 			// while/until and must not be used here.
-			switch lead := segmentLeadKeyword(segs[j]); {
-			case lead == "while" || lead == "until" ||
-				lead == "for" || lead == "select":
-				depth++
-			case lead == "done":
+			lead := segmentLeadKeyword(segs[j])
+			if lead == "done" {
 				depth--
 				if depth <= 0 {
 					// The loop's own done; `done &`
 					// backgrounds the loop once, it is
 					// not a per-iteration spawn.
-					j = len(segs)
-					continue
+					break
 				}
 			}
+			pace.closeFirst(lead)
 			if hasSep(segs[j].sepsAfter, "&") {
 				spawns = true
 			}
-			if word := segmentCommandWord(segs[j]); (word == "sleep" || word == "wait") &&
-				!segmentBackgrounded(segs, j) {
+			if word := segmentCommandWord(segs[j]); !inDefBody[j] &&
+				pace.loopDepth == 1 && pace.condDepth == 0 &&
+				!hasSep(segs[j].sepsBefore, "&&") &&
+				!hasSep(segs[j].sepsBefore, "||") &&
+				!segmentBackgrounded(segs, j) &&
+				(word == "wait" || word == "sleep" && sleepPaces(segs[j])) {
 				paced = true
 			}
+			switch lead {
+			case "while", "until", "for", "select":
+				depth++
+			}
+			pace.open(lead)
 		}
 		if spawns && !paced {
 			return true
