@@ -65,7 +65,10 @@ teardown (`cmd/orion/rc11_w3_test.go:513`). Most frequent CI test
 failure in the window. Status: OPEN, root cause class known
 (async writer outlives teardown, same class as entry 2), exact
 writer not yet pinned. Revisit: drain/stop the writer before
-cleanup, proven by repeated CI runs, not one green run.
+cleanup, proven by repeated CI runs, not one green run. Local
+occurrence 2026-12-17: S2 full suite (base `f59e8156`, subtest
+`telegram_poll`, same signature) — sole failure in
+3,834 pass / 1 fail / 9 skip; recorded, not rerun to green.
 
 ### 2. `TestRecordMistakeDoesNotBlockOnDelivery` — TempDir cleanup race
 Class: goroutine lifetime / teardown (P2-12). Evidence: CI run 25,
@@ -101,9 +104,18 @@ Package-global registry keyed by baseURL+key-hash;
 ephemeral-port reuse can collide with stale cooldown state.
 Seen historically as `TestFreePoolVisionFilter` and
 `TestFreePoolBoundedAttemptsAndCooldown` failing in-suite and
-passing isolated. Not observed in runs 24–54. Status: OPEN,
-root-caused (registry, not the individual tests); fix is slice
-S2 (per-instance key or harness reset).
+passing isolated. Not observed in runs 24–54. Status:
+CLOSED-PENDING-CI-PROOF by S2 (2026-12-17, base `f59e8156`):
+test-only isolation — `newPoolProvider` keys each test with a
+per-test nonce (`test-fake-key-<t.Name()>`, so same-test sharing
+is preserved but cross-test port/URL reuse cannot collide) and
+registers `t.Cleanup(ClearFreePoolRegistry)`; direct
+constructions got the same cleanup. Seeded-collision pin
+`TestFreePoolTestIsolationSeededCollision` (proof P-a) failed
+before the fix (second subtest inherited cooldown, zero new
+attempts) and passes after; shuffle-seed leg is slice S4. A
+green CI test step at a head containing S2 is still owed before
+this entry closes.
 
 ### 7. SSRF corpus teardown race
 `TestBrowserCorpusAttackSSRFIntercept` historically refused
@@ -171,8 +183,9 @@ part of this run, so load-sensitive entries were not isolated.
 
 ## Skip census
 
-117 `t.Skip` sites in `*_test.go` at `cc795b6f` (grep count,
-sites, not executions). Local S1 run measured 9 skips: the 4
+115 `t.Skip` sites in `*_test.go` at `cc795b6f` (grep count,
+sites, not executions; corrected from 117 per the S1 review P3 —
+114 at `f59e8156` after S0 removed one skip site). Local S1 run measured 9 skips: the 4
 known-skip tests (`TestOllamaSmokeIfAvailable`,
 `TestLiveOllamaAgentE2E`, `TestLiveOllamaMultiTurnE2E`,
 `TestFakeMCPServerProcess`) plus 5 bwrap sandbox tests skipping

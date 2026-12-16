@@ -98,13 +98,24 @@ func freeModel(id string) string {
 	return fmt.Sprintf(`{"id":%q,"context_length":131072,"pricing":{"prompt":"0","completion":"0"},"supported_parameters":["tools","tool_choice"],"architecture":{"input_modalities":["text"]}}`, id)
 }
 
+// newPoolProvider builds a pool provider isolated from every
+// other test (test/CI S2, census entry 6): the API key carries
+// the test name as a nonce, so the registry key (BaseURL +
+// credential hash) can never collide with another test's state
+// even when httptest reuses a closed server's port, while
+// providers built inside one test still share state as
+// production does. Cleanup clears the registry so global
+// usage-line assertions and -count reruns start clean. Do not
+// use from t.Parallel tests (this package has none): the clear
+// is process-global.
 func newPoolProvider(t *testing.T, srv *httptest.Server, fp FreePoolConfig) *freePoolProvider {
 	t.Helper()
+	t.Cleanup(ClearFreePoolRegistry)
 	if !fp.Enabled {
 		fp.Enabled = true
 	}
 	p, err := NewProvider(ProviderConfig{
-		Name: "openrouter", APIKey: "test-fake-key", BaseURL: srv.URL,
+		Name: "openrouter", APIKey: "test-fake-key-" + t.Name(), BaseURL: srv.URL,
 		Model: "vendor/paid-model", FreePool: fp,
 	})
 	if err != nil {
@@ -158,7 +169,7 @@ func TestFreePoolNeverAttemptsPaidOrIneligible(t *testing.T) {
 	fake.mu.Lock()
 	auth := fake.authSeen
 	fake.mu.Unlock()
-	if auth != "Bearer test-fake-key" {
+	if !strings.HasPrefix(auth, "Bearer test-fake-key-") {
 		t.Errorf("catalog Authorization = %q, want the configured key (keyless catalog may omit pricing)", auth)
 	}
 	if rp.Name() != "openrouter" || rp.ModelName() != FreePoolModelName {

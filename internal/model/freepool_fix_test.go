@@ -163,6 +163,7 @@ func TestFreePoolErrorsNeverFailOver(t *testing.T) {
 // a revoked first key must not empty the pool when a later key
 // works.
 func TestFreePoolCatalogRotatesCredentials(t *testing.T) {
+	t.Cleanup(ClearFreePoolRegistry) // S2: direct construction, no helper
 	var mu sync.Mutex
 	var catalogAuth []string
 	mux := http.NewServeMux()
@@ -240,6 +241,7 @@ func TestFreePoolAuthDoesNotPolluteHealth(t *testing.T) {
 // total HTTP requests per call is hard-capped regardless of key
 // count.
 func TestFreePoolRequestBudgetCapsKeyMultiplication(t *testing.T) {
+	t.Cleanup(ClearFreePoolRegistry) // S2: direct construction, no helper
 	var mu sync.Mutex
 	requests := 0
 	mux := http.NewServeMux()
@@ -457,4 +459,39 @@ func TestFreePoolCatalogMalformedDuplicateExcluded(t *testing.T) {
 			}
 		}
 	}
+}
+
+// Test/CI S2 (census entry 6, proof P-a seeded collision): pool
+// tests must not inherit each other's registry state. One server
+// (identical BaseURL, the port-reuse collision shape), two
+// subtests through the helper: the first cools the only model,
+// the second must still attempt it with fresh state. Before S2
+// both subtests shared key+URL, so the second saw all-cooled and
+// made zero attempts.
+func TestFreePoolTestIsolationSeededCollision(t *testing.T) {
+	fake := &fakeFreePool{
+		catalog:    catalogJSON(freeModel("a/m1:free")),
+		chatStatus: map[string]int{"a/m1:free": 429},
+	}
+	srv := httptest.NewServer(fake.handler())
+	defer srv.Close()
+
+	t.Run("first cools the model", func(t *testing.T) {
+		rp := newPoolProvider(t, srv, FreePoolConfig{CooldownSeconds: 300})
+		if _, err := rp.Chat(context.Background(), toolReq()); err == nil {
+			t.Fatal("first Chat succeeded, want 429 error")
+		}
+		if _, chats := fake.calls(); len(chats) != 1 {
+			t.Fatalf("attempts = %v, want exactly 1", chats)
+		}
+	})
+	t.Run("second starts fresh", func(t *testing.T) {
+		rp := newPoolProvider(t, srv, FreePoolConfig{CooldownSeconds: 300})
+		if _, err := rp.Chat(context.Background(), toolReq()); err == nil {
+			t.Fatal("second Chat succeeded, want 429 error")
+		}
+		if _, chats := fake.calls(); len(chats) != 2 {
+			t.Errorf("attempts = %v, want 2 total (second test inherited cooldown state)", chats)
+		}
+	})
 }

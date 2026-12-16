@@ -191,6 +191,7 @@ func TestFreePoolChatOverridePinSurvives(t *testing.T) {
 // config, and a global switch away from the pool clears the
 // registry.
 func TestFreePoolUsageLinesClearedWhenOffOrSwitched(t *testing.T) {
+	t.Cleanup(model.ClearFreePoolRegistry) // S2: registry is process-global
 	mux := http.NewServeMux()
 	mux.HandleFunc("/models", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"data":[{"id":"a/good:free","context_length":131072,"pricing":{"prompt":"0","completion":"0"},"supported_parameters":["tools"]}]}`)
@@ -201,7 +202,7 @@ func TestFreePoolUsageLinesClearedWhenOffOrSwitched(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 	p, err := model.NewProvider(model.ProviderConfig{
-		Name: "openrouter", APIKey: "test-fake-key", BaseURL: srv.URL,
+		Name: "openrouter", APIKey: "test-fake-key-" + t.Name(), BaseURL: srv.URL,
 		Model: "vendor/paid", FreePool: model.FreePoolConfig{Enabled: true},
 	})
 	if err != nil {
