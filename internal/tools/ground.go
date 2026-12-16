@@ -1046,39 +1046,6 @@ func xdotoolReconciled(tree *atspiOutput, titles []string) bool {
 	return len(counts) == 0
 }
 
-// groundSensitiveLabel is the D4 tuple label: "ok" only when
-// (every-window title source, complete-reconciled content,
-// known-unlocked); any weaker tuple that proceeded is
-// "partial". The every-window source is KWin when its list
-// answered, else the X11 xdotool list (xdotoolTitles nil when
-// it did not run or failed — the Wayland union is refusal-only
-// and never credits the label).
-func groundSensitiveLabel(tree *atspiOutput, kwin []kwinWindow, xdotoolTitles []string, lockKnownUnlocked bool) string {
-	// Delegates to the shared union tuple (slice 3) so the
-	// label rule cannot drift between the capture tools.
-	tuple := sensitiveTuple{title: titleNone, content: contentAbsent, lock: lockRankUnknown}
-	if kwin != nil || xdotoolTitles != nil {
-		tuple.title = titleEvery
-	}
-	if tree != nil {
-		tuple.content = contentPresentIncomplete
-		reconciled := false
-		switch {
-		case kwin != nil:
-			reconciled = kwinReconciled(tree, kwin)
-		case xdotoolTitles != nil:
-			reconciled = xdotoolReconciled(tree, xdotoolTitles)
-		}
-		if treeContentComplete(tree) && reconciled {
-			tuple.content = contentCompleteReconciled
-		}
-	}
-	if lockKnownUnlocked {
-		tuple.lock = lockRankKnown
-	}
-	return tuple.label()
-}
-
 // kwinClassCompatible reports whether an AT-SPI app name and a
 // KWin resource class name the same app. Both sides are split
 // into words (on spaces and the separators classes use) and any
@@ -1346,7 +1313,7 @@ func CheckGroundSnapshotGeometry(ctx context.Context, id string, elementID int, 
 			return nil
 		}
 	}
-	return fmt.Errorf("the window holding element %d has moved or resized since the grounding (was %s %dx%d at %d,%d): ground again and use the new snapshot", elementID, bound.App, bound.W, bound.H, bound.X, bound.Y)
+	return fmt.Errorf("the window holding element %d has moved or resized since the grounding (was %s %dx%d at %d,%d): ground again and use the new snapshot", elementID, capAppName(bound.App), bound.W, bound.H, bound.X, bound.Y)
 }
 
 // lookup is the shared validation for validate and
@@ -1709,9 +1676,13 @@ func (t *groundTool) ExecuteResult(ctx context.Context, args json.RawMessage) (T
 			applyWindowOffsets(tree, offsets)
 		},
 		region: a.Region,
-		// Ground skips the refusal-only xdotool check alongside
-		// KWin: KWin saw every window, XWayland included (D8).
-		xdotoolWhenKWin: false,
+		// On X11 the xdotool leg always runs: xdotool is the
+		// title source and optional KWin is supplementary
+		// (correction/minimized/geometry/Sens), never a
+		// replacement (s4 review P2). On Plasma KWin saw every
+		// window, XWayland included, so ground skips the
+		// refusal-only xdotool check there (D8).
+		xdotoolWhenKWin: class == sessionX11,
 		// X11 + KWin-capable desktop: optional KWin leg for
 		// correction/minimized/geometry (pre-union behaviour).
 		kwinOptional: class == sessionX11 && kwinPrecheck(),
@@ -1975,7 +1946,12 @@ func (t *groundTool) ExecuteResult(ctx context.Context, args json.RawMessage) (T
 				continue
 			}
 			w := tree.Windows[wi]
-			elemWindows[i+1] = WindowGeometry{App: capAppName(w.App), X: w.X, Y: w.Y, W: w.W, H: w.H}
+			// Binding app stays raw (s4 review P3): input's
+			// current list carries the raw app and equality is
+			// whole-struct, so a capped binding false-refuses
+			// long/control-char apps. Cap only where echoed
+			// (geometry error, summary gate).
+			elemWindows[i+1] = WindowGeometry{App: w.App, X: w.X, Y: w.Y, W: w.W, H: w.H}
 		}
 	}
 

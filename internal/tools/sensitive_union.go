@@ -119,8 +119,10 @@ func (r sensitiveUnionResult) label() string { return r.tuple.label() }
 // (no content leg — standalone screenshot until slice 5);
 // region is the capture region for content exclusion proofs.
 // xdotoolWhenKWin keeps screenshot's refusal-only xdotool hit
-// check alongside a clean KWin list (D8 matrix screenshot leg;
-// ground skips it — KWin saw XWayland). correctTree, when set,
+// check alongside a clean KWin list (D8 matrix screenshot leg).
+// On X11 the xdotool leg always runs regardless of this flag:
+// xdotool is the X11 title source and optional KWin there is
+// supplementary only (s4 review P2). correctTree, when set,
 // runs on the acquired tree with this run's KWin list before
 // the title/content legs (slice 4): ground applies KWin
 // geometry offsets there, so the Plasma region-exclusion proof
@@ -139,7 +141,10 @@ type sensitiveUnionSources struct {
 	// correction / minimized proof / Sens flags, as it did
 	// pre-union; failure there costs nothing (xdotool is the
 	// X11 every-window source), unlike Plasma where KWin
-	// failure is unavailable. Screenshot never sets it.
+	// failure is unavailable. Success there is supplementary
+	// only: it never supplies the X11 title rank and never
+	// replaces the xdotool leg (s4 review P2). Screenshot
+	// never sets it.
 	kwinOptional    bool
 	region          *region
 	xdotoolWhenKWin bool
@@ -158,7 +163,11 @@ type sensitiveUnionSources struct {
 //     KWin saw every window).
 //   - X11: xdotool list clean => every-window; list failure +
 //     active clean => active-only; active sensitive => hit;
-//     active unavailable => unavailable.
+//     active unavailable => unavailable. The xdotool leg always
+//     runs on X11; optional KWin success there is supplementary
+//     (Sens refusal, correction/minimized/geometry) and neither
+//     supplies title rank nor makes an xdotool failure costless,
+//     so a pre-xdotool/post-KWin-only switch downgrades.
 //   - NonPlasma: xdotool list clean => advisory; list failure +
 //     active clean => active-only; active sensitive => hit;
 //     both silent => none (the normal native-Wayland shape —
@@ -186,7 +195,12 @@ func runSensitiveUnion(ctx context.Context, src sensitiveUnionSources) sensitive
 			// nothing; xdotool below is the title source.
 		} else {
 			res.kwin = wins
-			res.tuple.title = titleEvery
+			if src.class == sessionPlasma {
+				// KWin is the title source only on Plasma. On
+				// X11 (kwinOptional) it is supplementary: the
+				// xdotool leg below sets the title rank.
+				res.tuple.title = titleEvery
+			}
 			for _, w := range wins {
 				// Title-leg exclusion (contract D1): a proven
 				// minimized KWin record, or one whose frame is
@@ -200,7 +214,7 @@ func runSensitiveUnion(ctx context.Context, src sensitiveUnionSources) sensitive
 		}
 	}
 
-	if res.kwin == nil || src.xdotoolWhenKWin {
+	if res.kwin == nil || src.xdotoolWhenKWin || src.class == sessionX11 {
 		titles, err := src.windowTitles(ctx)
 		switch {
 		case err == nil:
@@ -223,9 +237,12 @@ func runSensitiveUnion(ctx context.Context, src sensitiveUnionSources) sensitive
 		case ctx.Err() != nil:
 			res.cancelled = true
 			return res
-		case res.kwin != nil:
-			// KWin verified every window, XWayland included;
-			// xdotool adds nothing.
+		case res.kwin != nil && src.class == sessionPlasma:
+			// Plasma only: KWin verified every window,
+			// XWayland included; xdotool adds nothing. On X11
+			// an xdotool failure falls through to the active
+			// fallback below (D8 X11 matrix) even when
+			// optional KWin answered clean.
 		default:
 			active, aerr := src.activeWindow(ctx)
 			switch {

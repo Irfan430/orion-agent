@@ -605,3 +605,199 @@ func TestScreenshotNoVisionDenialDeletesFinal(t *testing.T) {
 		}
 	}
 }
+
+// --- s4 review fix-forward (r197 FAIL P2x1 P3x2) ---
+
+// scap4X11KWinEnv is the reviewer probe shape: X11 session
+// (DISPLAY set, no Wayland) with a stripped desktop env, so
+// kwinPrecheck is true and the optional KWin leg answers clean.
+// xdotool remains the X11 title source (D8): KWin is
+// supplementary (Sens/correction/minimized/geometry) and must
+// never replace the xdotool leg or its title rank.
+func scap4X11KWinEnv(t *testing.T) *fakeGroundEnv {
+	t.Helper()
+	env := newFakeGroundEnv(t) // DISPLAY=:1, WAYLAND="", desktop=""
+	env.kwinOK = true
+	env.kwin = kwinFirefoxJSON()
+	return env
+}
+
+func TestGroundX11OptionalKWinCleanXdotoolSensitivePreRefuses(t *testing.T) {
+	// P2 pre: KWin clean + xdotool sensitive + tree clean must
+	// refuse before capture, 0 captures, no snapshot.
+	resetGroundSnapshots()
+	env := scap4X11KWinEnv(t)
+	env.tool.shot.windowTitles = func(ctx context.Context) ([]string, error) {
+		return []string{"Example — Mozilla Firefox", "Bitwarden — Vault"}, nil
+	}
+	res, err := env.tool.ExecuteResult(context.Background(), json.RawMessage(`{}`))
+	if err == nil {
+		t.Fatalf("X11 KWin-clean xdotool-sensitive = nil (images %d), want pre-capture denial", len(res.Images))
+	}
+	var terr *ToolError
+	if !errors.As(err, &terr) || terr.Kind != "denied" {
+		t.Errorf("error = %v, want denied ToolError", err)
+	}
+	if strings.Contains(err.Error(), "Bitwarden") {
+		t.Errorf("refusal leaks title: %v", err)
+	}
+	if env.captures != 0 {
+		t.Errorf("captures = %d, want 0 (refused pre-capture)", env.captures)
+	}
+	if len(res.Images) != 0 || len(groundSnapshots.snapshots) != 0 {
+		t.Errorf("denial returned %d image(s), %d snapshot(s), want 0/0", len(res.Images), len(groundSnapshots.snapshots))
+	}
+}
+
+func TestGroundX11OptionalKWinCleanXdotoolSensitivePostDiscards(t *testing.T) {
+	// P2 post: sensitive xdotool-only window appears during
+	// capture while optional KWin stays clean on both legs:
+	// discard + delete, exactly 1 capture, no snapshot.
+	resetGroundSnapshots()
+	env := scap4X11KWinEnv(t)
+	calls := 0
+	env.tool.shot.windowTitles = func(ctx context.Context) ([]string, error) {
+		calls++
+		if calls == 1 {
+			return []string{"Example — Mozilla Firefox", "Kate — notes.txt"}, nil
+		}
+		return []string{"Example — Mozilla Firefox", "Bitwarden — Vault"}, nil
+	}
+	res, err := env.tool.ExecuteResult(context.Background(), json.RawMessage(`{}`))
+	scap4Discard(t, env, res, err, "denied", "Bitwarden")
+	if calls != 2 {
+		t.Errorf("xdotool calls = %d, want 2 (pre+post legs always run on X11)", calls)
+	}
+}
+
+func TestGroundX11OptionalKWinPostXdotoolFailureDowngrades(t *testing.T) {
+	// P2 source switch: pre xdotool clean (every-window), post
+	// xdotool fails while KWin stays clean and active answers
+	// clean. Title rank is xdotool-sourced on X11, so this is
+	// every -> active-only: a downgrade discard, never masked
+	// behind KWin's equal-looking rank.
+	resetGroundSnapshots()
+	env := scap4X11KWinEnv(t)
+	calls := 0
+	env.tool.shot.windowTitles = func(ctx context.Context) ([]string, error) {
+		calls++
+		if calls == 1 {
+			return []string{"Example — Mozilla Firefox", "Kate — notes.txt"}, nil
+		}
+		return nil, errors.New("fake xdotool post failure")
+	}
+	res, err := env.tool.ExecuteResult(context.Background(), json.RawMessage(`{}`))
+	scap4Discard(t, env, res, err, "denied", "")
+	if calls != 2 {
+		t.Errorf("xdotool calls = %d, want 2 (pre+post legs always run on X11)", calls)
+	}
+}
+
+func TestGroundX11OptionalKWinXdotoolCleanInnocent(t *testing.T) {
+	// Innocent: optional KWin clean + xdotool clean both legs
+	// proceeds labelled ok (xdotool every-window + reconciled
+	// tree + known-unlocked), xdotool consulted pre and post,
+	// snapshot registered, inner file kept.
+	resetGroundSnapshots()
+	env := scap4X11KWinEnv(t)
+	calls := 0
+	env.tool.shot.windowTitles = func(ctx context.Context) ([]string, error) {
+		calls++
+		return []string{"Example — Mozilla Firefox", "Kate — notes.txt"}, nil
+	}
+	res := env.call(t, `{}`)
+	if len(res.Images) != 1 {
+		t.Fatalf("innocent X11 KWin+xdotool clean: %d images, want 1", len(res.Images))
+	}
+	if got := groundSensitiveCheck(t, res); got != "ok" {
+		t.Errorf("sensitive_check = %q, want ok", got)
+	}
+	if calls != 2 {
+		t.Errorf("xdotool calls = %d, want 2 (pre+post)", calls)
+	}
+	if len(groundSnapshots.snapshots) != 1 {
+		t.Errorf("snapshots = %d, want 1", len(groundSnapshots.snapshots))
+	}
+	if files := scap4Files(t, env); len(files) != 1 {
+		t.Errorf("files = %v, want inner capture kept", files)
+	}
+}
+
+func TestDeleteCaptureFilesSymlinkedStagedRootPreserved(t *testing.T) {
+	// P3-1: Pictures/orion-screenshots is a symlink to
+	// Documents; deleting through it must preserve
+	// Documents/keep.txt and note the cleanup.
+	home := t.TempDir()
+	keep := scap4WriteFile(t, filepath.Join(home, "Documents", "keep.txt"))
+	if err := os.MkdirAll(filepath.Join(home, "Pictures"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(home, "Documents"),
+		filepath.Join(home, "Pictures", "orion-screenshots")); err != nil {
+		t.Fatal(err)
+	}
+	media := filepath.Join(home, "Pictures", "orion-screenshots", "keep.txt")
+	note := deleteCaptureFiles(
+		func() (string, error) { return home, nil }, os.Remove, "", media)
+	if !strings.Contains(note, "cleanup") || !strings.Contains(note, media) {
+		t.Errorf("note = %q, want cleanup note naming preserved %s", note, media)
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Errorf("symlinked staged root: %s was deleted: %v", keep, err)
+	}
+}
+
+func TestDeleteCaptureFilesSymlinkedFinalRootPreserved(t *testing.T) {
+	// P3-1, final root: .orion/screenshots symlinked outside
+	// must preserve the target file and note the cleanup.
+	home := t.TempDir()
+	keep := scap4WriteFile(t, filepath.Join(home, "Documents", "keep.txt"))
+	if err := os.MkdirAll(filepath.Join(home, ".orion"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(home, "Documents"),
+		filepath.Join(home, ".orion", "screenshots")); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(home, ".orion", "screenshots", "keep.txt")
+	note := deleteCaptureFiles(
+		func() (string, error) { return home, nil }, os.Remove, file, "")
+	if !strings.Contains(note, "cleanup") || !strings.Contains(note, file) {
+		t.Errorf("note = %q, want cleanup note naming preserved %s", note, file)
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Errorf("symlinked final root: %s was deleted: %v", keep, err)
+	}
+}
+
+func TestGroundLongAppGeometryBindingRawApp(t *testing.T) {
+	// P3-2: app over the 60-rune summary cap (plus a control
+	// char) grounds fine and the unmoved window, named by its
+	// raw app as input builds current geometries, passes the
+	// binding; a moved window still refuses, with the app
+	// capped/control-stripped in the error echo.
+	resetGroundSnapshots()
+	env := newFakeGroundEnv(t)
+	longApp := strings.Repeat("A", 80)
+	rawApp := longApp + "\x01B"
+	env.helper = strings.Replace(groundTreeJSON(), `"app": "Firefox"`,
+		`"app": "`+longApp+`\u0001B"`, 1)
+	res := env.call(t, `{}`)
+	s := parseGroundSummary(t, res)
+	if len(s.Elements) == 0 {
+		t.Fatal("no elements in summary")
+	}
+	id := s.Elements[0].ID
+	unmoved := []WindowGeometry{{App: rawApp, X: 0, Y: 0, W: 1920, H: 1080}}
+	if err := CheckGroundSnapshotGeometry(context.Background(), s.SnapshotID, id, unmoved); err != nil {
+		t.Errorf("unmoved long-app window check = %v, want nil", err)
+	}
+	moved := []WindowGeometry{{App: rawApp, X: 100, Y: 0, W: 1920, H: 1080}}
+	err := CheckGroundSnapshotGeometry(context.Background(), s.SnapshotID, id, moved)
+	if err == nil || !strings.Contains(err.Error(), "moved or resized") {
+		t.Fatalf("moved long-app window check = %v, want moved-or-resized refusal", err)
+	}
+	if strings.ContainsRune(err.Error(), '\x01') || strings.Contains(err.Error(), longApp) {
+		t.Errorf("geometry error echoes raw app: %q", err.Error())
+	}
+}

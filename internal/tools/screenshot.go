@@ -521,7 +521,10 @@ func deleteCaptureFiles(homeDir func() (string, error), remove func(string) erro
 }
 
 // deleteAllowlistedCapture deletes path only when it is a
-// regular, non-symlink file canonicalising under root.
+// regular, non-symlink file canonicalising under a root that is
+// not itself a symlink (s4 review P3: EvalSymlinks(root) alone
+// would make a symlinked root's outside target "inside" by
+// construction; mirrors stageForUser's staging-dir refusal).
 func deleteAllowlistedCapture(path, root string, remove func(string) error) string {
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -532,6 +535,9 @@ func deleteAllowlistedCapture(path, root string, remove func(string) error) stri
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return fmt.Sprintf("cleanup: %s is not a regular file and was preserved", path)
+	}
+	if rinfo, rerr := os.Lstat(root); rerr != nil || rinfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Sprintf("cleanup: %s is outside the deletion allowlist (deletion root %s is a symlink or cannot be inspected) and was preserved", path, root)
 	}
 	canon, err := filepath.EvalSymlinks(path)
 	if err != nil {
