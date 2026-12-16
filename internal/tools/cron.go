@@ -1643,36 +1643,49 @@ func SetCronScheduleRuleStore(reg *Registry, store *permissions.RuleStore) {
 //
 // Effective-rule filter: a tool warns only when its EFFECTIVE
 // rule for this chat — the rule the gate itself would consult —
-// is an allow. The store resolves per-chat first, global second
-// (LookupForChat): a per-chat DENY shadowing a legacy global
-// ALLOW means the job is denied via the deny rule, not via the
-// ignored allow, so that tool must NOT warn. Conversely a
-// per-chat ALLOW shadowing a global DENY is effective, so it
-// warns. The filter resolves over the List() snapshot rather than
+// is an allow. The store combines deny-wins (F-25,
+// permissions.CombineRuleActions): a deny in either scope — a
+// per-chat DENY over a legacy global ALLOW, or a global DENY
+// over a per-chat ALLOW — means the job is denied via the deny
+// rule, not via the ignored allow, so that tool must NOT warn.
+// The filter resolves over the List() snapshot rather than
 // calling LookupForChat per tool: LookupForChat logs (once per
-// tool) when a legacy global rule falls back, and this warning
+// tool) when a legacy global rule decides, and this warning
 // path is read-only — it must not consume that first-use log or
-// mutate the store's warned state. The resolution is identical:
-// List() entries carry already-normalised tool names, and the
-// per-chat-wins / global-fallback order is LookupForChat's.
+// mutate the store's warned state. The resolution is identical
+// by construction: both call CombineRuleActions, and List()
+// entries carry already-normalised tool names.
 func (t *cronScheduleTool) unattendedAllowWarning(chatID int64) []string {
 	if t.rules == nil {
 		return nil
 	}
-	// Effective rule per tool for this chat: the chat's own rule
-	// wins; a legacy global rule (chat 0) applies only when the
-	// chat holds no rule of its own. Order-independent: a
-	// per-chat entry always overwrites, a global entry only
-	// fills a gap.
-	effective := map[string]permissions.Action{}
+	// Effective rule per tool for this chat: deny-wins combine
+	// of the chat's own rule and the legacy global (chat 0)
+	// rule, exactly as LookupForChat resolves it.
+	type scopes struct {
+		perChat, global       permissions.Action
+		hasPerChat, hasGlobal bool
+	}
+	byTool := map[string]*scopes{}
 	for _, rule := range t.rules.List() {
 		if rule.ChatID != chatID && rule.ChatID != 0 {
 			continue
 		}
+		s := byTool[rule.Tool]
+		if s == nil {
+			s = &scopes{}
+			byTool[rule.Tool] = s
+		}
 		if rule.ChatID == chatID {
-			effective[rule.Tool] = rule.Action
-		} else if _, ok := effective[rule.Tool]; !ok {
-			effective[rule.Tool] = rule.Action
+			s.perChat, s.hasPerChat = rule.Action, true
+		} else {
+			s.global, s.hasGlobal = rule.Action, true
+		}
+	}
+	effective := map[string]permissions.Action{}
+	for tool, s := range byTool {
+		if action, ok := permissions.CombineRuleActions(s.perChat, s.hasPerChat, s.global, s.hasGlobal); ok {
+			effective[tool] = action
 		}
 	}
 	var warned []string

@@ -49,8 +49,9 @@
 //
 // Scope: the gate applies to Telegram-driven turns (approval
 // cards) and to local CLI runs (`orion run` / `orion chat`, audit
-// F-03: terminal prompt, --yes auto-approve for scripts, non-TTY
-// stdin fail-closed). A nil *Gate means "no gate installed" —
+// F-03, and `orion tools exec`, F-26: terminal prompt, --yes
+// auto-approve for scripts, non-TTY stdin fail-closed). A nil
+// *Gate means "no gate installed" —
 // core.Agent runs ungated; that is now only a hand-built/test
 // configuration, not an entrypoint's.
 package permissions
@@ -1515,7 +1516,8 @@ func (g *Gate) Timeout() time.Duration {
 //     never applies here (F-A16-3 — per-chat isolation at the
 //     permission layer, matching the history/model/budget layers);
 //     a legacy global rule, written before rules were per-chat,
-//     still applies to every chat. In an UNATTENDED (scheduled)
+//     still applies to every chat, combining deny-wins with the
+//     chat's own rule (F-25). In an UNATTENDED (scheduled)
 //     turn (F-C3) an allow rule is IGNORED — nobody is present,
 //     so a standing "always allow" must never auto-run a
 //     destructive or network tool at 3am; a deny rule still
@@ -1824,8 +1826,10 @@ func (g *Gate) resolvedOutcome(pr *pendingRequest) (pendingResult, bool) {
 // re-check below) and reports whether the call may run. The rule
 // is persisted for chatID only (F-A16-3): an "always allow" tapped
 // in one chat must never approve the tool in another chat. A
-// chatID of 0 (no chat in the turn's context) falls back to a
-// global rule, the pre-rc22 behaviour.
+// chatID of 0 (no chat in the turn's context) persists NOTHING
+// (F-25): the answer approves this call only — minting a fresh
+// legacy global rule from a chatless turn would apply it to every
+// chat, the exact scope leak per-chat rules exist to prevent.
 func (g *Gate) applyResult(tool, args string, chatID int64, res pendingResult) (bool, string, string) {
 	// Fold first (F-A22-6): applyResult is also reached with the
 	// tool name as Check received it, so the denylist re-check
@@ -1852,10 +1856,14 @@ func (g *Gate) applyResult(tool, args string, chatID int64, res pendingResult) (
 		// rules anyway).
 		if *res.persist == ActionAllow && g.callNeedsFreshApproval(tool, args) {
 			res.persist = nil
-		} else if chatID != 0 {
-			_ = g.rules.SetForChat(chatID, tool, *res.persist)
+		} else if chatID == 0 {
+			// F-25: a chatless turn's Always/Never is
+			// approve-once — never a new global rule.
+			// Clearing persist also keeps the recorded
+			// source honest (prompt, not prompt-always).
+			res.persist = nil
 		} else {
-			_ = g.rules.Set(tool, *res.persist)
+			_ = g.rules.SetForChat(chatID, tool, *res.persist)
 		}
 	}
 	source := "prompt"
@@ -2015,7 +2023,7 @@ func (g *Gate) Resolve(id string, approved bool, persist *Action) bool {
 		// here — live cards are recorded by the Check wrapper
 		// and must not be recorded twice.
 		source := "restored"
-		if persist != nil && !restoredBrowserAllow {
+		if persist != nil && !restoredBrowserAllow && req.ChatID != 0 {
 			if *persist == ActionAllow {
 				source = "restored-always"
 			} else {
@@ -2027,17 +2035,14 @@ func (g *Gate) Resolve(id string, approved bool, persist *Action) bool {
 			Approved: approved, Source: source,
 		})
 	}
-	if restored && persist != nil && !restoredBrowserAllow && g.rules != nil {
+	if restored && persist != nil && !restoredBrowserAllow && g.rules != nil && req.ChatID != 0 {
 		// No Check is waiting to applyResult a restored card, so
 		// an Always/Never tap persists its rule here. The rule is
 		// per-tool/per-chat only; the denylist still guards every
 		// future call in Check, so this cannot approve a
-		// denylisted command.
-		if req.ChatID != 0 {
-			_ = g.rules.SetForChat(req.ChatID, req.Tool, *persist)
-		} else {
-			_ = g.rules.Set(req.Tool, *persist)
-		}
+		// denylisted command. A chatID-0 card persists nothing
+		// (F-25: never mint a new global rule).
+		_ = g.rules.SetForChat(req.ChatID, req.Tool, *persist)
 	}
 	select {
 	case pr.ch <- res:

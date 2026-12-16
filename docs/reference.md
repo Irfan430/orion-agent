@@ -12,7 +12,7 @@
 | `orion config show / set-provider / set-model` | Inspect and change config |
 | `orion sandbox on|off|status` | Show or set the shell_exec sandbox (default on when bwrap is available, warn-and-run off when missing; explicit choice saved to config, restart oriond to apply) |
 | `orion status` | Provider, tools, memory, skills, Telegram status |
-| `orion tools` / `orion tools exec <name> '<json>'` | List / run a tool |
+| `orion tools` / `orion tools exec [--yes] <name> '<json>'` | List / run a tool (same approval gate as `run`: destructive/network tools prompt, `--yes` auto-approves, non-TTY stdin denies; every exec audit-logged) |
 | `orion memory list/add/get/search` | Long-term facts |
 | `orion skills` / `orion skills search <q>` | Loaded skills with source (`~/.orion/skills/*.md`; curated builtin defaults are seeded there on first run and never overwrite user edits or deletions) |
 | `orion subagent run "brief"` | Run a brief as a managed child agent |

@@ -195,11 +195,12 @@ func TestCronScheduleNoWarningWhenPerChatDenyShadowsGlobalAllow(t *testing.T) {
 	}
 }
 
-func TestCronScheduleWarnsWhenPerChatAllowShadowsGlobalDeny(t *testing.T) {
-	// The reverse precedence: a per-chat ALLOW shadowing a
-	// global DENY is the effective rule, so the scheduled turn
-	// ignores it and the tool must warn — the deny underneath
-	// must not suppress the warning.
+func TestCronScheduleNoWarningWhenGlobalDenyOverridesPerChatAllow(t *testing.T) {
+	// F-25 deny-wins: a global DENY overrides a per-chat ALLOW,
+	// so the effective rule is deny — the job is denied via the
+	// deny rule, not via an ignored allow, and the always-allow
+	// warning must NOT name the tool. (Before F-25 the per-chat
+	// allow shadowed the global deny and this warned.)
 	store := NewPlanningStore("")
 	rules := permissions.NewRuleStore("")
 	if err := rules.SetForChat(0, "shell_exec", permissions.ActionDeny); err != nil {
@@ -208,16 +209,23 @@ func TestCronScheduleWarnsWhenPerChatAllowShadowsGlobalDeny(t *testing.T) {
 	if err := rules.SetForChat(111, "shell_exec", permissions.ActionAllow); err != nil {
 		t.Fatal(err)
 	}
+	// Control: an unshadowed per-chat allow still warns.
+	if err := rules.SetForChat(111, "web_fetch", permissions.ActionAllow); err != nil {
+		t.Fatal(err)
+	}
 	tool := &cronScheduleTool{store: store, rules: rules}
 	note := cronScheduleNote(t, tool, cronChatCtx(111, 111), "0 9 * * 1-5", "morning brief")
-	if !strings.Contains(note, "Warning: this chat has persisted") || !strings.Contains(note, "shell_exec") {
-		t.Errorf("schedule note = %q, want a Warning naming shell_exec (per-chat allow is effective over the global deny)", note)
+	if !strings.Contains(note, "Warning: this chat has persisted") || !strings.Contains(note, "web_fetch") {
+		t.Errorf("schedule note = %q, want an always-allow Warning naming web_fetch (unshadowed per-chat allow)", note)
+	}
+	if strings.Contains(note, "shell_exec") {
+		t.Errorf("schedule note = %q, want no mention of shell_exec (global deny overrides the per-chat allow)", note)
 	}
 	if got := mustCronList(t, &cronListTool{store: store}, cronChatCtx(111, 111)); got.Count != 1 {
 		t.Fatalf("list after warned schedule = %d jobs, want 1 (warn, do not refuse)", got.Count)
 	}
-	if action, ok := rules.LookupForChat(111, "shell_exec"); !ok || action != permissions.ActionAllow {
-		t.Errorf("LookupForChat(shell_exec) = %q/%v, want allow/true (warning must not change the effective rule)", action, ok)
+	if action, ok := rules.LookupForChat(111, "shell_exec"); !ok || action != permissions.ActionDeny {
+		t.Errorf("LookupForChat(shell_exec) = %q/%v, want deny/true (deny-wins effective rule)", action, ok)
 	}
 }
 

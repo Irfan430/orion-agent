@@ -39,8 +39,11 @@ import (
 // so they load as global rules and keep applying everywhere rather
 // than being silently dropped. Every rule written by rc22 or later
 // is per-chat; the global scope exists only for those legacy
-// entries (and for the pre-existing Lookup/Set API, which other
-// callers use for chat-neutral rules).
+// entries (and for the pre-existing Lookup/Set API, which tests use
+// to seed legacy state — the gate itself never writes a new global
+// rule, F-25). The two scopes combine deny-wins (F-25): a deny in
+// either scope beats an allow in the other, so a per-chat allow can
+// never override a deliberate global deny.
 type RuleStore struct {
 	mu      sync.RWMutex
 	path    string
@@ -165,41 +168,76 @@ func (s *RuleStore) load() error {
 // Lookup returns the standing GLOBAL rule for tool, if one exists.
 // It is the pre-rc22 API: global rules are the legacy scope (a
 // version 1 file, or a rule set through Set). Per-chat checks must
-// use LookupForChat, which consults the chat's own rule first and
-// falls back to this global rule.
+// use LookupForChat, which combines this global rule with the
+// chat's own rule deny-wins (F-25).
 func (s *RuleStore) Lookup(tool string) (Action, bool) {
 	return s.LookupForChat(0, tool)
 }
 
-// LookupForChat returns the standing rule for tool in chatID: the
-// chat's own rule when one exists, otherwise the legacy global
-// rule for the tool (a rule written before rules were per-chat
-// carries no chat, so it still applies — dropping it would silently
-// revoke a decision the user already made). A chat with neither
-// reports no rule, so the gate prompts as before.
+// CombineRuleActions is the ONE deny-wins resolution (F-25)
+// of a per-chat rule and a legacy global rule: a deny in either
+// scope beats an allow in the other; with no deny, an allow in
+// either scope applies; neither scope holding a rule reports
+// ok=false. LookupForChat uses it, and so does the cron
+// schedule warning's List()-snapshot resolution (which must not
+// call LookupForChat — that would consume the warn-once log).
+func CombineRuleActions(perChat Action, hasPerChat bool, global Action, hasGlobal bool) (Action, bool) {
+	switch {
+	case hasPerChat && perChat == ActionDeny:
+		return ActionDeny, true
+	case hasGlobal && global == ActionDeny:
+		return ActionDeny, true
+	case hasPerChat:
+		return perChat, true
+	case hasGlobal:
+		return global, true
+	}
+	return "", false
+}
+
+// LookupForChat returns the standing rule for tool in chatID,
+// combining the chat's own rule with the legacy global rule
+// DENY-WINS (F-25): a deny in either scope beats an allow in the
+// other — a per-chat "always allow" must never override a
+// deliberate global deny, and a per-chat deny likewise beats a
+// legacy global allow. With no deny, an allow in either scope
+// applies (the legacy global allow fallback is kept: a rule
+// written before rules were per-chat carries no chat, so it still
+// applies — dropping it would silently revoke a decision the user
+// already made). A chat with neither reports no rule, so the gate
+// prompts as before. A direct global lookup (chatID 0) is the
+// global scope alone.
 //
-// F-A17-6 migration: a legacy global rule applying to a chat
-// through this fallback logs a warning the FIRST time it is used
-// for each tool (once per tool per store lifetime), naming the
-// tool and the chat, so the owner learns the pre-rc22 rule is
-// still live everywhere and can scope or delete it with the
-// owner-only /rules command. A chat's own rule never warns, and
-// a direct global lookup (chatID 0) never warns — the warning is
-// about the fallback, not the rule itself.
+// F-A17-6 migration: when the legacy global rule decides the
+// outcome for a chat — the fallback, or a global deny overriding
+// a per-chat allow (F-25) — the FIRST such use per tool logs a
+// warning (once per tool per store lifetime), naming the tool
+// and the chat, so the owner learns the pre-rc22 rule is still
+// live everywhere and can scope or delete it with the owner-only
+// /rules command. A chat's own rule deciding alone never warns,
+// and a direct global lookup never warns — the warning is about
+// the global rule reaching into a chat, not the rule itself.
 func (s *RuleStore) LookupForChat(chatID int64, tool string) (Action, bool) {
 	if s == nil {
 		return "", false
 	}
 	tool = NormalizeToolName(tool)
 	s.mu.RLock()
-	if a, ok := s.rules[ruleKey{chatID: chatID, tool: tool}]; ok {
-		s.mu.RUnlock()
-		return a, true
-	}
-	a, ok := s.rules[ruleKey{chatID: 0, tool: tool}]
+	perChat, hasPerChat := s.rules[ruleKey{chatID: chatID, tool: tool}]
+	global, hasGlobal := s.rules[ruleKey{chatID: 0, tool: tool}]
 	s.mu.RUnlock()
-	if !ok || chatID == 0 {
-		return a, ok
+	if chatID == 0 {
+		return global, hasGlobal
+	}
+	// Deny-wins combine (CombineRuleActions, shared with the
+	// cron warning's snapshot resolution so the two cannot
+	// drift). globalDecides marks the outcomes the legacy
+	// global rule is responsible for (fallback, or deny
+	// overriding a per-chat allow) for the warn-once below.
+	action, ok := CombineRuleActions(perChat, hasPerChat, global, hasGlobal)
+	globalDecides := hasGlobal && (!hasPerChat || (global == ActionDeny && perChat != ActionDeny))
+	if !ok || !globalDecides {
+		return action, ok
 	}
 	s.mu.Lock()
 	if s.warnedLegacy == nil {
@@ -211,16 +249,17 @@ func (s *RuleStore) LookupForChat(chatID int64, tool string) (Action, bool) {
 	}
 	s.mu.Unlock()
 	if !warned {
-		log.Printf("permissions: legacy global rule for tool %q (action %q) applied to chat %d — global rules predate per-chat rules and apply to every chat; scope it to one chat or delete it with the owner-only /rules command", tool, a, chatID)
+		log.Printf("permissions: legacy global rule for tool %q (action %q) applied to chat %d — global rules predate per-chat rules and apply to every chat; scope it to one chat or delete it with the owner-only /rules command", tool, global, chatID)
 	}
-	return a, true
+	return action, true
 }
 
 // Set stores a GLOBAL rule and persists it. An invalid action or an empty
 // tool name is an error and stores nothing. This is the pre-rc22
-// API, kept for chat-neutral callers (tests, the core agent loop's
-// fixtures): the gate itself persists per-chat rules through
-// SetForChat. The denylist stays absolute at this layer too: a rule cannot be the way a denylisted
+// API, kept so tests can seed legacy state: no production caller
+// writes a new global rule (F-25 — the gate persists per-chat
+// rules through SetForChat only, and a chatless approval is
+// approve-once). The denylist stays absolute at this layer too: a rule cannot be the way a denylisted
 // command gets approved, and Set refuses an allow rule for a tool
 // whose calls the denylist can block — in practice that is
 // shell_exec, whose individual commands are checked per call in

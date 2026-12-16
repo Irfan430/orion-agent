@@ -1,10 +1,11 @@
 package main
 
-// CLI approval gate wiring (audit F-03): `orion run` and
-// `orion chat` install the same permission gate the Telegram
-// entrypoints run, with a terminal approver instead of approval
-// cards. Destructive and network tools prompt the operator;
-// safe tools run ungated, exactly as on Telegram.
+// CLI approval gate wiring (audit F-03, F-26): `orion run`,
+// `orion chat` and `orion tools exec` install the same
+// permission gate the Telegram entrypoints run, with a terminal
+// approver instead of approval cards. Destructive and network
+// tools prompt the operator; safe tools run ungated, exactly as
+// on Telegram.
 //
 // Modes (the approver is messaging.CLIApprover):
 //   - terminal stdin: prompt on stderr, answer read from the
@@ -65,6 +66,14 @@ type cliGateOptions struct {
 // only in terminal mode so --yes and non-TTY runs never consume
 // stdin they do not need.
 func wireCLIGate(a *app.App, opts cliGateOptions, lines *messaging.CLILines) (*permissions.Gate, error) {
+	return wireCLIGateWith(a.NewCLIPermissionGate, opts, lines)
+}
+
+// wireCLIGateWith is wireCLIGate over any CLI-gate builder:
+// App.NewCLIPermissionGate for run/chat, Local.NewCLIPermissionGate
+// for `tools exec` (F-26 — the provider-free Local has no App).
+// The approver modes are identical on every surface.
+func wireCLIGateWith(build func(permissions.Prompter) (*permissions.Gate, error), opts cliGateOptions, lines *messaging.CLILines) (*permissions.Gate, error) {
 	var approver *messaging.CLIApprover
 	switch {
 	case opts.yes:
@@ -78,7 +87,7 @@ func wireCLIGate(a *app.App, opts cliGateOptions, lines *messaging.CLILines) (*p
 		approver = messaging.NewFailClosedApprover(
 			"stdin is not a terminal, so nobody can approve this call; re-run with --yes to auto-approve gated tools")
 	}
-	gate, err := a.NewCLIPermissionGate(approver.Prompter())
+	gate, err := build(approver.Prompter())
 	if err != nil {
 		return nil, err
 	}

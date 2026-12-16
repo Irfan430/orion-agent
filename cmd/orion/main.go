@@ -263,7 +263,9 @@ Usage:
   orion config set-api-key <provider> -   read the key from stdin (avoids shell history / process list)
   orion status                provider, memory, tools, telegram status
   orion tools                 list tools
-  orion tools exec <name> '<json args>'
+  orion tools exec [--yes] <name> '<json args>'
+                              run one tool (destructive/network tools prompt;
+                               --yes auto-approves, non-TTY stdin denies)
   orion memory list           list remembered facts
   orion memory add <key> <value>
   orion memory get <key>
@@ -901,8 +903,27 @@ Show provider, memory, tools and telegram status. Takes no arguments.
 func toolsUsage() {
 	fmt.Print(`Usage:
   orion tools                          list tools
-  orion tools exec <name> '<json args>'  run one tool with JSON arguments
+  orion tools exec [--yes] <name> '<json args>'
+                                       run one tool with JSON arguments.
+                                       Destructive/network tools prompt for
+                                       approval on the terminal; --yes
+                                       auto-approves them (logged to stderr),
+                                       and without --yes they are denied when
+                                       stdin is not a terminal. Safe tools
+                                       never prompt. The shell denylist
+                                       always applies. Every exec is
+                                       audit-logged (tool + outcome).
 `)
+}
+
+// auditToolsExec records one tools-exec invocation (F-26).
+// Fail-open like the gate's decision recorder: a broken audit
+// log is reported on stderr, never silently swallowed and never
+// wedges the command.
+func auditToolsExec(l *localState, name, outcome string) {
+	if err := l.AuditToolsExec(name, outcome); err != nil {
+		fmt.Fprintf(os.Stderr, "orion: audit: record tools exec %q (%s) failed: %v\n", name, outcome, err)
+	}
 }
 
 func cmdTools(ctx context.Context, args []string) error {
@@ -919,12 +940,22 @@ func cmdTools(ctx context.Context, args []string) error {
 	if len(args) > 0 && !isExec {
 		return fmt.Errorf("tools: unknown subcommand %q (try: exec)", args[0])
 	}
+	// F-26: `tools exec [--yes] <name> ['<json>']` — --yes is the
+	// same script auto-approve run/chat take; without it gated
+	// tools prompt on a terminal and are denied on non-TTY stdin.
+	yes := false
+	execArgs := args
 	if isExec {
-		if len(args) < 2 {
-			return fmt.Errorf("tools exec: usage: orion tools exec <name> '<json args>'")
+		execArgs = args[1:]
+		if len(execArgs) > 0 && execArgs[0] == "--yes" {
+			yes = true
+			execArgs = execArgs[1:]
 		}
-		if len(args) > 3 {
-			return fmt.Errorf("tools exec: takes at most one JSON argument (got %q)", strings.Join(args[3:], " "))
+		if len(execArgs) < 1 {
+			return fmt.Errorf("tools exec: usage: orion tools exec [--yes] <name> '<json args>'")
+		}
+		if len(execArgs) > 2 {
+			return fmt.Errorf("tools exec: takes at most one JSON argument (got %q)", strings.Join(execArgs[2:], " "))
 		}
 	}
 	l, err := buildLocal()
@@ -933,15 +964,55 @@ func cmdTools(ctx context.Context, args []string) error {
 	}
 	defer l.Close()
 	if isExec {
-		name := args[1]
+		name := execArgs[0]
 		raw := json.RawMessage("{}")
-		if len(args) >= 3 {
-			raw = json.RawMessage(args[2])
+		if len(execArgs) >= 2 {
+			raw = json.RawMessage(execArgs[1])
 		}
-		out, err := l.Tools.Execute(ctx, name, raw)
+		// Unknown tool / malformed JSON fail with today's
+		// messages BEFORE any prompt: nobody should be asked to
+		// approve a call that cannot run. Schema validation
+		// still happens in the registry, after approval.
+		if _, ok := l.Tools.Get(name); !ok {
+			return fmt.Errorf("tools exec: unknown tool %q", name)
+		}
+		if !json.Valid(raw) || !strings.HasPrefix(strings.TrimSpace(string(raw)), "{") {
+			return fmt.Errorf("tools exec: invalid JSON arguments (want a JSON object, e.g. '{\"expression\":\"2+2\"}')")
+		}
+		// F-26 gate parity: the same CLI gate as run/chat (no
+		// standing rules, denylist absolute even under --yes,
+		// safe tools ungated, MCP tools gated as network).
+		// Hooks are deliberately NOT wired here — gate parity
+		// only, per the security-seams plan.
+		gateOpts := cliGateOptions{yes: yes, terminal: cliGateIsTerminal(), stdin: cliGateStdin, stderr: os.Stderr}
+		gate, err := wireCLIGateWith(l.NewCLIPermissionGate, gateOpts, nil)
 		if err != nil {
 			return err
 		}
+		if permissions.Classify(name) != permissions.ClassSafe {
+			if notice := cliGateNotice(gateOpts); notice != "" {
+				fmt.Fprint(os.Stderr, notice)
+			}
+		}
+		switch permissions.NormalizeToolName(name) {
+		case "shell_exec", "code_exec", "launch":
+			if w := l.Config.SandboxDisabledWarning(); w != "" {
+				fmt.Fprintf(os.Stderr, "orion: %s\n", w)
+			}
+		}
+		approved, reason, approvedCtx := gate.Check(ctx, name, string(raw))
+		if !approved {
+			auditToolsExec(l, name, "denied")
+			return fmt.Errorf("tools exec: %s", reason)
+		}
+		// approvedCtx carries the bound egress identity for an
+		// approved detected form; Execute must run with it.
+		out, err := l.Tools.Execute(approvedCtx, name, raw)
+		if err != nil {
+			auditToolsExec(l, name, "error")
+			return err
+		}
+		auditToolsExec(l, name, "executed")
 		fmt.Println(out)
 		return nil
 	}

@@ -649,6 +649,14 @@ type Local struct {
 	// (rc9); nil when no MCP servers are configured. Closed by
 	// Local.Close.
 	MCP *mcp.Manager
+	// Logger is the local logger (stderr + error-log tee), retained
+	// so the CLI gate (F-26) reports through it like the App path.
+	Logger *log.Logger
+	// Audit is the hash-chained audit log, opened LAZILY by
+	// NewCLIPermissionGate (`orion tools exec`, F-26) — nil until
+	// then, so read-only local commands (config/status/tools list)
+	// never create audit files as a side effect.
+	Audit *security.AuditLog
 	// errLog is the M-F8 error log tee'd from the local logger;
 	// closed by Local.Close. Nil when disabled/unopenable.
 	errLog *errlog.Log
@@ -980,7 +988,7 @@ func BuildLocal(path string) (built *Local, buildErr error) {
 	} else if err := registry.Register(skillTool); err != nil {
 		return nil, fmt.Errorf("app: register skill tool: %w", err)
 	}
-	return &Local{Config: cfg, Tools: registry, Memory: mem, Skills: skillReg, MCP: mcpMgr, errLog: el}, nil
+	return &Local{Config: cfg, Tools: registry, Memory: mem, Skills: skillReg, MCP: mcpMgr, Logger: logger, errLog: el}, nil
 }
 
 // wireMCP starts the MCP servers configured in <dataDir>/mcp.json
@@ -1316,7 +1324,8 @@ func (a *App) NewPermissionGate(prompter permissions.Prompter) (*permissions.Gat
 }
 
 // NewCLIPermissionGate builds the permission gate for the local
-// CLI entrypoints (`orion run`, `orion chat` — audit F-03). It
+// CLI entrypoints (`orion run`, `orion chat` — audit F-03;
+// `orion tools exec` via Local.NewCLIPermissionGate — F-26). It
 // shares the Telegram constructor's audit recorder, logger and
 // install step, but deliberately carries NO rule store and NO
 // pending-card store:
@@ -1341,6 +1350,77 @@ func (a *App) NewCLIPermissionGate(prompter permissions.Prompter) (*permissions.
 	return a.newPermissionGate(prompter, false)
 }
 
+// buildCLIGate is the one CLI-gate construction core shared by
+// App.NewCLIPermissionGate (run/chat) and
+// Local.NewCLIPermissionGate (tools exec, F-26), so the two
+// surfaces cannot drift: no rule store, no pending-card store,
+// access mode + egress identity resolver from config, tool
+// classes from the registry (MCP mcp__* tools classify
+// ClassNetwork by prefix), decision recorder into the audit log
+// when one is open.
+func buildCLIGate(cfg *config.Config, registry *tools.Registry, audit *security.AuditLog, logger *log.Logger, prompter permissions.Prompter) *permissions.Gate {
+	gate := permissions.NewGate(nil, prompter)
+	gate.SetAccessMode(cfg.AccessMode)
+	// Egress slice 4 (D5): script forms resolve/hash/scan at gate
+	// time in the tools layer (sandbox view owner) so the card
+	// binds the exact bytes and the exec seam can re-check them.
+	gate.SetIdentityResolver(tools.NewEgressIdentityResolver(cfg.Sandbox, cfg.AccessMode))
+	if registry != nil {
+		gate.SetToolClasses(registry.ToolClasses())
+	}
+	// M-G5: every approval decision lands in the hash-chained
+	// audit log (tool, decision, source, chat — never arguments).
+	if audit != nil {
+		gate.SetDecisionRecorder(auditDecisionRecorder(audit, logger))
+	}
+	gate.SetLogger(logger)
+	return gate
+}
+
+// NewCLIPermissionGate builds the CLI permission gate for
+// `orion tools exec` (F-26) on the provider-free Local: the same
+// gate shape as run/chat (buildCLIGate), so a gated tool prompts
+// on the terminal, auto-approves only under an explicit --yes
+// (the caller's prompter decides), and is denied fail-closed on
+// a non-TTY stdin — a script invoking the binary can no longer
+// run file_write/shell_exec/MCP ungated. The audit log is opened
+// lazily here (best-effort, logged, never blocking — Build's
+// policy) so read-only local commands stay side-effect-free;
+// AuditToolsExec then records each invocation. There is no
+// spawn carder: subagent_spawn through tools exec has no role
+// executor in the Local and prompts with the generic summary.
+func (l *Local) NewCLIPermissionGate(prompter permissions.Prompter) (*permissions.Gate, error) {
+	if l == nil || l.Config == nil {
+		return nil, errors.New("app: NewCLIPermissionGate called on uninitialised Local (nil Config)")
+	}
+	if l.Audit == nil && l.Config.DataDir != "" {
+		audit, err := security.NewAuditLog(filepath.Join(l.Config.DataDir, "audit.jsonl"))
+		if err != nil {
+			if l.Logger != nil {
+				l.Logger.Printf("audit: disabled (%v)", err)
+			}
+		} else {
+			l.Audit = audit
+		}
+	}
+	return buildCLIGate(l.Config, l.Tools, l.Audit, l.Logger, prompter), nil
+}
+
+// AuditToolsExec records one `orion tools exec` invocation in
+// the hash-chained audit log (F-26): tool + outcome only, never
+// arguments. Gated decisions are ALSO recorded by the gate's
+// decision recorder; this entry is what covers safe tools (no
+// approval decision happens) and ties the outcome to the exec.
+// A nil audit log (open failed, already logged) is a no-op.
+func (l *Local) AuditToolsExec(tool, outcome string) error {
+	if l == nil || l.Audit == nil {
+		return nil
+	}
+	detail := fmt.Sprintf("tool=%s outcome=%s", permissions.NormalizeToolName(tool), outcome)
+	_, err := l.Audit.Append("system", "tools_exec", detail)
+	return err
+}
+
 // newPermissionGate is the shared gate constructor. telegram=true
 // is the daemon shape (persisted per-chat rules, pending-card
 // store, cron rule warning); telegram=false is the CLI shape
@@ -1350,16 +1430,27 @@ func (a *App) newPermissionGate(prompter permissions.Prompter, telegram bool) (*
 	if a == nil || a.Config == nil {
 		return nil, errors.New("app: NewPermissionGate called on uninitialised App (nil Config)")
 	}
-	var ruleStore *permissions.RuleStore
-	if telegram {
-		rulePath := ""
-		if a.Config.DataDir != "" {
-			rulePath = filepath.Join(a.Config.DataDir, "permissions.json")
-		}
-		ruleStore = permissions.NewRuleStore(rulePath)
-		if err := ruleStore.LoadError(); err != nil && a.Logger != nil {
-			a.Logger.Printf("permissions: file unusable, starting with no rules: %v", err)
-		}
+	if !telegram {
+		// CLI shape: the shared buildCLIGate core (also used by
+		// Local for `tools exec`, F-26), plus the App-only spawn
+		// carder and install step.
+		gate := buildCLIGate(a.Config, a.Tools, a.Audit, a.Logger, prompter)
+		// S6a: a subagent_spawn that names a role gets the
+		// resolved role card (tools, scopes, budget, model,
+		// shell/sandbox flags) and — when the role can do
+		// destructive work — prompts every time and never
+		// honours/persists an "always allow" rule.
+		gate.SetSpawnCarder(a.spawnCard)
+		a.SetPermissionGate(gate)
+		return gate, nil
+	}
+	rulePath := ""
+	if a.Config.DataDir != "" {
+		rulePath = filepath.Join(a.Config.DataDir, "permissions.json")
+	}
+	ruleStore := permissions.NewRuleStore(rulePath)
+	if err := ruleStore.LoadError(); err != nil && a.Logger != nil {
+		a.Logger.Printf("permissions: file unusable, starting with no rules: %v", err)
 	}
 	gate := permissions.NewGate(ruleStore, prompter)
 	gate.SetAccessMode(a.Config.AccessMode)
@@ -1367,16 +1458,8 @@ func (a *App) newPermissionGate(prompter permissions.Prompter, telegram bool) (*
 	// time in the tools layer (sandbox view owner) so the card
 	// binds the exact bytes and the exec seam can re-check them.
 	gate.SetIdentityResolver(tools.NewEgressIdentityResolver(a.Config.Sandbox, a.Config.AccessMode))
-	if !telegram && a.Tools != nil {
-		gate.SetToolClasses(a.Tools.ToolClasses())
-	}
-	// S6a: a subagent_spawn that names a role gets the resolved role
-	// card (tools, scopes, budget, model, shell/sandbox flags) and —
-	// when the role can do destructive work — prompts every time and
-	// never honours/persists an "always allow" rule.
-	if a != nil {
-		gate.SetSpawnCarder(a.spawnCard)
-	}
+	// S6a spawn carder: see the CLI branch above.
+	gate.SetSpawnCarder(a.spawnCard)
 	// M-G5: every approval decision lands in the hash-chained
 	// audit log (tool, decision, source, chat — never arguments),
 	// so `orion audit approvals` can list recent decisions and
