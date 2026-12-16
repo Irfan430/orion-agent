@@ -107,7 +107,7 @@ func TestGroundPlasmaKWinVerifiedSkipsXdotool(t *testing.T) {
 	resetGroundSnapshots()
 	env := groundWaylandEnv(t, "KDE")
 	env.kwinOK = true
-	env.kwin = kwinFirefoxJSON()
+	env.kwin = kwinReconciledJSON()
 	called := false
 	env.tool.shot.windowTitles = func(ctx context.Context) ([]string, error) {
 		called = true

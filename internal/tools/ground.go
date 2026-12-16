@@ -242,11 +242,23 @@ const (
 	// (F-M2R-17 data minimisation): the model needs a label to
 	// tell elements apart, not a full document title or message
 	// subject — accessible names can carry content. Names over
-	// the cap are cut to 59 runes + "…". The AT-SPI helper
-	// enforces the same cap, so the bound holds even if the Go
-	// filter is bypassed.
+	// the cap are cut to 59 runes + "…". The AT-SPI helper caps
+	// at 256 chars in-process (contract D5.4, so credential
+	// markers past char 60 are seen); the summary cap here is
+	// runes and is what leaves the process.
 	groundMaxNameRunes = 60
 )
+
+// capElementName applies the summary name cap (59 runes + "…"
+// over groundMaxNameRunes). Shared by the filter and input's
+// role+name comparisons, which must normalise fresh raw names
+// through the same cap snapshot names went through (D5.4).
+func capElementName(name string) string {
+	if runes := []rune(name); len(runes) > groundMaxNameRunes {
+		return string(runes[:groundMaxNameRunes-1]) + "…"
+	}
+	return name
+}
 
 // defaultInteractiveRoles is the default `roles` filter: roles a
 // user can act on. Headings, frames, panels and document text are
@@ -463,6 +475,28 @@ type atspiOutput struct {
 	// summary must say how many elements were kept on a missing
 	// signal instead of a verified one.
 	ShowingUnknown int `json:"showing_unknown,omitempty"`
+	// Completeness signals (sensitive-capture slice 2, contract
+	// D5): presence-required pointer fields — absent means the
+	// helper did not report completeness, so the content check
+	// is present-incomplete and the label caps at "partial",
+	// never silently complete. Production cannot skew (the
+	// helper is embedded and rewritten when it differs); only
+	// canned/old output can omit them.
+	WalkIncomplete             *int                  `json:"walk_incomplete"`
+	DepthPruned                *int                  `json:"depth_pruned"`
+	NoExtents                  *int                  `json:"no_extents"`
+	NoExtentsSensitive         *[]noExtentsSensitive `json:"no_extents_sensitive"`
+	NoExtentsTruncatedEditable *int                  `json:"no_extents_truncated_editable"`
+}
+
+// noExtentsSensitive is one credential node the helper could
+// classify (role/name/SHOWING read) but not place (no extents):
+// category + window index + showing only, never a name
+// (F-M2R-15). Win nil / Showing nil are the unknown signals.
+type noExtentsSensitive struct {
+	Category string `json:"category"`
+	Win      *int   `json:"win"`
+	Showing  *bool  `json:"showing,omitempty"`
 }
 
 type atspiWindow struct {
@@ -504,6 +538,11 @@ type atspiElement struct {
 	// element. False means hidden: the element stays in the tree
 	// (closed popups keep their nodes) but is not on screen.
 	Showing *bool `json:"showing,omitempty"`
+	// NameTruncated is true when the helper cut the name at its
+	// 256-char cap (contract D5.4): a truncated editable name
+	// with no one-time-code marker in the kept prefix is an
+	// unchecked editable — content present-incomplete.
+	NameTruncated bool `json:"name_truncated,omitempty"`
 	// Focused is the AT-SPI FOCUSED state reported by the helper
 	// (F-A23W2-9 follow-up): the element that holds keyboard
 	// focus, read by the post-click element re-check. Nil means
@@ -628,17 +667,33 @@ type kwinCandidate struct {
 // (F-M2R-15): the KWin helper reports none.
 func matchKWinCandidates(w atspiWindow, kwin []kwinWindow) []kwinCandidate {
 	var matches []kwinCandidate
-	for _, kw := range kwin {
-		if !kwinClassCompatible(w.App, kw.Class) {
-			continue
-		}
+	for _, i := range matchKWinCandidateIndexes(w, kwin) {
+		kw := kwin[i]
 		if w.W == kw.FG[2] && w.H == kw.FG[3] {
 			matches = append(matches, kwinCandidate{kw, [2]int{kw.FG[0] - w.X, kw.FG[1] - w.Y}})
-		} else if w.W == kw.CG[2] && w.H == kw.CG[3] {
+		} else {
 			matches = append(matches, kwinCandidate{kw, [2]int{kw.CG[0] - w.X, kw.CG[1] - w.Y}})
 		}
 	}
 	return matches
+}
+
+// matchKWinCandidateIndexes is matchKWinCandidates by KWin list
+// index: reconciliation (contract D4) needs the bijection, not
+// just candidate values, so two identical KWin records stay two
+// distinct claims.
+func matchKWinCandidateIndexes(w atspiWindow, kwin []kwinWindow) []int {
+	var indexes []int
+	for i, kw := range kwin {
+		if !kwinClassCompatible(w.App, kw.Class) {
+			continue
+		}
+		if (w.W == kw.FG[2] && w.H == kw.FG[3]) ||
+			(w.W == kw.CG[2] && w.H == kw.CG[3]) {
+			indexes = append(indexes, i)
+		}
+	}
+	return indexes
 }
 
 // matchKWinVisible returns the VISIBLE candidates for one AT-SPI
@@ -763,7 +818,163 @@ func groundSensitiveContentCategory(tree *atspiOutput, kwin []kwinWindow, reg *r
 		}
 		category = se.category
 	}
+	// No-extents sensitive nodes (contract D5.3 cells): the
+	// helper classified the node but could not place it, so no
+	// region disjointness can ever be proven — refusal unless
+	// SHOWING=false (closed popup) or the window is proven
+	// minimized. An unknown category string is never echoed:
+	// it refuses coarsely as a sign-in form (fail closed).
+	if tree.NoExtentsSensitive != nil {
+		for _, ne := range *tree.NoExtentsSensitive {
+			if ne.Showing != nil && !*ne.Showing {
+				continue
+			}
+			if ne.Win != nil && *ne.Win >= 0 && *ne.Win < len(tree.Windows) &&
+				minimized[*ne.Win] {
+				continue
+			}
+			cat := ne.Category
+			if cat != "sign-in form" &&
+				cat != "one-time-code / second-factor dialog" {
+				cat = "sign-in form"
+			}
+			if cat == "sign-in form" {
+				return cat
+			}
+			category = cat
+		}
+	}
 	return category
+}
+
+// treeContentComplete reports whether the content check ran on
+// a complete tree (contract D4/D5): present, not truncated
+// (top-level or per-window), every D5 completeness signal
+// present and clean, no sensitive no-extents nodes, no
+// truncated editable name without a marker in the kept prefix,
+// and every element validly placed. The non-sensitive
+// no_extents count alone does not cap (D5.3: count only — a
+// window whose own extents failed already bumped
+// walk_incomplete). SHOWING-unknown elements do not cap: their
+// roles/names were read and sensitive unknowns refuse above.
+func treeContentComplete(tree *atspiOutput) bool {
+	if tree == nil || tree.Truncated {
+		return false
+	}
+	if tree.WalkIncomplete == nil || *tree.WalkIncomplete != 0 ||
+		tree.DepthPruned == nil || *tree.DepthPruned != 0 ||
+		tree.NoExtents == nil ||
+		tree.NoExtentsSensitive == nil || len(*tree.NoExtentsSensitive) != 0 ||
+		tree.NoExtentsTruncatedEditable == nil ||
+		*tree.NoExtentsTruncatedEditable != 0 {
+		return false
+	}
+	for _, w := range tree.Windows {
+		if w.Truncated {
+			return false
+		}
+	}
+	for _, el := range tree.Elements {
+		if el.Win == nil || *el.Win < 0 || *el.Win >= len(tree.Windows) {
+			return false
+		}
+		role := strings.ToLower(strings.TrimSpace(el.Role))
+		if el.NameTruncated && (role == "text" || role == "entry") &&
+			!otpFieldName(el.Name) {
+			return false
+		}
+	}
+	return true
+}
+
+// kwinReconciled reports D4 window accounting on Plasma: counts
+// equal and a bijection under the class+size candidate rule —
+// every AT-SPI window has exactly one KWin candidate, every
+// KWin window is claimed exactly once, each matched geometry
+// (FG first, then CG) is valid (w>1, h>1) and the AT-SPI window
+// box is valid. Accounting, not identity proof (contract
+// identity residual): class+size can pair different windows.
+func kwinReconciled(tree *atspiOutput, kwin []kwinWindow) bool {
+	if tree == nil || len(tree.Windows) != len(kwin) {
+		return false
+	}
+	claimed := make([]bool, len(kwin))
+	for _, w := range tree.Windows {
+		if w.X < 0 || w.Y < 0 || w.W <= 1 || w.H <= 1 {
+			return false
+		}
+		indexes := matchKWinCandidateIndexes(w, kwin)
+		if len(indexes) != 1 || claimed[indexes[0]] {
+			return false
+		}
+		claimed[indexes[0]] = true
+		kw := kwin[indexes[0]]
+		matched := kw.CG
+		if w.W == kw.FG[2] && w.H == kw.FG[3] {
+			matched = kw.FG
+		}
+		if matched[2] <= 1 || matched[3] <= 1 {
+			return false
+		}
+	}
+	return true
+}
+
+// xdotoolReconciled reports D4 window accounting on X11: exact
+// trimmed-title multiset equality between xdotool and the
+// AT-SPI windows, no duplicate title on either side (duplicates
+// cannot unique-match), no empty AT-SPI title (xdotool drops
+// empty names, so such a window is unaccounted), and no AT-SPI
+// title at the helper's 200-char cap (truncation makes equality
+// unprovable). Titles are compared in-process only, never
+// logged. Accounting, not identity proof (identity residual).
+func xdotoolReconciled(tree *atspiOutput, titles []string) bool {
+	if tree == nil || len(tree.Windows) != len(titles) {
+		return false
+	}
+	counts := make(map[string]int, len(titles))
+	for _, title := range titles {
+		trimmed := strings.TrimSpace(title)
+		counts[trimmed]++
+		if counts[trimmed] > 1 {
+			return false
+		}
+	}
+	for _, w := range tree.Windows {
+		trimmed := strings.TrimSpace(w.Title)
+		if trimmed == "" || len([]rune(w.Title)) >= 200 {
+			return false
+		}
+		if counts[trimmed] != 1 {
+			return false
+		}
+		delete(counts, trimmed)
+	}
+	return len(counts) == 0
+}
+
+// groundSensitiveLabel is the D4 tuple label: "ok" only when
+// (every-window title source, complete-reconciled content,
+// known-unlocked); any weaker tuple that proceeded is
+// "partial". The every-window source is KWin when its list
+// answered, else the X11 xdotool list (xdotoolTitles nil when
+// it did not run or failed — the Wayland union is refusal-only
+// and never credits the label).
+func groundSensitiveLabel(tree *atspiOutput, kwin []kwinWindow, xdotoolTitles []string, lockKnownUnlocked bool) string {
+	if !lockKnownUnlocked || !treeContentComplete(tree) {
+		return "partial"
+	}
+	switch {
+	case kwin != nil:
+		if kwinReconciled(tree, kwin) {
+			return "ok"
+		}
+	case xdotoolTitles != nil:
+		if xdotoolReconciled(tree, xdotoolTitles) {
+			return "ok"
+		}
+	}
+	return "partial"
 }
 
 // kwinClassCompatible reports whether an AT-SPI app name and a
@@ -1299,8 +1510,11 @@ func (t *groundTool) ExecuteResult(ctx context.Context, args json.RawMessage) (T
 	// screenshot tool (loginctl LockedHint via shot.screenLocked).
 	// When the lock state cannot be determined (checked == false)
 	// the grounding proceeds, and a locked screen surfaces as a
-	// spectacle failure instead — never a silent capture.
-	if locked, _ := t.shot.screenLocked(ctx); locked {
+	// spectacle failure instead — never a silent capture. The
+	// checked flag feeds the D4 tuple: lock-unknown caps the
+	// label at "partial".
+	locked, lockChecked := t.shot.screenLocked(ctx)
+	if locked {
 		return failed("the screen is locked (or the display is off): unlock it and ask again — I will not retry on my own")
 	}
 
@@ -1389,6 +1603,7 @@ func (t *groundTool) ExecuteResult(ctx context.Context, args json.RawMessage) (T
 	// partial, and with no tree either the fail-closed gate
 	// below refuses — no source verified anything.
 	xdotoolChecked := false
+	var xdotoolTitles []string // X11 only: D4 reconciliation input
 	if os.Getenv("DISPLAY") != "" && kwin == nil {
 		titles, terr := t.shot.windowTitles(ctx)
 		if terr != nil {
@@ -1404,6 +1619,10 @@ func (t *groundTool) ExecuteResult(ctx context.Context, args json.RawMessage) (T
 		} else {
 			if x11Session {
 				xdotoolChecked = true
+				xdotoolTitles = titles
+				if xdotoolTitles == nil {
+					xdotoolTitles = []string{}
+				}
 			}
 			if hit := FindSensitiveTitle(titles); hit != "" {
 				return denied("this screen shows a %s: I will not capture, ground or describe it", SensitiveTitleCategory(hit))
@@ -1531,22 +1750,18 @@ func (t *groundTool) ExecuteResult(ctx context.Context, args json.RawMessage) (T
 		return denied("cannot verify no sensitive window is visible (no accessibility tree and no KWin window list): I will not capture blind")
 	}
 
-	// The honest sensitive_check label (P2-3, rounds 3–4): "ok"
-	// only when a source that sees every window verified AND
-	// the AT-SPI tree was checked — KWin on Wayland, xdotool
-	// on X11 (xdotoolChecked is X11-only credit; the Wayland
-	// xdotool union is refusal-only). A skipped/failed
-	// enumerator where it is not required (known non-Plasma,
-	// xdotool failure on X11), or a missing tree, is
-	// "partial": the capture proceeds under
-	// the documented partial policy but never claims a
+	// The honest sensitive_check label (P2-3; contract D4 tuple
+	// since sensitive-capture slice 2): "ok" only when the tuple
+	// is (every-window title source, complete-reconciled
+	// content, known-unlocked) — see groundSensitiveLabel. Any
+	// weaker tuple that proceeded (skipped/failed enumerator
+	// where not required, missing/incomplete tree, unreconciled
+	// windows, lock unknown) is "partial": the capture proceeds
+	// under the documented partial policy but never claims a
 	// verification that did not happen. The label rides the
 	// verified mark into the embedded capture and the ground
 	// summary alike.
-	sensitiveCheck := "partial"
-	if tree != nil && (kwin != nil || xdotoolChecked) {
-		sensitiveCheck = "ok"
-	}
+	sensitiveCheck := groundSensitiveLabel(tree, kwin, xdotoolTitles, lockChecked)
 
 	// Capture with the M1 screenshot tool at full resolution
 	// (max_width 1920, scale 1.0): image pixels must BE screen
@@ -2361,9 +2576,7 @@ func filterGroundElements(tree *atspiOutput, roleSet map[string]bool, region *re
 		// not the full accessible name — long names can carry
 		// document titles or message text. Over the cap, cut to
 		// 59 runes + "…" (runes, never bytes: no split UTF-8).
-		if runes := []rune(el.Name); len(runes) > groundMaxNameRunes {
-			el.Name = string(runes[:groundMaxNameRunes-1]) + "…"
-		}
+		el.Name = capElementName(el.Name)
 		// Duplicate listing (F-M2R-36): the same control can be
 		// reported twice (frame double-report — e.g. CSD buttons
 		// at y≈20 and y≈29, or a launcher listed twice with the

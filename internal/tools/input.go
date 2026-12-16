@@ -1949,7 +1949,10 @@ func (t *inputTool) revalidateSnapshotElement(ctx context.Context, snapshotID st
 	var moved *atspiElement // same role+name, centre elsewhere
 	for i := range fresh {
 		el := &fresh[i]
-		if el.Role != want.Role || el.Name != want.Name {
+		// Names through the summary cap (D5.4), as everywhere
+		// role+name identity is compared.
+		if el.Role != want.Role ||
+			capElementName(el.Name) != capElementName(want.Name) {
 			continue
 		}
 		cx, cy := el.X+el.W/2, el.Y+el.H/2
@@ -2281,7 +2284,8 @@ func elementProvesMiss(pre *preClickElementState, post []atspiElement, at cursor
 // moved as the click's own effect — so it does not match.
 func findTarget(post []atspiElement, want atspiElement, at cursorPos) (atspiElement, bool) {
 	for _, el := range post {
-		if el.Role != want.Role || el.Name != want.Name {
+		if el.Role != want.Role ||
+			capElementName(el.Name) != capElementName(want.Name) {
 			continue
 		}
 		if !withinTolerance(cursorPos{X: el.X + el.W/2, Y: el.Y + el.H/2}, at.X, at.Y) {
@@ -2313,9 +2317,13 @@ func sameBox(a, b atspiElement) bool {
 }
 
 // sameElement reports whether two elements are the same
-// control: same role+name and the same box.
+// control: same role+name and the same box. Names compare
+// through the 60-rune summary cap (contract D5.4): snapshot
+// names are capped, fresh raw-view names reach 256 chars.
 func sameElement(a, b atspiElement) bool {
-	return a.Role == b.Role && a.Name == b.Name && sameBox(a, b)
+	return a.Role == b.Role &&
+		capElementName(a.Name) == capElementName(b.Name) &&
+		sameBox(a, b)
 }
 
 // hasSameBox reports whether the view holds an element with

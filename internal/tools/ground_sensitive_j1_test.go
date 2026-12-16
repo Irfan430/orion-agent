@@ -110,12 +110,13 @@ func TestGroundWaylandKnownNonPlasmaPartial(t *testing.T) {
 }
 
 func TestGroundWaylandKWinCleanTreeReportsOK(t *testing.T) {
-	// KWin verified every window AND the AT-SPI tree is clean:
-	// "ok" is honest.
+	// KWin verified every window AND the AT-SPI tree is clean
+	// and complete, and the two account for the same windows
+	// (D4 reconciliation): "ok" is honest.
 	resetGroundSnapshots()
 	env := groundWaylandEnv(t, "KDE")
 	env.kwinOK = true
-	env.kwin = kwinFirefoxJSON()
+	env.kwin = kwinReconciledJSON()
 	res := env.call(t, `{}`)
 	if got := groundSensitiveCheck(t, res); got != "ok" {
 		t.Errorf("sensitive_check = %q, want ok (KWin + AT-SPI verified)", got)
@@ -142,13 +143,17 @@ func TestGroundWaylandKWinCleanNoTreeReportsPartial(t *testing.T) {
 
 func TestGroundX11KWinSkippedXdotoolAndTreeReportsOK(t *testing.T) {
 	// X11 (M-J1 fix round 3): KWin is skipped, but xdotool sees
-	// every X11 window and the AT-SPI tree is clean — both
-	// sources verified, so "ok" is honest.
+	// every X11 window and the AT-SPI tree is clean and
+	// complete, titles reconciling exactly (D4) — "ok" is
+	// honest.
 	resetGroundSnapshots()
 	env := newFakeGroundEnv(t)
 	t.Setenv("WAYLAND_DISPLAY", "")
 	t.Setenv("XDG_SESSION_TYPE", "x11")
 	t.Setenv("XDG_CURRENT_DESKTOP", "KDE")
+	env.tool.shot.windowTitles = func(ctx context.Context) ([]string, error) {
+		return []string{"Example — Mozilla Firefox", "Kate — notes.txt"}, nil
+	}
 	res := env.call(t, `{}`)
 	if env.kwinCalled {
 		t.Errorf("KWin helper ran on X11 — pre-check must skip it")

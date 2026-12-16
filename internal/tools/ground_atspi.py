@@ -3,7 +3,10 @@
 
 Walks the AT-SPI desktop tree and prints one JSON document:
 {"windows": [...], "elements": [...], "focused_window": {...},
- "walked_nodes": N, "truncated": bool}.
+ "walked_nodes": N, "truncated": bool,
+ "walk_incomplete": N, "depth_pruned": N, "no_extents": N,
+ "no_extents_sensitive": [...],
+ "no_extents_truncated_editable": N}.
 
 Reads ONLY name / role / screen extents / state (SHOWING, FOCUSED).
 It NEVER reads text content or values — there is no get_text_iface
@@ -30,14 +33,27 @@ shares always sum to exactly MAX_NODES, so the total bound is
 unchanged. A window that hits its share stops early and reports
 "truncated": true (per window and top-level), so the caller can
 disclose the truncation instead of silently listing a partial
-desktop. Depth pruning (depth > MAX_DEPTH) is NOT truncation —
-it is the design's depth bound, and is not reported as such.
+desktop. Depth pruning (depth > MAX_DEPTH) is reported as
+"depth_pruned" (sensitive-capture D5): a pruned subtree could
+hide a credential form, so the caller caps its label.
+
+Completeness signals (contract D5, counts only, never names):
+every silent skip that could hide a node/window/role/name bumps
+"walk_incomplete"; nodes without extents bump "no_extents" and
+are still classified — a credential node among them is listed
+in "no_extents_sensitive" (category + win + showing only), and
+a truncated editable name with no one-time-code marker in the
+kept prefix bumps "no_extents_truncated_editable". Element
+names are capped at 256 chars ("name_truncated" when cut) so a
+marker past char 60 is visible to the caller; the caller's
+summary cap (60 runes) is what leaves the process.
 
 Model: ~/workspace/orion-verification/computer-use-m2/design/
 probe-firefox.py (bounded walk, name/role/extents only), generalised
 from "Firefox only" to "every app's every window".
 """
 import json
+import re
 import sys
 import time
 
@@ -47,6 +63,39 @@ from gi.repository import Atspi
 
 MAX_DEPTH = int(sys.argv[1]) if len(sys.argv) > 1 else 12
 MAX_NODES = int(sys.argv[2]) if len(sys.argv) > 2 else 1000
+
+# Name cap in characters (the Go summary cap is 60 runes).
+NAME_CAP = 256
+
+# One-time-code name markers: mirror of Go otpFieldName
+# (computeruse.go) — phrases as substrings, "otp"/"2fa" as
+# whole words only, so "Hotpot" is not an OTP field.
+OTP_PHRASES = ("one-time", "one time", "verification code",
+               "authentication code", "authenticator code")
+
+
+def otp_field_name(name):
+    lower = name.strip().lower()
+    if not lower:
+        return False
+    for phrase in OTP_PHRASES:
+        if phrase in lower:
+            return True
+    words = re.split(r"[^0-9a-z]+", lower)
+    return "otp" in words or "2fa" in words
+
+
+def sensitive_category(role, capped_name):
+    """Credential category for a node, or None. Classification
+    runs on the kept (capped) name, mirroring the Go element
+    path: a marker past the cap is the truncated-editable
+    signal, not a classification the caller cannot reproduce."""
+    r = role.strip().lower()
+    if r == "password text":
+        return "sign-in form"
+    if r in ("text", "entry") and otp_field_name(capped_name):
+        return "one-time-code / second-factor dialog"
+    return None
 
 
 def try_twice(fn):
@@ -77,6 +126,11 @@ def extents(acc):
 def main():
     Atspi.init()
     showing_unknown = [0]
+    walk_incomplete = [0]
+    depth_pruned = [0]
+    no_extents = [0]
+    no_extents_sensitive = []
+    no_extents_truncated_editable = [0]
     elements = []
 
     def walk(acc, depth, win_idx, budget, count):
@@ -87,80 +141,110 @@ def main():
         if count[0] >= budget:
             return True
         if depth > MAX_DEPTH:
+            depth_pruned[0] += 1
             return False
         count[0] += 1
         try:
             name = acc.get_name() or ""
         except Exception:
+            walk_incomplete[0] += 1
             name = ""
         try:
             role = acc.get_role_name() or ""
         except Exception:
+            walk_incomplete[0] += 1
             role = ""
         box = extents(acc)
-        if box is not None:
-            # SHOWING distinguishes elements that are actually on
-            # screen from hidden-popup elements that stay in the
-            # AT-SPI tree after the popup closes (calendar days,
-            # session buttons). Without this the 60-element default
-            # cap is exhausted by hidden plasmashell elements and
-            # the focused app's elements never reach the provider
-            # (live 2026-11-15 20:26: 60/60 listed were hidden
-            # plasmashell, Firefox's "Sign in" absent). The Go side
-            # skips showing=false; a missing key (state query
-            # failed) is kept, never dropped.
-            # FOCUSED comes from the SAME state-set query (one
-            # D-Bus call, no extra cost) and is what the
-            # post-click element re-check reads (F-A23W2-9
-            # follow-up): which control took focus from the press.
-            # A missing key means the query failed, same as
-            # SHOWING — the element is never treated as focused.
-            # The window frame itself also reports FOCUSED when
-            # its window is active; the Go side skips role
-            # "frame" when reading the focused element, since
-            # that flag duplicates the KWin window signal.
-            showing = None
-            focused = None
+        # SHOWING distinguishes elements that are actually on
+        # screen from hidden-popup elements that stay in the
+        # AT-SPI tree after the popup closes (calendar days,
+        # session buttons). Without this the 60-element default
+        # cap is exhausted by hidden plasmashell elements and
+        # the focused app's elements never reach the provider
+        # (live 2026-11-15 20:26: 60/60 listed were hidden
+        # plasmashell, Firefox's "Sign in" absent). The Go side
+        # skips showing=false; a missing key (state query
+        # failed) is kept, never dropped.
+        # FOCUSED comes from the SAME state-set query (one
+        # D-Bus call, no extra cost) and is what the
+        # post-click element re-check reads (F-A23W2-9
+        # follow-up): which control took focus from the press.
+        # A missing key means the query failed, same as
+        # SHOWING — the element is never treated as focused.
+        # The window frame itself also reports FOCUSED when
+        # its window is active; the Go side skips role
+        # "frame" when reading the focused element, since
+        # that flag duplicates the KWin window signal.
+        showing = None
+        focused = None
+        try:
+            ss = acc.get_state_set()
+        except Exception:
+            ss = None
+        if ss is not None:
             try:
-                ss = acc.get_state_set()
+                showing = ss.contains(Atspi.StateType.SHOWING)
             except Exception:
-                ss = None
-            if ss is not None:
-                try:
-                    showing = ss.contains(Atspi.StateType.SHOWING)
-                except Exception:
-                    showing = None
-                try:
-                    focused = ss.contains(Atspi.StateType.FOCUSED)
-                except Exception:
-                    focused = None
-            if showing is None:
-                # F-M2R-21: the state query failed, so the Go side
-                # keeps this element on a missing signal — count
-                # it, so the summary says how many elements were
-                # kept unverified instead of silently disabling
-                # the filter for them.
-                showing_unknown[0] += 1
-            el = {"role": role, "name": name[:60],
+                showing = None
+            try:
+                focused = ss.contains(Atspi.StateType.FOCUSED)
+            except Exception:
+                focused = None
+        if showing is None:
+            # F-M2R-21: the state query failed, so the Go side
+            # keeps this element on a missing signal — count
+            # it, so the summary says how many elements were
+            # kept unverified instead of silently disabling
+            # the filter for them.
+            showing_unknown[0] += 1
+        capped = name[:NAME_CAP]
+        if box is not None:
+            el = {"role": role, "name": capped,
                   "x": box[0], "y": box[1],
                   "w": box[2], "h": box[3], "win": win_idx}
+            if len(name) > NAME_CAP:
+                el["name_truncated"] = True
             if showing is not None:
                 el["showing"] = showing
             if focused is not None:
                 el["focused"] = focused
-            # Name only (the accessible label, e.g. "Password");
-            # never a value — the helper has no way to read one.
+            # Name only (the accessible label, e.g.
+            # "Password"); never a value — the helper has
+            # no way to read one.
             elements.append(el)
+        else:
+            # No extents (contract D5.3): the node cannot be
+            # placed, but role/name/SHOWING were still read,
+            # so a credential node here is reported by
+            # category + window + showing (never its name)
+            # instead of vanishing from the check.
+            no_extents[0] += 1
+            category = sensitive_category(role, capped)
+            if category is not None:
+                entry = {"category": category, "win": win_idx}
+                if showing is not None:
+                    entry["showing"] = showing
+                no_extents_sensitive.append(entry)
+            elif (role.strip().lower() in ("text", "entry")
+                    and showing is not False
+                    and len(name) > NAME_CAP):
+                # Editable name cut at the cap with no marker
+                # in the kept prefix: an unchecked editable.
+                no_extents_truncated_editable[0] += 1
         try:
             n = acc.get_child_count()
         except Exception:
+            walk_incomplete[0] += 1
             return False
         hit = False
         for i in range(n):
             try:
                 child = acc.get_child_at_index(i)
             except Exception:
+                walk_incomplete[0] += 1
                 continue
+            if child is None:
+                walk_incomplete[0] += 1
             if child is not None and walk(child, depth + 1, win_idx,
                                          budget, count):
                 hit = True
@@ -197,40 +281,50 @@ def main():
         try:
             desk = try_twice(lambda: Atspi.get_desktop(d))
         except Exception:
+            walk_incomplete[0] += 1
             continue
         try:
             n_apps = try_twice(desk.get_child_count)
         except Exception:
+            walk_incomplete[0] += 1
             continue
         for i in range(n_apps):
             try:
                 app = desk.get_child_at_index(i)
             except Exception:
+                walk_incomplete[0] += 1
                 continue
             if app is None:
+                walk_incomplete[0] += 1
                 continue
             try:
                 app_name = app.get_name() or ""
             except Exception:
+                walk_incomplete[0] += 1
                 app_name = ""
             try:
                 nw = app.get_child_count()
             except Exception:
+                walk_incomplete[0] += 1
                 nw = 0
             for j in range(nw):
                 try:
                     win = app.get_child_at_index(j)
                 except Exception:
+                    walk_incomplete[0] += 1
                     continue
                 if win is None:
+                    walk_incomplete[0] += 1
                     continue
                 try:
                     title = win.get_name() or ""
                 except Exception:
+                    walk_incomplete[0] += 1
                     title = ""
                 try:
                     wrole = win.get_role_name() or ""
                 except Exception:
+                    walk_incomplete[0] += 1
                     wrole = ""
                 focused = False
                 try:
@@ -239,6 +333,11 @@ def main():
                 except Exception:
                     pass
                 box = extents(win)
+                if box is None:
+                    # The window's own geometry is unproven
+                    # (contract D5.3): its elements' boxes
+                    # cannot be trusted as screen-true.
+                    walk_incomplete[0] += 1
                 windows.append({
                     "title": title[:200], "app": app_name, "role": wrole,
                     "focused": focused,
@@ -301,7 +400,13 @@ def main():
                       "focused_window": focused,
                       "walked_nodes": walked,
                       "truncated": truncated,
-                      "showing_unknown": showing_unknown[0]}))
+                      "showing_unknown": showing_unknown[0],
+                      "walk_incomplete": walk_incomplete[0],
+                      "depth_pruned": depth_pruned[0],
+                      "no_extents": no_extents[0],
+                      "no_extents_sensitive": no_extents_sensitive,
+                      "no_extents_truncated_editable":
+                          no_extents_truncated_editable[0]}))
 
 
 if __name__ == "__main__":

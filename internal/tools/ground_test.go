@@ -64,7 +64,9 @@ func groundTreeJSON() string {
 		{"role": "check box", "name": "", "x": 784, "y": 540, "w": 20, "h": 20, "win": 0},
 		{"role": "combo box", "name": "Language", "x": 100, "y": 100, "w": 120, "h": 30, "win": 0}],
 	"focused_window": {"title": "Example — Mozilla Firefox", "app": "Firefox"},
-	"walked_nodes": 140}`
+	"walked_nodes": 140,
+	"walk_incomplete": 0, "depth_pruned": 0, "no_extents": 0,
+	"no_extents_sensitive": [], "no_extents_truncated_editable": 0}`
 }
 
 // groundLoginTreeJSON is the old default fixture verbatim (the
@@ -86,7 +88,9 @@ func groundLoginTreeJSON() string {
 		{"role": "check box", "name": "", "x": 784, "y": 540, "w": 20, "h": 20},
 		{"role": "combo box", "name": "Language", "x": 100, "y": 100, "w": 120, "h": 30}],
 	"focused_window": {"title": "Sign in to GitHub · GitHub — Mozilla Firefox", "app": "Firefox"},
-	"walked_nodes": 140}`
+	"walked_nodes": 140,
+	"walk_incomplete": 0, "depth_pruned": 0, "no_extents": 0,
+	"no_extents_sensitive": [], "no_extents_truncated_editable": 0}`
 }
 
 func newFakeGroundEnv(t *testing.T) *fakeGroundEnv {
