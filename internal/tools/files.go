@@ -484,25 +484,31 @@ func defaultFileRoots() []string {
 	return roots
 }
 
-// sensitiveDirRels are the tier-1 credential dirs under home
-// (sensitive-dirs contract §4.2: the agent's own config and keys,
-// SSH/GPG, and the cloud/CLI credential stores), as home-relative
-// slash paths. They are never reachable through file tools, even
-// when they sit under an allowed root (e.g. cwd == $HOME). The
-// tier-1 file entries (.netrc etc.) are slice 4, not this list.
-// Whole .docker is denied (D3 default); .orion-keys is the
-// home-relative default only (D7 default).
-var sensitiveDirRels = []string{
+// sensitiveEntryRels are the 14 tier-1 credential entries under
+// home (sensitive-dirs contract §4.2: the agent's own config and
+// keys, SSH/GPG, the cloud/CLI credential stores, and the
+// credential files .netrc/.npmrc/.pypirc/.git-credentials), as
+// home-relative slash paths. They are never reachable through
+// file tools, even when they sit under an allowed root (e.g.
+// cwd == $HOME). Whole .docker is denied (D3 default);
+// .orion-keys is the home-relative default only (D7 default).
+// Matching is home-scoped: ~/workspace/.netrc and ~/proj/.npmrc
+// stay allowed (§7).
+var sensitiveEntryRels = []string{
 	".orion", ".ssh", ".gnupg",
 	".aws", ".kube", ".docker", ".azure", ".orion-keys",
 	".config/gcloud", ".config/gh",
+	".netrc", ".npmrc", ".pypirc", ".git-credentials",
 }
 
 // sensitivePathsFor returns the denied path set for the given home
-// (contract §3.2.1): for each tier-1 dir, the unresolved join plus
-// its longest-existing-ancestor resolved form, consumed by within()
-// exact-or-under — so .config/gcloud denies itself and descendants
-// while .config/gcloudx and .config/other-app stay allowed. The
+// (contract §3.2.1): for each tier-1 entry, the unresolved join
+// plus its longest-existing-ancestor resolved form, consumed by
+// within() exact-or-under — so .config/gcloud denies itself and
+// descendants while .config/gcloudx and .config/other-app stay
+// allowed, and a file entry denies itself plus anything under it
+// (the §3.1 stated superset, e.g. .netrc existing as a directory)
+// but never home itself or a sibling. The
 // resolved form (F2) closes the symlinked-HOME, symlinked-entry,
 // and symlinked-.config spellings, where the resolved candidate
 // would otherwise match no unresolved join. If resolving an entry
@@ -515,8 +521,8 @@ func sensitivePathsFor(home string) []string {
 	if home == "" {
 		return nil
 	}
-	out := make([]string, 0, len(sensitiveDirRels))
-	for _, rel := range sensitiveDirRels {
+	out := make([]string, 0, len(sensitiveEntryRels))
+	for _, rel := range sensitiveEntryRels {
 		join := filepath.Join(home, filepath.FromSlash(rel))
 		out = append(out, join)
 		if resolved, err := resolveSymlinks(join); err == nil && resolved != join {

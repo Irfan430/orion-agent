@@ -425,7 +425,7 @@ func (t *grepTool) Execute(ctx context.Context, args json.RawMessage) (string, e
 }
 
 // inSensitiveDir reports whether path sits inside a tier-1
-// sensitive dir (sensitiveDirRels). Used as defence in depth
+// sensitive entry (sensitiveEntryRels). Used as defence in depth
 // for symlink targets grep resolves itself: the walk root is
 // already outside them, but a target must be checked on its own
 // terms too.

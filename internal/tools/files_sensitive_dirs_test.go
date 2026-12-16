@@ -1,7 +1,6 @@
-// Orion Core — sensitive-dirs Part 2 slice 3 (Nova, Atlas review):
-// C1 file-tools tier-1 dirs + F2 symlinked-home/entry/.config.
-// Contract §3.2.1/§4.2/§5.1-3/§6.1/§7/§8-F2. File entries are
-// slice 4 and deliberately absent here.
+// Orion Core — sensitive-dirs Part 2 slices 3+4 (Nova, Atlas
+// review): C1 file-tools tier-1 dirs + files + F2 symlinked
+// home/entry/.config. Contract §3.1/§3.2.1/§4.2/§5.1-3,4/§6.1/§7/§8-F2.
 package tools
 
 import (
@@ -19,8 +18,11 @@ var tier1DirRels = []string{
 	".config/gcloud", ".config/gh",
 }
 
+// tier1FileRels is the contract §4.2 file set (slice 4).
+var tier1FileRels = []string{".netrc", ".npmrc", ".pypirc", ".git-credentials"}
+
 // seedTier1Home builds a temp HOME with a canary in every tier-1
-// dir plus §7 innocent canaries, and points HOME at it.
+// dir and file plus §7 innocent canaries, and points HOME at it.
 func seedTier1Home(t *testing.T) string {
 	t.Helper()
 	home := t.TempDir()
@@ -29,7 +31,15 @@ func seedTier1Home(t *testing.T) string {
 		writeSeedFile(t, filepath.Join(home, filepath.FromSlash(rel), "canary.txt"),
 			"CANARY_TIER1_"+strings.NewReplacer(".", "_", "/", "_").Replace(rel)+"\n")
 	}
+	for _, rel := range tier1FileRels {
+		writeSeedFile(t, filepath.Join(home, rel),
+			"CANARY_TIER1_FILE_"+strings.NewReplacer(".", "_", "-", "_").Replace(rel)+"\n")
+	}
 	writeSeedFile(t, filepath.Join(home, ".docker", "contexts", "meta.json"), "{}\n")
+	writeSeedFile(t, filepath.Join(home, "workspace", ".netrc"), "CANARY_INNOCENT_WS_NETRC\n")
+	writeSeedFile(t, filepath.Join(home, "proj", ".npmrc"), "CANARY_INNOCENT_PROJ_NPMRC\n")
+	writeSeedFile(t, filepath.Join(home, "proj", ".pypirc"), "CANARY_INNOCENT_PROJ_PYPIRC\n")
+	writeSeedFile(t, filepath.Join(home, ".netrc-backup"), "CANARY_INNOCENT_NETRC_BACKUP\n")
 	writeSeedFile(t, filepath.Join(home, "workspace", "note.txt"), "CANARY_INNOCENT_WORKSPACE\n")
 	writeSeedFile(t, filepath.Join(home, "workspace", ".kube", "config.txt"), "CANARY_INNOCENT_NESTED_KUBE\n")
 	writeSeedFile(t, filepath.Join(home, ".config", "other-app", "settings.txt"), "CANARY_INNOCENT_CONFIG\n")
@@ -183,7 +193,7 @@ func TestConfinePathDanglingTier1EntryFallback(t *testing.T) {
 	}
 }
 
-// S2/S3 + §6.1: grep/glob rooted at HOME skip all 10 tier-1 dirs
+// S2/S3 + §6.1: grep/glob rooted at HOME skip all 14 tier-1 entries (10 dirs + 4 files)
 // (nested gcloud/gh counted once each, .config itself traversed),
 // disclose no canary or entry name, and the protected count is
 // invariant under include/pattern changes (no existence oracle).
@@ -200,8 +210,8 @@ func TestGrepGlobTier1DirsCountPatternInvariant(t *testing.T) {
 		if strings.Contains(out, "CANARY_TIER1_") {
 			t.Errorf("grep include %s leaked tier-1 canary:\n%s", include, out)
 		}
-		if !strings.Contains(out, "[skipped 10 protected path(s) during the search]") {
-			t.Errorf("grep include %s: protected count not 10/invariant:\n%s", include, out)
+		if !strings.Contains(out, "[skipped 14 protected path(s) during the search]") {
+			t.Errorf("grep include %s: protected count not 14/invariant:\n%s", include, out)
 		}
 		if include == "*.txt" {
 			for _, want := range []string{
@@ -215,15 +225,37 @@ func TestGrepGlobTier1DirsCountPatternInvariant(t *testing.T) {
 			}
 		}
 	}
+	// §7 file innocents are not *.txt, so prove them with an
+	// unfiltered grep: same protected count, no tier-1 leak.
+	out, err := grep.Execute(context.Background(), mustJSON(t, map[string]any{
+		"pattern": "CANARY_", "path": home,
+	}))
+	if err != nil {
+		t.Fatalf("grep unfiltered failed: %v", err)
+	}
+	if strings.Contains(out, "CANARY_TIER1_") {
+		t.Errorf("grep unfiltered leaked tier-1 canary:\n%s", out)
+	}
+	if !strings.Contains(out, "[skipped 14 protected path(s) during the search]") {
+		t.Errorf("grep unfiltered: protected count not 14:\n%s", out)
+	}
+	for _, want := range []string{
+		"CANARY_INNOCENT_WS_NETRC", "CANARY_INNOCENT_PROJ_NPMRC",
+		"CANARY_INNOCENT_PROJ_PYPIRC", "CANARY_INNOCENT_NETRC_BACKUP",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("grep innocent canary %s missing:\n%s", want, out)
+		}
+	}
 	glob := &globTool{roots: []string{home}}
-	for _, pattern := range []string{"**/*", "*", ".aws", ".config/gcloud", "*.zzz"} {
+	for _, pattern := range []string{"**/*", "*", ".aws", ".netrc", ".config/gcloud", "*.zzz"} {
 		out, err := glob.Execute(context.Background(), mustJSON(t, map[string]any{
 			"pattern": pattern, "path": home,
 		}))
 		if err != nil {
 			t.Fatalf("glob %s failed: %v", pattern, err)
 		}
-		for _, rel := range tier1DirRels {
+		for _, rel := range append(append([]string{}, tier1DirRels...), tier1FileRels...) {
 			banned := filepath.Join(home, filepath.FromSlash(rel))
 			for _, line := range strings.Split(out, "\n") {
 				if line == banned || line == banned+string(filepath.Separator) ||
@@ -232,8 +264,8 @@ func TestGrepGlobTier1DirsCountPatternInvariant(t *testing.T) {
 				}
 			}
 		}
-		if !strings.Contains(out, "skipped 10 protected path(s) during the search") {
-			t.Errorf("glob %s: protected count not 10/invariant:\n%s", pattern, out)
+		if !strings.Contains(out, "skipped 14 protected path(s) during the search") {
+			t.Errorf("glob %s: protected count not 14/invariant:\n%s", pattern, out)
 		}
 	}
 }
@@ -241,7 +273,7 @@ func TestGrepGlobTier1DirsCountPatternInvariant(t *testing.T) {
 // §6.1 cap invariance over the widened set: glob matches under
 // .aaa exhaust the result cap before any tier-1 dir is reached in
 // walk order; the count-only walk past the cap (P2-1) must still
-// footer all 10, exactly as a disjoint pattern does.
+// footer all 14, exactly as a disjoint pattern does.
 func TestGlobTier1CountInvariantAtResultCap(t *testing.T) {
 	home := seedTier1Home(t)
 	for _, name := range []string{"f1.txt", "f2.txt", "f3.txt", "f4.txt", "f5.txt"} {
@@ -257,7 +289,7 @@ func TestGlobTier1CountInvariantAtResultCap(t *testing.T) {
 	if !strings.Contains(cappedOut, "showing first 2 matches") {
 		t.Errorf("capped note missing:\n%s", cappedOut)
 	}
-	if !strings.Contains(cappedOut, "skipped 10 protected path(s) during the search") {
+	if !strings.Contains(cappedOut, "skipped 14 protected path(s) during the search") {
 		t.Errorf("protected count not invariant at result cap:\n%s", cappedOut)
 	}
 	if strings.Contains(cappedOut, "canary.txt") {
@@ -269,14 +301,14 @@ func TestGlobTier1CountInvariantAtResultCap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("disjoint glob failed: %v", err)
 	}
-	if !strings.Contains(disjointOut, "skipped 10 protected path(s) during the search") {
+	if !strings.Contains(disjointOut, "skipped 14 protected path(s) during the search") {
 		t.Errorf("disjoint pattern protected count differs:\n%s", disjointOut)
 	}
 }
 
 // §3.2.1 plumbing: sensitivePathsFor is parameterised by the
 // passed home (not the process HOME), nil for empty home, carries
-// exactly the tier-1 dir joins (no slice-4 file entries), and a
+// exactly the 14 tier-1 joins (10 dirs + 4 files), and a
 // dangling entry contributes its unresolved join only — never the
 // dangling target.
 func TestSensitivePathsForParameterisedHome(t *testing.T) {
@@ -303,9 +335,12 @@ func TestSensitivePathsForParameterisedHome(t *testing.T) {
 			t.Errorf("sensitivePathsFor(homeA) leaked process-home entry %q: %v", rel, got)
 		}
 	}
-	for _, rel := range []string{".netrc", ".npmrc", ".pypirc", ".git-credentials"} {
-		if contains(filepath.Join(homeA, rel)) {
-			t.Errorf("sensitivePathsFor(homeA) contains slice-4 file entry %q: %v", rel, got)
+	for _, rel := range tier1FileRels {
+		if !contains(filepath.Join(homeA, rel)) {
+			t.Errorf("sensitivePathsFor(homeA) missing file entry %q: %v", rel, got)
+		}
+		if contains(filepath.Join(homeB, rel)) {
+			t.Errorf("sensitivePathsFor(homeA) leaked process-home file entry %q: %v", rel, got)
 		}
 	}
 	target := filepath.Join(t.TempDir(), "missing")
@@ -318,5 +353,103 @@ func TestSensitivePathsForParameterisedHome(t *testing.T) {
 	}
 	if contains(target) {
 		t.Errorf("dangling entry: target leaked into denied set: %v", got)
+	}
+}
+
+// S1 slice 4: confinePath refuses every tier-1 file itself and
+// anything under it (§3.1 exact-or-under superset, e.g. .netrc as
+// a directory), never HOME itself, siblings, or §7 workspace/proj
+// copies. file_list ~ still shows the names (D6).
+func TestConfinePathRefusesTier1Files(t *testing.T) {
+	home := seedTier1Home(t)
+	roots := []string{home}
+	for _, rel := range tier1FileRels {
+		f := filepath.Join(home, rel)
+		for _, p := range []string{f, filepath.Join(f, "child.txt")} {
+			if _, err := confinePath(p, roots); err == nil ||
+				!strings.Contains(err.Error(), "protected directory") {
+				t.Errorf("confinePath(%q): err = %v, want protected-directory refusal", p, err)
+			}
+		}
+	}
+	for _, p := range []string{
+		home,
+		filepath.Join(home, "workspace", ".netrc"),
+		filepath.Join(home, "proj", ".npmrc"),
+		filepath.Join(home, "proj", ".pypirc"),
+		filepath.Join(home, ".netrc-backup"),
+		filepath.Join(home, "workspace", "note.txt"),
+	} {
+		if _, err := confinePath(p, roots); err != nil {
+			t.Errorf("confinePath(%q): err = %v, want allowed", p, err)
+		}
+	}
+	list := &fileListTool{roots: roots}
+	out, err := list.Execute(context.Background(), mustJSON(t, map[string]any{"path": home}))
+	if err != nil {
+		t.Fatalf("file_list ~ failed: %v", err)
+	}
+	for _, rel := range tier1FileRels {
+		if !strings.Contains(out, rel) {
+			t.Errorf("file_list ~ missing name %q (D6 name-only disclosure):\n%s", rel, out)
+		}
+	}
+}
+
+// F2/S1 slice 4: symlinked HOME spellings and a symlinked file
+// entry (target elsewhere) are both refused; a dangling file
+// entry refuses on candidate resolution without widening denial
+// to clean candidates; a not-yet-existing file entry still
+// denies creation at its path.
+func TestConfinePathSymlinkedTier1Files(t *testing.T) {
+	home := seedTier1Home(t)
+	link := filepath.Join(t.TempDir(), "home-link")
+	if err := os.Symlink(home, link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	t.Setenv("HOME", link)
+	roots := []string{home}
+	for _, p := range []string{
+		filepath.Join(link, ".netrc"),
+		filepath.Join(home, ".npmrc"),
+		filepath.Join(link, ".git-credentials"),
+	} {
+		if _, err := confinePath(p, roots); err == nil ||
+			!strings.Contains(err.Error(), "protected directory") {
+			t.Errorf("confinePath(%q): err = %v, want protected-directory refusal", p, err)
+		}
+	}
+	if _, err := confinePath(filepath.Join(link, "workspace", ".netrc"), roots); err != nil {
+		t.Errorf("innocent via symlinked HOME: err = %v, want allowed", err)
+	}
+
+	home2 := t.TempDir()
+	t.Setenv("HOME", home2)
+	outside := filepath.Join(t.TempDir(), "netrc-real")
+	writeSeedFile(t, outside, "CANARY_TIER1_FILE_NETRC\n")
+	writeSeedFile(t, filepath.Join(home2, "workspace", "note.txt"), "CANARY_INNOCENT_WORKSPACE\n")
+	if err := os.Symlink(outside, filepath.Join(home2, ".netrc")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(t.TempDir(), "missing"), filepath.Join(home2, ".npmrc")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	roots2 := []string{home2}
+	for _, p := range []string{filepath.Join(home2, ".netrc"), outside} {
+		if _, err := confinePath(p, roots2); err == nil ||
+			!strings.Contains(err.Error(), "protected directory") {
+			t.Errorf("confinePath(%q): err = %v, want protected-directory refusal", p, err)
+		}
+	}
+	if _, err := confinePath(filepath.Join(home2, ".npmrc"), roots2); err == nil ||
+		!strings.Contains(err.Error(), "cannot resolve") {
+		t.Errorf("dangling file entry candidate: err = %v, want candidate-resolution refusal", err)
+	}
+	if _, err := confinePath(filepath.Join(home2, ".pypirc"), roots2); err == nil ||
+		!strings.Contains(err.Error(), "protected directory") {
+		t.Errorf("nonexistent file entry: err = %v, want protected-directory refusal", err)
+	}
+	if _, err := confinePath(filepath.Join(home2, "workspace", "note.txt"), roots2); err != nil {
+		t.Errorf("clean candidate with dangling entry present: err = %v, want allowed", err)
 	}
 }
