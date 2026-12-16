@@ -195,9 +195,9 @@ check-readme-counts:
 	notest=$$(grep -c '^?[[:space:]]' "$$tmp/test-v.log" || true); \
 	pkgs=$$((green + notest)); \
 	echo "release-check: suite counted $$total total ($$pass pass, $$fail fail, $$skip skip), $$green/$$pkgs packages"; \
-	grep -o '([0-9][0-9,]* tests total — [0-9][0-9,]* pass, [0-9][0-9,]* fail, [0-9][0-9,]* skip; [0-9][0-9]*/[0-9][0-9]* packages)' README.md | awk '{gsub(/,/,""); gsub(/[^0-9]+/," "); print $$1, $$3, $$5, $$6}' > "$$tmp/banner-counts.txt"; \
-	grep -o '[0-9][0-9]*/[0-9][0-9]* packages, [0-9][0-9,]* tests total ([0-9][0-9,]* passing, [0-9][0-9,]* failing, [0-9][0-9,]* skipped)' README.md | awk '{gsub(/,/,""); gsub(/[^0-9]+/," "); print $$3, $$5, $$1, $$2}' > "$$tmp/readme-counts.txt"; \
-	grep -o '[0-9][0-9]*/[0-9][0-9]* packages, [0-9][0-9,]* tests total ([0-9][0-9,]* passing, [0-9][0-9,]* failing, [0-9][0-9,]* skipped)' docs/quick-start.md | awk '{gsub(/,/,""); gsub(/[^0-9]+/," "); print $$3, $$5, $$1, $$2}' > "$$tmp/quick-counts.txt"; \
+	grep -o '([0-9][0-9,]* tests total — [0-9][0-9,]* pass, [0-9][0-9,]* fail, [0-9][0-9,]* skip in the reference environment; [0-9][0-9]*/[0-9][0-9]* packages)' README.md | awk '{gsub(/,/,""); gsub(/[^0-9]+/," "); print $$1, $$3, $$5, $$6}' > "$$tmp/banner-counts.txt"; \
+	grep -o '[0-9][0-9]*/[0-9][0-9]* packages, [0-9][0-9,]* tests total ([0-9][0-9,]* passing, [0-9][0-9,]* failing, [0-9][0-9,]* skipped in the reference environment)' README.md | awk '{gsub(/,/,""); gsub(/[^0-9]+/," "); print $$3, $$5, $$1, $$2}' > "$$tmp/readme-counts.txt"; \
+	grep -o '[0-9][0-9]*/[0-9][0-9]* packages, [0-9][0-9,]* tests total ([0-9][0-9,]* passing, [0-9][0-9,]* failing, [0-9][0-9,]* skipped in the reference environment)' docs/quick-start.md | awk '{gsub(/,/,""); gsub(/[^0-9]+/," "); print $$3, $$5, $$1, $$2}' > "$$tmp/quick-counts.txt"; \
 	nb=$$(grep -c . "$$tmp/banner-counts.txt" || true); nr=$$(grep -c . "$$tmp/readme-counts.txt" || true); nq=$$(grep -c . "$$tmp/quick-counts.txt" || true); \
 	cat "$$tmp/banner-counts.txt" "$$tmp/readme-counts.txt" "$$tmp/quick-counts.txt" > "$$tmp/doc-counts.txt"; \
 	ok=1; n=0; \

@@ -1,7 +1,11 @@
 # Orion Architecture (v0.2.0-rc13)
 
 Orion is MIT-licensed (see [LICENSE](LICENSE)); the repository is
-public at https://github.com/irfan420x/orion-agent.
+public at https://github.com/irfan420x/orion-agent. Test counts in
+the README are reference-environment-qualified and are not a
+CI-status claim; current CI state is the live CI badge in the
+README / GitHub Actions, and CI failures are recorded in
+`docs/test-flake-census.md`.
 
 40 packages (`go list ./...`):
 

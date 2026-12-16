@@ -147,10 +147,16 @@ want 3,836 passing (3,840 − 0 fail − 4 known skip)
 (`readme_counts_test.go:452,461`, S1 local full-suite log).
 Six tests were added without the counts bump; CI could not show
 it because runs 38–54 stopped at gofmt. This is not a flake.
-Status: OPEN; the bump belongs with the S0 claim-shape slice
-(four pinned docs + pin code move together), so S1 records it
-here instead of half-fixing it. Expect the first CI run past
-the gofmt step to fail on this entry until S0 lands.
+Status: CLOSED-PENDING-CI-PROOF by S0 (2026-12-16, base
+`710521cb`): promotions after the S1 base partially bumped the
+counts, leaving docs at 3,842 total / 3,838 passing against a
+`go test -list` count of 3,843; S0 bumped every pinned statement
+to 3,843 / 3,839 passing / 0 failing / 4 skipped in the
+reference environment, added the live CI badge and the
+environment qualifier to the claim shape (D1/D2), and made the
+counts pin fail instead of skip when `go` is absent (I6).
+Local targeted `TestReadmeCounts` PASS; a green CI test step at
+a head containing S0 is still owed before this entry closes.
 
 ## Local S1 full-suite run (2026-12-16, VM reference env)
 

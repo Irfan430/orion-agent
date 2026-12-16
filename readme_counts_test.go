@@ -73,6 +73,12 @@
 //     every statement are pinned, and the statements must agree
 //     with each other.
 //
+// Honesty form (test/CI S0): every split statement is qualified
+// "in the reference environment" in its pinned shape, the README
+// carries the live Actions CI badge, and unqualified "packages
+// green" wording fails this pin — the counts are not a CI-status
+// claim (docs/test-flake-census.md records CI failures).
+//
 // Residual hole, stated plainly: the pass/skip split in the docs
 // is the reference-environment split (the known-skip set above).
 // On a host where extra tests skip or a known-skip test passes
@@ -187,7 +193,7 @@ func TestReadmeCounts(t *testing.T) {
 	}
 
 	bannerMatches := parseAllDocInts(t, "README.md", "banner", readme,
-		`\(([0-9][0-9,]*) tests total — ([0-9][0-9,]*) pass, ([0-9][0-9,]*) fail, ([0-9][0-9,]*) skip; ([0-9]+)/([0-9]+) packages\)`)
+		`\(([0-9][0-9,]*) tests total — ([0-9][0-9,]*) pass, ([0-9][0-9,]*) fail, ([0-9][0-9,]*) skip in the reference environment; ([0-9]+)/([0-9]+) packages\)`)
 	for i, nums := range bannerMatches {
 		statements = append(statements, statement{
 			fmt.Sprintf("README.md banner #%d", i+1),
@@ -196,7 +202,7 @@ func TestReadmeCounts(t *testing.T) {
 	}
 	addPairs("README.md banner", bannerMatches, 4, 5)
 
-	sectionPattern := `([0-9]+)/([0-9]+) packages, ([0-9][0-9,]*) tests total \(([0-9][0-9,]*) passing, ([0-9][0-9,]*) failing, ([0-9][0-9,]*) skipped\)`
+	sectionPattern := `([0-9]+)/([0-9]+) packages, ([0-9][0-9,]*) tests total \(([0-9][0-9,]*) passing, ([0-9][0-9,]*) failing, ([0-9][0-9,]*) skipped in the reference environment\)`
 	for _, sec := range []struct{ doc, text string }{
 		{"README.md", readme},
 		{"docs/quick-start.md", quickStart},
@@ -240,7 +246,7 @@ func TestReadmeCounts(t *testing.T) {
 		parseAllDocInts(t, "README.md", "packages badge alt text", readme,
 			`alt="([0-9]+)/([0-9]+) packages"`), 0, 1)
 	tableMatches := parseAllDocInts(t, "README.md", "by-the-numbers table", readme,
-		`\*\*Tests\*\* \| ([0-9][0-9,]*) total · ([0-9]+)/([0-9]+) packages green`)
+		`\*\*Tests\*\* \| ([0-9][0-9,]*) total · ([0-9]+)/([0-9]+) packages`)
 	addTotals("README.md by-the-numbers table", tableMatches, 0)
 	addPairs("README.md by-the-numbers table", tableMatches, 1, 2)
 	addPairs("docs/staged-update-runbook.md pass bar",
@@ -249,6 +255,36 @@ func TestReadmeCounts(t *testing.T) {
 	addPairs("docs/staged-update-runbook.md checklist",
 		parseAllDocInts(t, "docs/staged-update-runbook.md", "checklist pkgs line", runbook,
 			`([0-9]+)/([0-9]+) pkgs, 0 FAIL`), 0, 1)
+
+	// Honesty pins (test/CI S0, D1/D2): the README must carry the
+	// LIVE CI badge (Actions status for ci.yml on main), not only
+	// static count badges, so CI state is visible where the counts
+	// are claimed; and no doc may claim unqualified green — the
+	// split statements above are reference-environment-qualified,
+	// and the live badge/Actions, not the counts, is the CI-status
+	// claim. Census pointer must be present where counts are stated.
+	const ciBadge = `<a href="https://github.com/irfan420x/orion-agent/actions/workflows/ci.yml"><img src="https://github.com/irfan420x/orion-agent/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>`
+	if n := strings.Count(readme, ciBadge); n != 1 {
+		t.Errorf("README.md carries the live CI badge %d times, want exactly 1 (D1: %s)", n, ciBadge)
+	}
+	for _, d := range []struct{ doc, text string }{
+		{"README.md", readme},
+		{"docs/quick-start.md", quickStart},
+		{"docs/staged-update-runbook.md", runbook},
+		{"ARCHITECTURE.md", architecture},
+	} {
+		if strings.Contains(d.text, "packages green") {
+			t.Errorf("%s claims unqualified 'packages green' (S0: counts are reference-environment-qualified; CI state is the live badge/census, not a static green claim)", d.doc)
+		}
+	}
+	for _, d := range []struct{ doc, text string }{
+		{"README.md", readme},
+		{"docs/quick-start.md", quickStart},
+	} {
+		if !strings.Contains(d.text, "test-flake-census.md") || !strings.Contains(d.text, "not a CI-status claim") {
+			t.Errorf("%s must point at docs/test-flake-census.md and state the counts are not a CI-status claim (S0 D2)", d.doc)
+		}
+	}
 
 	// Broad sweeps: any package-pair, bare package-count,
 	// tests-total, or bare tests claim in any of the four live
@@ -313,7 +349,10 @@ func TestReadmeCounts(t *testing.T) {
 
 	goPath, err := exec.LookPath("go")
 	if err != nil {
-		t.Skip("go toolchain not on PATH: cannot list the suite")
+		// I6 (test/CI S0): the counts pin must never silently
+		// skip. A missing toolchain is a loud failure, not a
+		// pass — otherwise stale doc counts ship unpinned.
+		t.Fatalf("go toolchain not on PATH: cannot list the suite, so the doc counts pin cannot run (install Go or fix PATH; this pin does not skip)")
 	}
 	cmd := exec.Command(goPath, "test", "-count=1", "-list", ".*", "./...")
 	cmd.Dir = repoRoot

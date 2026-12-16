@@ -145,7 +145,10 @@ ssh -F /home/hatch/.ssh/config irfan-x \
 Pass bar on **both** hosts: exit 0, **40/40 packages ok, 0 FAIL**. Record the
 exact PASS / FAIL / SKIP counts from the `-v` output; skip counts differ by
 host environment, so record them rather than expecting a fixed number. Do
-not stage anything on a red suite.
+not stage anything on a red suite. Doc counts are
+reference-environment-qualified and are not a CI-status claim; CI
+failures are recorded in `docs/test-flake-census.md` and current CI
+state is the live CI badge in the README / GitHub Actions.
 
 Counts are **top-level only** (subtests print indented `--- PASS` lines and
 are not counted — this matches the README total). Save each run's output
