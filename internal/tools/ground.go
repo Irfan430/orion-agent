@@ -198,12 +198,23 @@ const (
 	// timeout (half the budget), the per-backend capture
 	// timeouts, and the agent's 120 s step timeout. Grounding
 	// is a deliberate once-per-decision action, not a hot path.
-	groundDefaultMaxElements = 60
+	groundDefaultMaxElements = 30
 	groundMaxMaxElements     = 200
 	groundSnapshotTTL        = 60 * time.Second
 	groundMaxSnapshots       = 3 // mirrors M1's last-3 image eviction
-	groundHelperFile         = "ground-atspi-helper.py"
-	groundKWinHelperFile     = "ground-kwin-helper.py"
+	// groundSummaryMaxBytes caps the rendered snapshot JSON
+	// (token P5: snapshots are resent on every later step; a
+	// 60-element default measured ~5.7 KB live, max_elements=200
+	// ~28 KB at ~140 bytes/element). The 30-element default does
+	// the typical cut (~4.3 KB); this byte cap is the worst-case
+	// backstop for explicit max_elements and long names. The aux
+	// description has its own cap (auxDescriptionMaxChars) and is
+	// excluded here; 512 bytes of the budget are reserved for
+	// summary fields set after the element list is built
+	// (focused window, vision route).
+	groundSummaryMaxBytes = 6144
+	groundHelperFile      = "ground-atspi-helper.py"
+	groundKWinHelperFile  = "ground-kwin-helper.py"
 )
 
 // groundTimeBudget is the enforced whole-grounding deadline
@@ -276,7 +287,7 @@ var defaultInteractiveRoles = []string{
 // groundArgs is the tool's JSON arguments.
 type groundArgs struct {
 	Region      *region  `json:"region"`       // zoom crop in screen px, optional
-	MaxElements *int     `json:"max_elements"` // default 60, range 1-200
+	MaxElements *int     `json:"max_elements"` // default 30, range 1-200
 	Roles       []string `json:"roles"`        // default: interactive roles only
 }
 
@@ -1100,7 +1111,7 @@ func (t *groundTool) Definition() model.ToolDefinition {
 					},
 					"required": []string{"x", "y", "width", "height"},
 				},
-				"max_elements": map[string]any{"type": "integer", "minimum": 1, "maximum": 200, "description": "Most elements to list (default 60)."},
+				"max_elements": map[string]any{"type": "integer", "minimum": 1, "maximum": 200, "description": "Most elements to list (default 30; the rendered snapshot is also byte-capped, truncated disclosed — use region to zoom dense screens)."},
 				"roles": map[string]any{
 					"type":        "array",
 					"description": "Only list elements with these AT-SPI roles. Default: interactive roles only (push button, button, link, entry, text, password text, check box, radio button, toggle button, push button menu, combo box, menu item).",
@@ -1724,11 +1735,11 @@ func (t *groundTool) ExecuteResult(ctx context.Context, args json.RawMessage) (T
 		return ToolResult{Text: string(text)}, nil
 	}
 	summary.VisionRoute = "aux"
-	summary.AuxProvider = t.aux.Provider
-	summary.AuxModel = t.aux.Model
 	// Aux describe runs on the parent context: ground's capture
 	// budget must not strangle a model call.
-	desc, usage, derr := describeWithAux(parentCtx, t.aux, encoded, "image/jpeg", groundDescribePrompt)
+	desc, usage, served, derr := describeWithAux(parentCtx, t.aux, encoded, "image/jpeg", groundDescribePrompt)
+	summary.AuxProvider = served.Provider
+	summary.AuxModel = served.Model
 	if derr != nil {
 		// Not typed Failed (unlike screenshot): the element tree
 		// and snapshot — ground's primary payload — still reach
@@ -2115,7 +2126,40 @@ func buildGroundSummary(tree *atspiOutput, elements []atspiElement, walked, tota
 			},
 		})
 	}
+	capGroundSummaryBytes(&summary, elements)
 	return summary
+}
+
+// capGroundSummaryBytes trims trailing elements until the
+// marshaled summary fits groundSummaryMaxBytes (minus the
+// reserve for fields set later), disclosing the cut via
+// Truncated and keeping the per-window counts in agreement with
+// the listed elements. Trimming here — before snapshot
+// registration and marker drawing — keeps registry, markers and
+// summary identical. Round-robin order means the tail cut stays
+// roughly window-fair. total_matched still reports every
+// eligible element.
+func capGroundSummaryBytes(summary *groundSummary, elements []atspiElement) {
+	for len(summary.Elements) > 0 {
+		raw, err := json.Marshal(summary)
+		if err != nil || len(raw) <= groundSummaryMaxBytes-512 {
+			break
+		}
+		summary.Elements = summary.Elements[:len(summary.Elements)-1]
+		summary.Truncated = true
+	}
+	// Recompute per-window listed counts after any trim.
+	if len(summary.Windows) > 0 {
+		perWin := make([]int, len(summary.Windows))
+		for _, el := range elements[:len(summary.Elements)] {
+			if el.Win != nil && *el.Win >= 0 && *el.Win < len(perWin) {
+				perWin[*el.Win]++
+			}
+		}
+		for i := range summary.Windows {
+			summary.Windows[i].Elements = perWin[i]
+		}
+	}
 }
 
 // treeScreenBounds returns the union of the tree's window boxes

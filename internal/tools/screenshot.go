@@ -755,9 +755,9 @@ func (t *screenshotTool) executeResult(ctx context.Context, args json.RawMessage
 		return ToolResult{Text: string(text), Failed: true}, nil
 	}
 	summary.VisionRoute = "aux"
-	summary.AuxProvider = t.aux.Provider
-	summary.AuxModel = t.aux.Model
-	desc, usage, derr := describeWithAux(ctx, t.aux, encoded, mediaType, screenshotDescribePrompt)
+	desc, usage, served, derr := describeWithAux(ctx, t.aux, encoded, mediaType, screenshotDescribePrompt)
+	summary.AuxProvider = served.Provider
+	summary.AuxModel = served.Model
 	if derr != nil {
 		summary.DescriptionError = derr.Error()
 		text, err := json.Marshal(summary)
@@ -773,7 +773,7 @@ func (t *screenshotTool) executeResult(ctx context.Context, args json.RawMessage
 		if summary.MediaTag != "" {
 			return ToolResult{Text: string(text), Usage: usage, Failed: true}, nil
 		}
-		return ToolResult{Text: fmt.Sprintf("Error: screenshot captured but aux vision model %s/%s failed to describe it: %v\n%s", t.aux.Provider, t.aux.Model, derr, text), Usage: usage, Failed: true}, nil
+		return ToolResult{Text: fmt.Sprintf("Error: screenshot captured but aux vision failed to describe it: %v\n%s", derr, text), Usage: usage, Failed: true}, nil
 	}
 	summary.Description = desc
 	text, err := json.Marshal(summary)

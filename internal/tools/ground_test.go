@@ -290,6 +290,7 @@ func TestGroundElementFiltering(t *testing.T) {
 // and the second holding "Sign in", the second window's elements
 // must appear in a default (60-element) grounding, and the
 // summary must disclose that the list was truncated by the cap.
+// (Default cap 30 since token P5/P6 s1; was 60.)
 func TestGroundWalkFairAcrossWindows(t *testing.T) {
 	resetGroundSnapshots()
 	env := newFakeGroundEnv(t)
@@ -310,8 +311,8 @@ func TestGroundWalkFairAcrossWindows(t *testing.T) {
 	"walked_nodes": 1221, "truncated": false}`
 	res := env.call(t, `{}`)
 	s := parseGroundSummary(t, res)
-	if len(s.Elements) != 60 {
-		t.Fatalf("got %d elements, want 60 (the default cap)", len(s.Elements))
+	if len(s.Elements) != 30 {
+		t.Fatalf("got %d elements, want 30 (the default cap)", len(s.Elements))
 	}
 	byName := make(map[string]groundElement, len(s.Elements))
 	for _, el := range s.Elements {
@@ -331,16 +332,16 @@ func TestGroundWalkFairAcrossWindows(t *testing.T) {
 		t.Errorf("element 1 = %q, want the focused window's first element", s.Elements[0].Name)
 	}
 	// The truncation is disclosed, not silent: 73 eligible
-	// elements, 60 listed.
+	// elements, 30 listed.
 	if !s.Truncated {
-		t.Errorf("truncated = false, want true (73 eligible, 60 listed)")
+		t.Errorf("truncated = false, want true (73 eligible, 30 listed)")
 	}
 	// The per-window table names both windows and their shares.
 	if len(s.Windows) != 2 {
 		t.Fatalf("got %d window summaries, want 2: %+v", len(s.Windows), s.Windows)
 	}
-	if s.Windows[0].Elements != 57 || s.Windows[1].Elements != 3 {
-		t.Errorf("window element counts = %d/%d, want 57/3", s.Windows[0].Elements, s.Windows[1].Elements)
+	if s.Windows[0].Elements != 27 || s.Windows[1].Elements != 3 {
+		t.Errorf("window element counts = %d/%d, want 27/3", s.Windows[0].Elements, s.Windows[1].Elements)
 	}
 	if s.Windows[0].Title != "GroqCloud — Mozilla Firefox" || s.Windows[1].App != "Firefox" {
 		t.Errorf("window summaries = %+v, want both windows named", s.Windows)

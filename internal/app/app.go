@@ -743,14 +743,35 @@ func AuxVisionRoute(cfg *config.Config) (providerName, modelName, source, reason
 	return providerName, modelName, source, "", true
 }
 
+// auxVisionDeps builds the primary aux route (resolveAuxVision,
+// unchanged) plus a fallback chain (token P5): every other
+// discovered vision route in discovery order, deduped against
+// the primary, skipping routes whose provider fails to build.
+// One empty/error response no longer kills vision for the turn.
 func auxVisionDeps(cfg *config.Config) tools.AuxVisionDeps {
 	entry, providerName, modelName, _, _, ok := resolveAuxVision(cfg)
 	if !ok {
 		return tools.AuxVisionDeps{}
 	}
+	primary, ok := buildAuxVisionDeps(entry, providerName, modelName)
+	if !ok {
+		return tools.AuxVisionDeps{}
+	}
+	for _, route := range discoverAuxVisionRoutes(cfg) {
+		if route.provider == providerName && route.model == modelName {
+			continue
+		}
+		if fb, ok := buildAuxVisionDeps(route.entry, route.provider, route.model); ok {
+			primary.Fallbacks = append(primary.Fallbacks, fb)
+		}
+	}
+	return primary
+}
+
+func buildAuxVisionDeps(entry config.ProviderConfig, providerName, modelName string) (tools.AuxVisionDeps, bool) {
 	provider, err := model.NewProvider(ModelProviderConfig(entry))
 	if err != nil {
-		return tools.AuxVisionDeps{}
+		return tools.AuxVisionDeps{}, false
 	}
 	return tools.AuxVisionDeps{
 		Provider: providerName,
@@ -771,7 +792,7 @@ func auxVisionDeps(cfg *config.Config) tools.AuxVisionDeps {
 			}
 			return resp.Message.Content, resp.Usage, nil
 		},
-	}
+	}, true
 }
 
 func lookupEntry(cfg *config.Config, name string) (config.ProviderConfig, bool) {
@@ -790,11 +811,32 @@ func entryModel(cfg *config.Config, e config.ProviderConfig) string {
 	return strings.TrimSpace(cfg.Model)
 }
 
+type auxVisionRoute struct {
+	entry    config.ProviderConfig
+	provider string
+	model    string
+}
+
 func discoverAuxVision(cfg *config.Config) (config.ProviderConfig, string, string, bool) {
+	routes := discoverAuxVisionRoutes(cfg)
+	if len(routes) == 0 {
+		return config.ProviderConfig{}, "", "", false
+	}
+	r := routes[0]
+	return r.entry, r.provider, r.model, true
+}
+
+// discoverAuxVisionRoutes lists every auto-discoverable vision
+// route in preference order: free-pool openrouter, then keyed
+// deepseek/anthropic/openai, then ollama. The first is the
+// primary when no explicit aux_vision is set; the rest form the
+// fallback chain.
+func discoverAuxVisionRoutes(cfg *config.Config) []auxVisionRoute {
+	var routes []auxVisionRoute
 	if e, ok := lookupEntry(cfg, "openrouter"); ok && e.FreePool != nil && e.FreePool.Enabled && e.HasAPIKey() {
 		e.Name = "openrouter"
 		e.Model = model.FreePoolModelName
-		return e, "openrouter", model.FreePoolModelName, true
+		routes = append(routes, auxVisionRoute{e, "openrouter", model.FreePoolModelName})
 	}
 	for _, name := range []string{"deepseek", "anthropic", "openai", "ollama"} {
 		e, ok := lookupEntry(cfg, name)
@@ -810,9 +852,9 @@ func discoverAuxVision(cfg *config.Config) (config.ProviderConfig, string, strin
 		}
 		e.Name = name
 		e.Model = m
-		return e, name, m, true
+		routes = append(routes, auxVisionRoute{e, name, m})
 	}
-	return config.ProviderConfig{}, "", "", false
+	return routes
 }
 
 // ttsDeps converts the config's text_to_speech section to the

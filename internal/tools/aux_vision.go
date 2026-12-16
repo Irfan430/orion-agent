@@ -22,12 +22,22 @@ type AuxVisionDeps struct {
 	Provider string
 	Model    string
 	Describe func(ctx context.Context, image []byte, mimeType, prompt string) (string, model.Usage, error)
+	// Fallbacks are further vision routes tried in order when
+	// this route errors or returns an empty description (token
+	// P5: one empty-content response used to kill vision for the
+	// turn and force repeated ground calls). Nil = single route,
+	// the old behaviour.
+	Fallbacks []AuxVisionDeps
 }
 
 func (d AuxVisionDeps) available() bool { return d.Describe != nil }
 
 const auxVisionTimeout = 90 * time.Second
-const auxDescriptionMaxChars = 8000
+
+// auxDescriptionMaxChars caps the description resent on every
+// later step of the turn (token P5): 3000 chars is ~750 tokens,
+// down from 8000.
+const auxDescriptionMaxChars = 3000
 
 const screenshotDescribePrompt = "Describe this desktop screenshot for a text-only assistant that cannot see it. " +
 	"Name the visible windows/apps, transcribe the important visible text exactly, and note the layout, " +
@@ -51,24 +61,41 @@ func noVisionRouteError(ctx context.Context, tool string) error {
 }
 
 // describeWithAux runs the aux call under its own timeout and
-// caps the description. Usage is returned even on error so the
-// caller can count the spend.
-func describeWithAux(ctx context.Context, aux AuxVisionDeps, image []byte, mimeType, prompt string) (string, *model.Usage, error) {
-	cctx, cancel := context.WithTimeout(ctx, auxVisionTimeout)
-	defer cancel()
-	desc, usage, err := aux.Describe(cctx, image, mimeType, prompt)
-	u := usage
-	if err != nil {
-		return "", &u, err
+// caps the description. On error or an empty description it
+// falls through to aux.Fallbacks in order (token P5); usage is
+// summed across every attempt and returned even on total
+// failure so the caller can count the spend. The returned route
+// is the one that actually described, or the last one tried on
+// failure; the failure error names every route tried.
+func describeWithAux(ctx context.Context, aux AuxVisionDeps, image []byte, mimeType, prompt string) (string, *model.Usage, AuxVisionDeps, error) {
+	routes := append([]AuxVisionDeps{aux}, aux.Fallbacks...)
+	total := model.Usage{}
+	var failures []string
+	for _, route := range routes {
+		if route.Describe == nil {
+			continue
+		}
+		cctx, cancel := context.WithTimeout(ctx, auxVisionTimeout)
+		desc, usage, err := route.Describe(cctx, image, mimeType, prompt)
+		cancel()
+		total.Add(usage)
+		if err == nil {
+			desc = strings.TrimSpace(desc)
+			if desc == "" {
+				err = fmt.Errorf("returned an empty description")
+			}
+		}
+		if err != nil {
+			failures = append(failures, fmt.Sprintf("%s/%s: %v", route.Provider, route.Model, err))
+			continue
+		}
+		if r := []rune(desc); len(r) > auxDescriptionMaxChars {
+			desc = string(r[:auxDescriptionMaxChars]) + "\n[description truncated]"
+		}
+		return desc, &total, route, nil
 	}
-	desc = strings.TrimSpace(desc)
-	if desc == "" {
-		return "", &u, fmt.Errorf("aux vision model %s/%s returned an empty description", aux.Provider, aux.Model)
-	}
-	if r := []rune(desc); len(r) > auxDescriptionMaxChars {
-		desc = string(r[:auxDescriptionMaxChars]) + "\n[description truncated]"
-	}
-	return desc, &u, nil
+	return "", &total, routes[len(routes)-1],
+		fmt.Errorf("aux vision failed on every route (%s)", strings.Join(failures, "; "))
 }
 
 type rawCaptureContextKey struct{}
