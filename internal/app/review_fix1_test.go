@@ -181,7 +181,7 @@ func TestDeliverProposalFailedSendReleasesClaim(t *testing.T) {
 // P2-7: ledger delivery must not block the user turn:
 // RecordMistake returns fast even when card delivery hangs.
 func TestRecordMistakeDoesNotBlockOnDelivery(t *testing.T) {
-	a, _, _ := reviewTestApp(t, true)
+	a, _, dir := reviewTestApp(t, true)
 	release := make(chan struct{})
 	delivered := make(chan struct{}, 1)
 	a.SetReviewNotifier(func(_ context.Context, _ review.Proposal) error {
@@ -212,6 +212,18 @@ func TestRecordMistakeDoesNotBlockOnDelivery(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("async delivery never happened")
 	}
+	// Drain the async delivery goroutine before returning: the
+	// notifier signals from inside deliverProposal, which then
+	// persists the delivered state (trigger-state.json
+	// temp+rename) and appends the card-delivered audit line —
+	// both inside the TempDir. Returning on delivery alone races
+	// those writes against TempDir RemoveAll cleanup ("directory
+	// not empty", the CI flake). The audit append is the
+	// goroutine's terminal write (state save precedes it; nothing
+	// writes after it), so condition-waiting for the
+	// card-delivered line proves the goroutine is done writing.
+	// Same drain as TestNewSessionFiresReviewTrigger.
+	waitAuditLog(t, dir, `"event":"card-delivered"`)
 }
 
 // P3: empty / null trigger state is corrupt, not fresh: the
