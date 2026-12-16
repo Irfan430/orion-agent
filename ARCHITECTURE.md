@@ -1,4 +1,4 @@
-# Orion Architecture (v0.2.0-rc13)
+# Orion Architecture
 
 Orion is MIT-licensed (see [LICENSE](LICENSE)); the repository is
 public at https://github.com/irfan420x/orion-agent. Test counts in
@@ -38,11 +38,13 @@ internal/core    Agent loop: system prompt + recent memory -> provider
                per-iteration timeouts, ctx cancellation, streaming
                final turn, memory recording, graceful shutdown.
                Also: compaction, recall v2, skill activation, hooks
-               wiring, cost attribution. Tool deferral: only the 15
-               core tools are sent per call; the rest are hidden
+               wiring, cost attribution. Tool deferral: only the
+               12 core tools are sent per call; the rest are hidden
                until tool_search reveals them for the session.
 internal/cost    USD cost estimates: versioned price table
-               (v2026-11-13, effective 2026-11-13) + per-(provider,
+               (v2026-11-19, effective 2026-11-19; original rates
+               checked 2026-11-13, cache-hit rates added
+               2026-11-19) + per-(provider,
                model) day pricing for /usage; unknown price reports
                "unknown", never $0.
 internal/coststats  Aggregate cost baseline: per-turn usage from
@@ -62,7 +64,8 @@ internal/failstats  Failure-trace baseline: reads per-turn records
                and the error log, judges each turn pass/fail,
                reports first-error categories with rates.
 internal/hooks   Hook bus: PreToolUse / PostToolUse / Stop events run
-               as external executables under ~/.orion/hooks only,
+               as external executables under
+               <DataDir>/hooks/<Event>/ only,
                scrubbed env, fail-closed PreToolUse.
 internal/inbox  Per-chat owner-message inbox (multitask): messages
                for a chat queued while a turn is running.

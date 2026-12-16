@@ -259,7 +259,7 @@
   "telegram_allowed_chats": [],
   "telegram_owner_id": 0,
   "data_dir": "~/.orion",
-  "max_steps": 20,
+  "max_steps": 40,
   "soft_step_budget": 8,
   "timeout_seconds": 120,
   "max_tool_result_bytes": 262144,
@@ -317,10 +317,13 @@ with a marker — instead of failing the turn.
   notice between them (the notice counts inside the cap), so the
   model sees how the result ends and knows how much middle is
   missing. Tool error text is capped the same way.
-  Per-tool caps still bound memory while a tool runs (`shell_exec`
-  64 KiB with a marker reporting the true total output size,
-  `file_read` 1 MiB, `web_fetch` 256 KiB by default): a file over
-  1 MiB is returned truncated with its true size, not refused.
+  Per-tool caps still bound memory while a tool runs. Internal
+  bounds: `shell_exec` 64 KiB capture with a marker reporting the
+  true total output size, `file_read` 1 MiB, `web_fetch` 32 KiB
+  raw-fetch default. Model-visible budgets are smaller still:
+  `web_fetch` 32 KiB, `file_read` 32 KiB, `shell_exec` 16 KiB —
+  all under the global ceiling above. A file over 1 MiB is
+  returned truncated with its true size, not refused.
   Lower this if your provider has a small context window; raise it
   (up to 10 MiB) if you routinely need large file reads.
 - `max_history_tokens` (default `0` = auto, allowed `0` or 1K–1M):

@@ -25,7 +25,7 @@
 | `orion review apply [--force] <id>` / `reject <id>` | Approve (creates the memory/feedback/skill; never overwrites an existing memory/skill — `--force` replaces a memory only) or reject a proposal |
 | `orion telegram test/poll` | Verify token / start gateway (turn-only — no slash commands; see above) |
 | `orion daemon` | Telegram polling daemon (turn-only — no slash commands; see above) |
-| `oriond` | Telegram polling daemon with the full slash-command framework (22-command `/` menu) |
+| `oriond` | Telegram polling daemon with the full slash-command framework (27-command `/` menu) |
 | `orion errors [--tail N] [--level error\|warn] [--component NAME] [--grep TEXT]` | Tail/filter the dedicated error log (`~/.orion/errors.log`: structured, secret-redacted, rotated 5 MiB × 4, on by default; opt out with `"error_log": {"disabled": true}`) |
 | `orion stats failures [--log PATH]` | Failure baseline (M-G1): per-turn pass/fail + first-error category rates from the daemon log's turn records, error-log categories as a separate table; aggregate only, thin-data warning under 100 judged turns. Golden set: `make golden` (offline recorded turns, `testdata/golden/`) |
 | `orion stats cost [--log PATH] [--json]` | Cost baseline (M-H1): tokens/turn median+p90, steps/turn, cache-hit per provider (same-provider, reported splits only — unreported is unknown, never 0%), side-call/subagent spend share (unknown for turns predating the `side=`/`subagent=` log tags), provider-vs-estimated count split, top-10 expensive turn shapes; aggregate only, thin-data warning under 100 turns, `--json` for machine-readable output |

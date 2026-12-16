@@ -5,11 +5,11 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Go-1.27%2B-00ADD8?style=for-the-badge&logo=go&logoColor=white" alt="Go 1.27+">
   <img src="https://img.shields.io/badge/version-v0.2.0--rc25-8B5CF6?style=for-the-badge" alt="v0.2.0-rc25">
-  <img src="https://img.shields.io/badge/tests-3%2C871-22D3EE?style=for-the-badge" alt="3,871 tests">
+  <img src="https://img.shields.io/badge/tests-3%2C885-22D3EE?style=for-the-badge" alt="3,885 tests">
   <img src="https://img.shields.io/badge/packages-40%2F40-3B82F6?style=for-the-badge" alt="40/40 packages">
   <a href="https://github.com/irfan420x/orion-agent/actions/workflows/ci.yml"><img src="https://github.com/irfan420x/orion-agent/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
   <img src="https://img.shields.io/badge/license-MIT-EC4899?style=for-the-badge" alt="MIT">
-  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-14172B?style=for-the-badge" alt="Linux | macOS">
+  <img src="https://img.shields.io/badge/platform-Linux-14172B?style=for-the-badge" alt="Linux">
 </p>
 
 <p align="center">
@@ -54,7 +54,7 @@ Sandboxed shell by default when bwrap is available (loud warn-and-run when it is
 <td width="33%" valign="top">
 
 ### 💬 Everywhere you chat
-Telegram gateway with streaming replies and a 26-command menu, Discord adapter, CLI chat, and a localhost control UI. Rapid messages coalesce over a 2s quiet window into one turn (commands/callbacks/media never wait; `ORION_MESSAGE_DEBOUNCE_MS` overrides, 0 disables), and plain-text documents (.md/.txt/.json/.csv/.log, ≤2 MiB, delimited as untrusted data) are read into the turn — other types get an honest unsupported-type reply naming the type. Proactive watchers (`/watch morning|news|price`, owner-only, off by default, quiet hours + best-effort change-only messages) ride the cron scheduler as unattended, tool-less turns. Location tools (place search/nearby, geocode, route over OpenStreetMap) obtain the owner's location only with consent — Telegram share button (`/location`), control-UI browser geolocation, or CLI `--origin`/`/location <place>` — kept in memory for 30 minutes (sender-scoped; shared-origin calls prompt for approval every time and are never cached), sent only to the map provider for the asked query, never tracked; declining falls back to naming a place.
+Telegram gateway with streaming replies and a 27-command menu, Discord adapter, CLI chat, and a localhost control UI. Rapid messages coalesce over a 2s quiet window into one turn (commands/callbacks/media never wait; `ORION_MESSAGE_DEBOUNCE_MS` overrides, 0 disables), and plain-text documents (.md/.txt/.json/.csv/.log, ≤2 MiB, delimited as untrusted data) are read into the turn — other types get an honest unsupported-type reply naming the type. Proactive watchers (`/watch morning|news|price`, owner-only, off by default, quiet hours + best-effort change-only messages) ride the cron scheduler as unattended, tool-less turns. Location tools (place search/nearby, geocode, route over OpenStreetMap) obtain the owner's location only with consent — Telegram share button (`/location`), control-UI browser geolocation, or CLI `--origin`/`/location <place>` — kept in memory for 30 minutes (sender-scoped; shared-origin calls prompt for approval every time and are never cached), sent only to the map provider for the asked query, never tracked; declining falls back to naming a place.
 
 </td>
 <td width="33%" valign="top">
@@ -78,12 +78,30 @@ Per-turn usage logging, per-chat budgets, live price refresh, prompt-cache-aware
   <img src="docs/assets/orion-architecture.svg" alt="Orion architecture" width="100%">
 </p>
 
+## Sandbox (shell_exec)
+
+`shell_exec` is confined by the sandbox (Linux namespaces +
+chroot, with a seccomp filter when the `orion-seccomp` launcher
+is installed) **by default when bwrap is available**. When bwrap
+is missing the default is warn-and-run: the sandbox stays off,
+startup prints a loud warning naming bwrap, and `shell_exec`
+runs unconfined, protected by the command denylist and the
+permission gate. An explicit `sandbox.enabled` in config — on
+or off — always wins over the default, `ORION_SANDBOX=on|off`
+wins over both, and `orion sandbox on|off|status` is the toggle.
+When the sandbox is on but cannot be established on the host,
+`shell_exec` refuses the command (fail-closed) instead of
+running it unsandboxed, unless
+`sandbox.allow_unsandboxed_fallback=true` is set explicitly.
+Detail: [SECURITY.md](SECURITY.md) ("Sandbox mode
+(shell_exec)") and [docs/security.md](docs/security.md).
+
 ## 📊 By the numbers
 
 | | |
 |---|---|
 | **Language** | Go (single static binaries: `orion` + `oriond`) |
-| **Tests** | 3,871 total · 40/40 packages |
+| **Tests** | 3,885 total · 40/40 packages |
 | **Providers** | DeepSeek · OpenRouter · Anthropic · OpenAI · Ollama · any OpenAI-compatible |
 | **Channels** | Telegram · Discord · CLI · localhost control UI |
 | **Memory** | Typed, provenance-tracked, per-chat isolated (JSONL sessions) |
@@ -91,7 +109,7 @@ Per-turn usage logging, per-chat budgets, live price refresh, prompt-cache-aware
 
 > **Status: v0.2.0-rc25.** The Go core, agent loop, tools, memory, security,
 > Telegram gateway, CLI channel, subagents, skills, and CLI are fully built
-> and tested (3,871 tests total — 3,867 pass, 0 fail, 4 skip in the reference environment; 40/40 packages). The TypeScript desktop/web UI is v0.2 only
+> and tested (3,885 tests total — 3,881 pass, 0 fail, 4 skip in the reference environment; 40/40 packages). The TypeScript desktop/web UI is v0.2 only
 > (see [LANGUAGE_DECISION.md](LANGUAGE_DECISION.md)).
 
 ---
@@ -111,7 +129,7 @@ Per-turn usage logging, per-chat budgets, live price refresh, prompt-cache-aware
 
 ## Tests
 
-40/40 packages, 3,871 tests total (3,867 passing, 0 failing, 4 skipped in the reference environment).
+40/40 packages, 3,885 tests total (3,881 passing, 0 failing, 4 skipped in the reference environment).
 The reference environment is the CI shape: ubuntu-latest, Go taken
 from `go.mod`, `TMPDIR=/tmp`, `DISPLAY`/`WAYLAND_DISPLAY` unset. The
 pass/skip split varies by host (extra tests skip where optional

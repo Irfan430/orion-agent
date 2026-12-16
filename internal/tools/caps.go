@@ -2,9 +2,12 @@
 //
 // Every tool result that reaches the model passes through
 // Registry.Execute, which is the single choke point for output size:
-// per-tool caps (shell 64 KiB, file_read 1 MiB, web_fetch 256 KiB)
-// bound memory while a tool runs, but only the registry cap bounds
-// what the model actually sees, uniformly, for every tool —
+// per-tool internal bounds (shell_exec 64 KiB capture, file_read
+// 1 MiB, web_fetch 32 KiB raw-fetch default) and the smaller
+// model-visible budgets below (web_fetch 32 KiB, file_read
+// 32 KiB, shell_exec 16 KiB) bound memory while a tool runs, but
+// only the registry cap bounds what the model actually sees,
+// uniformly, for every tool —
 // including tools added later. A result over the cap is truncated,
 // never dropped and never an error, and the truncation is always
 // marked with the omitted size so the model knows data was cut.
@@ -24,7 +27,8 @@ import (
 // It mirrors config.DefaultMaxToolResultBytes (keep the two in sync):
 // the config value is what NewAgent pushes into the registry, this
 // value is what a registry enforces when no agent ever configured
-// it. 256 KiB is the default web_fetch already used, and it keeps one
+// it. 256 KiB was the default web_fetch cap when this ceiling was
+// chosen (web_fetch's own default is 32 KiB now), and it keeps one
 // result at ~64K estimated tokens — large enough for real file and
 // command output, small enough that a single result cannot exhaust
 // a provider context window on its own.

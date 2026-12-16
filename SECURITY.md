@@ -524,7 +524,7 @@ live by `TestSeccompLauncherBlocksSyscalls`.
 Design (`internal/sandbox/seccomp.go`):
 
 - Default ALLOW with an explicit blocklist of escape-relevant
-  syscalls (46 on amd64): mounts (`mount`, `umount2`,
+  syscalls (50 on amd64; arm64 47): mounts (`mount`, `umount2`,
   `pivot_root`, `chroot`, and the whole new mount API `fsopen`/
   `fsconfig`/`fsmount`/`fspick`/`open_tree`/`move_mount`/
   `mount_setattr`), host control (`reboot`, `swapon`/`swapoff`,
@@ -540,7 +540,10 @@ Design (`internal/sandbox/seccomp.go`):
   `name_to_handle_at`), namespace escape (`setns`, `unshare`),
   host info/control (`syslog`, `iopl`, `ioperm`, `acct`,
   `quotactl`, `vhangup`), cross-process memory
-  (`process_vm_readv`/`process_vm_writev`), and `seccomp` itself.
+  (`process_vm_readv`/`process_vm_writev`), the io_uring surface
+  (`io_uring_setup`/`io_uring_enter`/`io_uring_register`),
+  `modify_ldt`, and `seccomp` itself. `clone3` is additionally
+  denied with ENOSYS (below), for 51 denied in total on amd64.
   A default-deny allowlist was considered and rejected: the
   sandbox must run arbitrary user tools, and enumerating every
   syscall any tool might need is fragile — one missing number
@@ -812,7 +815,9 @@ record, atomic temp-file + rename), so a daemon restart does not
 reset any chat's daily total. `/usage` shows the chat's day —
 tokens with the prompt/completion/subagent split, the budget limit
 and remaining, and an estimated USD cost from the versioned price
-table (`internal/cost`, v2026-11-13) — an estimate, never the bill,
+table (`internal/cost`, v2026-11-19; original rates checked
+2026-11-13, cache-hit rates added 2026-11-19) — an estimate,
+never the bill,
 and "unknown" for a model with no price, never $0.
 
 Metering (landed in rc11, verified live by Audit 7 §1.2): **F-A6-1** —
@@ -927,7 +932,10 @@ sensitive-window capture refusal, or MEDIA delivery.
   flooding command cannot exhaust memory.
 - `web_fetch` refuses non-public targets (loopback, RFC1918,
   link-local, multicast) and re-checks every redirect target
-  (SSRF guard). URL credentials are redacted from error messages.
+  (SSRF guard), unless the address falls in a configured
+  `trusted_egress_cidrs` range (deployment egress gateways;
+  empty by default, in which case the check is strict). URL
+  credentials are redacted from error messages.
 - Config `Save` never persists an environment-supplied API key or
   Telegram token: file values are restored for secrets that still
   hold their env value; a deliberately changed secret persists.

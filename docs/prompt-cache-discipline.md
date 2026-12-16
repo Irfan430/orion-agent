@@ -1,5 +1,11 @@
 # Prompt-cache discipline (M-H2, 2026-12-12)
 
+> **Historical measurement (2026-12-12) — figures below are as
+> measured then and are NOT current.** Core tools are now 12,
+> classified tools 45; see ARCHITECTURE.md and
+> `internal/tools/tool_search.go`. Do not cite the token figures
+> below as current costs.
+
 Goal: pin a byte-stable request prefix — `[tools][system prompt]
 [history]` — with volatile content last, so provider prompt
 caches can actually hit. This doc is the audit record: every

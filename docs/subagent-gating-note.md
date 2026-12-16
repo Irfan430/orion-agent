@@ -1,7 +1,12 @@
-# Subagent children run ungated — design note
+# Subagent gating — design note (SUPERSEDED)
 
-**Status:** design only (F-A21-16). No code, no behaviour change.
-Written 2026-11-14, against HEAD `0ca7a5c`.
+> **SUPERSEDED — subagent children now run under the
+> deny-by-default child gate with named registry exclusions;
+> see SECURITY.md. The design record below is historical and
+> describes the pre-gate state.**
+
+**Status (historical):** design only (F-A21-16). No code, no
+behaviour change. Written 2026-11-14, against HEAD `0ca7a5c`.
 
 ## Current state
 

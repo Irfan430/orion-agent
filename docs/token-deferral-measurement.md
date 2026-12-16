@@ -1,5 +1,11 @@
 # Token measurement: Dhaka weather question (2026-12-11)
 
+> **Historical measurement (2026-12-11) — figures below are as
+> measured then and are NOT current.** Core tools are now 12,
+> classified tools 45; see ARCHITECTURE.md and
+> `internal/tools/tool_search.go`. Do not cite the token figures
+> below as current costs.
+
 Question: `আজ ঢাকার আবহাওয়া কেমন?` — same question on both runs.
 Method: Orion's own `model.CountTokens` over the exact JSON the
 provider sends, plus a recording provider wrapper on the laptop

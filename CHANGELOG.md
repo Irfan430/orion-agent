@@ -6,6 +6,28 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Docs-truth slice A: prose pinned to code (2026-12-17)
+
+- **Stale documentation corrected and pinned.** The subagent
+  gating note is marked SUPERSEDED (children run under the
+  deny-by-default child gate); ARCHITECTURE drops its rc13 title
+  and states 12 core tools, the v2026-11-19 price table, and the
+  `<DataDir>/hooks/<Event>/` hooks path; the command menu is 27
+  everywhere with `/location` and `/access` in the quick-start
+  list; the
+  `max_steps` example matches the default (40); size-cap prose
+  separates internal bounds, model-visible budgets, and the
+  global ceiling; the platform badge says Linux only; the two
+  token-measurement docs carry historical-measurement labels;
+  quick-start footer wording matches the tokens + cache-hit
+  footer; SECURITY.md states the `trusted_egress_cidrs` SSRF
+  exception and the 50-syscall amd64 seccomp blocklist
+  (io_uring/modify_ldt included, clone3 ENOSYS additional);
+  README gains the `## Sandbox (shell_exec)` section its
+  warnings point at. Fourteen `TestDocsTruth*` pins derive each
+  claim from code so the next drift fails the suite. No
+  behaviour change.
+
 ### Access mode slice 1: default/full sensitive gate (2026-12-16)
 
 - **One shared `access_mode` setting** (`default`|`full`, absent =
