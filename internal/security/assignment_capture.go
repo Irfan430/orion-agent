@@ -726,26 +726,16 @@ func parseHeredocs(cmd string) []heredoc {
 				for j < len(line) && (line[j] == ' ' || line[j] == '\t') {
 					j++
 				}
-				if j < len(line) && (line[j] == '\'' || line[j] == '"' || line[j] == '\\') {
-					doc.literal = true
-					if line[j] != '\\' {
-						j++
-					} else {
-						j++
-					}
-				}
-				start := j
-				for j < len(line) && (isVarNameChar(line[j])) {
-					j++
-				}
-				if j == start || (line[start] >= '0' && line[start] <= '9') {
-					i = j // not a delimiter word (arithmetic shift etc.)
+				delim, end, literal, ok := heredocDelimAt(line, j)
+				if !ok {
+					i = end // not a delimiter word (arithmetic shift etc.)
 					continue
 				}
-				doc.delim = line[start:j]
+				doc.literal = literal
+				doc.delim = delim
 				docs = append(docs, doc)
 				pending = append(pending, len(docs)-1)
-				i = j - 1
+				i = end - 1
 			}
 		}
 	}

@@ -234,7 +234,7 @@ func renderEgressIdentity(tool string, forms []security.EgressForm) EgressIdenti
 			add(hygienicURL(f.URL))
 			scriptOnly = false
 		case security.EgressFormHost:
-			add(f.Host)
+			add(hygienicHost(f.Host))
 			scriptOnly = false
 		case security.EgressFormScript:
 			entry := "script " + f.Binary
@@ -304,4 +304,16 @@ func capRunes(s string, n int) string {
 		return string(r[:n]) + "…"
 	}
 	return s
+}
+
+// hygienicHost renders a host destination for the card: any
+// userinfo credential is stripped (never rendered raw, unlike
+// the URL/script paths it previously bypassed), then the same
+// redaction/cleaning/cap as script detail.
+func hygienicHost(raw string) string {
+	s := raw
+	if j := strings.LastIndex(s, "@"); j >= 0 {
+		s = s[j+1:]
+	}
+	return capRunes(security.RedactSecrets(cleanSummaryText(s)), 120)
 }

@@ -230,3 +230,101 @@ func TestDetectEgressInterpreterKindPin(t *testing.T) {
 		}
 	}
 }
+
+// Egress s3 fix-forward (r198): independent-review P1x3/P2x3
+// probes as S1 seeds, verbatim commands from the review note,
+// plus innocent pairs. Strings only.
+func TestDetectEgressFixForwardAbsolute(t *testing.T) {
+	cases := []struct {
+		cmd      string
+		category string
+	}{
+		// P1-1 wrapper/grammar forms.
+		{"xargs -i curl 127.0.0.1", "loopback"},
+		{"xargs -l curl 127.0.0.1", "loopback"},
+		{"env --split-string='curl 127.0.0.1'", "loopback"},
+		{"env -S='curl 127.0.0.1'", "loopback"},
+		{"exec >out.txt curl 127.0.0.1", "loopback"},
+		{"exec 2>err.txt curl 127.0.0.1", "loopback"},
+		{"nohup -- curl 127.0.0.1", "loopback"},
+		{">out.txt curl 127.0.0.1", "loopback"},
+		{"2>err.txt curl 127.0.0.1", "loopback"},
+		{"> out.txt curl 127.0.0.1", "loopback"},
+		{"cat <<END-OF-FILE\nhello\nEND-OF-FILE\ncurl 127.0.0.1", "loopback"},
+		// P1-2 destination-flag real formats.
+		{"curl --connect-to example.com:80:127.0.0.1:80 http://example.com/", "loopback"},
+		{"curl --resolve example.com:80:169.254.169.254 http://example.com/", "metadata"},
+		{"curl --resolve example.com:80:::1 http://example.com/", "loopback"},
+		{"curl --url=127.0.0.1", "loopback"},
+		{"curl --url 127.0.0.1", "loopback"},
+		{"rsync -a ./ user@127.0.0.1::mod/", "loopback"},
+		{"rsync -a ./ 127.0.0.1::mod/", "loopback"},
+		{"http :8080/foo", "loopback"},
+		// P2-4 combined shell -c + heredoc stdin bodies.
+		{"bash -lc 'curl 127.0.0.1'", "loopback"},
+		{"sh -xc 'curl 127.0.0.1'", "loopback"},
+		{"python3 <<EOF\nimport urllib.request; urllib.request.urlopen('http://169.254.169.254/')\nEOF", "metadata"},
+		{"bash <<EOF\ncurl 127.0.0.1\nEOF", "loopback"},
+		// Boolean-flag guard for the P1-3 fix: a real
+		// destination after a boolean flag stays absolute.
+		{"curl -k 127.0.0.1", "loopback"},
+		{"curl --insecure localhost:8080", "loopback"},
+	}
+	for _, tc := range cases {
+		v := DetectEgress(tc.cmd)
+		if !v.Absolute || v.Category != tc.category {
+			t.Errorf("DetectEgress(%q) = absolute=%v category=%q forms=%s, want absolute %q",
+				tc.cmd, v.Absolute, v.Category, egressKinds(v.Forms), tc.category)
+		}
+	}
+}
+
+func TestDetectEgressFixForwardFreshInnocent(t *testing.T) {
+	cases := []struct {
+		cmd  string
+		want string
+	}{
+		// P1-3 innocent flag operands: fresh via binary/URL
+		// form, never absolute.
+		{"git clone --depth 1 https://example.com/r.git", "net:git,url"},
+		{"curl --max-redirs 5 https://example.com/", "net:curl,url"},
+		{"yt-dlp --format 18 https://example.com/v", "net:yt-dlp,url"},
+		{"aria2c -x 16 https://example.com/f", "net:aria2c,url"},
+		{"cargo install --version 0.1.0 ripgrep", "pkg:cargo install"},
+		// P2-5 package subcommand after flag operand.
+		{"pip3 --index-url https://pypi.example/simple install requests", "pkg:pip3 install,url"},
+		{"npm --registry https://registry.example/ install lodash", "pkg:npm install,url"},
+		{"apt-get -o Dir::Cache=/tmp install jq", "pkg:apt-get install"},
+		{"cargo +nightly install ripgrep", "pkg:cargo install"},
+		// P1-2 public destinations in real flag formats.
+		{"curl --connect-to example.com:80:example.org:80 http://example.com/", "net:curl,url"},
+		{"curl --resolve example.com:80:93.184.216.34 http://example.com/", "net:curl,host:93.184.216.34,url"},
+		{"rsync -a ./ user@example.com::mod/", "net:rsync,host:user@example.com"},
+		{"http example.com", "net:http"},
+		// P2-4 combined -c recursion names inner forms.
+		{"bash -lc 'curl https://example.com/'", "net:curl,url"},
+		{"bash -lc 'ls -la'", ""},
+		// P1-1 innocent pairs.
+		{"xargs -i echo hi", ""},
+		{"xargs -l ls", ""},
+		{">out.txt ls", ""},
+		{"exec >out.txt ls", ""},
+		{"cat <<END-OF-FILE\ncurl https://example.com/\nEND-OF-FILE", ""},
+		// P3-7 version/help innocents (subset).
+		{"node -v", ""},
+		{"python3 -V", ""},
+		{"ruby -v", ""},
+		{"make -v", ""},
+		{"curl --version", ""},
+		{"git clone --help", ""},
+	}
+	for _, tc := range cases {
+		v := DetectEgress(tc.cmd)
+		if v.Absolute {
+			t.Errorf("DetectEgress(%q) absolute %q, want fresh/innocent", tc.cmd, v.Category)
+		}
+		if got := egressKinds(v.Forms); got != tc.want {
+			t.Errorf("DetectEgress(%q) forms = %q, want %q", tc.cmd, got, tc.want)
+		}
+	}
+}

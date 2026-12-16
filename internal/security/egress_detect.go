@@ -141,6 +141,7 @@ func detectEgress(cmd string, depth int) EgressVerdict {
 			}
 		}
 	}
+	scanHeredocStdin(cmd, cleaned, depth, add, abs)
 	// Command/process substitution inner segments are scanned
 	// recursively (quoted too; single-quoted is literal text).
 	// Unquoted substitutions already surfaced as segments above;
@@ -201,13 +202,16 @@ func detectSegment(toks []string, depth int, add func(EgressForm), abs func(stri
 		return
 	}
 	if binary, ok := networkBinaryForm(base, args); ok {
+		if versionHelpArg(binary, args) {
+			return // curl --version / git clone --help: no egress
+		}
 		add(EgressForm{Kind: EgressFormNetworkBinary, Binary: binary})
-		scanDestinationOperands(args, add, abs)
+		scanDestinationOperands(binary, args, add, abs)
 		return
 	}
 	if form, ok := packageForm(base, args); ok {
 		add(form)
-		scanDestinationOperands(args, add, abs)
+		scanDestinationOperands(base, args, add, abs)
 		return
 	}
 	if _, ok := interpreterKind(base); ok {
@@ -288,6 +292,19 @@ func networkBinaryForm(base string, args []string) (string, bool) {
 	return "", false
 }
 
+// versionHelpArg reports a --version/--help argument (and -h,
+// except rsync where -h is --human-readable): the binary prints
+// and exits without egress. A URL literal in the same command
+// still detects via the URL scan.
+func versionHelpArg(binary string, args []string) bool {
+	for _, a := range args {
+		if a == "--version" || a == "--help" || (a == "-h" && binary != "rsync") {
+			return true
+		}
+	}
+	return false
+}
+
 // gitSubcommand finds the git subcommand after global options
 // (D3): -C/-c take an operand, --git-dir/--work-tree/--namespace/
 // --exec-path take one attached (=) or separate, the rest are
@@ -362,8 +379,19 @@ func packageForm(base string, args []string) (EgressForm, bool) {
 	return EgressForm{}, false
 }
 
-// firstOperand returns the first non-flag token, skipping common
-// flag operands. It is a heuristic for subcommand position only.
+// packageOperandFlags take a value before the subcommand
+// (pip --index-url URL install, apt-get -o X install): skipping
+// the flag but not its operand loses the subcommand entirely.
+var packageOperandFlags = map[string]bool{
+	"--index-url": true, "--extra-index-url": true, "--registry": true,
+	"-o": true, "--option": true, "-c": true, "--config": true,
+	"-C": true, "--prefix": true, "--proxy": true, "--cache-dir": true,
+	"--target-dir": true, "--manifest-path": true,
+}
+
+// firstOperand returns the first non-flag token, skipping known
+// flag operands and cargo +toolchain selectors. It is a
+// heuristic for subcommand position only.
 func firstOperand(args []string) string {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -373,7 +401,13 @@ func firstOperand(args []string) string {
 			}
 			return ""
 		}
+		if strings.HasPrefix(a, "+") && len(a) > 1 {
+			continue // cargo +nightly install
+		}
 		if strings.HasPrefix(a, "-") && a != "-" {
+			if packageOperandFlags[a] && i+1 < len(args) {
+				i++ // skip the flag's operand
+			}
 			continue
 		}
 		return strings.Trim(a, `"'`)
@@ -429,6 +463,9 @@ func detectInterpreter(base string, args []string, add func(EgressForm)) {
 			}
 			return
 		}
+	}
+	if len(args) == 1 && (args[0] == "-v" || args[0] == "-V") {
+		return // node -v / python3 -V: version print, no script
 	}
 	spec := interpreterSpecs[kind]
 	for i := 0; i < len(args); i++ {
@@ -539,7 +576,7 @@ func detectShellScript(base string, args []string, depth int, add func(EgressFor
 		switch {
 		case a == "--version" || a == "--help" || a == "-h":
 			return
-		case a == "-c":
+		case isShellCommandFlag(a):
 			if i+1 < len(args) {
 				sub := detectEgress(stripOuterQuotes(args[i+1]), depth+1)
 				for _, f := range sub.Forms {
@@ -566,12 +603,35 @@ func detectShellScript(base string, args []string, depth int, add func(EgressFor
 	add(EgressForm{Kind: EgressFormScript, Binary: base, Detail: "stdin"})
 }
 
+// isShellCommandFlag reports -c alone or combined with other
+// boolean shell flags (bash -lc, sh -xc): the next argument is
+// the command string either way. -o/-O take an operand, so a
+// cluster containing them is not read as -c.
+func isShellCommandFlag(a string) bool {
+	if len(a) < 2 || a[0] != '-' || a[1] == '-' {
+		return false
+	}
+	hasC := false
+	for i := 1; i < len(a); i++ {
+		c := a[i]
+		if c == 'o' || c == 'O' {
+			return false
+		}
+		if c == 'c' {
+			hasC = true
+		} else if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z') {
+			return false
+		}
+	}
+	return hasC
+}
+
 func detectMake(base string, args []string, add func(EgressForm)) {
 	target := ""
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
-		case a == "--version" || a == "--help" || a == "-h":
+		case a == "--version" || a == "--help" || a == "-h" || a == "-v":
 			return
 		case a == "-C" || a == "-f" || a == "-j" || a == "--directory" || a == "--file" || a == "--jobs":
 			i++
@@ -595,7 +655,16 @@ func detectMake(base string, args []string, add func(EgressForm)) {
 func resolveWrappers(toks []string) ([]string, []string) {
 	var inners []string
 	for n := 0; n < 8; n++ {
-		toks = segmentCommand(toks)
+		// Redirections may precede the command (and interleave
+		// with assignments): >out.txt curl ..., FOO=1 >out curl.
+		for {
+			next := stripRedirections(segmentCommand(toks))
+			if len(next) == len(toks) {
+				toks = next
+				break
+			}
+			toks = next
+		}
 		if len(toks) == 0 {
 			return nil, inners
 		}
@@ -632,10 +701,14 @@ func resolveWrappers(toks []string) ([]string, []string) {
 			}
 			toks = rest
 		case "nohup":
-			if len(args) == 0 || args[0] == "--help" || args[0] == "--version" {
+			rest := args
+			for len(rest) > 0 && rest[0] == "--" {
+				rest = rest[1:]
+			}
+			if len(rest) == 0 || rest[0] == "--help" || rest[0] == "--version" {
 				return nil, inners
 			}
-			toks = args
+			toks = rest
 		case "setsid":
 			rest := skipFlagsOnly(args)
 			if len(rest) == 0 {
@@ -658,16 +731,25 @@ func resolveWrappers(toks []string) ([]string, []string) {
 			}
 			toks = rest
 		case "exec":
-			rest := skipFlagOperands(args, map[string]bool{"-a": true})
-			rest = skipFlagsOnly(rest)
-			if len(rest) == 0 || strings.HasPrefix(rest[0], ">") || strings.HasPrefix(rest[0], "<") {
+			// exec [redirections] [-a name] [command]: a
+			// redirection first does not make it commandless.
+			rest := args
+			for i := 0; i < 3; i++ {
+				rest = stripRedirections(rest)
+				rest = skipFlagOperands(rest, map[string]bool{"-a": true})
+				rest = skipFlagsOnly(rest)
+			}
+			rest = stripRedirections(rest)
+			if len(rest) == 0 {
 				return nil, inners // redirection-only exec
 			}
 			toks = rest
 		case "xargs":
+			// GNU -i/-l take only glued optional args (-i{},
+			// -l1); bare -i/-l never eat the command token.
 			rest := skipFlagOperands(args, map[string]bool{
-				"-I": true, "-i": true, "-n": true, "-P": true, "-s": true,
-				"-L": true, "-l": true, "-d": true, "-E": true, "-a": true,
+				"-I": true, "-n": true, "-P": true, "-s": true,
+				"-L": true, "-d": true, "-E": true, "-a": true,
 				"-J": true, "--max-args": true, "--max-procs": true,
 				"--max-lines": true, "--delimiter": true, "--replace": true,
 				"--eof": true, "--arg-file": true, "--max-chars": true,
@@ -681,6 +763,46 @@ func resolveWrappers(toks []string) ([]string, []string) {
 		}
 	}
 	return toks, inners
+}
+
+// stripRedirections drops leading redirection tokens (glued
+// >out.txt, 2>err.txt, >&2 or separate > out.txt) so the real
+// command position is classified. Process substitution <(...)
+// is not a redirection target here; its body is scanned by the
+// substitution recursion.
+func stripRedirections(toks []string) []string {
+	for len(toks) > 0 {
+		consumed, ok := redirectionConsumed(toks[0])
+		if !ok {
+			return toks
+		}
+		if consumed == 2 && len(toks) > 1 {
+			toks = toks[2:]
+		} else {
+			toks = toks[1:]
+		}
+	}
+	return toks
+}
+
+func redirectionConsumed(tok string) (int, bool) {
+	if tok == "" || strings.Contains(tok, "(") {
+		return 0, false
+	}
+	i := 0
+	for i < len(tok) && tok[i] >= '0' && tok[i] <= '9' {
+		i++
+	}
+	rest := tok[i:]
+	for _, op := range []string{">>>", ">>", "<<-", "<<<", "<<", "<>", ">&", "<&", "&>>", "&>", ">|", "<", ">"} {
+		if strings.HasPrefix(rest, op) {
+			if rest == op {
+				return 2, true // separate target token
+			}
+			return 1, true // glued target
+		}
+	}
+	return 0, false
 }
 
 func isNiceAdjustment(a string) bool {
@@ -735,6 +857,12 @@ func unwrapEnv(args []string) (rest []string, inner string, ok bool) {
 		case a == "--":
 			args = args[1:]
 			return args, inner, len(args) > 0
+		case strings.HasPrefix(a, "--split-string="):
+			inner = stripOuterQuotes(strings.TrimPrefix(a, "--split-string="))
+			args = args[1:]
+		case strings.HasPrefix(a, "-S="):
+			inner = stripOuterQuotes(a[3:])
+			args = args[1:]
 		case a == "-S" || a == "--split-string":
 			if len(args) > 1 {
 				inner = stripOuterQuotes(args[1])
@@ -777,7 +905,7 @@ func unwrapTimeout(args []string) ([]string, bool) {
 var destinationFlags = map[string]bool{
 	"--proxy": true, "-x": true, "--connect-to": true,
 	"--resolve": true, "--socks5": true, "--socks5-hostname": true,
-	"-connect": true, "--host": true, "--server": true,
+	"-connect": true, "--host": true, "--server": true, "--url": true,
 	"--index-url": true, "--extra-index-url": true, "--registry": true,
 }
 
@@ -802,6 +930,8 @@ var operandFlags = map[string]bool{
 	"--output-document": true, "--post-data": true, "--post-file": true,
 	"--body-data": true, "--body-file": true,
 	"-U": true, "--proxy-user": true, "--noproxy": true,
+	"--depth": true, "--max-redirs": true, "--format": true,
+	"--branch": true, "--bind-address": true, "--jobs": true, "-j": true,
 }
 
 // scanDestinationOperands examines a network/package segment's
@@ -811,8 +941,14 @@ var operandFlags = map[string]bool{
 // names the destination. Plain hostname operands add no form
 // (the binary form already names the act; identity rendering
 // says so) — but localhost/metadata hostnames are absolute.
-func scanDestinationOperands(args []string, add func(EgressForm), abs func(string)) {
+func scanDestinationOperands(binary string, args []string, add func(EgressForm), abs func(string)) {
 	consider := func(tok string) {
+		// httpie localhost shorthand: http :8080/path.
+		if (binary == "http" || binary == "https" || binary == "httpie") && isHTTPieLocalhost(tok) {
+			abs("loopback")
+			add(EgressForm{Kind: EgressFormHost, Host: "localhost" + tok})
+			return
+		}
 		host, cat, isHost := destinationHost(tok)
 		if cat != "" {
 			abs(cat)
@@ -821,6 +957,30 @@ func scanDestinationOperands(args []string, add func(EgressForm), abs func(strin
 			add(EgressForm{Kind: EgressFormHost, Host: host})
 		}
 	}
+	// Destination-flag values are parsed in their real format:
+	// --connect-to h1:p1:h2:p2 and --resolve h:p:addr[,addr]
+	// carry the destination in the third field, not the whole.
+	considerValue := func(flag, val string) {
+		switch flag {
+		case "--connect-to":
+			if h, ok := connectToDest(val); ok {
+				consider(h)
+			}
+		case "--resolve":
+			for _, h := range resolveDests(val) {
+				consider(h)
+			}
+		default:
+			consider(val)
+		}
+	}
+	// A token after an unknown flag is that flag's operand, not
+	// a destination position (git clone --depth 1, curl
+	// --max-redirs 5): it is absolute only when unambiguously
+	// destination-shaped, so a boolean flag before a real
+	// destination (curl -k 127.0.0.1) still refuses while bare
+	// integers/version triples never do.
+	prevUnknownFlag := false
 	for i := 0; i < len(args); i++ {
 		a := strings.Trim(args[i], `"'`)
 		if a == "--" {
@@ -831,6 +991,7 @@ func scanDestinationOperands(args []string, add func(EgressForm), abs func(strin
 		}
 		if strings.HasPrefix(a, "@") && len(a) > 1 {
 			consider(a[1:]) // dig @server
+			prevUnknownFlag = false
 			continue
 		}
 		if strings.HasPrefix(a, "-") && a != "-" {
@@ -838,27 +999,144 @@ func scanDestinationOperands(args []string, add func(EgressForm), abs func(strin
 			if j := strings.Index(a, "="); j >= 0 {
 				name, glued = a[:j], a[j+1:]
 			}
+			// -x is a destination flag only for curl; for
+			// aria2c it is --max-connection-per-server.
+			isDest := destinationFlags[name] && (name != "-x" || binary == "curl")
+			isOperand := operandFlags[name] || (name == "-x" && binary != "curl")
 			switch {
-			case destinationFlags[name]:
+			case isDest:
 				if glued != "" {
-					consider(glued)
+					considerValue(name, glued)
 				} else if i+1 < len(args) {
 					i++
-					consider(strings.Trim(args[i], `"'`))
+					considerValue(name, strings.Trim(args[i], `"'`))
 				}
-			case operandFlags[name]:
+				prevUnknownFlag = false
+			case isOperand:
 				if glued == "" && i+1 < len(args) {
 					i++
 				}
-			case len(name) > 2 && !strings.HasPrefix(name, "--") && destinationFlags[name[:2]]:
-				consider(name[2:]) // glued -xhost:port
-			case len(name) > 2 && !strings.HasPrefix(name, "--") && operandFlags[name[:2]]:
-				// glued operand value, already in the token
+				prevUnknownFlag = false
+			case len(name) > 2 && !strings.HasPrefix(name, "--") && destinationFlags[name[:2]] && (name[:2] != "-x" || binary == "curl"):
+				considerValue(name[:2], name[2:]) // glued -xhost:port
+				prevUnknownFlag = false
+			case len(name) > 2 && !strings.HasPrefix(name, "--") && (operandFlags[name[:2]] || name[:2] == "-x"):
+				prevUnknownFlag = false // glued operand value
+			default:
+				prevUnknownFlag = glued == ""
 			}
 			continue
 		}
-		consider(a)
+		if prevUnknownFlag && !destinationShaped(a) {
+			// Unknown-flag operand: not a destination.
+		} else {
+			consider(a)
+		}
+		prevUnknownFlag = false
 	}
+}
+
+// isHTTPieLocalhost reports the httpie :port[/path] shorthand.
+func isHTTPieLocalhost(tok string) bool {
+	if !strings.HasPrefix(tok, ":") {
+		return false
+	}
+	port := tok[1:]
+	if j := strings.Index(port, "/"); j >= 0 {
+		port = port[:j]
+	}
+	return port != "" && isAllDigits(port)
+}
+
+// destinationShaped reports whether a token is unambiguously a
+// destination literal (dotted-quad, localhost/metadata name,
+// user@host, host:port, bracketed/bare v6, URL) as opposed to a
+// bare integer, short inet_aton form or version triple.
+func destinationShaped(tok string) bool {
+	if strings.Contains(tok, "://") || strings.HasPrefix(tok, "[") || strings.Contains(tok, "::") {
+		return true
+	}
+	s := tok
+	if j := strings.Index(s, "/"); j >= 0 {
+		s = s[:j]
+	}
+	if j := strings.LastIndex(s, "@"); j >= 0 {
+		h := s[j+1:]
+		return strings.Contains(h, ".") || isAbsoluteHostname(h) || isIPLiteral(h)
+	}
+	if strings.Count(s, ":") == 1 {
+		h, port, _ := strings.Cut(s, ":")
+		return isAllDigits(port) && (strings.Contains(h, ".") || isAbsoluteHostname(h) || isIPLiteral(h))
+	}
+	if isAbsoluteHostname(s) {
+		return true
+	}
+	// Dotted-quad only: 127.0.0.1 yes, 127.1 / 0.1.0 / 2130706433 no.
+	return strings.Count(s, ".") == 3 && isIPLiteral(s)
+}
+
+// splitColonFields splits a colon-field flag value, keeping a
+// bracketed IPv6 field whole.
+func splitColonFields(s string) []string {
+	var fields []string
+	for len(s) > 0 {
+		if s[0] == '[' {
+			if j := strings.Index(s, "]"); j >= 0 {
+				fields = append(fields, s[:j+1])
+				s = s[j+1:]
+				if strings.HasPrefix(s, ":") {
+					s = s[1:]
+					if s == "" {
+						fields = append(fields, "")
+					}
+				}
+				continue
+			}
+		}
+		if j := strings.Index(s, ":"); j >= 0 {
+			fields = append(fields, s[:j])
+			s = s[j+1:]
+			if s == "" {
+				fields = append(fields, "")
+			}
+			continue
+		}
+		fields = append(fields, s)
+		break
+	}
+	return fields
+}
+
+// connectToDest extracts h2 from --connect-to h1:p1:h2:p2.
+func connectToDest(val string) (string, bool) {
+	fields := splitColonFields(val)
+	if len(fields) >= 3 && fields[2] != "" {
+		return fields[2], true
+	}
+	return "", false
+}
+
+// resolveDests extracts the addr list from --resolve
+// [+]host:port:addr[,addr...] (addr may be bracketed v6).
+func resolveDests(val string) []string {
+	val = strings.TrimPrefix(val, "+")
+	// Strip host:port off the front of the raw value so a bare
+	// IPv6 addr (example.com:80:::1) keeps its colons intact.
+	rest := val
+	for n := 0; n < 2; n++ {
+		j := strings.Index(rest, ":")
+		if j < 0 {
+			return nil
+		}
+		rest = rest[j+1:]
+	}
+	var out []string
+	for _, addr := range strings.Split(rest, ",") {
+		if addr = strings.TrimSpace(addr); addr != "" {
+			out = append(out, addr)
+		}
+	}
+	return out
 }
 
 // destinationHost extracts and classifies the host of one
@@ -879,10 +1157,13 @@ func destinationHost(tok string) (host, category string, isHost bool) {
 		}
 	}
 	userAt := false
+	user := ""
 	if j := strings.LastIndex(s, "@"); j >= 0 {
 		userAt = true
+		user = s[:j]
 		s = s[j+1:]
 	}
+	display := s
 	// scp-like host:path — only when the host part looks like a
 	// host (user@, dotted, IP, localhost), not a local filename.
 	hostPart := s
@@ -891,6 +1172,14 @@ func destinationHost(tok string) (host, category string, isHost bool) {
 		if j := strings.Index(s, "]"); j >= 0 {
 			hostPart = s[:j+1]
 			hasPort = j+1 < len(s) && s[j+1] == ':'
+		}
+	} else if j := strings.Index(s, "::"); j > 0 && (userAt || strings.Contains(s[:j], ".") || isIPLiteral(s[:j]) || isAbsoluteHostname(s[:j])) {
+		// rsync daemon form host::module (bare ::1 is IPv6,
+		// j == 0, and never reaches here).
+		hostPart, hasPort = s[:j], true
+		display = hostPart
+		if userAt {
+			display = user + "@" + hostPart
 		}
 	} else if strings.Count(s, ":") == 1 {
 		h, p, _ := strings.Cut(s, ":")
@@ -907,7 +1196,7 @@ func destinationHost(tok string) (host, category string, isHost bool) {
 		return hostPart, cat, true
 	}
 	if ipLike || hasPort || userAt {
-		return s, "", true
+		return display, "", true
 	}
 	return "", "", false
 }
@@ -1218,20 +1507,14 @@ func stripHeredocBodies(cmd string) string {
 				for j < len(line) && (line[j] == ' ' || line[j] == '\t') {
 					j++
 				}
-				if j < len(line) && (line[j] == '\'' || line[j] == '"' || line[j] == '\\') {
-					j++
-				}
-				start := j
-				for j < len(line) && isVarNameChar(line[j]) {
-					j++
-				}
-				if j == start || (line[start] >= '0' && line[start] <= '9') {
-					i = j
+				delim, end, _, ok := heredocDelimAt(line, j)
+				if !ok {
+					i = end
 					continue
 				}
-				doc.delim = line[start:j]
+				doc.delim = delim
 				pending = append(pending, doc)
-				i = j - 1
+				i = end - 1
 			}
 		}
 	}
@@ -1277,4 +1560,108 @@ func stripShellComments(cmd string) string {
 		}
 	}
 	return b.String()
+}
+
+// heredocDelimAt parses a heredoc delimiter word at line[j]: a
+// quoted delimiter verbatim ('END-OF-FILE'), or a full shell
+// word — delimiters may contain -, ., +, / and : and must not
+// truncate at the first non-identifier char, or the real
+// delimiter line never matches and the rest of the script is
+// swallowed as body. A digit-first word is not a delimiter
+// (arithmetic shift). Returns the delimiter, the index just
+// past it, whether it was quoted/escaped (literal body), ok.
+func heredocDelimAt(line string, j int) (string, int, bool, bool) {
+	if j >= len(line) {
+		return "", j, false, false
+	}
+	if line[j] == '\'' || line[j] == '"' {
+		q := line[j]
+		k := j + 1
+		for k < len(line) && line[k] != q {
+			k++
+		}
+		if k == j+1 {
+			return "", k, true, false
+		}
+		end := k + 1
+		if end > len(line) {
+			end = len(line)
+		}
+		return line[j+1 : k], end, true, true
+	}
+	literal := false
+	if line[j] == '\\' {
+		literal = true
+		j++
+		if j >= len(line) {
+			return "", j, literal, false
+		}
+	}
+	start := j
+	for j < len(line) && isHeredocDelimChar(line[j]) {
+		j++
+	}
+	if j == start || (line[start] >= '0' && line[start] <= '9') {
+		return "", j, literal, false
+	}
+	return line[start:j], j, literal, true
+}
+
+func isHeredocDelimChar(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+		c >= '0' && c <= '9' || c == '_' || c == '-' || c == '.' ||
+		c == '+' || c == '/' || c == ':'
+}
+
+// scanHeredocStdin classifies heredoc bodies fed to an executed
+// stdin script: a shell body is shell grammar (recurse in
+// full); an interpreter body's D2 URL host is absolute
+// (contract D2 metadata/loopback-in-script; deeper code scan
+// is slice 4/D5). Bodies fed to cat/read/etc. stay text.
+func scanHeredocStdin(cmd, cleaned string, depth int, add func(EgressForm), abs func(string)) {
+	shellBody, interpBody := false, false
+	for _, seg := range splitSegmentInfos(tokenize(cleaned)) {
+		hasHeredoc := false
+		for _, tok := range seg.toks {
+			if strings.HasPrefix(tok, "<<") && !strings.HasPrefix(tok, "<<<") {
+				hasHeredoc = true
+			}
+		}
+		if !hasHeredoc {
+			continue
+		}
+		toks, _ := resolveWrappers(seg.toks)
+		if len(toks) == 0 {
+			continue
+		}
+		base := filepath.Base(strings.Trim(toks[0], `"'`))
+		switch base {
+		case "bash", "sh", "dash", "zsh", "ksh", "fish":
+			shellBody = true
+		default:
+			if _, ok := interpreterKind(base); ok {
+				interpBody = true
+			}
+		}
+	}
+	if !shellBody && !interpBody {
+		return
+	}
+	for _, doc := range parseHeredocs(cmd) {
+		body := strings.Join(doc.lines, "\n")
+		if shellBody {
+			sub := detectEgress(body, depth+1)
+			for _, f := range sub.Forms {
+				add(f)
+			}
+			if sub.Absolute {
+				abs(sub.Category)
+			}
+		}
+		if interpBody {
+			for _, u := range extractURLs(body) {
+				abs(classifyURLHost(u))
+			}
+		}
+	}
 }

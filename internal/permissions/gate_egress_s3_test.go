@@ -91,3 +91,19 @@ func TestEgressScriptFormFreshWithIdentity(t *testing.T) {
 func egressQuoteJSON(s string) string {
 	return `"` + strings.ReplaceAll(s, `"`, `\"`) + `"`
 }
+
+// P2-6 (r198 fix-forward): host-form identity must not render
+// userinfo credentials raw on the card/persisted line.
+func TestEgressIdentityHostUserinfoStripped(t *testing.T) {
+	forms, detected := egressFormsFor("shell_exec", `{"command":"curl user:secret@192.168.1.1"}`)
+	if !detected {
+		t.Fatal("curl host form not detected")
+	}
+	id := renderEgressIdentity("shell_exec", forms)
+	if strings.Contains(id.Line, "secret") {
+		t.Errorf("identity line leaks userinfo credential: %q", id.Line)
+	}
+	if !strings.Contains(id.Line, "192.168.1.1") {
+		t.Errorf("identity line = %q, want it to name 192.168.1.1", id.Line)
+	}
+}
