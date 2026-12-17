@@ -88,6 +88,10 @@ func TestMakefileGoFallback(t *testing.T) {
 // gate-for-gate in order (gofmt -l ., vet, build, test), so the
 // local command cannot drift from the CI gate again. Exact
 // recipe lines, anchored: a weakened line is a different line.
+// S4 extends the mirror: -shuffle=on -count=1 in both make test
+// and make ci, same gate flags as ci.yml (CI's -v + job-summary
+// census is publishing instrumentation, pinned in
+// ci_workflow_test.go; there is no $GITHUB_STEP_SUMMARY locally).
 func TestMakefileCIParity(t *testing.T) {
 	repoRoot := installTestRepoRoot(t)
 	raw, err := os.ReadFile(filepath.Join(repoRoot, "Makefile"))
@@ -100,7 +104,7 @@ func TestMakefileCIParity(t *testing.T) {
 		lineSet[l] = true
 	}
 	for _, want := range []string{
-		"\tenv -u DISPLAY -u WAYLAND_DISPLAY TMPDIR=/tmp $(GO) test -timeout 20m ./...",
+		"\tenv -u DISPLAY -u WAYLAND_DISPLAY TMPDIR=/tmp $(GO) test -timeout 20m -shuffle=on -count=1 ./...",
 		"\t$(GO) vet ./...",
 		"\t$(GO) build ./...",
 	} {
@@ -120,7 +124,7 @@ func TestMakefileCIParity(t *testing.T) {
 	if ciAt < 0 {
 		t.Fatal("Makefile has no ci: target (S3: make ci mirrors ci.yml)")
 	}
-	order := []string{"gofmt -l .", "$(GO) vet ./...", "$(GO) build ./...", "$(GO) test -timeout 20m ./..."}
+	order := []string{"gofmt -l .", "$(GO) vet ./...", "$(GO) build ./...", "$(GO) test -timeout 20m -shuffle=on -count=1 ./..."}
 	pos := ciAt
 	for _, needle := range order {
 		found := -1

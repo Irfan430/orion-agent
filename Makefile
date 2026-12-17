@@ -5,7 +5,8 @@
 #                  (same rules as install.sh; prefer ./install.sh for
 #                  the full flow including default config + --systemd)
 #   make test      run the full test suite (CI parity: TMPDIR=/tmp,
-#                  display vars unset, -timeout 20m)
+#                  display vars unset, -timeout 20m -shuffle=on
+#                  -count=1)
 #   make ci        local mirror of .github/workflows/ci.yml:
 #                  gofmt check, vet, build, test — same gates,
 #                  same order, same flags, reference env
@@ -238,16 +239,19 @@ install:
 # `go test`, I5, and is never fixed by weakening the sandbox),
 # display variables unset (reference env; helpers also clear
 # them), and CI's -timeout 20m. make ci below mirrors ci.yml
-# gate-for-gate (go-ci: one definition, two callers); S4 extends
-# both together when shuffle/count land.
+# gate-for-gate (go-ci: one definition, two callers). S4: both
+# carry CI's -shuffle=on -count=1, so order dependence and
+# cached-PASS replay surface locally the same way they do in CI;
+# CI's -v + job-summary skip census is publishing instrumentation
+# (no $GITHUB_STEP_SUMMARY locally), pinned in ci_workflow_test.go.
 test:
-	env -u DISPLAY -u WAYLAND_DISPLAY TMPDIR=/tmp $(GO) test -timeout 20m ./...
+	env -u DISPLAY -u WAYLAND_DISPLAY TMPDIR=/tmp $(GO) test -timeout 20m -shuffle=on -count=1 ./...
 
 ci:
 	@test -z "$$(gofmt -l .)" || { echo "gofmt: these files need formatting:"; gofmt -l .; exit 1; }
 	$(GO) vet ./...
 	$(GO) build ./...
-	env -u DISPLAY -u WAYLAND_DISPLAY TMPDIR=/tmp $(GO) test -timeout 20m ./...
+	env -u DISPLAY -u WAYLAND_DISPLAY TMPDIR=/tmp $(GO) test -timeout 20m -shuffle=on -count=1 ./...
 
 # Golden set (M-G1): recorded turn cases, offline scripted provider,
 # code-based checks. Non-zero exit on regression.

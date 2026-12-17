@@ -26,7 +26,12 @@ default `/tmp`), no `DISPLAY`/`WAYLAND_DISPLAY`, steps in order:
 gofmt check, `go vet ./...`, `go build ./...`,
 `go test -timeout 20m ./...` (`.github/workflows/ci.yml`, the only
 workflow; no `-race`, `-shuffle`, `-count=1`, lint, govulncheck or
-coverage yet). Local S1 run: `TMPDIR=/tmp`,
+coverage yet). S4 (2026-12-17, base `1117a2a`) changes the test
+step to `go test -timeout 20m -shuffle=on -count=1 -v ./...` with
+the named skip census + shuffle seeds published to the job
+summary, mirrored in `make test`/`make ci` (gate flags identical;
+`-v`/summary is CI publishing instrumentation); no `-race`, lint,
+govulncheck or coverage yet (S5). Local S1 run: `TMPDIR=/tmp`,
 `GOTMPDIR=/tmp/gotmp-ci-199`, display variables unset. Any
 pass/fail/skip count quoted from this file names its environment
 or is UNVERIFIED. bwrap presence on the CI runner is UNVERIFIED.
@@ -113,9 +118,13 @@ registers `t.Cleanup(ClearFreePoolRegistry)`; direct
 constructions got the same cleanup. Seeded-collision pin
 `TestFreePoolTestIsolationSeededCollision` (proof P-a) failed
 before the fix (second subtest inherited cooldown, zero new
-attempts) and passes after; shuffle-seed leg is slice S4. A
-green CI test step at a head containing S2 is still owed before
-this entry closes.
+attempts) and passes after; shuffle-seed leg is slice S4. S4
+(2026-12-17) puts `-shuffle=on` in CI and the local mirror; the
+>=3-seed full-suite leg is owed by the S4 audit (Muse 3) before
+promotion, and any seed failure enters this census as an
+order-dependence defect — the seed is recorded in the job
+summary, never pinned. A green CI test step at a head containing
+S2 is still owed before this entry closes.
 
 ### 7. SSRF corpus teardown race
 `TestBrowserCorpusAttackSSRFIntercept` historically refused
@@ -214,7 +223,14 @@ reference-environment split pinned by `readme_counts_test.go`;
 the CI skip census is not yet published per run. Publishing it
 (job summary + this file) is slice S4; until then CI skip
 counts are UNVERIFIED and silent skip growth would not be
-visible.
+visible. S4 (2026-12-17, base `1117a2a`) publishes it: every CI
+run's job summary carries pass/fail/skip counts, every skipped
+test named, and the shuffle seeds, on red runs too (the census
+lives inside the test step and the step exits with the test
+status). D6 ceiling binds to the first measured CI census at a
+head containing S4; that measurement is UNVERIFIED until such a
+run exists, and any skip growth past it blocks review. Update
+this section with the measured CI count + run id when it lands.
 
 ## Update triggers
 

@@ -15,6 +15,19 @@
 // commands, contiguous exact blocks for the triggers, permissions
 // and the gofmt step, and an explicit forbidden list for the
 // weakening spellings. Any of those edits now fails this test.
+//
+// Test/CI S4: the test step runs `-shuffle=on -count=1` (order
+// dependence and cached-PASS replay must surface in CI, census
+// entry 6) and publishes the named skip census + shuffle seeds to
+// the job summary (I10; seeds recorded, never pinned, I8). The
+// census lives inside the test step — a separate step would be
+// skipped exactly when the gate is red — and the step exits with
+// the test status, so publishing can never mask a failure. The
+// whole step is pinned as one contiguous exact block: weakening
+// any line (dropping shuffle/count, swallowing the status,
+// unpublishing the census) breaks it. `-v` is census
+// instrumentation only; gate flags mirror `make test`/`make ci`
+// (pinned in TestMakefileCIParity).
 package orion_test
 
 import (
@@ -51,6 +64,29 @@ func TestCIWorkflow(t *testing.T) {
 			"            exit 1\n" +
 			"          fi\n",
 			"the gofmt step must list unformatted files and fail (exit 1) when any exist"},
+		{"      - name: go test\n" +
+			"        run: |\n" +
+			"          set +e\n" +
+			"          go test -timeout 20m -shuffle=on -count=1 -v ./... > test-v.log 2>&1\n" +
+			"          status=$?\n" +
+			"          cat test-v.log\n" +
+			"          {\n" +
+			"            echo \"## Test census (test/CI S4)\"\n" +
+			"            echo \"\"\n" +
+			"            echo \"- pass: $(awk '/^--- PASS: /{n++} END{print n+0}' test-v.log)\"\n" +
+			"            echo \"- fail: $(awk '/^--- FAIL: /{n++} END{print n+0}' test-v.log)\"\n" +
+			"            echo \"- skip: $(awk '/^--- SKIP: /{n++} END{print n+0}' test-v.log)\"\n" +
+			"            echo \"\"\n" +
+			"            echo \"### Skipped tests (named, I10)\"\n" +
+			"            echo \"\"\n" +
+			"            grep '^--- SKIP: ' test-v.log | sed 's/^/- /'\n" +
+			"            echo \"\"\n" +
+			"            echo \"### Shuffle seeds (recorded, never pinned)\"\n" +
+			"            echo \"\"\n" +
+			"            grep -- '-test\\.shuffle' test-v.log | sed 's/^/- /'\n" +
+			"          } >> \"$GITHUB_STEP_SUMMARY\"\n" +
+			"          exit $status\n",
+			"the test step must run the full suite shuffled and uncached (-shuffle=on -count=1), publish the named skip census and shuffle seeds to the job summary even on failure, and exit with the test status (S4/I8/I10)"},
 	}
 	for _, b := range blocks {
 		if !strings.Contains(text, b.block) {
@@ -72,7 +108,7 @@ func TestCIWorkflow(t *testing.T) {
 		{"          go-version-file: go.mod", "Go version must come from go.mod so CI cannot drift from the module"},
 		{"        run: go vet ./...", "CI must run go vet over all packages, as the whole step command"},
 		{"        run: go build ./...", "CI must build all packages, as the whole step command"},
-		{"        run: go test -timeout 20m ./...", "CI must run the full suite with a generous timeout (tools package is slow), as the whole step command"},
+		{"          go test -timeout 20m -shuffle=on -count=1 -v ./... > test-v.log 2>&1", "CI must run the full suite shuffled and uncached with a generous timeout (tools package is slow), as the whole test command (S4)"},
 	}
 	for _, r := range exactLines {
 		if !lines[r.line] {

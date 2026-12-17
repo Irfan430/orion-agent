@@ -2,6 +2,11 @@
 # gofmt, vet, build, full test suite — on every push and PR.
 # Zero external dependencies, so no module download, no cache and
 # no secrets are needed; permissions stay read-only.
+# Test/CI S4: the suite runs -shuffle=on -count=1 (order
+# dependence and cached-PASS replay surface here, not later) and
+# the step publishes the named skip census + shuffle seeds to the
+# job summary (docs/test-flake-census.md; seeds recorded, never
+# pinned). make test / make ci mirror the gate flags.
 name: CI
 
 on:
@@ -34,4 +39,24 @@ jobs:
       - name: go build
         run: go build ./...
       - name: go test
-        run: go test -timeout 20m ./...
+        run: |
+          set +e
+          go test -timeout 20m -shuffle=on -count=1 -v ./... > test-v.log 2>&1
+          status=$?
+          cat test-v.log
+          {
+            echo "## Test census (test/CI S4)"
+            echo ""
+            echo "- pass: $(awk '/^--- PASS: /{n++} END{print n+0}' test-v.log)"
+            echo "- fail: $(awk '/^--- FAIL: /{n++} END{print n+0}' test-v.log)"
+            echo "- skip: $(awk '/^--- SKIP: /{n++} END{print n+0}' test-v.log)"
+            echo ""
+            echo "### Skipped tests (named, I10)"
+            echo ""
+            grep '^--- SKIP: ' test-v.log | sed 's/^/- /'
+            echo ""
+            echo "### Shuffle seeds (recorded, never pinned)"
+            echo ""
+            grep -- '-test\.shuffle' test-v.log | sed 's/^/- /'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit $status
