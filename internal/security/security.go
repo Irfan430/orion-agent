@@ -142,8 +142,9 @@ func isSystemPath(p string) bool {
 // exist on disk yet at check time, so EvalSymlinks cannot see
 // them). Relative operands are resolved against every known cwd.
 type checkCtx struct {
-	// accessMode: full skips ONLY the sensitive-home read leg
-	// (readsSensitivePath); destructive and /proc legs stay.
+	// accessMode: full is catastrophic-only (P0-5, denylist_full.go):
+	// sensitive/proc reads and ordinary denylist hits lift to the
+	// gate's fresh approval; named catastrophic exceptions stay.
 	accessMode accessmode.Mode
 	cwds       []string
 	// oldPwds is the set of possible $OLDPWD values ("" = unset,
@@ -966,7 +967,13 @@ func isDestructiveTargetMode(p string, ctx *checkCtx, cwdAnchored bool) bool {
 		"/dev/tty", "/dev/zero", "/dev/full":
 		return false
 	}
-	if isSystemPath(p) && !(cwdAnchored && (p == "/home" || strings.HasPrefix(p, "/home/"))) &&
+	// Full mode (P0-5): a write target is hard-blocked only when
+	// it is a block device (disk wipe); system/sensitive targets
+	// lift to approval-gated, matching file_write in full.
+	if ctx.full() && isBlockDevicePath(p) {
+		return true
+	}
+	if !ctx.full() && isSystemPath(p) && !(cwdAnchored && (p == "/home" || strings.HasPrefix(p, "/home/"))) &&
 		p != "~" && !strings.HasPrefix(p, "~/") {
 		return true
 	}
@@ -984,7 +991,10 @@ func isDestructiveTargetMode(p string, ctx *checkCtx, cwdAnchored bool) bool {
 		}
 	}
 	for _, v := range variants {
-		if isSystemPath(v) && !(cwdAnchored && (v == "/home" || strings.HasPrefix(v, "/home/"))) &&
+		if ctx.full() && isBlockDevicePath(v) {
+			return true
+		}
+		if !ctx.full() && isSystemPath(v) && !(cwdAnchored && (v == "/home" || strings.HasPrefix(v, "/home/"))) &&
 			v != "~" && !strings.HasPrefix(v, "~/") {
 			return true
 		}
@@ -1007,13 +1017,13 @@ func isDestructiveTargetMode(p string, ctx *checkCtx, cwdAnchored bool) bool {
 								return true
 							}
 							for _, m := range matches {
-								if destructiveAbs(m, cwd, ctx) {
+								if destructiveAbsMode(m, cwd, ctx) {
 									return true
 								}
 							}
 							continue
 						}
-						if destructiveAbs(abs, cwd, ctx) {
+						if destructiveAbsMode(abs, cwd, ctx) {
 							return true
 						}
 					}
@@ -1029,6 +1039,15 @@ func isDestructiveTargetMode(p string, ctx *checkCtx, cwdAnchored bool) bool {
 // non-/home system tree, or reaching a system tree through a
 // symlink hop below cwd (a hop at or above cwd — the workspace
 // itself reached through a link — is not counted).
+// destructiveAbsMode is destructiveAbs under the access mode:
+// full hard-blocks only block-device targets (P0-5).
+func destructiveAbsMode(abs, cwd string, ctx *checkCtx) bool {
+	if ctx.full() {
+		return catastrophicDeviceAbs(abs, ctx)
+	}
+	return destructiveAbs(abs, cwd, ctx)
+}
+
 func destructiveAbs(abs, cwd string, ctx *checkCtx) bool {
 	if isSensitiveAbs(abs, ctx) {
 		return true
@@ -1447,7 +1466,7 @@ func resolveEnv(seg []string, vars map[string][]string, ctx *checkCtx) (rest []s
 			}
 			if envLongTakesArg[name] {
 				if len(toks) < 2 {
-					return nil, true // flag without its argument: refuse
+					return nil, !ctx.full() // flag without its argument: refuse (full: gated)
 				}
 				// --split-string <value>: check the value.
 				if name == "split-string" && isBlockedCommand(toks[1], vars, ctx) {
@@ -1494,7 +1513,7 @@ func resolveEnv(seg []string, vars map[string][]string, ctx *checkCtx) (rest []s
 					break
 				}
 			}
-			if unknown {
+			if unknown && !ctx.full() {
 				return nil, true
 			}
 			if isSplit && splitValue != "" && isBlockedCommand(splitValue, vars, ctx) {
@@ -1503,7 +1522,7 @@ func resolveEnv(seg []string, vars map[string][]string, ctx *checkCtx) (rest []s
 			toks = toks[1:]
 			if takesArg {
 				if len(toks) == 0 {
-					return nil, true
+					return nil, !ctx.full()
 				}
 				if isSplit && splitValue == "" && isBlockedCommand(toks[0], vars, ctx) {
 					return nil, true
@@ -1534,7 +1553,7 @@ func blockedSu(seg []string, vars map[string][]string, ctx *checkCtx) bool {
 	for i := 1; i < len(seg); i++ {
 		if seg[i] == "-c" || seg[i] == "--command" {
 			if i+1 >= len(seg) {
-				return true
+				return !ctx.full()
 			}
 			return isBlockedCommand(seg[i+1], vars, ctx)
 		}
@@ -1542,7 +1561,9 @@ func blockedSu(seg []string, vars map[string][]string, ctx *checkCtx) bool {
 			return isBlockedCommand(strings.TrimPrefix(seg[i], "--command="), vars, ctx)
 		}
 	}
-	return true
+	// No -c: interactive shell. Default refuses; full lifts to
+	// approval-gated (P0-5).
+	return !ctx.full()
 }
 
 // blockedRunuser handles runuser(1): -c/--command/--session-command take
@@ -1553,7 +1574,7 @@ func blockedRunuser(seg []string, vars map[string][]string, ctx *checkCtx) bool 
 		switch {
 		case seg[i] == "-c" || seg[i] == "--command" || seg[i] == "--session-command":
 			if i+1 >= len(seg) {
-				return true
+				return !ctx.full()
 			}
 			return isBlockedCommand(seg[i+1], vars, ctx)
 		case strings.HasPrefix(seg[i], "--command="):
@@ -1590,10 +1611,10 @@ func blockedExec(seg []string, vars map[string][]string, ctx *checkCtx) bool {
 func blockedChroot(seg []string, vars map[string][]string, ctx *checkCtx) bool {
 	rest := skipFlags(seg[1:], chrootSpec)
 	if len(rest) == 0 {
-		return true // no NEWROOT at all: refuse
+		return !ctx.full() // no NEWROOT at all: refuse (full: gated)
 	}
 	if len(rest) == 1 {
-		return true // no command: runs a shell
+		return !ctx.full() // no command: runs a shell (full: gated)
 	}
 	return isBlockedCommand(strings.Join(rest[1:], " "), vars, ctx)
 }
@@ -1622,7 +1643,7 @@ func blockedScript(seg []string, vars map[string][]string, ctx *checkCtx) bool {
 		}
 		if a == "-c" {
 			if i+1 >= len(args) {
-				return true
+				return !ctx.full()
 			}
 			return isBlockedCommand(args[i+1], vars, ctx)
 		}
@@ -1635,7 +1656,7 @@ func blockedScript(seg []string, vars map[string][]string, ctx *checkCtx) bool {
 						return isBlockedCommand(a[j+1:], vars, ctx)
 					}
 					if i+1 >= len(args) {
-						return true
+						return !ctx.full()
 					}
 					return isBlockedCommand(args[i+1], vars, ctx)
 				}
@@ -1645,8 +1666,8 @@ func blockedScript(seg []string, vars map[string][]string, ctx *checkCtx) bool {
 		// First non-flag token is the typescript file; no -c seen.
 		break
 	}
-	// No -c: script opens an interactive shell.
-	return true
+	// No -c: script opens an interactive shell (full: gated).
+	return !ctx.full()
 }
 
 // isKillSignalArg reports whether s looks like a signal name or
@@ -1988,13 +2009,25 @@ func blockedFind(args []string, vars map[string][]string, ctx *checkCtx) bool {
 	for i, a := range args {
 		switch a {
 		case "-delete":
-			return true
+			if !ctx.full() {
+				return true
+			}
+			// Full: only a catastrophic root stays hard-blocked
+			// (find / -delete); a subdir bulk delete is gated.
+			for _, root := range args[:i] {
+				if strings.HasPrefix(root, "-") || root == "!" || root == "(" {
+					break
+				}
+				if catastrophicPathTarget(root, vars, ctx) {
+					return true
+				}
+			}
 		case "-exec", "-execdir", "-ok", "-okdir":
 			if i+1 >= len(args) {
-				return true // -exec with no command: refuse
+				return !ctx.full() // -exec with no command: refuse (full: gated)
 			}
 			next := filepath.Base(args[i+1])
-			if blockedBinaries[next] || strings.HasPrefix(next, "mkfs") {
+			if !ctx.full() && (blockedBinaries[next] || strings.HasPrefix(next, "mkfs")) {
 				return true
 			}
 			end := i + 1
@@ -2005,11 +2038,27 @@ func blockedFind(args []string, vars map[string][]string, ctx *checkCtx) bool {
 			// nice rm, timeout 5 rm, ...) must also be refused:
 			// the recursive check below allows a plain rm of one
 			// file, but in -exec it runs once per file found.
-			if bin := resolveExecBinary(args[i+1:end], vars, ctx); bin != "" && (blockedBinaries[bin] || strings.HasPrefix(bin, "mkfs")) {
+			if bin := resolveExecBinary(args[i+1:end], vars, ctx); !ctx.full() && bin != "" && (blockedBinaries[bin] || strings.HasPrefix(bin, "mkfs")) {
 				return true
 			}
 			if isBlockedCommand(strings.Join(args[i+1:end], " "), vars, ctx) {
 				return true
+			}
+			// Full: find / -exec rm -rf {} + is recursive rm of
+			// the catastrophic root by proxy (the {} operand
+			// alone looks innocent to the recursion above).
+			if ctx.full() {
+				if bin := resolveExecBinary(args[i+1:end], vars, ctx); bin == "rm" &&
+					destructiveRmArgs(args[i+2:end]) {
+					for _, root := range args[:i] {
+						if strings.HasPrefix(root, "-") || root == "!" || root == "(" {
+							break
+						}
+						if catastrophicPathTarget(root, vars, ctx) {
+							return true
+						}
+					}
+				}
 			}
 		}
 	}
@@ -2223,10 +2272,12 @@ func commandVariants(word string, vars map[string][]string, ctx *checkCtx) (list
 // expanded through vars first, and an unresolvable expansion is
 // refused. Ordinary chmod of ordinary files is allowed.
 func blockedChmod(args []string, vars map[string][]string, ctx *checkCtx) bool {
-	for _, a := range args {
-		switch strings.TrimLeft(a, "0") {
-		case "777", "7777", "a+rwx", "a=rwx", "ugo+rwx", "u=rwx,g=rwx,o=rwx":
-			return true
+	if !ctx.full() {
+		for _, a := range args {
+			switch strings.TrimLeft(a, "0") {
+			case "777", "7777", "a+rwx", "a=rwx", "ugo+rwx", "u=rwx,g=rwx,o=rwx":
+				return true
+			}
 		}
 	}
 	// Parse out the mode (first non-flag operand) and the targets.
@@ -3061,7 +3112,7 @@ func blockedSegment(seg []string, vars map[string][]string, ctx *checkCtx) bool 
 			rest, verdict := resolveSudoLike(seg[1:], sudoSpec)
 			switch verdict {
 			case sudoBlocked:
-				return true
+				return !ctx.full() // interactive shell: default refuses, full gated
 			case sudoAllowed:
 				return false
 			default:
@@ -3072,7 +3123,7 @@ func blockedSegment(seg []string, vars map[string][]string, ctx *checkCtx) bool 
 			rest, verdict := resolveSudoLike(seg[1:], doasSpec)
 			switch verdict {
 			case sudoBlocked:
-				return true
+				return !ctx.full() // interactive shell: default refuses, full gated
 			case sudoAllowed:
 				return false
 			default:
@@ -3129,12 +3180,13 @@ func blockedSegment(seg []string, vars map[string][]string, ctx *checkCtx) bool 
 		case "script":
 			return blockedScript(seg, vars, ctx)
 		case "kill":
-			return blockedKill(seg)
+			return !ctx.full() && blockedKill(seg)
 		case "mount", "losetup":
 			// Bare (no arguments) they only list mounts / loop
 			// devices. With arguments they (un)mount filesystems
-			// or configure loop devices: host administration.
-			return len(seg) > 1
+			// or configure loop devices: host administration
+			// (full: approval-gated, P0-5).
+			return !ctx.full() && len(seg) > 1
 		case "cp", "mv", "ln", "chown", "chgrp", "mkdir", "rmdir":
 			return blockedFileOp(seg[1:], base, vars, ctx)
 		case "xargs":
@@ -3209,6 +3261,17 @@ func blockedSegment(seg []string, vars map[string][]string, ctx *checkCtx) bool 
 		if kind, ok := interpreterKind(base); ok {
 			return blockedInterpreter(seg[1:], kind, ctx)
 		}
+		// Shell interpreters: default refuses outright. Full
+		// lifts the shell itself to approval-gated (P0-5), but
+		// -c code is re-checked recursively in both modes so a
+		// catastrophic payload (fork bomb, rm -rf /) inside
+		// `bash -c '...'` stays hard-blocked in full.
+		if shellBinaries[base] {
+			if code, ok := shellDashCCode(seg[1:]); ok {
+				return isBlockedCommand(code, vars, ctx) || !ctx.full()
+			}
+			return !ctx.full()
+		}
 		// Not a wrapper: check the binary itself.
 		if strings.HasPrefix(base, "mkfs") {
 			return true // mkfs.* — any filesystem maker
@@ -3218,15 +3281,33 @@ func blockedSegment(seg []string, vars map[string][]string, ctx *checkCtx) bool 
 		}
 		switch base {
 		case "rm":
+			if ctx.full() {
+				return catastrophicRmArgs(seg[1:], vars, ctx)
+			}
 			return destructiveRmArgs(seg[1:])
 		case "dd":
-			// dd is refused outright: writing to the wrong of= destroys
-			// a disk, and there is no safe general case worth allowing.
+			// Default: dd is refused outright. Full: only dd
+			// onto a block device stays hard-blocked (disk
+			// wipe); dd to a file is approval-gated.
+			if ctx.full() {
+				return catastrophicDdArgs(seg[1:], vars, ctx)
+			}
+			return true
+		case "shred", "wipe", "truncate":
+			if ctx.full() {
+				return catastrophicFileWipeArgs(seg[1:], vars, ctx)
+			}
 			return true
 		case "chmod":
 			return blockedChmod(seg[1:], vars, ctx)
 		default:
-			// mkfs, shred, reboot, shutdown, shells, etc: always blocked.
+			// Named disk-wipe binaries stay hard-blocked in
+			// full; everything else (ssh, systemctl, reboot,
+			// shells, nc, useradd, ...) lifts to the gate's
+			// fresh approval in full (P0-5).
+			if ctx.full() && !catastrophicDiskBinaries[base] {
+				return false
+			}
 			return true
 		}
 	}
@@ -3917,10 +3998,20 @@ func blockedInterpreterPayload(code, kind string, ctx *checkCtx) bool {
 			}
 		}
 	}
-	// Destructive operations in the code itself.
+	// Destructive operations in the code itself. Full mode
+	// (P0-5): only a destructive API aimed at a catastrophic
+	// path literal stays hard-blocked; ordinary deletes lift
+	// to approval-gated.
 	for _, re := range interpreterDestructiveAPIs {
 		if re.MatchString(a.skeleton) {
-			return true
+			if !ctx.full() {
+				return true
+			}
+			for _, lit := range a.strings {
+				if isCatastrophicPathText(lit) {
+					return true
+				}
+			}
 		}
 	}
 	// Whole-environment dumps (full access enters; gate asks).
@@ -3941,7 +4032,11 @@ func blockedInterpreterPayload(code, kind string, ctx *checkCtx) bool {
 	// so they are not checked here.
 	if kind == "perl" || kind == "ruby" || kind == "php" {
 		for _, b := range a.backticks {
-			if destructiveShellCommand(b) {
+			if ctx.full() {
+				if catastrophicShellCommand(b) {
+					return true
+				}
+			} else if destructiveShellCommand(b) {
 				return true
 			}
 		}
@@ -3953,12 +4048,18 @@ func blockedInterpreterPayload(code, kind string, ctx *checkCtx) bool {
 	// inside a string argument is still visible, including through
 	// one level of eval/exec nesting).
 	if hasExecSink(a.skeleton) {
-		if destructiveShellCommand(a.expanded) {
-			return true
-		}
-		for _, re := range interpreterDestructiveAPIs {
-			if re.MatchString(a.expanded) {
+		if ctx.full() {
+			if catastrophicShellCommand(a.expanded) {
 				return true
+			}
+		} else {
+			if destructiveShellCommand(a.expanded) {
+				return true
+			}
+			for _, re := range interpreterDestructiveAPIs {
+				if re.MatchString(a.expanded) {
+					return true
+				}
 			}
 		}
 	}
@@ -5105,11 +5206,12 @@ func IsBlockedCommand(cmd string) bool {
 }
 
 // IsBlockedCommandMode is IsBlockedCommand under an access mode.
-// Full access enters sensitive home paths (the owner is the
-// laptop's main user), so only the readsSensitivePath leg is
-// skipped; destructive patterns and /proc-sensitive reads stay
-// hard-blocked in both modes, and the permission gate still asks
-// before shell_exec/code_exec runs at all (critical asks).
+// Full access is the laptop's main user (P0-5): sensitive and
+// /proc reads enter and ordinary denylist hits lift out of the
+// hard block — the permission gate then asks for a fresh owner
+// tap (critical actions still ask, never always-allow). Only
+// the named catastrophic exceptions in denylist_full.go stay
+// hard-blocked in full. Default/zero/bogus are unchanged.
 func IsBlockedCommandMode(cmd string, mode accessmode.Mode) bool {
 	ctx := newCheckCtx()
 	ctx.accessMode = mode.Normalize()
@@ -5248,7 +5350,7 @@ func checkSegments(segs []segmentInfo, capture *captureState, vars map[string][]
 				return true
 			}
 		}
-		if blockedSegment(seg.toks, vars, segCtx) || blockedRedirect(seg.toks, vars, segCtx) || (!segCtx.accessMode.Full() && readsSensitivePath(seg.toks, vars, segCtx)) || readsProcSensitivePath(seg.toks, vars, segCtx) {
+		if blockedSegment(seg.toks, vars, segCtx) || blockedRedirect(seg.toks, vars, segCtx) || (!segCtx.accessMode.Full() && readsSensitivePath(seg.toks, vars, segCtx)) || (!segCtx.accessMode.Full() && readsProcSensitivePath(seg.toks, vars, segCtx)) {
 			return true
 		}
 		if blockedFunctionCall(i, seg, capture, vars, ctx) {
@@ -5272,7 +5374,7 @@ func checkSegments(segs []segmentInfo, capture *captureState, vars map[string][]
 		seg := segs[idx]
 		segCtx := wrapperChdirCtx(seg.toks, vars, ctx)
 		if blockedSegment(seg.toks, vars, segCtx) || blockedRedirect(seg.toks, vars, segCtx) ||
-			(!segCtx.accessMode.Full() && readsSensitivePath(seg.toks, vars, segCtx)) || readsProcSensitivePath(seg.toks, vars, segCtx) {
+			(!segCtx.accessMode.Full() && readsSensitivePath(seg.toks, vars, segCtx)) || (!segCtx.accessMode.Full() && readsProcSensitivePath(seg.toks, vars, segCtx)) {
 			return true
 		}
 		if blockedFunctionCall(idx, seg, capture, vars, ctx) {
@@ -5325,8 +5427,7 @@ func IsBlockedArgv(tokens []string) bool {
 }
 
 // IsBlockedArgvMode is IsBlockedArgv under an access mode (full
-// access skips only the readsSensitivePath leg, as in
-// IsBlockedCommandMode).
+// is catastrophic-only, as in IsBlockedCommandMode).
 func IsBlockedArgvMode(tokens []string, mode accessmode.Mode) bool {
 	if len(tokens) == 0 {
 		return false
@@ -5337,5 +5438,5 @@ func IsBlockedArgvMode(tokens []string, mode accessmode.Mode) bool {
 	vars := map[string][]string{}
 	return blockedSegment(seg, vars, ctx) ||
 		(!ctx.accessMode.Full() && readsSensitivePath(seg, vars, ctx)) ||
-		readsProcSensitivePath(seg, vars, ctx)
+		(!ctx.accessMode.Full() && readsProcSensitivePath(seg, vars, ctx))
 }

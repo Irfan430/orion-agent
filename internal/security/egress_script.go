@@ -660,11 +660,18 @@ func ScanScriptBytes(code, kind string, mode accessmode.Mode) ScriptScan {
 		}
 	}
 	var s ScriptScan
+	// P0-5: the destructive-shell regex leg is mode-aware like
+	// the token checker — full hard-blocks only catastrophic
+	// spellings; the gate asks fresh for the rest.
+	shellBlocked := destructiveShellCommand
+	if mode.Full() {
+		shellBlocked = catastrophicShellCommand
+	}
 	switch kind {
 	case "shell":
-		s.Blocked = destructiveShellCommand(code) || IsBlockedCommandMode(code, mode)
+		s.Blocked = shellBlocked(code) || IsBlockedCommandMode(code, mode)
 	case "java", "go", "make", "":
-		s.Blocked = destructiveShellCommand(code)
+		s.Blocked = shellBlocked(code)
 	default:
 		s.Blocked = blockedInterpreterPayload(code, kind, &checkCtx{accessMode: mode})
 	}

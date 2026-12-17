@@ -41,11 +41,17 @@
 //     the loop, and the model is told (in the system prompt) not to
 //     retry a denied call.
 //
-// The shell denylist stays ABSOLUTE: the gate checks it itself before
-// prompting, so a denylisted command is denied without ever asking
-// the user — an approval can never authorise a denylisted command,
-// and the tool layer still enforces the denylist underneath as a
-// second line of defence.
+// The shell denylist is checked by the gate itself before
+// prompting. In default mode it stays ABSOLUTE: a denylisted
+// command is denied without ever asking the user. In full mode
+// (P0-5, main user) ordinary denylist hits lift to a fresh
+// approval tap every time — never covered by, and never
+// persisting, an always-allow rule — and only the named
+// catastrophic exceptions (fork bomb, rm -rf /, disk wipe,
+// fail-closed bounds; security/denylist_full.go) stay denied
+// without asking. The tool layer enforces the same mode-aware
+// denylist underneath as a second line of defence. Child gates
+// never carry full mode, so children keep the absolute block.
 //
 // Scope: the gate applies to Telegram-driven turns (approval
 // cards) and to local CLI runs (`orion run` / `orion chat`, audit
@@ -1145,10 +1151,10 @@ type Gate struct {
 	// persisted rule. Guarded by mu.
 	childPolicy *ChildPolicy
 	// accessMode is the shared owner security mode. Zero =
-	// default. Full lets the sensitive-home read leg enter the
-	// approval prompt instead of the denylist pre-deny;
-	// destructive//proc legs stay denylist-denied and gated
-	// classes still ask. Child gates never get full set.
+	// default. Full (P0-5) lets denylist hits enter the approval
+	// prompt fresh every time instead of the denylist pre-deny;
+	// only catastrophic exceptions stay denylist-denied and
+	// gated classes still ask. Child gates never get full set.
 	accessMode accessmode.Mode
 	// identityResolver, when set via SetIdentityResolver, maps
 	// detected egress forms to the bound identity (D6).
@@ -1586,14 +1592,16 @@ func (g *Gate) check(ctx context.Context, tool, args string) (bool, string, stri
 	if ToolLessFrom(ctx) {
 		return false, fmt.Sprintf("denied: tool-less watcher turn — tool %q cannot run; this turn may only reply with text from the provided results", tool), "tool-less", nil
 	}
-	// The denylist is absolute and is checked FIRST — before any
-	// persisted rule, so an "always allow" rule for shell_exec can
-	// never rescue a denylisted command. The tool layer enforces
-	// the same denylist underneath, so this is the first of two
-	// independent checks. The name is folded above (F-A22-6):
-	// the comparison below is on the normalised name, so
-	// SHELL_EXEC is denylisted exactly like shell_exec and can
-	// never reach the user as an approval question.
+	// The denylist is checked FIRST — before any persisted rule,
+	// so an "always allow" rule for shell_exec can never rescue a
+	// denylisted command. In default mode that is every denylist
+	// hit; in full mode (P0-5) only catastrophic exceptions are
+	// refused here and lifted hits fall through to the fresh-
+	// approval prompt (callNeedsFreshApproval). The tool layer
+	// enforces the same denylist underneath, so this is the first
+	// of two independent checks. The name is folded above
+	// (F-A22-6): the comparison below is on the normalised name,
+	// so SHELL_EXEC is denylisted exactly like shell_exec.
 	if tool == "shell_exec" && isDenylistedCommandMode(args, g.accessMode) {
 		return false, "denied: command is blocked by the shell denylist and cannot be approved", "denylist", nil
 	}

@@ -7,8 +7,10 @@ import (
 )
 
 // Access-mode slice 1 (strings only, never executed): full mode
-// enters sensitive home paths; destructive and /proc legs stay
-// hard-blocked in both modes; default is unchanged.
+// enters sensitive home paths; default is unchanged. P0-5
+// (r215): /proc environ also enters in full (env parity) and
+// only catastrophic patterns stay hard-blocked — see
+// denylist_full_215_test.go.
 func TestIsBlockedCommandModeSensitiveGate(t *testing.T) {
 	sensitive := []string{
 		"cat ~/.ssh/id_rsa",
@@ -33,7 +35,10 @@ func TestIsBlockedCommandModeSensitiveGate(t *testing.T) {
 			t.Errorf("legacy IsBlockedCommand %q must stay default-blocked", cmd)
 		}
 	}
-	always := []string{"rm -rf /", "cat /proc/1/environ"}
+	if IsBlockedCommandMode("cat /proc/1/environ", accessmode.Full) {
+		t.Error("full: /proc environ must enter (P0-5, env parity)")
+	}
+	always := []string{"rm -rf /"}
 	for _, cmd := range always {
 		if !IsBlockedCommandMode(cmd, accessmode.Full) {
 			t.Errorf("full: critical %q must stay hard-blocked", cmd)
