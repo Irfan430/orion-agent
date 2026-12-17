@@ -1534,6 +1534,15 @@ func (a *App) Close() error {
 			errs = append(errs, err)
 		}
 	}
+	// Retry pending budget deltas (locks S2): after subagent,
+	// chat-agent and global-agent shutdown so shutdown-turn
+	// Records are included, before MCP/errLog close. Save is
+	// retry-pending only — nothing pending writes nothing.
+	if a.Budget != nil {
+		if err := a.Budget.Save(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	// Release the global live transcript after the agent stops
 	// appending to it (per-chat S6 caller audit; per-chat
 	// transcripts close in closeChatAgents). Nil it so a

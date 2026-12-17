@@ -24,12 +24,16 @@
 // in that location.
 //
 // Usage is persisted when a file is set with SetFile (F-A5-P2-19):
-// every record auto-saves atomically (temp file + rename + dir
-// fsync, like the session store) and a new Budget on the same file
-// reloads today's totals, so a daemon restart no longer resets
-// every chat's daily spend. Without a file the budget stays
-// in-memory only. A stale file (a previous budget day) loads as
-// empty: yesterday's spend never counts against today.
+// every record rebases its delta onto fresh disk state under the
+// shared filelock flock (budget.json.lock, locks contract r58 S2),
+// so daemon + CLI records sum instead of last-rename-wins, and a
+// new Budget on the same file reloads today's totals. Without a
+// file the budget stays in-memory only. A stale file (a previous
+// budget day) loads as empty; a future-dated file is adopted, never
+// discarded (clock skew must not erase spend). A record whose
+// persist fails pre-rename stays pending (day-stamped) and Save /
+// the next op retries only the pending deltas; a post-rename
+// dir-fsync failure is landed: nil + warning log, never re-applied.
 //
 // RecordUsage additionally keeps the prompt/completion/subagent
 // split for the day, so the USD estimate (internal/cost) can price
@@ -52,16 +56,20 @@
 package budget
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/irfan/orion/internal/filelock"
 	"github.com/irfan/orion/internal/model"
 )
 
@@ -194,6 +202,25 @@ type Budget struct {
 	// the last SetFile load, so the caller can log the reload.
 	file        string
 	loadedChats int
+	// adoptedDay is a future file day adopted at load/flush
+	// (S2): entries live on max(today, adoptedDay) until the
+	// clock reaches it. "" means no adoption.
+	adoptedDay string
+	// pending holds day-stamped deltas/alerts whose persist
+	// failed pre-rename; Save/next op retries only these.
+	pending []pendingBudgetOp
+}
+
+// pendingBudgetOp is one Record/MarkAlerted delta, rebased onto
+// fresh disk state at flush. day is the stamp: the entry day at
+// op time. A stamp before today at retry is expired (dropped,
+// logged, never counted into the new day).
+type pendingBudgetOp struct {
+	chatID int64
+	day    string
+	delta  modelDay
+	key    modelKey
+	alert  bool
 }
 
 // New returns a Budget with the given per-chat daily token limit. A
@@ -328,7 +355,16 @@ func (b *Budget) MarkAlerted(chatID int64) error {
 	defer b.mu.Unlock()
 	e := b.entryLocked(chatID)
 	e.alerted = true
-	return b.saveLocked()
+	if b.file == "" {
+		return nil
+	}
+	// Own rebase op (S2): never writes counters from snapshot, so
+	// a stale MarkAlerted cannot erase a concurrent Record. A
+	// not-landed error returns with the flag set in-memory and
+	// the op pending; landed returns nil (see flushLocked).
+	ops := append(append([]pendingBudgetOp{}, b.pending...),
+		pendingBudgetOp{chatID: chatID, day: e.day, alert: true})
+	return b.flushLocked(ops)
 }
 
 // today returns the current calendar date in the budget location
@@ -337,26 +373,47 @@ func (b *Budget) today() string {
 	return b.now().In(b.locationLocked()).Format("2006-01-02")
 }
 
-// entryLocked returns the chat's entry for today, resetting it when
-// the stored day is stale. Caller must hold b.mu.
+// effectiveDayLocked is the day entries live on: today, or the
+// adopted future day while the clock is behind it (S2).
+func (b *Budget) effectiveDayLocked() string {
+	today := b.today()
+	if b.adoptedDay > today {
+		return b.adoptedDay
+	}
+	return today
+}
+
+// entryLocked returns the chat's entry for the effective day,
+// resetting it only when the stored day is in the past. A future
+// entry (adopted day) is returned as-is, counters/alerted intact;
+// no reader resets, re-dates or discards it. Caller holds b.mu.
 func (b *Budget) entryLocked(chatID int64) *chatDay {
 	today := b.today()
+	eff := b.effectiveDayLocked()
 	e, ok := b.usage[chatID]
 	if !ok {
-		e = &chatDay{day: today, byModel: map[modelKey]*modelDay{}}
+		e = &chatDay{day: eff, byModel: map[modelKey]*modelDay{}}
 		b.usage[chatID] = e
 		return e
 	}
-	if e.day != today {
-		e.day = today
+	switch {
+	case e.day < today:
+		e.day = eff
 		e.used = 0
 		e.prompt = 0
 		e.completion = 0
 		e.subagent = 0
+		e.cacheHit = 0
 		e.byModel = map[modelKey]*modelDay{}
 		// The alert flag resets with the day: a chat alerted
 		// yesterday may alert again today (F-A18-11).
 		e.alerted = false
+	case e.day < eff:
+		// Recorded today before a future day was adopted:
+		// the counters belong to the adopted period.
+		e.day = eff
+	case e.day > eff:
+		b.adoptedDay = e.day
 	}
 	if e.byModel == nil {
 		e.byModel = map[modelKey]*modelDay{}
@@ -450,12 +507,20 @@ func (b *Budget) RecordUsageForModel(chatID int64, provider, modelName string, u
 	md.completion += u.CompletionTokens
 	md.subagent += subagentTokens
 	md.cacheHit += hit
-	// Best-effort auto-save: a failed persist must never lose the
-	// in-memory accounting or fail the turn that just completed —
-	// the spend is recorded either way, and Save() surfaces the
-	// error to a caller that checks. The save runs while mu is
-	// held so a concurrent record cannot interleave a torn write.
-	b.saveLocked()
+	// Rebase the delta onto fresh disk state under flock (S2).
+	// A failed persist must never lose the in-memory accounting
+	// or fail the turn that just completed — the spend is
+	// recorded either way (D6 budget shape), the delta stays
+	// pending for Save/next-op retry, and the failure is logged.
+	if b.file != "" {
+		delta := modelDay{used: u.TotalTokens, prompt: u.PromptTokens, completion: u.CompletionTokens, subagent: subagentTokens, cacheHit: hit}
+		ops := append(append([]pendingBudgetOp{}, b.pending...),
+			pendingBudgetOp{chatID: chatID, day: e.day, delta: delta, key: key})
+		if err := b.flushLocked(ops); err != nil {
+			log.Printf("budget: persist record for chat %d failed, delta pending retry: %v", chatID, err)
+		}
+		e = b.entryLocked(chatID)
+	}
 	if b.limit > 0 && e.used > b.limit {
 		return &BudgetExceededError{ChatID: chatID, Used: e.used - u.TotalTokens, Requested: u.TotalTokens, Limit: b.limit, Zone: b.locationLocked().String()}
 	}
@@ -519,13 +584,23 @@ func (b *Budget) Remaining(chatID int64) int {
 	return rem
 }
 
-// ResetAt returns the next midnight in the budget location, at
-// which today's usage resets.
+// ResetAt returns the midnight in the budget location at which
+// the effective day's usage resets (adopted future day F: F+1).
 func (b *Budget) ResetAt() time.Time {
 	b.mu.Lock()
 	loc := b.locationLocked()
+	adopted := b.adoptedDay
+	today := b.today()
 	b.mu.Unlock()
 	now := b.now().In(loc)
+	if adopted > today {
+		// Adopted future day F resets at F+1 00:00, not
+		// tomorrow (S2): entryLocked will not reset while
+		// F is still future.
+		if f, err := time.ParseInLocation("2006-01-02", adopted, loc); err == nil {
+			return time.Date(f.Year(), f.Month(), f.Day()+1, 0, 0, 0, 0, loc)
+		}
+	}
 	return time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, loc)
 }
 
@@ -534,10 +609,11 @@ func (b *Budget) ResetAt() time.Time {
 // The budget is a rate control, but an in-memory-only counter is a
 // bypass: any daemon restart (crash, /restart, VM reboot) reset
 // every chat to zero spend. With a file set, every record
-// auto-saves atomically and a fresh Budget reloads today's totals
-// on SetFile, so spend survives restarts. The file holds one
-// budget day only; a file from a previous day (compared in the
-// budget location) loads as empty.
+// rebases its delta onto fresh disk state under flock (S2) and a
+// fresh Budget reloads totals on SetFile, so spend survives
+// restarts and daemon+CLI records sum. The file holds one budget
+// day only; a previous day loads as empty, a future day is
+// adopted (compared in the budget location).
 //
 // Wiring (coordinator: app.Build): after budget.New,
 // if cfg.DataDir != "" {
@@ -547,7 +623,8 @@ func (b *Budget) ResetAt() time.Time {
 //         logger.Printf("budget: restored today's usage for %d chat(s) from %s", n, filepath.Join(cfg.DataDir, "budget.json"))
 //     }
 // }
-// No shutdown save is needed: records auto-save.
+// Records rebase+persist at once; App.Close calls Save() to
+// retry any pending delta (locks S2).
 
 // budgetFile is the on-disk shape: one budget day, per-chat totals
 // plus the per-model split. The limit is config, never persisted.
@@ -584,12 +661,13 @@ type budgetFileModel struct {
 	CacheHit int `json:"cache_hit,omitempty"`
 }
 
-// SetFile enables persistence at path: it loads today's usage from
-// the file when present (a missing file means "nothing recorded
-// yet", not an error; a file from a previous budget day loads as
-// empty) and auto-saves on every later record. It returns how many
-// chats were restored, so the caller can log the reload. A corrupt
-// file is an error and persistence stays disabled — the in-memory
+// SetFile enables persistence at path: it loads usage from the
+// file when present (a missing/empty file means "nothing recorded
+// yet", not an error; a previous budget day loads as empty; a
+// future day is adopted with its entries, S2) and later records
+// rebase onto it under flock. It returns how many chats were
+// restored, so the caller can log the reload. A corrupt file is
+// an error and persistence stays disabled — the in-memory
 // counters keep working, and the corrupt file is left alone for
 // the operator (fix or delete it and restart; it is never
 // overwritten while SetFile has failed).
@@ -598,31 +676,66 @@ func (b *Budget) SetFile(path string) (int, error) {
 	defer b.mu.Unlock()
 	b.file = ""
 	b.loadedChats = 0
+	b.adoptedDay = ""
+	b.pending = nil
 	if strings.TrimSpace(path) == "" {
 		return 0, fmt.Errorf("budget: persistence path must not be empty")
 	}
-	data, err := os.ReadFile(path)
+	f, err := readBudgetFile(path)
 	if err != nil {
-		if os.IsNotExist(err) {
-			b.file = path
-			return 0, nil
-		}
-		return 0, fmt.Errorf("budget: read persistence file %q: %w", path, err)
-	}
-	var f budgetFile
-	if err := json.Unmarshal(data, &f); err != nil {
-		return 0, fmt.Errorf("budget: parse persistence file %q: %w", path, err)
-	}
-	if f.Version != 1 {
-		return 0, fmt.Errorf("budget: persistence file %q has unsupported version %d (want 1)", path, f.Version)
+		return 0, err
 	}
 	today := b.today()
-	if f.Day != today {
-		// Yesterday's spend never counts against today.
+	if f.Day < today {
+		// Yesterday's spend never counts against today. A
+		// missing/empty file (Day "") lands here too.
 		b.file = path
 		return 0, nil
 	}
 	restored := 0
+	for chatID, e := range budgetFileUsage(f) {
+		b.usage[chatID] = e
+		restored++
+	}
+	if f.Day > today {
+		b.adoptedDay = f.Day
+	}
+	b.file = path
+	b.loadedChats = restored
+	return restored, nil
+}
+
+// readBudgetFile reads and validates the on-disk shape. Missing
+// or empty = empty base (Day ""); corrupt or unsupported version
+// is an error and the file must be left byte-identical.
+func readBudgetFile(path string) (budgetFile, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return budgetFile{Version: 1, Chats: map[string]budgetFileChat{}}, nil
+		}
+		return budgetFile{}, fmt.Errorf("budget: read persistence file %q: %w", path, err)
+	}
+	if len(strings.TrimSpace(string(data))) == 0 {
+		return budgetFile{Version: 1, Chats: map[string]budgetFileChat{}}, nil
+	}
+	var f budgetFile
+	if err := json.Unmarshal(data, &f); err != nil {
+		return budgetFile{}, fmt.Errorf("budget: parse persistence file %q: %w", path, err)
+	}
+	if f.Version != 1 {
+		return budgetFile{}, fmt.Errorf("budget: persistence file %q has unsupported version %d (want 1)", path, f.Version)
+	}
+	if f.Chats == nil {
+		f.Chats = map[string]budgetFileChat{}
+	}
+	return f, nil
+}
+
+// budgetFileUsage converts a validated file to in-memory entries
+// on the file's day, skipping unparseable/negative rows.
+func budgetFileUsage(f budgetFile) map[int64]*chatDay {
+	out := map[int64]*chatDay{}
 	for idStr, fc := range f.Chats {
 		chatID, err := strconv.ParseInt(idStr, 10, 64)
 		if err != nil {
@@ -632,7 +745,7 @@ func (b *Budget) SetFile(path string) (int, error) {
 			continue
 		}
 		e := &chatDay{
-			day:        today,
+			day:        f.Day,
 			used:       fc.Used,
 			prompt:     fc.Prompt,
 			completion: fc.Completion,
@@ -656,16 +769,11 @@ func (b *Budget) SetFile(path string) (int, error) {
 		if len(e.byModel) == 0 && (fc.Used > 0 || fc.Prompt > 0 || fc.Completion > 0 || fc.Subagent > 0) {
 			e.byModel[modelKey{}] = &modelDay{used: fc.Used, prompt: fc.Prompt, completion: fc.Completion, subagent: fc.Subagent, cacheHit: fc.CacheHit}
 		}
-		b.usage[chatID] = e
-		restored++
+		out[chatID] = e
 	}
-	b.file = path
-	b.loadedChats = restored
-	return restored, nil
+	return out
 }
 
-// PersistPath returns the persistence file set with SetFile, or ""
-// when the budget is in-memory only.
 func (b *Budget) PersistPath() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -679,30 +787,238 @@ func (b *Budget) LoadedChats() int {
 	return b.loadedChats
 }
 
-// Save persists today's usage atomically (temp file 0600 in the
-// same directory + fsync + rename + dir fsync, like the session
-// store). It is a no-op when no file is set. Records already
-// auto-save; Save exists for callers that want an explicit,
-// checked persist (e.g. shutdown).
+// Save retries pending deltas only (S2 §2.5): with nothing
+// pending it is a no-op and never rewrites the file, so a
+// read-only/refused instance writes nothing. Expired pending ops
+// (day stamp before today) are dropped and logged; Save then
+// succeeds without writing. A still-failing not-landed retry
+// returns the error; a landed retry returns nil.
 func (b *Budget) Save() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.saveLocked()
-}
-
-// saveLocked writes the file; caller must hold b.mu. It returns
-// nil when no file is set, and never mutates in-memory state.
-func (b *Budget) saveLocked() error {
-	if b.file == "" {
+	if b.file == "" || len(b.pending) == 0 {
 		return nil
 	}
-	f := budgetFile{Version: 1, Day: b.today(), Chats: map[string]budgetFileChat{}}
-	for chatID, e := range b.usage {
-		if e.day != f.Day {
+	return b.flushLocked(b.pending)
+}
+
+// budgetPathMu serialises same-process Budget instances on one
+// file (filelock errors a second same-process Acquire by name;
+// the per-instance mu cannot queue two instances). Order:
+// instance mu, then per-path mu, then flock; no callbacks under
+// any of them.
+type budgetPathMu struct {
+	mu   sync.Mutex
+	refs int
+}
+
+var budgetPathMus = struct {
+	sync.Mutex
+	m map[string]*budgetPathMu
+}{m: map[string]*budgetPathMu{}}
+
+// lockBudgetPath takes the per-path mu then the flock for path
+// and returns the release func and the canonical data path
+// (absolute, symlinked dir resolved) used for read/write, so
+// two spellings of one file queue on one mu and one lock file.
+func lockBudgetPath(path string) (func(), string, error) {
+	key := path
+	if abs, err := filepath.Abs(path); err == nil {
+		key = abs
+		if dir, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
+			key = filepath.Join(dir, filepath.Base(abs))
+		}
+	}
+	budgetPathMus.Lock()
+	entry, ok := budgetPathMus.m[key]
+	if !ok {
+		entry = &budgetPathMu{}
+		budgetPathMus.m[key] = entry
+	}
+	entry.refs++
+	budgetPathMus.Unlock()
+
+	entry.mu.Lock()
+	unlock := func() {
+		entry.mu.Unlock()
+		budgetPathMus.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(budgetPathMus.m, key)
+		}
+		budgetPathMus.Unlock()
+	}
+	flock, err := filelock.Acquire(context.Background(), key)
+	if err != nil {
+		unlock()
+		return nil, "", fmt.Errorf("budget: lock persistence file %q: %w", path, err)
+	}
+	return func() {
+		flock.Release()
+		unlock()
+	}, key, nil
+}
+
+// budgetSyncDir is the directory-fsync seam for the ambiguous-
+// landed classification (tests inject a post-rename failure).
+var budgetSyncDir = func(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
+
+// flushLocked rebases ops onto fresh disk state under flock and
+// atomically writes the merged file. Caller holds b.mu.
+//
+// Day rules (S2): ops stamped before today are expired — dropped
+// and logged, never counted into the new day, never resurrecting
+// their day. Disk day in the past is discarded; disk day today
+// or future merges; the resulting file day is max(today, disk
+// day, op stamps), so a future day is kept/adopted and a
+// future-stamped op lands on its day. alerted is OR.
+//
+// Failure rules (§2): pre-rename (flock, read/corrupt, temp,
+// rename) = not landed: non-expired ops stay pending, error
+// returned, disk untouched. Post-rename dir-fsync error =
+// landed: nil + warning log, nothing pending, never re-applied.
+// On success/landed, in-memory usage refreshes from the merged
+// state (plus never-persisted in-memory entries of the resulting
+// day absent on disk, e.g. recorded before SetFile).
+func (b *Budget) flushLocked(ops []pendingBudgetOp) error {
+	today := b.today()
+	live := ops[:0:0]
+	for _, op := range ops {
+		if op.day < today {
+			log.Printf("budget: dropping expired pending op for chat %d stamped %s (used delta %d, alert %v): day has passed", op.chatID, op.day, op.delta.used, op.alert)
 			continue
 		}
-		fc := budgetFileChat{Used: e.used, Prompt: e.prompt, Completion: e.completion, Subagent: e.subagent, CacheHit: e.cacheHit, AlertedToday: e.alerted}
+		live = append(live, op)
+	}
+	if len(live) == 0 {
+		b.pending = nil
+		return nil
+	}
+	release, key, err := lockBudgetPath(b.file)
+	if err != nil {
+		b.pending = live
+		return err
+	}
+	defer release()
+	f, err := readBudgetFile(key)
+	if err != nil {
+		b.pending = live
+		return err
+	}
+	resulting := today
+	if f.Day > resulting {
+		resulting = f.Day
+	}
+	for _, op := range live {
+		if op.day > resulting {
+			resulting = op.day
+		}
+	}
+	merged := map[int64]*chatDay{}
+	if f.Day >= today {
+		merged = budgetFileUsage(f)
+		for _, e := range merged {
+			e.day = resulting
+		}
+	}
+	for _, op := range live {
+		e, ok := merged[op.chatID]
+		if !ok {
+			e = &chatDay{day: resulting, byModel: map[modelKey]*modelDay{}}
+			merged[op.chatID] = e
+		}
+		e.used += op.delta.used
+		e.prompt += op.delta.prompt
+		e.completion += op.delta.completion
+		e.subagent += op.delta.subagent
+		e.cacheHit += op.delta.cacheHit
+		if op.delta != (modelDay{}) {
+			md := e.byModel[op.key]
+			if md == nil {
+				md = &modelDay{}
+				e.byModel[op.key] = md
+			}
+			md.used += op.delta.used
+			md.prompt += op.delta.prompt
+			md.completion += op.delta.completion
+			md.subagent += op.delta.subagent
+			md.cacheHit += op.delta.cacheHit
+		}
+		if op.alert {
+			e.alerted = true
+		}
+	}
+	// Preserve never-persisted in-memory entries of the
+	// resulting day that are absent on disk (recorded before
+	// SetFile). Chats present in merged already carry the
+	// fresh disk state plus ops; stale snapshot values for
+	// them must not re-enter.
+	for chatID, e := range b.usage {
+		if e.day != resulting {
+			continue
+		}
+		if _, ok := merged[chatID]; ok {
+			continue
+		}
+		if e.used == 0 && e.prompt == 0 && e.completion == 0 && e.subagent == 0 && e.cacheHit == 0 && !e.alerted {
+			continue
+		}
+		cp := *e
+		cp.byModel = map[modelKey]*modelDay{}
 		for k, md := range e.byModel {
+			mdCp := *md
+			cp.byModel[k] = &mdCp
+		}
+		merged[chatID] = &cp
+	}
+	data, err := marshalBudgetFile(resulting, merged)
+	if err != nil {
+		b.pending = live
+		return err
+	}
+	landed, err := writeBudgetFileAtomic(key, data)
+	if err != nil && !landed {
+		b.pending = live
+		return err
+	}
+	if err != nil {
+		log.Printf("budget: %q write landed but dir fsync failed: %v", b.file, err)
+	}
+	b.pending = nil
+	b.usage = merged
+	if resulting > today {
+		b.adoptedDay = resulting
+	} else {
+		b.adoptedDay = ""
+	}
+	return nil
+}
+
+// marshalBudgetFile encodes merged usage as the on-disk shape,
+// models sorted for deterministic bytes.
+func marshalBudgetFile(day string, usage map[int64]*chatDay) ([]byte, error) {
+	f := budgetFile{Version: 1, Day: day, Chats: map[string]budgetFileChat{}}
+	for chatID, e := range usage {
+		fc := budgetFileChat{Used: e.used, Prompt: e.prompt, Completion: e.completion, Subagent: e.subagent, CacheHit: e.cacheHit, AlertedToday: e.alerted}
+		keys := make([]modelKey, 0, len(e.byModel))
+		for k := range e.byModel {
+			keys = append(keys, k)
+		}
+		sort.Slice(keys, func(i, j int) bool {
+			if keys[i].Provider != keys[j].Provider {
+				return keys[i].Provider < keys[j].Provider
+			}
+			return keys[i].Model < keys[j].Model
+		})
+		for _, k := range keys {
+			md := e.byModel[k]
 			fc.Models = append(fc.Models, budgetFileModel{
 				Provider: k.Provider, Model: k.Model,
 				Used: md.used, Prompt: md.prompt, Completion: md.completion, Subagent: md.subagent, CacheHit: md.cacheHit,
@@ -712,40 +1028,45 @@ func (b *Budget) saveLocked() error {
 	}
 	data, err := json.MarshalIndent(f, "", "  ")
 	if err != nil {
-		return fmt.Errorf("budget: encode usage: %w", err)
+		return nil, fmt.Errorf("budget: encode usage: %w", err)
 	}
-	data = append(data, '\n')
-	dir := filepath.Dir(b.file)
+	return append(data, '\n'), nil
+}
+
+// writeBudgetFileAtomic writes data via temp 0600 + fsync +
+// rename + dir fsync, classifying errors: landed=true only when
+// the rename succeeded and the dir fsync then failed.
+func writeBudgetFileAtomic(path string, data []byte) (landed bool, err error) {
+	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("budget: create persistence dir %q: %w", dir, err)
+		return false, fmt.Errorf("budget: create persistence dir %q: %w", dir, err)
 	}
 	tmp, err := os.CreateTemp(dir, ".budget-*.tmp")
 	if err != nil {
-		return fmt.Errorf("budget: create temp file: %w", err)
+		return false, fmt.Errorf("budget: create temp file: %w", err)
 	}
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
 	if err := tmp.Chmod(0o600); err != nil {
 		tmp.Close()
-		return fmt.Errorf("budget: chmod temp file: %w", err)
+		return false, fmt.Errorf("budget: chmod temp file: %w", err)
 	}
 	if _, err := tmp.Write(data); err != nil {
 		tmp.Close()
-		return fmt.Errorf("budget: write temp file: %w", err)
+		return false, fmt.Errorf("budget: write temp file: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
 		tmp.Close()
-		return fmt.Errorf("budget: sync temp file: %w", err)
+		return false, fmt.Errorf("budget: sync temp file: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("budget: close temp file: %w", err)
+		return false, fmt.Errorf("budget: close temp file: %w", err)
 	}
-	if err := os.Rename(tmpName, b.file); err != nil {
-		return fmt.Errorf("budget: rename temp file: %w", err)
+	if err := os.Rename(tmpName, path); err != nil {
+		return false, fmt.Errorf("budget: rename temp file: %w", err)
 	}
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
+	if err := budgetSyncDir(dir); err != nil {
+		return true, fmt.Errorf("budget: sync persistence dir %q: %w", dir, err)
 	}
-	return nil
+	return false, nil
 }
