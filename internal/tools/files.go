@@ -4,12 +4,15 @@
 // and the OS temp directory) and sensitive directories ($HOME/.orion,
 // $HOME/.ssh, $HOME/.gnupg) are never reachable, even when they sit
 // under an allowed root. Symlinks are resolved before the check, so a
-// symlink cannot smuggle a path out of bounds — and files are opened
-// with O_NOFOLLOW and verified against the opened descriptor, so a
-// symlink swapped in between the check and the open cannot redirect
-// the access either (P2-O7); symlinked files are refused outright.
-// Reads are capped at 1MB;
-// writes are capped at 1MB and atomic; every failure is a typed
+// symlink cannot smuggle a path out of bounds — and in default mode
+// files are opened with O_NOFOLLOW and verified against the opened
+// descriptor, so a symlink swapped in between the check and the open
+// cannot redirect the access either (P2-O7); symlinked files are
+// refused outright. Full access (P0-7, r215) is the main user:
+// symlinks are followed (the opened fd must still be the confined
+// resolved target), hardlinks are read, writes go through to the
+// target, and the caps rise to 64 MiB. Default reads/writes are
+// capped at 1MB and atomic; every failure is a typed
 // ToolError. Nothing here touches the shell.
 package tools
 
@@ -76,7 +79,34 @@ const (
 	// blocks forever on read, and os.ReadFile does not watch the
 	// context, so a read is abandoned after this long.
 	maxFileReadTimeout = 30 * time.Second
+	// Full-access caps (P0-7, r215): raised, not lifted — a
+	// bounded window still guards memory exhaustion, while the
+	// render budget bounds what reaches the model.
+	maxFileReadFull  = 64 * 1024 * 1024
+	maxFileWriteFull = 64 * 1024 * 1024
 )
+
+// fileReadCap / fileWriteCap are the mode-aware caps. Only an
+// explicit full raises them; default/zero/bogus keep 1 MiB.
+func fileReadCap(mode accessmode.Mode) int {
+	if mode.Full() {
+		return maxFileReadFull
+	}
+	return maxFileRead
+}
+
+func fileWriteCap(mode accessmode.Mode) int {
+	if mode.Full() {
+		return maxFileWriteFull
+	}
+	return maxFileWrite
+}
+
+// capLabel renders a cap the way the historical messages do:
+// 1MB at the default cap (byte-identical), 64MB in full.
+func capLabel(capBytes int) string {
+	return fmt.Sprintf("%dMB", capBytes/(1024*1024))
+}
 
 // errHardlinkRefused is returned by readFileBounded for a regular
 // file with more than one hard link (F-A5-P2-30): a hard link inside
@@ -113,6 +143,14 @@ var errHardlinkRefused = errors.New("file has more than one hard link; refusing 
 // abandoned read, bounded by the number of such reads, which is
 // far better than hanging the tool call.
 func readFileBounded(ctx context.Context, path, confined string) ([]byte, os.FileInfo, error) {
+	return readFileBoundedMode(ctx, path, confined, accessmode.Default)
+}
+
+// readFileBoundedMode is readFileBounded under an access mode.
+// Full follows a final-component symlink (the fd-path check
+// against confined still refuses a swap to a different target),
+// allows hardlinks, and reads up to the full cap.
+func readFileBoundedMode(ctx context.Context, path, confined string, mode accessmode.Mode) ([]byte, os.FileInfo, error) {
 	type result struct {
 		data []byte
 		info os.FileInfo
@@ -120,7 +158,13 @@ func readFileBounded(ctx context.Context, path, confined string) ([]byte, os.Fil
 	}
 	ch := make(chan result, 1)
 	go func() {
-		f, err := openNoFollow(path)
+		var f *os.File
+		var err error
+		if mode.Full() {
+			f, err = os.Open(path)
+		} else {
+			f, err = openNoFollow(path)
+		}
 		if err != nil {
 			ch <- result{nil, nil, err}
 			return
@@ -139,7 +183,7 @@ func readFileBounded(ctx context.Context, path, confined string) ([]byte, os.Fil
 		// any byte is read (F-A5-P2-30; see errHardlinkRefused).
 		// Directories and special files are unaffected: only
 		// regular files can be a hard link to outside content.
-		if info.Mode().IsRegular() {
+		if info.Mode().IsRegular() && !mode.Full() {
 			if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Nlink > 1 {
 				ch <- result{nil, nil, errHardlinkRefused}
 				return
@@ -149,7 +193,7 @@ func readFileBounded(ctx context.Context, path, confined string) ([]byte, os.Fil
 			ch <- result{nil, nil, err}
 			return
 		}
-		data, err := io.ReadAll(io.LimitReader(f, maxFileRead+1))
+		data, err := io.ReadAll(io.LimitReader(f, int64(fileReadCap(mode))+1))
 		ch <- result{data, info, err}
 	}()
 	timer := time.NewTimer(maxFileReadTimeout)
@@ -307,6 +351,17 @@ func verifyWrittenFile(path, confined string) error {
 // destroy their version instead. The error says the file was kept
 // so the caller can inspect/recover it.
 func verifyWrittenFileKept(path, confined string) error {
+	return verifyWrittenFileKeptMode(path, confined, accessmode.Default)
+}
+
+// verifyWrittenFileKeptMode: in full the write landed on the
+// resolved target (confined), so verify that path directly —
+// re-opening the caller's symlink with O_NOFOLLOW would refuse
+// the very link full mode just wrote through.
+func verifyWrittenFileKeptMode(path, confined string, mode accessmode.Mode) error {
+	if mode.Full() {
+		path = confined
+	}
 	if err := verifyWrittenFile(path, confined); err != nil {
 		return fmt.Errorf("cannot verify %q after write; the written file was left in place for recovery, not deleted: %w", confined, err)
 	}
@@ -396,19 +451,33 @@ func lockFilePath(ctx context.Context, key string) (func(), error) {
 // saw. It runs inside atomicWriteFileGuarded immediately before
 // the rename, keeping the unguarded window to the rename itself.
 func editContentGuard(ctx context.Context, orig, confined string, original []byte) func() error {
+	return editContentGuardMode(ctx, orig, confined, original, accessmode.Default)
+}
+
+func editContentGuardMode(ctx context.Context, orig, confined string, original []byte, mode accessmode.Mode) func() error {
 	want := sha256.Sum256(original)
 	return func() error {
 		// Fast-fail a swap to a symlink/non-regular file: opening
 		// a writer-less fifo would otherwise stall the guard (and
 		// the path lock) until the read timeout.
-		if linfo, err := os.Lstat(orig); err != nil || !linfo.Mode().IsRegular() {
+		if mode.Full() {
+			// The edit target is the resolved file; a symlink
+			// at orig is expected, a non-regular target is not.
+			if sinfo, err := os.Stat(confined); err != nil || !sinfo.Mode().IsRegular() {
+				return errFileChanged
+			}
+		} else if linfo, err := os.Lstat(orig); err != nil || !linfo.Mode().IsRegular() {
 			return errFileChanged
 		}
-		cur, info, err := readFileBounded(ctx, orig, confined)
+		readPath := orig
+		if mode.Full() {
+			readPath = confined
+		}
+		cur, info, err := readFileBoundedMode(ctx, readPath, confined, mode)
 		if err != nil {
 			return fmt.Errorf("%w: %v", errFileChanged, err)
 		}
-		if len(cur) > maxFileRead || int64(len(cur)) != info.Size() || sha256.Sum256(cur) != want {
+		if len(cur) > fileReadCap(mode) || int64(len(cur)) != info.Size() || sha256.Sum256(cur) != want {
 			return errFileChanged
 		}
 		return nil
@@ -757,6 +826,9 @@ func (t *fileReadTool) Name() string { return "file_read" }
 func (t *fileReadTool) RiskClass() permissions.Class { return permissions.ClassSafe }
 
 func (t *fileReadTool) Description() string {
+	if t.mode.Full() {
+		return "Read a text file. Large files: use start_line/end_line (1-based, inclusive) or grep first; without a range only first lines + guidance return, never a whole-file dump. Full access: main user, symlinks followed, 64MB read cap."
+	}
 	return "Read a text file. Large files: use start_line/end_line (1-based, inclusive) or grep first; without a range only first lines + guidance return, never a whole-file dump. default access mode: cwd + temp only; full mode widens. Symlinked files are refused."
 }
 
@@ -818,7 +890,7 @@ func (t *fileReadTool) Execute(ctx context.Context, args json.RawMessage) (strin
 	// a symlink swapped in between confinePath and the open is
 	// refused instead of followed, and the size below is the size
 	// of the file actually read.
-	data, info, err := readFileBounded(ctx, orig, path)
+	data, info, err := readFileBoundedMode(ctx, orig, path, t.mode)
 	if err != nil {
 		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: fmt.Errorf("cannot read %q: %w", path, err)}
 	}
@@ -832,7 +904,7 @@ func (t *fileReadTool) Execute(ctx context.Context, args json.RawMessage) (strin
 	// same budget, with a footer saying where to continue). A
 	// file over the 1MB read cap is rendered from its first 1MB
 	// and the footer says so — never a silent partial dump.
-	return renderFileRead(t.Name(), data, info, a, t.budget())
+	return renderFileReadCap(t.Name(), data, info, a, t.budget(), fileReadCap(t.mode))
 }
 
 // renderFileRead renders file_read output from the bounded read
@@ -843,10 +915,14 @@ func (t *fileReadTool) Execute(ctx context.Context, args json.RawMessage) (strin
 // the footer says so instead of inventing the capped byte
 // count as an exact size.
 func renderFileRead(tool string, data []byte, info os.FileInfo, a fileReadArgs, budget int) (string, error) {
-	beyond := len(data) > maxFileRead
+	return renderFileReadCap(tool, data, info, a, budget, maxFileRead)
+}
+
+func renderFileReadCap(tool string, data []byte, info os.FileInfo, a fileReadArgs, budget, capBytes int) (string, error) {
+	beyond := len(data) > capBytes
 	usable := data
 	if beyond {
-		usable = data[:maxFileRead]
+		usable = data[:capBytes]
 		for len(usable) > 0 && !utf8.Valid(usable) {
 			usable = usable[:len(usable)-1]
 		}
@@ -869,7 +945,7 @@ func renderFileRead(tool string, data []byte, info os.FileInfo, a fileReadArgs, 
 			// The file continues past the 1MB read window; the
 			// requested line may exist there. Never claim it is
 			// past the end of the file.
-			return "", &ToolError{Tool: tool, Kind: "invalid_args", Err: fmt.Errorf("start_line %d is past the %d lines in the first 1MB read (the file exceeds the 1MB read limit, so its later lines were not read); use grep to find relevant lines or shell_exec to read content past 1MB", start, totalLines)}
+			return "", &ToolError{Tool: tool, Kind: "invalid_args", Err: fmt.Errorf("start_line %d is past the %d lines in the first "+capLabel(capBytes)+" read (the file exceeds the "+capLabel(capBytes)+" read limit, so its later lines were not read); use grep to find relevant lines or shell_exec to read content past "+capLabel(capBytes)+"", start, totalLines)}
 		}
 		return "", &ToolError{Tool: tool, Kind: "invalid_args", Err: fmt.Errorf("start_line %d is past the end of the file (%d lines read)", start, totalLines)}
 	}
@@ -944,7 +1020,7 @@ func renderFileRead(tool string, data []byte, info os.FileInfo, a fileReadArgs, 
 	knownSize := int64(len(data))
 	sizeKnown := true
 	if beyond {
-		if info.Size() > maxFileRead {
+		if info.Size() > int64(capBytes) {
 			knownSize = info.Size()
 		} else {
 			sizeKnown = false
@@ -958,7 +1034,7 @@ func renderFileRead(tool string, data []byte, info os.FileInfo, a fileReadArgs, 
 	case cutLine > 0:
 		foot = append(foot, fmt.Sprintf("showing the first %d bytes of line %d", cutShown, cutLine))
 	case shownWindowTrunc:
-		foot = append(foot, fmt.Sprintf("showing lines %d-%d of %d lines read, but line %d is cut off at the end of the 1MB read window", start, shownEnd, totalLines, windowTruncLine))
+		foot = append(foot, fmt.Sprintf("showing lines %d-%d of %d lines read, but line %d is cut off at the end of the "+capLabel(capBytes)+" read window", start, shownEnd, totalLines, windowTruncLine))
 	case beyond:
 		foot = append(foot, fmt.Sprintf("showing lines %d-%d of %d lines read", start, shownEnd, totalLines))
 	case !ranged:
@@ -968,9 +1044,9 @@ func renderFileRead(tool string, data []byte, info os.FileInfo, a fileReadArgs, 
 	}
 	switch {
 	case beyond && sizeKnown:
-		foot = append(foot, fmt.Sprintf("file is %d bytes and exceeds the 1MB read limit, so only its first 1MB was read", knownSize))
+		foot = append(foot, fmt.Sprintf("file is %d bytes and exceeds the "+capLabel(capBytes)+" read limit, so only its first "+capLabel(capBytes)+" was read", knownSize))
 	case beyond:
-		foot = append(foot, "file size is unknown and exceeds the 1MB read limit, so only its first 1MB was read")
+		foot = append(foot, "file size is unknown and exceeds the "+capLabel(capBytes)+" read limit, so only its first "+capLabel(capBytes)+" was read")
 	case !ranged:
 		foot = append(foot, fmt.Sprintf("file is %d bytes, %d lines", knownSize, totalLines))
 	default:
@@ -980,7 +1056,7 @@ func renderFileRead(tool string, data []byte, info os.FileInfo, a fileReadArgs, 
 	case cutReachesWindow:
 		// The cut line reaches the window end: cutLineBytes is
 		// only its in-window length, never its total.
-		foot = append(foot, fmt.Sprintf("line %d was cut at the %d-byte read budget (showing its first %d of at least %d bytes within the first 1MB); the remainder of line %d is not reachable with start_line/end_line ranges — use grep to search within it or shell_exec to extract the rest", cutLine, budget, cutShown, cutLineBytes, cutLine))
+		foot = append(foot, fmt.Sprintf("line %d was cut at the %d-byte read budget (showing its first %d of at least %d bytes within the first "+capLabel(capBytes)+"); the remainder of line %d is not reachable with start_line/end_line ranges — use grep to search within it or shell_exec to extract the rest", cutLine, budget, cutShown, cutLineBytes, cutLine))
 	case cutLine > 0:
 		foot = append(foot, fmt.Sprintf("line %d was cut at the %d-byte read budget (showing its first %d of %d bytes); the remainder of line %d is not reachable with start_line/end_line ranges — use grep to search within it or shell_exec to extract the rest", cutLine, budget, cutShown, cutLineBytes, cutLine))
 	case shownWindowTrunc:
@@ -989,13 +1065,13 @@ func renderFileRead(tool string, data []byte, info os.FileInfo, a fileReadArgs, 
 		// the whole line, and no range can reach past the
 		// window to the rest of it.
 		shownBytes := len(strings.TrimSuffix(lines[windowTruncLine-1], "\n"))
-		foot = append(foot, fmt.Sprintf("line %d continues past the 1MB read window — only its first %d bytes were read and are shown; the remainder of line %d is not reachable with start_line/end_line ranges — use grep to search within it or shell_exec to extract the rest", windowTruncLine, shownBytes, windowTruncLine))
+		foot = append(foot, fmt.Sprintf("line %d continues past the "+capLabel(capBytes)+" read window — only its first %d bytes were read and are shown; the remainder of line %d is not reachable with start_line/end_line ranges — use grep to search within it or shell_exec to extract the rest", windowTruncLine, shownBytes, windowTruncLine))
 	}
 	switch {
 	case cutLine > 0 && ranged && shownEnd < totalLines:
 		foot = append(foot, fmt.Sprintf("Continue with start_line=%d for the following lines, skipping the rest of line %d", shownEnd+1, cutLine))
 	case beyond:
-		foot = append(foot, "Use grep to find relevant lines, then file_read with start_line/end_line, or shell_exec for content past 1MB")
+		foot = append(foot, "Use grep to find relevant lines, then file_read with start_line/end_line, or shell_exec for content past "+capLabel(capBytes)+"")
 	case !ranged && cutLine == 0 && shownEnd < totalLines:
 		foot = append(foot, "Use grep to find relevant lines, then file_read with start_line/end_line for the range you need — do not re-read the whole file")
 	case ranged && shownEnd < totalLines:
@@ -1018,6 +1094,9 @@ func (t *fileWriteTool) Name() string { return "file_write" }
 func (t *fileWriteTool) RiskClass() permissions.Class { return permissions.ClassDestructive }
 
 func (t *fileWriteTool) Description() string {
+	if t.mode.Full() {
+		return "Write content to a file (up to 64MB), creating parent directories as needed. Overwrites an existing file; refuses paths that are directories. Full access: main user, symlinks written through to their target."
+	}
 	return "Write content to a file (up to 1MB), creating parent directories as needed. Overwrites an existing file; refuses paths that are directories. default access mode: cwd + temp only; full mode widens. Symlinked files are refused."
 }
 
@@ -1058,8 +1137,15 @@ func (t *fileWriteTool) Execute(ctx context.Context, args json.RawMessage) (stri
 	if err != nil {
 		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: err}
 	}
-	if len(a.Content) > maxFileWrite {
-		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: fmt.Errorf("content is %d bytes, over the 1MB write limit", len(a.Content))}
+	if len(a.Content) > fileWriteCap(t.mode) {
+		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: fmt.Errorf("content is %d bytes, over the %s write limit", len(a.Content), capLabel(fileWriteCap(t.mode)))}
+	}
+	// Full access writes through a symlink to its resolved
+	// target (the link itself is preserved); default operates
+	// on orig exactly as before.
+	writePath := orig
+	if t.mode.Full() {
+		writePath = path
 	}
 	if err := ctx.Err(); err != nil {
 		return "", &ToolError{Tool: t.Name(), Kind: "timeout", Err: err}
@@ -1074,17 +1160,17 @@ func (t *fileWriteTool) Execute(ctx context.Context, args json.RawMessage) (stri
 	// Refuse an existing symlink or directory before writing: the
 	// rename below would replace a symlink itself, but refusing
 	// outright closes the swap window before any write happens.
-	if err := checkWriteTarget(orig); err != nil {
+	if err := checkWriteTarget(writePath); err != nil {
 		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: err}
 	}
 	// Capture the target's identity now; the pre-rename guard
 	// refuses the write if someone else creates/replaces/modifies
 	// the target while this write is in flight (P0 #6).
-	targetState, err := captureWriteTarget(orig)
+	targetState, err := captureWriteTarget(writePath)
 	if err != nil {
 		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: fmt.Errorf("cannot stat %q: %w", path, err)}
 	}
-	if dir := filepath.Dir(orig); dir != "" && dir != "." {
+	if dir := filepath.Dir(writePath); dir != "" && dir != "." {
 		// Re-check the parent's confinement immediately before
 		// creating anything under it (see verifyParentDir): a
 		// parent swapped after confinePath must not receive the
@@ -1097,7 +1183,7 @@ func (t *fileWriteTool) Execute(ctx context.Context, args json.RawMessage) (stri
 		}
 	}
 	// Atomic write, 0600: agent-written files are not world-readable.
-	if err := atomicWriteFileGuarded(orig, []byte(a.Content), 0o600, targetState.guard(orig)); err != nil {
+	if err := atomicWriteFileGuarded(writePath, []byte(a.Content), 0o600, targetState.guard(writePath)); err != nil {
 		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: fmt.Errorf("cannot write %q: %w", path, err)}
 	}
 	// Post-write verification: re-open the result (O_NOFOLLOW) and
@@ -1105,7 +1191,7 @@ func (t *fileWriteTool) Execute(ctx context.Context, args json.RawMessage) (stri
 	// during the write is caught here; the written file is left
 	// in place for recovery, never deleted (P0 #6, see
 	// verifyWrittenFileKept).
-	if err := verifyWrittenFileKept(orig, path); err != nil {
+	if err := verifyWrittenFileKeptMode(orig, path, t.mode); err != nil {
 		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: err}
 	}
 	return fmt.Sprintf("wrote %d bytes to %s", len(a.Content), path), nil
@@ -1124,6 +1210,9 @@ func (t *fileEditTool) Name() string { return "file_edit" }
 func (t *fileEditTool) RiskClass() permissions.Class { return permissions.ClassDestructive }
 
 func (t *fileEditTool) Description() string {
+	if t.mode.Full() {
+		return "Replace an exact text match in a file. Fails if old_text is absent or matches more than once. Full access: main user, symlinks edited through to their target, 64MB cap."
+	}
 	return "Replace an exact text match in a file. Fails if old_text is absent or matches more than once. default access mode: cwd + temp only; full mode widens. Symlinked files are refused."
 }
 
@@ -1188,7 +1277,17 @@ func (t *fileEditTool) Execute(ctx context.Context, args json.RawMessage) (strin
 	// verification, so a swap between this check and the open
 	// cannot redirect the read; and a missing file (Lstat error)
 	// falls through to the read, which reports it.
-	if linfo, lerr := os.Lstat(orig); lerr == nil {
+	if t.mode.Full() {
+		// Follow the link: only the target's kind matters.
+		if sinfo, serr := os.Stat(orig); serr == nil {
+			if sinfo.IsDir() {
+				return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: fmt.Errorf("path %q is a directory, not a file", path)}
+			}
+			if !sinfo.Mode().IsRegular() {
+				return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: fmt.Errorf("path %q is not a regular file", path)}
+			}
+		}
+	} else if linfo, lerr := os.Lstat(orig); lerr == nil {
 		if linfo.Mode()&os.ModeSymlink != 0 {
 			return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: fmt.Errorf("path %q is a symlink; symlinked files are refused", path)}
 		}
@@ -1203,7 +1302,7 @@ func (t *fileEditTool) Execute(ctx context.Context, args json.RawMessage) (strin
 	// verification inside readFileBounded): a symlink swapped in
 	// between confinePath and the open is refused, and the mode
 	// below is the opened file's mode, not the path's.
-	data, info, err := readFileBounded(ctx, orig, path)
+	data, info, err := readFileBoundedMode(ctx, orig, path, t.mode)
 	if err != nil {
 		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: fmt.Errorf("cannot read %q: %w", path, err)}
 	}
@@ -1222,8 +1321,8 @@ func (t *fileEditTool) Execute(ctx context.Context, args json.RawMessage) (strin
 	// buffer would write it back over the file, silently losing
 	// every byte past the cap. readFileBounded reads one byte
 	// past the cap precisely so this is detectable.
-	if info.Size() > maxFileRead || len(data) > maxFileRead {
-		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: fmt.Errorf("file %q is over the 1MB limit", path)}
+	if info.Size() > int64(fileReadCap(t.mode)) || len(data) > fileReadCap(t.mode) {
+		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: fmt.Errorf("file %q is over the %s limit", path, capLabel(fileReadCap(t.mode)))}
 	}
 	// A regular file whose read returns a different byte count
 	// than its fstat size changed while it was being read (grew
@@ -1246,28 +1345,32 @@ func (t *fileEditTool) Execute(ctx context.Context, args json.RawMessage) (strin
 	// cap only bounds the original); refuse instead of writing a file
 	// larger than file_write would ever produce. The original is left
 	// untouched.
-	if len(updated) > maxFileWrite {
-		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: fmt.Errorf("edited file would be %d bytes, over the 1MB write limit", len(updated))}
+	if len(updated) > fileWriteCap(t.mode) {
+		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: fmt.Errorf("edited file would be %d bytes, over the %s write limit", len(updated), capLabel(fileWriteCap(t.mode)))}
+	}
+	writePath := orig
+	if t.mode.Full() {
+		writePath = path
 	}
 	// Atomic write, preserving the file's existing permissions.
 	// Re-check the target first: the file may have been swapped
 	// for a symlink since the read (the rename would replace the
 	// link itself, but refusing outright is clearer).
-	if err := checkWriteTarget(orig); err != nil {
+	if err := checkWriteTarget(writePath); err != nil {
 		return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: err}
 	}
 	// The content-hash guard runs immediately before the rename:
 	// if the file changed since the read above (external writer),
 	// the edit is refused instead of silently overwriting that
 	// change (P0 #6).
-	if err := atomicWriteFileGuarded(orig, []byte(updated), info.Mode().Perm(), editContentGuard(ctx, orig, path, data)); err != nil {
+	if err := atomicWriteFileGuarded(writePath, []byte(updated), info.Mode().Perm(), editContentGuardMode(ctx, orig, path, data, t.mode)); err != nil {
 		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: fmt.Errorf("cannot write %q: %w", path, err)}
 	}
 	// Post-write verification, as in file_write: a parent swapped
 	// during the write is caught here, and the edited file is
 	// left in place for recovery, never deleted (P0 #6, see
 	// verifyWrittenFileKept).
-	if err := verifyWrittenFileKept(orig, path); err != nil {
+	if err := verifyWrittenFileKeptMode(orig, path, t.mode); err != nil {
 		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: err}
 	}
 	return fmt.Sprintf("edited %s: replaced 1 occurrence (%d bytes -> %d bytes)", path, len(content), len(updated)), nil
@@ -1286,6 +1389,9 @@ func (t *fileListTool) Name() string { return "file_list" }
 func (t *fileListTool) RiskClass() permissions.Class { return permissions.ClassSafe }
 
 func (t *fileListTool) Description() string {
+	if t.mode.Full() {
+		return "List the entries of a directory, sorted by name, with type and size. Full access: main user, symlinked directories followed."
+	}
 	return "List the entries of a directory, sorted by name, with type and size. default access mode: cwd + temp only; full mode widens. Symlinked directories are refused."
 }
 
@@ -1326,7 +1432,11 @@ func (t *fileListTool) Execute(ctx context.Context, args json.RawMessage) (strin
 	// a symlinked directory swapped in after confinePath is
 	// refused instead of listed, and the fd-path check below
 	// catches a parent swapped since the check.
-	f, err := os.OpenFile(orig, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	openFlags := os.O_RDONLY | syscall.O_NOFOLLOW
+	if t.mode.Full() {
+		openFlags = os.O_RDONLY
+	}
+	f, err := os.OpenFile(orig, openFlags, 0)
 	if err != nil {
 		if errors.Is(err, syscall.ELOOP) {
 			return "", &ToolError{Tool: t.Name(), Kind: "invalid_args", Err: fmt.Errorf("path %q is a symlink; symlinked directories are refused", path)}

@@ -367,7 +367,10 @@ func (t *grepTool) Execute(ctx context.Context, args json.RawMessage) (string, e
 			// a link to a file inside .git was read even though
 			// the walk skips .git dirs (F-A5-P2-29).
 			target, rerr := filepath.EvalSymlinks(p)
-			if rerr != nil || !within(target, root) || inSensitiveDirs(target, protectedDirs) || underGitDir(target) {
+			// Full access follows symlinks outside the searched
+			// root (main user, P0-7); sensitive-dir and .git
+			// exclusions stay per mode/hygiene.
+			if rerr != nil || (!t.mode.Full() && !within(target, root)) || inSensitiveDirs(target, protectedDirs) || underGitDir(target) {
 				skippedSymlink++
 				return nil
 			}
@@ -514,7 +517,7 @@ func (t *grepTool) grepFiles(ctx context.Context, paths []string, match grepMatc
 		// opened fd is the confined path, so a file swapped for
 		// a symlink between the walk and the read is refused
 		// instead of followed. It also caps the read at 1MB.
-		data, info, err := readFileBounded(ctx, p, p)
+		data, info, err := readFileBoundedMode(ctx, p, p, t.mode)
 		if err != nil {
 			// One unreadable file must not fail the search.
 			// A hardlink refusal is counted separately so the
@@ -535,7 +538,7 @@ func (t *grepTool) grepFiles(ctx context.Context, paths []string, match grepMatc
 			continue
 		}
 		totalBytes += len(data)
-		if len(data) > maxFileRead {
+		if len(data) > fileReadCap(t.mode) {
 			truncatedFiles++
 		}
 		if isBinaryData(data) {
@@ -626,7 +629,7 @@ func (t *grepTool) grepFiles(ctx context.Context, paths []string, match grepMatc
 			notes = append(notes, fmt.Sprintf("skipped %d binary file(s)", binarySkipped))
 		}
 		if truncatedFiles > 0 {
-			notes = append(notes, fmt.Sprintf("%d file(s) over 1MB searched only in the first 1MB", truncatedFiles))
+			notes = append(notes, fmt.Sprintf("%d file(s) over %s searched only in the first %s", truncatedFiles, capLabel(fileReadCap(t.mode)), capLabel(fileReadCap(t.mode))))
 		}
 		if readSkipped > 0 {
 			notes = append(notes, fmt.Sprintf("skipped %d file(s) that could not be read", readSkipped))
@@ -661,7 +664,7 @@ func (t *grepTool) grepFiles(ctx context.Context, paths []string, match grepMatc
 		fmt.Fprintf(&sb, "; skipped %d binary file(s)", binarySkipped)
 	}
 	if truncatedFiles > 0 {
-		fmt.Fprintf(&sb, "; %d file(s) over 1MB searched only in the first 1MB", truncatedFiles)
+		fmt.Fprintf(&sb, "; %d file(s) over %s searched only in the first %s", truncatedFiles, capLabel(fileReadCap(t.mode)), capLabel(fileReadCap(t.mode)))
 	}
 	if readSkipped > 0 {
 		fmt.Fprintf(&sb, "; skipped %d file(s) that could not be read", readSkipped)
@@ -909,7 +912,7 @@ func (t *globTool) Execute(ctx context.Context, args json.RawMessage) (string, e
 			// a link into .git must not smuggle its files back
 			// in, F-A5-P2-29).
 			target, rerr := filepath.EvalSymlinks(p)
-			if rerr != nil || !within(target, root) || inSensitiveDirs(target, protectedDirs) || underGitDir(target) {
+			if rerr != nil || (!t.mode.Full() && !within(target, root)) || inSensitiveDirs(target, protectedDirs) || underGitDir(target) {
 				skippedSymlink++
 				return nil
 			}

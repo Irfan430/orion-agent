@@ -1,9 +1,20 @@
 // Package tools — code_exec (P2-8d): sandboxed code execution.
 //
 // A dedicated snippet tool, distinct from shell_exec's general
-// shell: language + code in, exit code + stdout/stderr out. The
-// snippet ALWAYS runs inside the sandbox (internal/sandbox) —
-// this tool has no unsandboxed path at all:
+// shell: language + code in, exit code + stdout/stderr out. In
+// default mode the snippet ALWAYS runs inside the sandbox
+// (internal/sandbox) — no unsandboxed path at all. In full
+// access (P0-7, r215) it runs unsandboxed as the main user,
+// exactly the posture full shell_exec has (P0-4): the owner
+// criterion is full = main user, critical actions still ask
+// (this tool stays ClassDestructive, denylist stays mode-aware),
+// and a sandbox-only code_exec beside an unsandboxed shell
+// would be an inconsistency, not a control. Every full run is
+// logged. Default/zero/bogus keep the forced posture below
+// byte-identically. Note: effectiveSandboxConfig (6992b794) is
+// not on this base; this tool's decision is named locally
+// (codeExecSandboxConfig) to avoid a duplicate definition when
+// that slice lands.
 //
 //   - The operator's sandbox config supplies only the root and
 //     the seccomp settings. Enabled is forced true,
@@ -125,7 +136,26 @@ func (t *codeExecTool) Name() string { return "code_exec" }
 func (t *codeExecTool) RiskClass() permissions.Class { return permissions.ClassDestructive }
 
 func (t *codeExecTool) Description() string {
+	if t.mode.Full() {
+		return "Run a code snippet (python or javascript) as the main user (full access: unsandboxed, host filesystem, network and own environment) and return its exit code, stdout and stderr. Use for calculations and data processing. Blocked snippets are refused."
+	}
 	return "Run a code snippet (python or javascript) inside the sandbox — no network, no host filesystem or secrets, only a scratch work dir — and return its exit code, stdout and stderr. Use for calculations and data processing. Blocked snippets are refused."
+}
+
+// codeExecSandboxConfig is code_exec's posture decision (P0-7,
+// r215): full disables the sandbox by explicit owner decision
+// (never via AllowUnsandboxedFallback, which stays forced
+// false); every other mode forces the contained posture
+// whatever config says, exactly as before.
+func codeExecSandboxConfig(cfg sandbox.Config, mode accessmode.Mode) sandbox.Config {
+	cfg.AllowUnsandboxedFallback = false
+	if mode.Full() {
+		cfg.Enabled = false
+		return cfg
+	}
+	cfg.Enabled = true
+	cfg.AllowNetwork = false
+	return cfg
 }
 
 func (t *codeExecTool) Definition() model.ToolDefinition {
@@ -142,7 +172,7 @@ func (t *codeExecTool) Definition() model.ToolDefinition {
 				},
 				"code": map[string]any{
 					"type":        "string",
-					"description": "Code to run (max 64 KiB). Runs sandboxed with cwd /work; print results to stdout.",
+					"description": "Code to run (max 64 KiB). Default mode: sandboxed, cwd /work. Full access: main user. Print results to stdout.",
 				},
 				"stdin": map[string]any{
 					"type":        "string",
@@ -203,12 +233,9 @@ func (t *codeExecTool) Execute(ctx context.Context, args json.RawMessage) (strin
 		return "", &ToolError{Tool: t.Name(), Kind: "timeout", Err: fmt.Errorf("context cancelled before execution: %w", err)}
 	}
 
-	// Forced sandbox posture (see package comment): only the
-	// root and seccomp settings come from operator config.
-	cfg := t.sandboxCfg
-	cfg.Enabled = true
-	cfg.AllowNetwork = false
-	cfg.AllowUnsandboxedFallback = false
+	// Sandbox posture (see package comment): forced contained
+	// in default, unsandboxed main-user in full.
+	cfg := codeExecSandboxConfig(t.sandboxCfg, t.mode)
 
 	timeoutCtx, cancel := context.WithTimeout(ctx, timeoutSecondsToDuration(timeout))
 	defer cancel()
@@ -224,22 +251,27 @@ func (t *codeExecTool) Execute(ctx context.Context, args json.RawMessage) (strin
 
 	command := bootstrap + " '" + base64.StdEncoding.EncodeToString([]byte(a.Code)) + "'"
 	cmd := exec.CommandContext(timeoutCtx, "/bin/sh", "-c", command)
-	cmd.Env = scrubEnv()
+	cmd.Env = scrubEnvMode(t.mode)
 	cmd.Stdin = strings.NewReader(a.Stdin)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
-	// Fail closed: no sandbox, no run. There is no fallback
-	// branch in this tool — AllowUnsandboxedFallback was
-	// forced false above and is never consulted here.
-	if !sandbox.Available() {
+	// Fail closed in default: no sandbox, no run. There is no
+	// fallback branch — AllowUnsandboxedFallback is forced
+	// false and never consulted. In full the sandbox is off by
+	// explicit owner decision, not by fallback; log every run.
+	if t.mode.Full() {
+		log.Printf("orion: code_exec: full access mode; running snippet unsandboxed as main user — denylist and approval gate already ran")
+	} else if !sandbox.Available() {
 		msg := sandboxRefusalMessage(fmt.Errorf("sandbox unavailable: %w", sandbox.AvailabilityError()), true)
 		log.Printf("orion: code_exec: %s", msg)
 		return "", &ToolError{Tool: t.Name(), Kind: "denied", Err: errors.New(msg)}
 	}
-	if err := cfg.Prepare(cmd, command); err != nil {
-		msg := sandboxRefusalMessage(fmt.Errorf("sandbox setup failed: %w", err), false)
-		log.Printf("orion: code_exec: %s", msg)
-		return "", &ToolError{Tool: t.Name(), Kind: "denied", Err: errors.New(msg)}
+	if cfg.Enabled {
+		if err := cfg.Prepare(cmd, command); err != nil {
+			msg := sandboxRefusalMessage(fmt.Errorf("sandbox setup failed: %w", err), false)
+			log.Printf("orion: code_exec: %s", msg)
+			return "", &ToolError{Tool: t.Name(), Kind: "denied", Err: errors.New(msg)}
+		}
 	}
 
 	// F-21 resource leg: prlimit wrap around the final
