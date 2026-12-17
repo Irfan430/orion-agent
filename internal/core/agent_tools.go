@@ -159,13 +159,10 @@ func (a *Agent) prepareToolCall(ctx context.Context, tc model.ToolCall) *prepare
 	// stays outside the delimiters; only the untrusted part is
 	// bracketed. Logs keep the plain reason. overhead is the byte
 	// cost of that prefix/suffix: it is reserved against the cap
-	// so the TOTAL model-visible text fits MaxResultBytes, not
+	// so the TOTAL model-visible text fits the agent cap, not
 	// just the delimited body (fix round 1, P2-1).
 	sanitiseReason := func(source, text string, overhead int) string {
-		capBytes := tools.DefaultMaxToolResultBytes
-		if a.tools != nil {
-			capBytes = a.tools.MaxResultBytes()
-		}
+		capBytes := a.toolResultCapBytes()
 		budget := capBytes - overhead
 		if budget < 1 {
 			budget = 1
@@ -361,7 +358,7 @@ func (a *Agent) executePreparedToolCall(ctx context.Context, p *preparedToolCall
 		var res tools.ToolResult
 		res, toolFailed = a.executeToolSearchTool(ctx, tc, args)
 		result, capHit = res.Text, res.Truncated
-	} else if res, err := a.tools.ExecuteResult(ctx, tc.Name, args); err != nil {
+	} else if res, err := a.tools.ExecuteResultWithCap(ctx, tc.Name, args, a.toolResultCapBytes()); err != nil {
 		toolFailed = true
 		// The registry enforces the security denylist for shell tools; log
 		// denials here so they are visible in the agent log.

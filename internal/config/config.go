@@ -27,9 +27,9 @@ import (
 // internal/tools (Registry.Execute) and internal/core (trimHistory).
 //
 // DefaultMaxToolResultBytes mirrors tools.DefaultMaxToolResultBytes:
-// keep the two in sync — the config value is what NewAgent pushes
-// into the registry, the tools value is what a registry enforces
-// when no agent ever configured it (direct registry use, tests).
+// keep the two in sync — the config value is the cap each agent
+// passes per-execute (per-chat S5), the tools value is what a
+// registry enforces for agent-less callers (CLI, direct use, tests).
 // 256 KiB: the same default web_fetch already used, so one tool
 // result costs at most ~64K estimated tokens and can never by
 // itself exhaust a provider context window.
@@ -323,12 +323,14 @@ type Config struct {
 	SoftStepBudget int `json:"soft_step_budget,omitempty"`
 	TimeoutSeconds int `json:"timeout_seconds"`
 	// MaxToolResultBytes caps the bytes of any single tool result
-	// that reach the model (enforced centrally in the tools
-	// registry; see TruncateToolResult). Bulk-producing tools have
-	// tighter per-tool budgets under this ceiling (M-H6, see
-	// tools.CapForTool); raising this value scales them up,
-	// including file_read's read budget and shell_exec's capture
-	// bound, and lowering it scales every bound down.
+	// that reach the model for this agent (passed per-execute to
+	// the tools registry choke point; see TruncateToolResult).
+	// Bulk-producing tools have tighter per-tool budgets under this
+	// ceiling (M-H6, see tools.CapForTool); raising this value
+	// scales those model-visible budgets up and lowering it scales
+	// them down. Named residual: file_read's read budget and
+	// shell_exec's capture self-bound stay registry-global
+	// (resultCapAware), so they do not follow this per-agent value.
 	// Results over the cap keep
 	// their head (40%) and tail (60%) with a "[truncated: omitted
 	// ...]" note between them carrying the omitted and original
@@ -462,23 +464,6 @@ type Config struct {
 	// remain listable; an IPv4-mapped spelling (::ffff:192.168.1.0/120)
 	// is normalised to its IPv4 range.
 	TrustedEgressCIDRs []string `json:"trusted_egress_cidrs"`
-
-	// TrustedProxies is the SEPARATE operator declaration of
-	// proxies web_fetch/web_search/location may use (F-23):
-	// hostname, host:port, IP, or CIDR entries. It is not
-	// trusted_egress_cidrs (fetchable TARGET ranges) — proxy
-	// trust is the opposite direction. Empty (the default) is
-	// fail-closed: when a proxy is selected for a URL (e.g.
-	// from HTTPS_PROXY) and is not declared here, the proxy
-	// path is refused with a named reason; with no proxy
-	// selected, the direct pinned path is unchanged. A
-	// loopback/private egress proxy must be declared
-	// explicitly (e.g. "127.0.0.1:3128") or fetches through it
-	// stop working. /0 and wildcard/URL entries are rejected
-	// at load (internal/egress). A declared proxy's own target
-	// resolution is trusted by declaration — Orion cannot pin
-	// what the proxy resolves.
-	TrustedProxies []string `json:"trusted_proxies"`
 
 	// ImageGeneration configures the image_generate tool (P2-8a).
 	// Nil (absent — the default) means the tool is OFF: it stays
@@ -2208,12 +2193,6 @@ func (c *Config) Validate() error {
 	// trusted list is checked before. Fail loud at load.
 	if _, err := egress.ParseTrustedCIDRs(c.TrustedEgressCIDRs); err != nil {
 		return fmt.Errorf("config: trusted_egress_cidrs: %w", err)
-	}
-	// Same fail-loud rule for the trusted-proxy declaration
-	// (F-23): a typo or a /0 here must never silently trust
-	// every proxy the environment names.
-	if _, err := egress.ParseTrustedProxies(c.TrustedProxies); err != nil {
-		return fmt.Errorf("config: trusted_proxies: %w", err)
 	}
 	return nil
 }

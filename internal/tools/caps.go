@@ -25,10 +25,11 @@ import (
 
 // DefaultMaxToolResultBytes is the default per-result cap: 256 KiB.
 // It mirrors config.DefaultMaxToolResultBytes (keep the two in sync):
-// the config value is what NewAgent pushes into the registry, this
-// value is what a registry enforces when no agent ever configured
-// it. 256 KiB was the default web_fetch cap when this ceiling was
-// chosen (web_fetch's own default is 32 KiB now), and it keeps one
+// an agent passes its configured cap per-execute
+// (ExecuteResultWithCap, per-chat S5), and this value is what a
+// registry enforces for agent-less callers (CLI, direct use) and
+// for a non-positive per-execute cap. 256 KiB was the default
+// web_fetch cap when this ceiling was chosen (web_fetch's own default is 32 KiB now), and it keeps one
 // result at ~64K estimated tokens — large enough for real file and
 // command output, small enough that a single result cannot exhaust
 // a provider context window on its own.
@@ -57,13 +58,16 @@ func clampConfiguredCap(configured int) int {
 }
 
 // resultCapAware is implemented by tools whose own output
-// self-bound must scale with the configured cap (file_read's
-// read budget, shell_exec's capture bound): the registry pushes
-// the clamped configured cap into them on SetMaxResultBytes and
-// on Register, so raising max_tool_result_bytes really is an
-// escape hatch and lowering it really tightens every bound. A
-// tool instance shared by several registries takes the cap of
-// the most recent push, mirroring the registry cap itself.
+// self-bound scales with the registry cap (file_read's read
+// budget, shell_exec's capture bound): the registry pushes the
+// clamped registry-default cap into them on SetMaxResultBytes and
+// on Register. Named residual (per-chat S5): this self-bound stays
+// registry-global because tool instances are shared across chats —
+// a per-execute cap bounds the model-visible result at the choke
+// point, but a tool may pre-truncate at the global bound, and
+// raising one agent's max_tool_result_bytes does not raise these
+// self-bounds. A tool instance shared by several registries takes
+// the cap of the most recent push.
 // Implementations must be safe for concurrent use with Execute
 // (an atomic store), since a cap push can land mid-call.
 type resultCapAware interface {

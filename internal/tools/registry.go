@@ -57,17 +57,21 @@ type Registry struct {
 	// tool. A registry without a plan-mode tool has a nil checker
 	// and never blocks.
 	planMode PlanModeChecker
-	// maxResultBytes caps every tool result (and tool error text)
-	// returned by Execute. Zero means the default
-	// (DefaultMaxToolResultBytes); SetMaxResultBytes overrides it,
-	// normally from config via core.NewAgent.
+	// maxResultBytes is the registry-default cap for Execute /
+	// ExecuteResult (agent-less callers such as CLI `tools exec`).
+	// Zero means the default (DefaultMaxToolResultBytes);
+	// SetMaxResultBytes overrides it. Agents do NOT push their cap
+	// here (per-chat S5): they pass it per-execute via
+	// ExecuteResultWithCap, so one chat's cap cannot win for all.
 	maxResultBytes int
 }
 
 // NewRegistry returns an empty registry.
 func NewRegistry() *Registry { return &Registry{tools: map[string]Tool{}} }
 
-// SetMaxResultBytes overrides the per-result cap enforced by Execute.
+// SetMaxResultBytes overrides the registry-default per-result cap
+// enforced by Execute/ExecuteResult (not ExecuteResultWithCap,
+// whose caller supplies its own cap per execute).
 // A non-positive value restores the default and a value past
 // MaxToolResultBytes clamps to it (clampConfiguredCap), so an
 // out-of-bounds caller can neither overflow the per-tool scaling
@@ -86,7 +90,8 @@ func (r *Registry) SetMaxResultBytes(n int) {
 	}
 }
 
-// MaxResultBytes returns the per-result cap Execute enforces.
+// MaxResultBytes returns the registry-default per-result cap
+// Execute/ExecuteResult enforce.
 func (r *Registry) MaxResultBytes() int {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -97,8 +102,9 @@ func (r *Registry) MaxResultBytes() int {
 }
 
 // CapForTool returns the effective model-visible cap for one
-// tool's result: the per-tool budget (M-H6, see caps.go) bounded
-// by the configured global cap.
+// tool's result under the registry default: the per-tool budget
+// (M-H6, see caps.go) bounded by that cap. Per-execute callers use
+// the package CapForTool with their own cap instead.
 func (r *Registry) CapForTool(name string) int {
 	return CapForTool(name, r.MaxResultBytes())
 }

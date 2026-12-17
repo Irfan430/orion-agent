@@ -181,14 +181,20 @@ func TestTrimHistoryNeverDropsSystemWhenBudgetTiny(t *testing.T) {
 	assertPairingIntact(t, trimmed)
 }
 
-func TestNewAgentAppliesCapsToRegistry(t *testing.T) {
+func TestNewAgentKeepsToolCapPerAgentNotRegistry(t *testing.T) {
 	reg := tools.NewRegistry()
 	cfg := testConfig(5)
 	cfg.MaxToolResultBytes = 4096
 	cfg.MaxHistoryTokens = 8192
 	a := newTestAgent(t, cfg, &fakeProvider{}, reg, newFakeStore())
-	if got := reg.MaxResultBytes(); got != 4096 {
-		t.Fatalf("registry cap = %d, want 4096 (from agent config)", got)
+	// Per-chat S5: the agent cap is per-execute, never pushed into
+	// the shared registry — the registry default stays untouched
+	// and the agent carries its own cap.
+	if got := reg.MaxResultBytes(); got != tools.DefaultMaxToolResultBytes {
+		t.Fatalf("registry cap = %d, want untouched default %d", got, tools.DefaultMaxToolResultBytes)
+	}
+	if got := a.toolResultCapBytes(); got != 4096 {
+		t.Fatalf("agent cap = %d, want 4096 (from agent config)", got)
 	}
 	if a.maxHistoryTokens() != 8192 {
 		t.Fatalf("agent history budget = %d, want 8192", a.maxHistoryTokens())
@@ -201,6 +207,9 @@ func TestNewAgentAppliesCapsToRegistry(t *testing.T) {
 	a2 := newTestAgent(t, cfg2, &fakeProvider{}, reg2, newFakeStore())
 	if got := reg2.MaxResultBytes(); got != config.DefaultMaxToolResultBytes {
 		t.Fatalf("registry cap = %d, want default %d", got, config.DefaultMaxToolResultBytes)
+	}
+	if got := a2.toolResultCapBytes(); got != config.DefaultMaxToolResultBytes {
+		t.Fatalf("agent cap = %d, want default %d", got, config.DefaultMaxToolResultBytes)
 	}
 	// Zero history with a non-declaring provider pins the
 	// fallback: 32768 (config.DefaultMaxHistoryTokens), not 0.

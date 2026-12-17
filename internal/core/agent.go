@@ -332,6 +332,24 @@ func (e *MaxStepsError) Transcript() []model.Message {
 	return stripSoftBudgetNotices(e.Messages)
 }
 
+// toolResultCapBytes is this agent's own tool-result cap
+// (cfg.MaxToolResultBytes, filled with the default by NewAgent).
+// It is passed per-execute, never pushed into the shared registry
+// (per-chat S5). A nil config (hand-built agent) falls back to the
+// registry default, then the package default.
+func (a *Agent) toolResultCapBytes() int {
+	if a.cfg != nil {
+		if a.cfg.MaxToolResultBytes > 0 {
+			return a.cfg.MaxToolResultBytes
+		}
+		return config.DefaultMaxToolResultBytes
+	}
+	if a.tools != nil {
+		return a.tools.MaxResultBytes()
+	}
+	return tools.DefaultMaxToolResultBytes
+}
+
 // NewAgent builds an Agent. provider, tool registry and memory store must
 // all be non-nil; a nil config is replaced with config.Default().
 // Limits of zero in the config are replaced with safe defaults.
@@ -367,11 +385,12 @@ func NewAgent(cfg *config.Config, provider model.Provider, registry *tools.Regis
 	// half the provider's declared window in maxHistoryTokens().
 	// (Filling 32768 would silently defeat the derivation.)
 	// Keep the MaxToolResultBytes fill — unrelated.
-	// Push the tool-result cap into the registry: Registry.Execute
-	// is the central choke point for result size, and the agent is
-	// where config meets the registry. A registry shared by several
-	// agents takes the cap of the most recently created one.
-	registry.SetMaxResultBytes(cfg.MaxToolResultBytes)
+	// The cap is NOT pushed into the registry (per-chat S5, F-05a):
+	// the registry is shared by every per-chat agent, so a push made
+	// the most recently created agent's cap win for all of them.
+	// Each execute passes this agent's own cap instead
+	// (toolResultCapBytes -> Registry.ExecuteResultWithCap); the
+	// registry default remains for agent-less callers (CLI).
 	// M-H5 side-call tier: built here, from the same config
 	// every agent is constructed with, so global, per-chat and
 	// subagent-child agents all route identically and none can

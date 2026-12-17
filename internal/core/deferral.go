@@ -156,7 +156,8 @@ func parseRevealedNames(result string) ([]string, bool) {
 // with their schemas, and this method owns the reveal state — the
 // matches join the session's offered definitions (see
 // toolDefinitions), so the model can call one on its next step.
-// The registry call goes through ExecuteResult (the tool returns
+// The registry call goes through ExecuteResultWithCap with this
+// agent's own cap (the tool returns
 // no images) so the typed cap-hit flag survives for turn-log
 // instrumentation, mirroring executeSkillTool.
 //
@@ -168,7 +169,7 @@ func parseRevealedNames(result string) ([]string, bool) {
 // The tool itself is stateless and cannot know the skill state;
 // the filter lives here, in exactly one place.
 func (a *Agent) executeToolSearchTool(ctx context.Context, tc model.ToolCall, args json.RawMessage) (tools.ToolResult, bool) {
-	res, err := a.tools.ExecuteResult(ctx, tc.Name, args)
+	res, err := a.tools.ExecuteResultWithCap(ctx, tc.Name, args, a.toolResultCapBytes())
 	result := res.Text
 	if err != nil {
 		a.logf("tool %q failed: %v", tc.Name, err)
@@ -222,9 +223,9 @@ func (a *Agent) executeToolSearchTool(ctx context.Context, tc model.ToolCall, ar
 		note := fmt.Sprintf("\nNote: %s %s not available while the active skill restricts tools.", strings.Join(bounded, ", "), verb)
 		// The note is appended after the registry capped the
 		// result; reserve it so the total model-visible text
-		// still fits MaxResultBytes (fix round 1, P2-1). The
+		// still fits the agent cap (fix round 1, P2-1). The
 		// head/tail truncation keeps the REVEALED first line.
-		if capBytes := a.tools.MaxResultBytes(); len(result)+len(note) > capBytes {
+		if capBytes := a.toolResultCapBytes(); len(result)+len(note) > capBytes {
 			budget := capBytes - len(note)
 			if budget < 1 {
 				budget = 1

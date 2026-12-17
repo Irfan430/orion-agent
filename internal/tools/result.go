@@ -490,7 +490,7 @@ func utf8RuneStart(b byte) bool { return b&0xC0 != 0x80 }
 // MaxEchoedNameBytes (quoted: +2 each, exact because
 // BoundEchoedName leaves nothing %q would escape) and the kind at
 // maxEchoedKindBytes. sanitiseErr reserves it against
-// MaxResultBytes so the TOTAL model-visible error fits the cap,
+// the effective cap so the TOTAL model-visible error fits it,
 // not just the sanitised body (fix round 1, P2-1). At the config
 // minimum cap (1 KiB) the remaining budget still carries the
 // delimiter overhead; below that, framing wins over the cap (see
@@ -522,7 +522,7 @@ func SanitiseExternalText(source, text string, capBytes int) string {
 // its RAW result text from Execute; Registry.ExecuteResult
 // redacts it, then wraps it via ResultDelimiter().WrapWithinCap
 // — neutralise, reserve overhead, truncate, assemble — so the
-// wrapped total fits MaxResultBytes with both markers intact.
+// wrapped total fits the effective cap with both markers intact.
 // The tool's ERROR text gets the same wrapping: an MCP isError
 // result's server text rides inside the error the model reads,
 // so delimiting only successes left that path bare.
@@ -634,14 +634,36 @@ func (r *Registry) BeginTurn() {
 }
 
 // ExecuteResult runs a named tool and returns its full result,
-// text plus images. It is Execute with the images preserved: the
-// same unknown-tool error, the same central schema validation, the
-// same panic recovery, and the same redaction + truncation of the
-// text. A tool that implements ImageResultTool is dispatched to
-// ExecuteResult; every other tool runs through Execute and its
-// text is wrapped as a text-only result. An over-cap image result
-// is an execution error, never a silent drop (see ToolResult).
-func (r *Registry) ExecuteResult(ctx context.Context, name string, args json.RawMessage) (result ToolResult, err error) {
+// text plus images, bounded by the registry default cap
+// (MaxResultBytes). Callers with their own cap — an agent, whose
+// cap must not leak into other agents sharing the registry
+// (per-chat S5, F-05a) — use ExecuteResultWithCap instead. Text
+// callers without an agent (CLI `tools exec` via Execute) keep
+// this registry-default leg.
+func (r *Registry) ExecuteResult(ctx context.Context, name string, args json.RawMessage) (ToolResult, error) {
+	return r.ExecuteResultWithCap(ctx, name, args, r.MaxResultBytes())
+}
+
+// ExecuteResultWithCap is ExecuteResult bounded by capBytes for
+// this one execute: success text and error text alike. It is
+// Execute with the images preserved: the same unknown-tool error,
+// the same central schema validation, the same panic recovery,
+// and the same redaction + truncation of the text. A tool that
+// implements ImageResultTool is dispatched to ExecuteResult; every
+// other tool runs through Execute and its text is wrapped as a
+// text-only result. An over-cap image result is an execution
+// error, never a silent drop (see ToolResult).
+//
+// capBytes follows clampConfiguredCap via CapForTool: non-positive
+// means DefaultMaxToolResultBytes (never unbounded, never zero
+// bytes), past MaxToolResultBytes clamps to it before per-tool
+// scaling, and a tiny positive cap is honoured as-is. The
+// registry default is neither read nor mutated, so interleaved
+// executes with different caps on one shared registry each honour
+// their own. Named residual: resultCapAware tools' self-bound
+// stays registry-global (shared tool instances); this cap bounds
+// the model-visible result at the choke point below.
+func (r *Registry) ExecuteResultWithCap(ctx context.Context, name string, args json.RawMessage, capBytes int) (result ToolResult, err error) {
 	// Fold the model-supplied name ONCE, at entry (fix round 1,
 	// P1): Registry.Get folds via permissions.NormalizeToolName,
 	// so "WEB_FETCH" executes the real tool — but classification
@@ -650,6 +672,11 @@ func (r *Registry) ExecuteResult(ctx context.Context, name string, args json.Raw
 	// folded name is the identity everywhere from here: lookup,
 	// classification, delimiter source, ToolError.Tool.
 	name = permissions.NormalizeToolName(name)
+	// One effective cap for this execute, computed once after the
+	// name fold through the package CapForTool — never the registry
+	// method, which reads the shared default (per-chat S5). Every
+	// cap site below (error budget and success legs) uses it.
+	effectiveCap := CapForTool(name, capBytes)
 	// sanitiseErr is the one error-text choke point for this
 	// dispatch. Error text from a DelimitedResultTool is NOT
 	// framework text: an MCP isError result's server-controlled
@@ -659,7 +686,7 @@ func (r *Registry) ExecuteResult(ctx context.Context, name string, args json.Raw
 	// (enum values are formatted raw). It gets the same
 	// delimiting as a success result — redact, neutralise
 	// marker-shaped text, reserve overhead, truncate within
-	// MaxResultBytes, assemble — so a server cannot smuggle a
+	// the effective cap, assemble — so a server cannot smuggle a
 	// spoofed end marker plus instructions to the model as bare
 	// error text.
 	//
@@ -679,10 +706,10 @@ func (r *Registry) ExecuteResult(ctx context.Context, name string, args json.Raw
 	sanitiseErr := func(text string) string {
 		// Reserve the framework prefixes the model-visible error
 		// will carry (agent loop + ToolError.Error) so the total
-		// fits MaxResultBytes, not just this body (P2-1). The
+		// fits the effective cap, not just this body (P2-1). The
 		// floor of 1 keeps TruncateToolResult's non-positive
 		// "default cap" meaning from ever firing here.
-		budget := r.CapForTool(name) - toolErrorPrefixReserve
+		budget := effectiveCap - toolErrorPrefixReserve
 		if budget < 1 {
 			budget = 1
 		}
@@ -762,22 +789,22 @@ func (r *Registry) ExecuteResult(ctx context.Context, name string, args json.Raw
 	// untrusted-data delimiters via Delimiter.WrapWithinCap,
 	// whose neutralise → reserve-overhead → truncate → assemble
 	// ordering keeps both markers present AND the wrapped total
-	// within MaxResultBytes, the cap caps.go promises bounds
+	// within the effective cap, the bound caps.go promises
 	// what the model sees (P0 #5 and its MCP follow-up).
 	// NeutraliseUntrustedMarkers runs first so a marker of the
 	// OTHER family cannot survive clean inside the region (M-G2).
 	if dt, ok := t.(DelimitedResultTool); ok {
 		inner := NeutraliseUntrustedMarkers(security.RedactSecrets(res.Text))
-		res.Truncated = len(inner) > r.CapForTool(name)-dt.ResultDelimiter().Overhead()
-		res.Text = dt.ResultDelimiter().WrapWithinCap(inner, r.CapForTool(name))
+		res.Truncated = len(inner) > effectiveCap-dt.ResultDelimiter().Overhead()
+		res.Text = dt.ResultDelimiter().WrapWithinCap(inner, effectiveCap)
 	} else if externalContentTools[name] {
 		inner := NeutraliseUntrustedMarkers(security.RedactSecrets(res.Text))
-		res.Truncated = len(inner) > r.CapForTool(name)-externalDelimiter(name).Overhead()
-		res.Text = externalDelimiter(name).WrapWithinCap(inner, r.CapForTool(name))
+		res.Truncated = len(inner) > effectiveCap-externalDelimiter(name).Overhead()
+		res.Text = externalDelimiter(name).WrapWithinCap(inner, effectiveCap)
 	} else {
 		redacted := security.RedactSecrets(res.Text)
-		res.Truncated = len(redacted) > r.CapForTool(name)
-		res.Text = TruncateToolResult(redacted, r.CapForTool(name))
+		res.Truncated = len(redacted) > effectiveCap
+		res.Text = TruncateToolResult(redacted, effectiveCap)
 	}
 	return res, nil
 }

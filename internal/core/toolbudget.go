@@ -129,14 +129,11 @@ func (e *FailLoopError) Error() string {
 		e.Tool, e.Attempts, e.LastError)
 }
 
-// newToolTurnState sizes the budgets from the configured
-// per-result cap (the registry's effective cap, so config and
-// registry can never disagree here).
+// newToolTurnState sizes the budgets from this agent's own
+// per-result cap (per-chat S5: the shared registry default must
+// not size one chat's aggregates from another chat's cap).
 func (a *Agent) newToolTurnState() *toolTurnState {
-	configured := tools.DefaultMaxToolResultBytes
-	if a.tools != nil {
-		configured = a.tools.MaxResultBytes()
-	}
+	configured := a.toolResultCapBytes()
 	scale := func(base, floor int) int {
 		scaled := int(int64(base) * int64(configured) / int64(tools.DefaultMaxToolResultBytes))
 		if scaled < floor {

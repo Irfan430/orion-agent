@@ -383,7 +383,7 @@ func (a *Agent) executeSkillTool(ctx context.Context, tc model.ToolCall, args js
 			return tools.TextOnly(fmt.Sprintf("Skill %q is already active — do not invoke it again; act within it or end it.", tools.BoundEchoedName(active.name))), false
 		}
 	}
-	result, err := a.tools.ExecuteResult(ctx, tc.Name, args)
+	result, err := a.tools.ExecuteResultWithCap(ctx, tc.Name, args, a.toolResultCapBytes())
 	if err != nil {
 		a.logf("tool %q failed: %v", tc.Name, err)
 		// M-I4: a failed invoke (unknown name) is a real
