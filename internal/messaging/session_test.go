@@ -8,7 +8,7 @@ import (
 
 // --- Session persistence (ChatGPT rc2 audit, Finding 6) ---
 //
-// saveLocked writes atomically (temp file + fsync + rename) and then
+// The rebase write is atomic (temp file + fsync + rename) and then
 // fsyncs the parent directory, so the rename itself is durable — the
 // same pattern the memory and config stores use. These tests pin the
 // persistence contract the fsync protects: a saved session must
@@ -145,12 +145,15 @@ func TestSessionStoreLeavesNoTempFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 1 || entries[0].Name() != "sessions.json" {
-		names := make([]string, 0, len(entries))
-		for _, e := range entries {
-			names = append(names, e.Name())
-		}
-		t.Errorf("sessions dir = %v, want only [sessions.json]", names)
+	// sessions.json plus its permanent flock file (locks slice
+	// 7b: the .lock is never deleted — deleting breaks flock
+	// identity); no temp file may remain.
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	if len(names) != 2 || names[0] != "sessions.json" || names[1] != "sessions.json.lock" {
+		t.Errorf("sessions dir = %v, want only [sessions.json sessions.json.lock]", names)
 	}
 }
 

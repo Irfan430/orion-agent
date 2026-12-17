@@ -15,6 +15,21 @@
 // restarts. Starting empty and saving over it would destroy the
 // only copy of every chat's title/usage/pause state.
 //
+// Mutations are operation-rebased under flock (locks contract r58
+// S3, slice 7b): each persisted setter takes sessions.json.lock
+// via internal/filelock, re-reads fresh disk state, applies only
+// its own field delta (AddUsage delta-adds tokens+turns), writes
+// atomically, and refreshes the in-memory snapshot from the
+// merged result — a stale instance cannot erase a concurrent
+// field or undercount usage. Memory-only state (LastUserInput,
+// UndoStack, and chats only ever touched in memory) is preserved
+// across the refresh and never written. A not-landed persist
+// failure rolls back to the fresh disk state and returns the
+// error; the op is dropped, never queued (a queued setter or
+// usage delta landing silently on a later op would diverge from
+// what the caller was told). Reads stay in-memory and may be
+// stale until the next mutating op or restart (contract §2).
+//
 // The pause flag is PER CHAT (P1-O3): /pause in one chat pauses
 // only that chat's new work, never another chat's. It is persisted
 // per session (Session.Paused). Older sessions files stored a single
@@ -25,12 +40,16 @@
 package messaging
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sync"
+
+	"github.com/irfan/orion/internal/filelock"
 )
 
 // Session is one chat's command-framework state.
@@ -115,76 +134,167 @@ func (s *SessionStore) LoadError() error {
 	return s.loadErr
 }
 
-// Save persists the current in-memory state to disk, creating the
-// sessions file when it does not exist yet. Every mutation already
-// saves immediately, so this is normally a no-op rewrite; it exists
-// for clean shutdown, where it guarantees the sessions file is
-// present for the next start (a daemon that ran with zero turns
-// would otherwise leave no file at all). Best-effort at shutdown:
-// callers log the error but must not fail the exit. On a store
-// whose file failed to load, Save refuses like every setter
-// (sticky loadErr, see package doc).
+// Save rebase-writes the fresh disk state under flock, creating
+// the sessions file when it does not exist yet. Every mutation
+// already saves immediately, so this exists for clean shutdown,
+// where it guarantees the sessions file is present for the next
+// start (a daemon that ran with zero turns would otherwise leave
+// no file at all). It never writes the in-memory snapshot: a
+// stale instance exiting through Save cannot erase a concurrent
+// write (locks slice 7b; deviation from contract §2.5 clean
+// no-op is deliberate — the file-present guarantee is pinned by
+// the daemon restart check). Best-effort at shutdown: callers log
+// the error but must not fail the exit. On a store whose file
+// failed to load, Save refuses like every setter (sticky loadErr,
+// see package doc).
 func (s *SessionStore) Save() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.saveLocked()
+	return s.mutateLocked(nil)
 }
 
 // load reads the session file into the store. Callers must not hold
 // s.mu (it takes the write lock). Missing file = no error.
 func (s *SessionStore) load() error {
+	sessions, err := s.readDiskSessions()
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sessions = sessions
+	return nil
+}
+
+// readDiskSessions reads and parses the sessions file. A missing
+// or empty file (or an in-memory-only store) is an empty base. A
+// corrupt or unsupported-version file is an error — never
+// silently discarded or overwritten (contract §2.2, at open and
+// at reload-under-flock alike). The legacy daemon-wide pause flag
+// (pre-P1-O3) migrates onto every stored session; writes always
+// drop it, so a daemon paused before the upgrade stays paused
+// for the chats it had instead of silently resuming them.
+func (s *SessionStore) readDiskSessions() (map[int64]*Session, error) {
+	sessions := map[int64]*Session{}
 	if s.path == "" {
-		return nil
+		return sessions, nil
 	}
 	data, err := os.ReadFile(s.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil
+			return sessions, nil
 		}
-		return fmt.Errorf("messaging: read sessions %q: %w", s.path, err)
+		return nil, fmt.Errorf("messaging: read sessions %q: %w", s.path, err)
 	}
 	if len(data) == 0 {
-		return nil
+		return sessions, nil
 	}
 	var p persistedSessions
 	if err := json.Unmarshal(data, &p); err != nil {
-		return fmt.Errorf("messaging: corrupt sessions %q: %w", s.path, err)
+		return nil, fmt.Errorf("messaging: corrupt sessions %q: %w", s.path, err)
 	}
 	if p.Version != 0 && p.Version != 1 {
-		return fmt.Errorf("messaging: unsupported sessions version %d in %q", p.Version, s.path)
+		return nil, fmt.Errorf("messaging: unsupported sessions version %d in %q", p.Version, s.path)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if p.Sessions != nil {
-		s.sessions = p.Sessions
-	}
-	// Migrate the legacy daemon-wide pause flag (pre-P1-O3): a
-	// daemon that was paused before the upgrade stays paused for
-	// every chat it had. The flag is then dropped on the next
-	// save (saveLocked always writes false).
-	if p.Paused {
-		for _, sess := range s.sessions {
-			if sess != nil {
-				sess.Paused = true
-			}
-		}
+		sessions = p.Sessions
 	}
 	// Normalise: every stored session gets its ChatID from the key
-	// and a defined footer flag.
-	for id, sess := range s.sessions {
+	// and a defined footer flag; the legacy global pause migrates
+	// per chat.
+	for id, sess := range sessions {
 		if sess == nil {
-			s.sessions[id] = &Session{ChatID: id, FooterEnabled: s.footerDefault}
-			continue
+			sess = &Session{ChatID: id, FooterEnabled: s.footerDefault}
+			sessions[id] = sess
 		}
 		sess.ChatID = id
+		if p.Paused {
+			sess.Paused = true
+		}
 	}
-	return nil
+	return sessions, nil
 }
 
-// saveLocked writes the store atomically (temp file 0600 in the same
-// directory + rename). Callers must hold s.mu (write).
-func (s *SessionStore) saveLocked() error {
+// sessionsSyncDir is the directory-fsync seam for the
+// ambiguous-landed pair (contract §5 S3): a dir-fsync error
+// after a successful rename means the write landed and must
+// return nil. Tests swap it; production is syncSessionDir.
+var sessionsSyncDir = syncSessionDir
+
+// Per-path in-process mutexes, canonicalised and refcounted.
+// filelock's registry errors a second Acquire of a held path by
+// name (ErrHeldInProcess), assuming planned seams serialize
+// same-file same-process contention on the store mu — but
+// SessionStore's mu is per-instance, so two instances on one
+// path in one process queue here instead of erroring. Order
+// everywhere: s.mu -> path mu -> flock (contract §2). No
+// callbacks run under any of these locks, so no nesting path
+// exists.
+type sessionStorePathMu struct {
+	mu   sync.Mutex
+	refs int
+}
+
+var sessionStorePathMus = struct {
+	sync.Mutex
+	byPath map[string]*sessionStorePathMu
+}{byPath: map[string]*sessionStorePathMu{}}
+
+// lockPath takes the per-path in-process mu for this store's
+// file and returns its release func. Callers must hold s.mu
+// (write).
+func (s *SessionStore) lockPath() func() {
+	dir := filepath.Dir(s.path)
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = resolved
+	} else if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	key := filepath.Join(dir, filepath.Base(s.path))
+	sessionStorePathMus.Lock()
+	entry, ok := sessionStorePathMus.byPath[key]
+	if !ok {
+		entry = &sessionStorePathMu{}
+		sessionStorePathMus.byPath[key] = entry
+	}
+	entry.refs++
+	sessionStorePathMus.Unlock()
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		sessionStorePathMus.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(sessionStorePathMus.byPath, key)
+		}
+		sessionStorePathMus.Unlock()
+	}
+}
+
+// sessionOp is one persisted SessionStore mutation delta,
+// rebased onto fresh disk state at flush time. A nil op is Save:
+// write the fresh state unchanged (creating the file if absent).
+type sessionOp struct {
+	chatID int64
+	apply  func(*Session)
+}
+
+// mutateLocked rebases op onto fresh disk state under flock
+// (contract §2): per-path mu, then sessions.json.lock (10s
+// bound), re-read, apply only this op's delta, atomic write,
+// refresh in-memory from the merged result with memory-only
+// state overlaid. A corrupt/unsupported reload refuses with the
+// file byte-identical and in-memory state kept. A not-landed
+// persist error rolls in-memory back to the fresh disk state
+// and returns the error (the op is dropped, never queued — see
+// the package comment); a landed write (post-rename dir-fsync
+// error) returns nil with a warning log. Callers hold s.mu
+// (write).
+func (s *SessionStore) mutateLocked(op *sessionOp) error {
 	if s.path == "" {
+		if op != nil {
+			op.apply(s.sessionLocked(op.chatID))
+		}
 		return nil
 	}
 	if s.loadErr != nil {
@@ -194,49 +304,131 @@ func (s *SessionStore) saveLocked() error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("messaging: create sessions dir: %w", err)
 	}
+	unlockPath := s.lockPath()
+	defer unlockPath()
+	lock, err := filelock.Acquire(context.Background(), s.path)
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
+	fresh, err := s.readDiskSessions()
+	if err != nil {
+		return err
+	}
+	// Rollback snapshot: fresh disk state, before the delta.
+	orig := cloneSessions(fresh)
+	if op != nil {
+		sess, ok := fresh[op.chatID]
+		if !ok || sess == nil {
+			sess = &Session{ChatID: op.chatID, FooterEnabled: s.footerDefault}
+			fresh[op.chatID] = sess
+		}
+		op.apply(sess)
+	}
+	landed, err := s.writeStateLocked(fresh)
+	if err != nil && !landed {
+		s.sessions = s.overlayMemoryOnlyLocked(orig)
+		return err
+	}
+	if err != nil {
+		// Landed: rename succeeded, only the dir fsync failed.
+		// Returning the error would invite a retry/rollback
+		// against state already on disk (contract §2) — for
+		// AddUsage that retry would double-count.
+		log.Printf("messaging: %q write landed but dir fsync failed: %v", s.path, err)
+	}
+	s.sessions = s.overlayMemoryOnlyLocked(fresh)
+	return nil
+}
+
+// cloneSessions deep-copies the session map (values included) so
+// a delta applied to one copy never leaks into the other.
+func cloneSessions(in map[int64]*Session) map[int64]*Session {
+	out := make(map[int64]*Session, len(in))
+	for id, sess := range in {
+		if sess == nil {
+			continue
+		}
+		cp := *sess
+		cp.UndoStack = append([]string(nil), sess.UndoStack...)
+		out[id] = &cp
+	}
+	return out
+}
+
+// overlayMemoryOnlyLocked merges fresh persisted state with this
+// instance's memory-only state: LastUserInput/UndoStack ride
+// onto the fresh entry for the same chat, and chats that exist
+// only in memory (Get/SetLastInput/PushUndo defaults) are kept
+// in memory — they were never written and a refresh must not
+// drop /retry or /undo state. Callers hold s.mu (write); fresh
+// is consumed.
+func (s *SessionStore) overlayMemoryOnlyLocked(fresh map[int64]*Session) map[int64]*Session {
+	for id, cur := range s.sessions {
+		if cur == nil {
+			continue
+		}
+		if entry, ok := fresh[id]; ok && entry != nil {
+			entry.LastUserInput = cur.LastUserInput
+			entry.UndoStack = append([]string(nil), cur.UndoStack...)
+		} else {
+			fresh[id] = cur
+		}
+	}
+	return fresh
+}
+
+// writeStateLocked writes sessions to disk atomically: encode to
+// a temp file in the same directory (0600), fsync it, then
+// rename over the sessions file. It reports whether the write
+// landed (rename succeeded): pre-rename errors are not-landed, a
+// post-rename dir-fsync error is landed (contract §2). Callers
+// must hold s.mu (write) and the flock.
+func (s *SessionStore) writeStateLocked(sessions map[int64]*Session) (bool, error) {
+	dir := filepath.Dir(s.path)
 	p := persistedSessions{
 		Version:  1,
 		Paused:   false, // legacy daemon-wide flag: migration-only, never written true
-		Sessions: s.sessions,
+		Sessions: sessions,
 	}
 	data, err := json.MarshalIndent(p, "", "  ")
 	if err != nil {
-		return fmt.Errorf("messaging: encode sessions: %w", err)
+		return false, fmt.Errorf("messaging: encode sessions: %w", err)
 	}
 	data = append(data, '\n')
 	tmp, err := os.CreateTemp(dir, ".sessions-*.tmp")
 	if err != nil {
-		return fmt.Errorf("messaging: create temp sessions file: %w", err)
+		return false, fmt.Errorf("messaging: create temp sessions file: %w", err)
 	}
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
 	if err := tmp.Chmod(0o600); err != nil {
 		tmp.Close()
-		return fmt.Errorf("messaging: chmod temp sessions file: %w", err)
+		return false, fmt.Errorf("messaging: chmod temp sessions file: %w", err)
 	}
 	if _, err := tmp.Write(data); err != nil {
 		tmp.Close()
-		return fmt.Errorf("messaging: write temp sessions file: %w", err)
+		return false, fmt.Errorf("messaging: write temp sessions file: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
 		tmp.Close()
-		return fmt.Errorf("messaging: sync temp sessions file: %w", err)
+		return false, fmt.Errorf("messaging: sync temp sessions file: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("messaging: close temp sessions file: %w", err)
+		return false, fmt.Errorf("messaging: close temp sessions file: %w", err)
 	}
 	if err := os.Rename(tmpName, s.path); err != nil {
-		return fmt.Errorf("messaging: rename temp sessions file: %w", err)
+		return false, fmt.Errorf("messaging: rename temp sessions file: %w", err)
 	}
 	// Fsync the directory so the rename itself is durable: without
 	// this a crash (or kill -9 followed by a power loss) could roll
 	// sessions.json back to its previous contents even though the
 	// rename returned success. Same pattern as the memory and config
 	// stores.
-	if err := syncSessionDir(dir); err != nil {
-		return fmt.Errorf("messaging: sync sessions dir %q: %w", dir, err)
+	if err := sessionsSyncDir(dir); err != nil {
+		return true, fmt.Errorf("messaging: sync sessions dir %q: %w", dir, err)
 	}
-	return nil
+	return true, nil
 }
 
 // syncSessionDir fsyncs a directory so renames into it survive a crash.
@@ -269,18 +461,14 @@ func (s *SessionStore) Get(chatID int64) *Session {
 func (s *SessionStore) SetTitle(chatID int64, title string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	sess := s.sessionLocked(chatID)
-	sess.Title = title
-	return s.saveLocked()
+	return s.mutateLocked(&sessionOp{chatID: chatID, apply: func(sess *Session) { sess.Title = title }})
 }
 
 // SetFooter sets the per-chat footer preference and persists it.
 func (s *SessionStore) SetFooter(chatID int64, on bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	sess := s.sessionLocked(chatID)
-	sess.FooterEnabled = on
-	return s.saveLocked()
+	return s.mutateLocked(&sessionOp{chatID: chatID, apply: func(sess *Session) { sess.FooterEnabled = on }})
 }
 
 // AddUsage adds tokens to the chat's totals and counts one turn, then
@@ -290,10 +478,10 @@ func (s *SessionStore) SetFooter(chatID int64, on bool) error {
 func (s *SessionStore) AddUsage(chatID int64, tokens int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	sess := s.sessionLocked(chatID)
-	sess.TotalTokens += tokens
-	sess.Turns++
-	return s.saveLocked()
+	return s.mutateLocked(&sessionOp{chatID: chatID, apply: func(sess *Session) {
+		sess.TotalTokens += tokens
+		sess.Turns++
+	}})
 }
 
 // SetLastInput records the last non-command user message (memory
@@ -329,8 +517,7 @@ func (s *SessionStore) Reset(chatID int64) {
 func (s *SessionStore) SetPaused(chatID int64, on bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.sessionLocked(chatID).Paused = on
-	return s.saveLocked()
+	return s.mutateLocked(&sessionOp{chatID: chatID, apply: func(sess *Session) { sess.Paused = on }})
 }
 
 // IsPaused reports whether the chat is paused.
@@ -365,8 +552,7 @@ func (s *SessionStore) BusyMode(chatID int64) BusyMode {
 func (s *SessionStore) SetBusyMode(chatID int64, mode BusyMode) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.sessionLocked(chatID).BusyMode = mode.String()
-	return s.saveLocked()
+	return s.mutateLocked(&sessionOp{chatID: chatID, apply: func(sess *Session) { sess.BusyMode = mode.String() }})
 }
 
 // VoiceReply reports whether the chat opted into spoken
@@ -388,18 +574,7 @@ func (s *SessionStore) VoiceReply(chatID int64) bool {
 func (s *SessionStore) SetVoiceReply(chatID int64, on bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	prev, existed := s.sessions[chatID]
-	prevOn := existed && prev != nil && prev.VoiceReply
-	s.sessionLocked(chatID).VoiceReply = on
-	if err := s.saveLocked(); err != nil {
-		if existed && prev != nil {
-			prev.VoiceReply = prevOn
-		} else {
-			delete(s.sessions, chatID)
-		}
-		return err
-	}
-	return nil
+	return s.mutateLocked(&sessionOp{chatID: chatID, apply: func(sess *Session) { sess.VoiceReply = on }})
 }
 
 // Totals sums TotalTokens and Turns across all chats (daemon-wide
