@@ -77,6 +77,23 @@ var (
 	// it has no ":" or "=" separator.
 	assignmentRe = regexp.MustCompile(`(?i)\b(api_key|apikey|access_key|token|password|passwd|secret)\b(\s*[:=]\s*['"]?)([^'"\s]{4,})`)
 
+	// Credentials carried in a URL query/fragment parameter
+	// (F-24): ?api_key=..., &access_token=..., #access_token=...
+	// (OAuth implicit flow), ?key=..., ?sig=... . Group 1 is the
+	// delimiter, exact parameter name and "=" (kept); group 2 is
+	// the value (redacted), terminated by the next parameter or
+	// by whitespace/quote/bracket so innocent neighbouring
+	// parameters survive. A trailing "#fragment" is consumed
+	// with the value: fragments can themselves carry credentials
+	// or sensitive state, and the egress-card hygiene contract
+	// treats them as non-displayable. Exact-name matching with "=" adjacency
+	// is the false-positive guard: ?monkey=, ?keyboard=,
+	// ?author=, ?signal= and ?tokenize= never match, and a
+	// credential-less URL is left byte-identical. The ";" delimiter
+	// also covers path parameters (;jsessionid=...) and the
+	// HTML-escaped form (&amp;api_key=...).
+	urlQueryCredRe = regexp.MustCompile(`(?i)([?&#;](?:x[_-])?(?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key|session[_-]?key|access[_-]?key|session[_-]?id|jsessionid|credentials?|authorization|password|passwd|signature|token|secret|auth|sig|key)=)([^&;\s'"<>]+)`)
+
 	// Generic high-entropy tokens: a long run of token characters.
 	// Matching is deliberately conservative and the guard in
 	// looksLikeHighEntropyToken does the real work: the run must mix
@@ -202,8 +219,9 @@ func redactSchemeToken(scheme, m string) string {
 // redact only the value (e.g. `api_key = hunter2secret` becomes
 // `api_key = [REDACTED]`). Bearer/Basic keep the auth scheme and redact
 // only the token; URL credentials keep the user and redact only the
-// password. Ordinary words and URLs without credentials are left
-// unchanged.
+// password; URL query/fragment credentials (F-24) keep "?api_key="
+// and redact only the parameter value. Ordinary words and URLs
+// without credentials are left unchanged.
 // redactMarkers: Go's regexp engine is slow on large inputs — a
 // single ReplaceAllString over 1 MiB costs 50–400 ms per pattern, so
 // the ~16 detectors in RedactSecrets cost ~1.5 s per MiB (and ~30 s
@@ -322,13 +340,32 @@ func RedactSecrets(text string) string {
 	if hasLongTokenRun(text) {
 		redacted = redactGenericTokens(redacted)
 	}
+	// URL query/fragment credentials (F-24): keep "?api_key=",
+	// redact only the value, preserve innocent neighbouring
+	// parameters. Runs before the generic assignment leg, whose
+	// value class would otherwise gobble "&page=2" after the
+	// credential. Marker: a parameter delimiter must be present.
+	if strings.ContainsAny(text, "?&#;") {
+		redacted = urlQueryCredRe.ReplaceAllString(redacted, "${1}"+Redacted)
+	}
 	// Generic assignments: keep key name and separator, redact the value.
-	// Values already replaced above read as "[REDACTED]" and stay redacted.
+	// Values already replaced above read as "[REDACTED]" and stay redacted;
+	// the func form keeps any trailing "&param=..." the query leg
+	// already made safe instead of gobbling it into the value.
 	if strings.Contains(lower, "api_key") || strings.Contains(lower, "apikey") ||
 		strings.Contains(lower, "access_key") || strings.Contains(lower, "token") ||
 		strings.Contains(lower, "password") || strings.Contains(lower, "passwd") ||
 		strings.Contains(lower, "secret") {
-		redacted = assignmentRe.ReplaceAllString(redacted, "${1}${2}"+Redacted)
+		redacted = assignmentRe.ReplaceAllStringFunc(redacted, func(m string) string {
+			sub := assignmentRe.FindStringSubmatch(m)
+			if len(sub) < 4 {
+				return m
+			}
+			if strings.HasPrefix(sub[3], Redacted) {
+				return sub[1] + sub[2] + sub[3]
+			}
+			return sub[1] + sub[2] + Redacted
+		})
 	}
 	return redacted
 }
@@ -336,7 +373,7 @@ func RedactSecrets(text string) string {
 // ScanSecrets returns one Finding per distinct secret value found in
 // text, in detector order (private_key, anthropic, stripe, openai,
 // groq, github, aws, telegram, slack, bearer, basic, jwt, url_password,
-// generic_token, generic). A value already reported under a more
+// generic_token, url_query_credential, generic). A value already reported under a more
 // specific type is not reported again as "generic".
 func ScanSecrets(text string) []Finding {
 	if text == "" {
@@ -411,15 +448,49 @@ func ScanSecrets(text string) []Finding {
 		}
 	}
 
+	// URL query/fragment credentials (F-24): record the parameter
+	// value under its own type.
+	for _, m := range urlQueryCredRe.FindAllStringSubmatch(text, -1) {
+		if len(m) < 3 {
+			continue
+		}
+		value := m[2]
+		if i := strings.IndexByte(value, '#'); i >= 0 {
+			value = value[:i]
+		}
+		add("url_query_credential", value)
+	}
+
 	// Generic assignments last: values already seen under a specific
-	// type (e.g. api_key = sk-...) are not double-reported.
+	// type (e.g. api_key = sk-...) are not double-reported. A query
+	// credential's assignment value is trimmed at the next
+	// parameter delimiter so it dedups against the
+	// url_query_credential finding above instead of reporting
+	// "value&page=2" as a second secret.
 	for _, m := range assignmentRe.FindAllStringSubmatch(text, -1) {
 		if len(m) < 4 {
 			continue
 		}
-		add("generic", m[3])
+		value := m[3]
+		if i := strings.IndexAny(value, "&#;"); i >= 0 {
+			value = value[:i]
+		}
+		add("generic", value)
 	}
 	return findings
+}
+
+// ValueCarriesURLQueryCredential reports whether value contains a
+// URL query/fragment parameter whose exact name is a known
+// credential parameter (?api_key=..., &access_token=...,
+// #access_token=..., ?key=..., ?sig=...) with a non-empty value.
+// It is the shared F-24 detector: the child-environment scrub
+// (tools.scrubEnv) drops a variable whose value carries one, and
+// RedactSecrets redacts the parameter value in log/error text.
+// Innocent parameters (?q=, ?page=, ?monkey=, ?author=) and
+// credential-less URLs return false.
+func ValueCarriesURLQueryCredential(value string) bool {
+	return strings.ContainsAny(value, "?&#;") && urlQueryCredRe.MatchString(value)
 }
 
 // HasSecrets reports whether text contains any detectable secret.

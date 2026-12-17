@@ -86,6 +86,14 @@ const (
 // user-only userinfo (https://user@host) or a credential-less
 // URL is kept: no password, no credential.
 //
+// The same holds for a credential in a URL query/fragment
+// parameter (F-24, security seams plan e6f9c34f):
+// SERVICE_URL=https://host/path?api_key=... under an innocuous
+// name passed every leg above. The shared detector
+// (security.ValueCarriesURLQueryCredential) matches exact
+// credential parameter names only, so an innocent URL
+// (?q=hello&page=2, ?monkey=banana) is kept byte-identical.
+//
 // Two AUTH-named variables get a conscious decision, not the
 // substring rule's accident. XAUTHORITY is preserved: it is a
 // path to the X cookie file, not a credential, and a GUI child
@@ -125,6 +133,9 @@ func scrubEnv() []string {
 			continue
 		}
 		if valueCarriesURLPassword(value) {
+			continue
+		}
+		if security.ValueCarriesURLQueryCredential(value) {
 			continue
 		}
 		if valueLooksLikeSecret(value) {
