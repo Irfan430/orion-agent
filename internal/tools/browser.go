@@ -49,13 +49,15 @@
 // and every other scheme are refused.
 //
 // Existing-session control (browser_session.go) is the second
-// mode: DOM-first navigate/snapshot/click against Firefox the
-// OPERATOR already started (WebDriver BiDi on loopback 9222,
+// mode: DOM-first navigate/snapshot/click against the
+// operator's Firefox (WebDriver BiDi on loopback 9222,
 // first tab only), separately opt-in via browser.session.enabled.
 // No type, session screenshot, CDP session or engine/tab
-// selection. It never launches, closes or kills Firefox and
-// never touches DISPLAY/WAYLAND_DISPLAY (Wayland-safe: protocol
-// only, no synthetic desktop input).
+// selection. In full access only, a refused BiDi dial
+// auto-launches the real Firefox with --remote-debugging-port
+// on the same profile and retries once (browser_autolaunch.go);
+// default access never launches, and Firefox is never closed
+// or killed. No synthetic desktop input (Wayland-safe).
 //
 // Approval class: ClassDestructive, not ClassNetwork. The tool
 // execs a local binary, writes a profile, and runs page JS with
@@ -83,6 +85,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/irfan/orion/internal/accessmode"
 	"github.com/irfan/orion/internal/browserargs"
 	"github.com/irfan/orion/internal/model"
 	"github.com/irfan/orion/internal/permissions"
@@ -94,7 +97,14 @@ func init() {
 		if err != nil {
 			return nil, fmt.Errorf("tools: browser: %w", err)
 		}
-		return newBrowserTool(deps.Browser, trusted)
+		browser := deps.Browser
+		if deps.AccessMode != "" {
+			// One shared owner mode: ToolDeps is the source the
+			// gate and file/shell tools read; the browser's
+			// auto-launch gate must agree with it.
+			browser.AccessMode = deps.AccessMode
+		}
+		return newBrowserTool(browser, trusted)
 	})
 }
 
@@ -117,6 +127,10 @@ type BrowserDeps struct {
 	// BiDiPort is the loopback port of the running Firefox
 	// (WebDriver BiDi). 0 = 9222.
 	BiDiPort int
+	// AccessMode is the shared owner security mode. Only
+	// explicit full access may auto-launch Firefox when the
+	// BiDi port refuses; zero/default never launches.
+	AccessMode accessmode.Mode
 }
 
 const (
@@ -173,6 +187,12 @@ type browserTool struct {
 	// launchURL opens a URL in a real browser window (the auto
 	// ladder's last step). A field so tests never spawn a browser.
 	launchURL func(ctx context.Context, rawURL string) (string, error)
+	// firefoxRunning / launchFirefox are the auto-launch seams
+	// (browser_autolaunch.go). Fields so tests never spawn or
+	// probe a real Firefox; production is the /proc scan and
+	// the detached real launch.
+	firefoxRunning func() bool
+	launchFirefox  func(ctx context.Context, port int) error
 	// Session lease (F-03): the existing Firefox session is bound
 	// to one chat at a time. Per-chat agents share one registry
 	// (app rebuildChatAgentLocked builds on a.Tools), so this one
@@ -189,7 +209,8 @@ type browserTool struct {
 }
 
 func newBrowserTool(deps BrowserDeps, trusted []*net.IPNet) (*browserTool, error) {
-	return &browserTool{deps: deps, trusted: trusted, start: launchBrowser, launchURL: browserLaunchURL, now: time.Now}, nil
+	return &browserTool{deps: deps, trusted: trusted, start: launchBrowser, launchURL: browserLaunchURL,
+		firefoxRunning: firefoxRunningReal, launchFirefox: launchFirefoxReal, now: time.Now}, nil
 }
 
 // browserLaunchURL is the real-browser-window fallback used by the
@@ -208,7 +229,7 @@ func (t *browserTool) Name() string { return "browser" }
 func (t *browserTool) RiskClass() permissions.Class { return permissions.ClassDestructive }
 
 func (t *browserTool) Description() string {
-	return "Browser control, DOM-first. Default (no action, or action=\"extract\"): open a public page in a one-shot headless Chromium and return title, visible text and links — no login state. Existing-session actions (navigate, snapshot, click) drive the operator's already-running Firefox — WebDriver BiDi loopback 9222, first tab only — and need browser.session.enabled in config; snapshot returns the page Origin line plus visible text and interactive elements with CSS selectors; click REQUIRES expect_origin copied exactly from that Origin line — the approval card names that site and the tool refuses if the tab has moved to another origin (detectable field values, cookies and storage are never returned; clicking on a page with a detectable password/OTP/payment field is refused; navigate/click requests are intercepted and loopback/private targets failed in-browser; every session action prompts for approval — an always-allow rule never covers it). Search by navigating to a search URL, then snapshot, then click with expect_origin from the snapshot. Approval-gated. Session navigate is public https only."
+	return "Browser control, DOM-first. Default (no action, or action=\"extract\"): open a public page in a one-shot headless Chromium and return title, visible text and links — no login state. Existing-session actions (navigate, snapshot, click) drive the operator's Firefox — WebDriver BiDi loopback 9222, first tab only — and need browser.session.enabled in config; in full access, if Firefox is not running Orion auto-launches it with --remote-debugging-port 9222 on the same profile and retries once (default access never launches; Firefox already running without the port cannot be driven — navigate then falls back to opening the URL in a real browser window); snapshot returns the page Origin line plus visible text and interactive elements with CSS selectors; click REQUIRES expect_origin copied exactly from that Origin line — the approval card names that site and the tool refuses if the tab has moved to another origin (detectable field values, cookies and storage are never returned; clicking on a page with a detectable password/OTP/payment field is refused; navigate/click requests are intercepted and loopback/private targets failed in-browser; every session action prompts for approval — an always-allow rule never covers it). Search by navigating to a search URL, then snapshot, then click with expect_origin from the snapshot. Approval-gated. Session navigate is public https only."
 }
 
 func (t *browserTool) Definition() model.ToolDefinition {

@@ -1,8 +1,8 @@
 package tools
 
 // Browser existing-session control, smallest unfreeze round:
-// DOM-first navigate / snapshot / click against Firefox the
-// operator already started and logged into, via WebDriver BiDi
+// DOM-first navigate / snapshot / click against the operator's
+// logged-in Firefox, via WebDriver BiDi
 // on loopback (default 9222: `firefox --remote-debugging-port
 // 9222`). Deleted by construction in this round: type, session
 // screenshot, Chromium CDP session path, engine selection and
@@ -25,9 +25,12 @@ package tools
 //     like any chat; release is idle-only, never turn-end;
 //   - loopback only: the dialer refuses non-loopback endpoints,
 //     and the port comes from config, never from model args;
-//   - never launches, closes or kills Firefox, never ends its
-//     BiDi session, touches no DISPLAY/WAYLAND_DISPLAY or
-//     synthetic desktop input — Wayland-safe by construction;
+//   - launches Firefox only in full access and only when the
+//     BiDi dial is refused and no Firefox is running
+//     (browser_autolaunch.go: same profile, wait port, retry
+//     once); never closes or kills Firefox, never ends a BiDi
+//     session it did not create, no synthetic desktop input —
+//     Wayland-safe by construction;
 //   - no credential exfiltration: the fixed snapshot script never
 //     returns detectable field values, cookies or web storage
 //     (editable values are read in-page only to redact them out of
@@ -224,10 +227,15 @@ func (t *browserTool) executeSession(ctx context.Context, a browserargs.Args) (T
 	// requests (navigate/click); snapshot is read-only and
 	// relies on the readable-page checks below.
 	intercept := a.Action == "navigate" || a.Action == "click"
-	conn, err := connectBiDi(runCtx, runCtx, bidiPort, newBrowserGuard(t.trusted), intercept)
+	conn, fallback, err := t.connectSession(runCtx, a, bidiPort, intercept)
 	if err != nil {
-		return ToolResult{}, t.sessionError("execution",
-			"cannot reach Firefox BiDi on 127.0.0.1:%d (%v): start Firefox with --remote-debugging-port %d", bidiPort, err, bidiPort)
+		return ToolResult{}, err
+	}
+	if fallback != "" {
+		// Navigate handed to the launch chain (Firefox running
+		// without the BiDi port): honest fallback text, no
+		// session claim.
+		return ToolResult{Text: fallback}, nil
 	}
 	defer conn.close()
 	// Reading a loopback/private/internal page is refused (the

@@ -891,7 +891,7 @@ func browserDeps(cfg *config.Config) tools.BrowserDeps {
 	binary, noSandbox, enabled := cfg.BrowserSettings()
 	sessionEnabled, bidiPort := cfg.BrowserSessionSettings()
 	if !enabled && !sessionEnabled {
-		return tools.BrowserDeps{}
+		return tools.BrowserDeps{AccessMode: cfg.AccessMode}
 	}
 	return tools.BrowserDeps{
 		Enabled:        enabled,
@@ -899,6 +899,7 @@ func browserDeps(cfg *config.Config) tools.BrowserDeps {
 		NoSandbox:      noSandbox,
 		SessionEnabled: sessionEnabled,
 		BiDiPort:       bidiPort,
+		AccessMode:     cfg.AccessMode,
 	}
 }
 

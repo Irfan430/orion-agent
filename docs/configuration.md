@@ -113,8 +113,14 @@
   // tries in order: one-shot headless extract, the Firefox session
   // (when enabled), then a real browser window through the launch
   // chain; it is a session-class action (prompts every time) and
-  // names every mode it tried in its failure. Loopback only; Orion never launches, closes or
-  // kills Firefox. Every session action prompts for approval
+  // names every mode it tried in its failure. Loopback only. In
+  // full access (access_mode "full") only, a refused BiDi dial
+  // auto-launches the real Firefox with --remote-debugging-port
+  // on the same profile, waits for the port and retries once;
+  // default access never launches Firefox, and Firefox already
+  // running without the port cannot be driven (navigate then
+  // falls back to opening the URL through the launch chain).
+  // Orion never closes or kills Firefox. Every session action prompts for approval
   // (an "always allow" rule never covers it; the snapshot card
   // names the current Firefox tab, whose host the gate cannot
   // know, while the click card names the origin being approved:

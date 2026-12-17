@@ -44,6 +44,14 @@ func (t *browserTool) executeAuto(ctx context.Context, a browserargs.Args) (Tool
 		sa.Action = "navigate"
 		res, serr := t.executeSession(ctx, sa)
 		if serr == nil {
+			if strings.HasPrefix(res.Text, "Browser session fallback:") {
+				// Session could not be driven (Firefox running
+				// without the BiDi port); the navigate leg
+				// already handed the URL to the launch chain.
+				// Say so — never "the Firefox session worked".
+				return ToolResult{Text: "Browser auto: headless extract failed (" + autoErrLine(err) +
+					"); " + res.Text}, nil
+			}
 			return ToolResult{Text: "Browser auto: headless extract failed (" + autoErrLine(err) +
 				"); the Firefox session worked.\n" + res.Text}, nil
 		}
