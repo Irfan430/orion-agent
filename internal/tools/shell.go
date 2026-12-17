@@ -349,6 +349,14 @@ type shellExecTool struct {
 	resultCap atomic.Int64
 }
 
+// effectiveSandbox is this tool's sandbox posture after the
+// access-mode decision (P0-4, r214): full access runs the
+// main-user shell unsandboxed; default keeps cfg as configured.
+// See effectiveSandboxConfig.
+func (t *shellExecTool) effectiveSandbox() sandbox.Config {
+	return effectiveSandboxConfig(t.sandboxCfg, t.mode)
+}
+
 // SetResultCapBytes records the configured global cap so the
 // capture self-bound scales with it (see outputLimit).
 func (t *shellExecTool) SetResultCapBytes(configured int) {
@@ -494,7 +502,13 @@ func (t *shellExecTool) Execute(ctx context.Context, args json.RawMessage) (stri
 	// DisableSeccomp) lets a filterless run happen, and that
 	// decision is made in Prepare, not here.
 	sandboxWarn := ""
-	if t.sandboxCfg.Enabled {
+	// Access-mode decision (P0-4, r214): in full access the
+	// effective config is disabled — the main-user shell runs
+	// unsandboxed by explicit owner decision, not by fallback.
+	// In default mode effCfg == t.sandboxCfg and this whole
+	// branch is byte-identical to the pre-mode behaviour.
+	effCfg := t.effectiveSandbox()
+	if effCfg.Enabled {
 		var sandboxErr error
 		unavailable := false
 		if !sandbox.Available() {
@@ -504,7 +518,7 @@ func (t *shellExecTool) Execute(ctx context.Context, args json.RawMessage) (stri
 			} else {
 				sandboxErr = errors.New("sandbox unavailable: unknown reason")
 			}
-		} else if err := t.sandboxCfg.Prepare(cmd, cmdStr); err != nil {
+		} else if err := effCfg.Prepare(cmd, cmdStr); err != nil {
 			sandboxErr = fmt.Errorf("sandbox setup failed: %w", err)
 		}
 		if sandboxErr != nil {
@@ -516,7 +530,7 @@ func (t *shellExecTool) Execute(ctx context.Context, args json.RawMessage) (stri
 				log.Printf("orion: shell_exec: %s", msg)
 				return "", &ToolError{Tool: t.Name(), Kind: "denied", Err: errors.New(msg)}
 			}
-			if t.sandboxCfg.AllowUnsandboxedFallback && childContained {
+			if effCfg.AllowUnsandboxedFallback && childContained {
 				// Establishment-fallback voids the marker: the
 				// empty netns was the control, and an unconfined
 				// run has none (contract D6 cell iii).
@@ -524,7 +538,7 @@ func (t *shellExecTool) Execute(ctx context.Context, args json.RawMessage) (stri
 				log.Printf("orion: shell_exec: %s", msg)
 				return "", &ToolError{Tool: t.Name(), Kind: "denied", Err: errors.New(msg)}
 			}
-			if t.sandboxCfg.AllowUnsandboxedFallback {
+			if effCfg.AllowUnsandboxedFallback {
 				sandboxWarn = fmt.Sprintf("%v; ran without sandbox isolation — egress/script detection is heuristic friction + disclosure, not containment, and this run had host network/filesystem access", sandboxErr)
 				log.Printf("orion: shell_exec: %s", sandboxWarn)
 			} else {
@@ -533,6 +547,14 @@ func (t *shellExecTool) Execute(ctx context.Context, args json.RawMessage) (stri
 				return "", &ToolError{Tool: t.Name(), Kind: "denied", Err: errors.New(msg)}
 			}
 		}
+	} else if t.mode.Full() {
+		// Full access (P0-4, r214): unsandboxed by explicit
+		// owner decision — main-user shell with host home and
+		// network. Denylist, gate and env scrub already ran;
+		// this is not the fallback opt-in and carries no
+		// result warning. Log every run so the unconfined
+		// state stays visible.
+		log.Printf("orion: shell_exec: full access mode; running main-user shell without sandbox isolation — egress/script detection is heuristic friction + disclosure, not containment")
 	} else {
 		// Sandbox disabled: explicit off, or the KA warn-and-run
 		// default when bwrap is missing. Log every unsandboxed

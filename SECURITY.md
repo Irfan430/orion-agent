@@ -1040,12 +1040,17 @@ full-access fallback message) and the shell/code sensitive-read
 denylist leg all apply. **Full** is full access: Orion acts as
 the laptop's main user — file/search roots widen to `/`, tier-1
 sensitive paths enter, and the shell/code sensitive-read leg is
-skipped. Full does **not** remove the critical controls: the
+skipped, and `shell_exec` runs as the main-user shell without
+sandbox confinement (host home and network; an explicit mode
+decision, not `allow_unsandboxed_fallback` — every such run is
+logged). Full does **not** remove the critical controls: the
 permission gate still asks before destructive/network tools,
 destructive denylist patterns and `/proc`-sensitive reads stay
-hard-blocked in both modes, and subagent children stay in
-default mode. Slice 1 does not change sandbox posture,
-sensitive-window capture refusal, or MEDIA delivery.
+hard-blocked in both modes, the shell environment stays
+secret-scrubbed, `code_exec` stays always-sandboxed, and
+subagent children stay in default mode (sandboxed). Default
+mode's sandbox posture is unchanged: on by default when bwrap
+is available, fail-closed when it cannot be established.
 
 ## File-tool confinement
 

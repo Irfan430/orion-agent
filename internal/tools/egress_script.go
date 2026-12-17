@@ -44,11 +44,27 @@ type scriptResolver struct {
 	mode accessmode.Mode
 }
 
+// effectiveSandboxConfig is the ONE sandbox-posture decision for
+// shell_exec (P0-4, r214): full access is the owner's explicit
+// main-user mode, so the shell runs unsandboxed — sandbox off by
+// decision, never via allow_unsandboxed_fallback (which this
+// function never flips). Every other mode (default, zero, bogus —
+// Normalize fails closed) returns cfg unchanged, so default-mode
+// behaviour is byte-identical. Gate-time identity binding, the
+// exec seam and Execute all consult this, so scripts always
+// resolve in the FS view the shell will actually use.
+func effectiveSandboxConfig(cfg sandbox.Config, mode accessmode.Mode) sandbox.Config {
+	if mode.Full() {
+		cfg.Enabled = false
+	}
+	return cfg
+}
+
 // NewEgressIdentityResolver builds the gate identity resolver for
 // the given sandbox posture. Wired in app.newPermissionGate so
 // every entrypoint (Telegram, CLI --yes) binds the same identity.
 func NewEgressIdentityResolver(cfg sandbox.Config, mode accessmode.Mode) permissions.IdentityResolver {
-	r := scriptResolver{cfg: cfg, mode: mode}
+	r := scriptResolver{cfg: effectiveSandboxConfig(cfg, mode), mode: mode}
 	return func(tool, argsJSON string, forms []security.EgressForm) (permissions.EgressIdentity, error) {
 		if permissions.NormalizeToolName(tool) == "launch" {
 			return r.resolveLaunch(argsJSON, forms)
@@ -521,7 +537,7 @@ func (t *shellExecTool) verifyEgressIdentity(ctx context.Context, cmdStr string)
 		return "", false, nil
 	}
 	bound, hasBound := permissions.EgressIdentityFrom(ctx)
-	r := scriptResolver{cfg: t.sandboxCfg, mode: t.mode}
+	r := scriptResolver{cfg: t.effectiveSandbox(), mode: t.mode}
 	deny := func(format string, args ...any) (string, bool, error) {
 		return "", false, &ToolError{Tool: t.Name(), Kind: "denied", Err: fmt.Errorf(format, args...)}
 	}
@@ -530,7 +546,7 @@ func (t *shellExecTool) verifyEgressIdentity(ctx context.Context, cmdStr string)
 		if bound.Tool != "shell_exec" || bound.CommandHash != hex.EncodeToString(sum[:]) {
 			return deny("identity absent: child-contained marker does not match this command; re-request approval")
 		}
-		if !t.sandboxCfg.Enabled || t.sandboxCfg.AllowNetwork {
+		if !r.cfg.Enabled || r.cfg.AllowNetwork {
 			return deny("identity absent: child-contained marker void — sandbox posture is not M1 (sandbox active with allow_network=false required)")
 		}
 		// Scan still applies: a readable blocked/metadata script
