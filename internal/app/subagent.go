@@ -127,7 +127,8 @@ func ChildExcludedToolNames() []string {
 }
 
 // newChildRegistry builds the tool registry for a subagent child:
-// the same tools, sandbox mode and trusted egress CIDRs as the
+// the same tools, access mode (P0-6: children inherit the parent's
+// mode), sandbox mode and trusted egress CIDRs as the
 // parent — but WITHOUT the subagent tools, which are only registered
 // on the parent registry. A child therefore cannot spawn subagents.
 //
@@ -214,6 +215,14 @@ func newChildRegistryRooted(cfg *config.Config, captureBudget *tools.CaptureBudg
 		cfg = config.Default()
 	}
 	deps := tools.ToolDeps{
+		// P0-6 (r214): children inherit the parent's access
+		// mode — full = main user, so a full parent's child
+		// tools run full; a default parent's child stays
+		// default (zero/default are not full). This seam is
+		// the one both plain subagents (newChildRegistry) and
+		// role children (newChildRegistryRooted from roles.go)
+		// build through. Tool set and child gate unchanged.
+		AccessMode:         cfg.AccessMode,
 		SandboxCfg:         cfg.Sandbox,
 		TrustedEgressCIDRs: cfg.TrustedEgressCIDRs,
 		TrustedProxies:     cfg.TrustedProxies,
