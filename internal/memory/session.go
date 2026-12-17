@@ -13,9 +13,18 @@
 // and the file is capped at MaxSessionMemoryBytes: when an append
 // would exceed the cap, the oldest entries are trimmed first, so the
 // file stays bounded without losing the newest entries.
+//
+// Append and Clear hold the shared filelock flock
+// (session-memory.md.lock) around the whole read-modify-write /
+// remove (locks contract r58 S8): daemon + CLI processes each read
+// fresh under the flock, so concurrent appends cannot lose each
+// other's entries and Clear is ordered against appends instead of
+// resurrecting cleared entries. Atomic rename alone prevented torn
+// files, not lost updates.
 package memory
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -23,6 +32,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/irfan/orion/internal/filelock"
 )
 
 // MaxSessionMemoryBytes is the cap on the session-memory file (64 KiB).
@@ -57,6 +68,66 @@ func NewSessionLog(dataDir string) (*SessionLog, error) {
 // Path returns the session-memory file path.
 func (l *SessionLog) Path() string { return l.path }
 
+// sessionPathMu serialises same-process SessionLog instances on one
+// file. filelock errors a second same-process Acquire of a held
+// path by name (ErrHeldInProcess), assuming seams queue same-file
+// contention on the store mu first; SessionLog's mu is per-instance,
+// so this process-wide per-path mu is that queue. Cross-process
+// contention queues on the flock retry instead. Order everywhere:
+// instance mu, then per-path mu, then flock (contract §2); no
+// callback runs under any of them, so Append/Clear cannot nest.
+type sessionPathMu struct {
+	mu   sync.Mutex
+	refs int
+}
+
+var sessionPathMus = struct {
+	sync.Mutex
+	m map[string]*sessionPathMu
+}{m: map[string]*sessionPathMu{}}
+
+// lockWrite takes the per-path mu then the flock for l.path and
+// returns the release func. The key is canonicalised (absolute,
+// symlinked dir resolved) so two instances reaching one file via
+// different spellings still queue on one mu and one lock file.
+func (l *SessionLog) lockWrite() (func(), error) {
+	key := l.path
+	if abs, err := filepath.Abs(l.path); err == nil {
+		key = abs
+		if dir, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
+			key = filepath.Join(dir, filepath.Base(abs))
+		}
+	}
+	sessionPathMus.Lock()
+	entry, ok := sessionPathMus.m[key]
+	if !ok {
+		entry = &sessionPathMu{}
+		sessionPathMus.m[key] = entry
+	}
+	entry.refs++
+	sessionPathMus.Unlock()
+
+	entry.mu.Lock()
+	unlock := func() {
+		entry.mu.Unlock()
+		sessionPathMus.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(sessionPathMus.m, key)
+		}
+		sessionPathMus.Unlock()
+	}
+	flock, err := filelock.Acquire(context.Background(), key)
+	if err != nil {
+		unlock()
+		return nil, fmt.Errorf("memory: lock session-memory %q: %w", l.path, err)
+	}
+	return func() {
+		flock.Release()
+		unlock()
+	}, nil
+}
+
 // Append adds one entry to the log with a UTC timestamp header. An
 // empty entry is an error. If the file would exceed
 // MaxSessionMemoryBytes, the oldest entries are trimmed first (the
@@ -69,6 +140,11 @@ func (l *SessionLog) Append(entry string) error {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	release, err := l.lockWrite()
+	if err != nil {
+		return err
+	}
+	defer release()
 
 	var existing string
 	data, err := os.ReadFile(l.path)
@@ -109,6 +185,11 @@ func (l *SessionLog) Read() (string, error) {
 func (l *SessionLog) Clear() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	release, err := l.lockWrite()
+	if err != nil {
+		return err
+	}
+	defer release()
 	if err := os.Remove(l.path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("memory: clear session-memory %q: %w", l.path, err)
 	}
