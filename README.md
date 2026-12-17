@@ -158,3 +158,8 @@ MIT — see [LICENSE](LICENSE). The repository is public
 (https://github.com/irfan420x/orion-agent); the MIT license permits
 use, copying, modification, and distribution, including commercial
 use, under its terms.
+
+## Contributors
+
+- [@irfan420x](https://github.com/irfan420x) — creator
+- [@Irfan430](https://github.com/Irfan430) — contributor
