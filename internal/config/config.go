@@ -2217,6 +2217,7 @@ func (c *Config) Validate() error {
 	// every proxy the environment names.
 	if _, err := egress.ParseTrustedProxies(c.TrustedProxies); err != nil {
 		return fmt.Errorf("config: trusted_proxies: %w", err)
+	}
 	return nil
 }
 
