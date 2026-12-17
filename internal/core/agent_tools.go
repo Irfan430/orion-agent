@@ -108,6 +108,11 @@ type preparedToolCall struct {
 	// never executed, and not itself recorded as another
 	// identical failure.
 	loopRefused bool
+	// deduped marks a round-221 identical-success stub: not
+	// executed, not a failure, and not recorded as an outcome
+	// (recording it as a success would re-arm itself; the
+	// original success already armed the dedup).
+	deduped bool
 	// loopCounted marks a graceful refusal that is NOT a tool
 	// failure for outcome counting (failed stays false, no
 	// tool_errors increment) but must still count toward the

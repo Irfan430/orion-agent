@@ -208,6 +208,13 @@ func (a *Agent) executeToolBatch(ctx context.Context, step int, toolCalls []mode
 				if inWave[key] >= state.identicalAllowance(toolCalls[end].Name, toolCalls[end].Arguments) {
 					break
 				}
+				// Round 221: identical dedupable calls cap at one
+				// per wave, so a sibling repeat is decided after
+				// the first outcome is recorded and gets the stub
+				// instead of executing concurrently.
+				if dedupableTool(toolCalls[end].Name) && inWave[key] >= 1 {
+					break
+				}
 				inWave[key]++
 				end++
 			}
@@ -304,6 +311,24 @@ func (a *Agent) executeToolWave(ctx context.Context, step int, wave []model.Tool
 				failed:      true,
 				done:        true,
 				loopRefused: true,
+			}
+			continue
+		}
+		// Identical-success dedup (round 221): a read-only bulk
+		// call that already succeeded with identical arguments
+		// this turn is answered with a short stub pointing at
+		// the result above — no re-execution, no second full
+		// copy for every later step to re-send, and guidance to
+		// act on the result instead of wandering. Not a failure;
+		// decided before the fetch budget and the gate, so a
+		// repeat fetch spends no budget and re-prompts nobody.
+		if state.checkDedup(tc.Name, tc.Arguments) {
+			a.logf("step %d: deduped identical repeat of tool %q (already succeeded this turn)", step, tools.BoundEchoedName(foldedName))
+			prepared[i] = &preparedToolCall{
+				tc: tc, eventName: tc.Name,
+				result:  tools.TextOnly(dedupStubResult(tc.Name)),
+				done:    true,
+				deduped: true,
 			}
 			continue
 		}
@@ -447,7 +472,7 @@ func (a *Agent) executeToolWave(ctx context.Context, step int, wave []model.Tool
 		// failure of the call. loopCounted (the fetch-budget
 		// refusal) counts toward the guard only — toolErrors
 		// above stays driven by failed/gateDenied alone.
-		if !p.loopRefused {
+		if !p.loopRefused && !p.deduped {
 			state.recordOutcome(p.tc.Name, p.tc.Arguments, p.failed || p.gateDenied || p.loopCounted, p.failed || p.gateDenied, p.result.Text)
 		}
 		// P1 aggregate budget at the append seam: the text

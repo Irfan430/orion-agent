@@ -96,6 +96,12 @@ type toolTurnState struct {
 	// refused repeat ends the turn.
 	failures map[string]int
 	lastFail map[string]string
+	// successes holds identical read-only bulk calls that already
+	// succeeded this turn (round 221 dedup): a repeat is answered
+	// with a short stub instead of re-executing and re-appending
+	// the full result every later step re-sends. Cleared by any
+	// successful non-dedupable call (the world may have changed).
+	successes map[string]bool
 	// errCounts counts identical normalised error texts across
 	// all tools/arguments this turn (same-error stop).
 	errCounts map[string]int
@@ -146,6 +152,7 @@ func (a *Agent) newToolTurnState() *toolTurnState {
 		turnBudget: scale(toolTurnBudgetBytes, toolTurnBudgetFloor),
 		failures:   map[string]int{},
 		lastFail:   map[string]string{},
+		successes:  map[string]bool{},
 		errCounts:  map[string]int{},
 		logf:       a.logf,
 	}
@@ -402,6 +409,45 @@ func failKey(toolName, arguments string) string {
 	return permissions.NormalizeToolName(toolName) + "\x00" + CanonicalToolArguments(arguments)
 }
 
+// dedupableTools are the read-only bulk tools whose identical
+// repeat in one turn carries no new information (round 221:
+// Atlas CLI proof, file_list x5 to the 68,801-token ceiling with
+// no launch). The set mirrors the capped bulk producers in
+// tools/caps.go minus shell_exec/code_exec/browser (side effects
+// or live state) and process_list/datetime/calculator (polling
+// and cheap compute legitimately repeat). Fail-closed: a tool
+// not listed here is never deduped.
+var dedupableTools = map[string]bool{
+	"file_list":  true,
+	"file_read":  true,
+	"glob":       true,
+	"grep":       true,
+	"web_search": true,
+	"web_fetch":  true,
+}
+
+func dedupableTool(name string) bool {
+	return dedupableTools[permissions.NormalizeToolName(name)]
+}
+
+// checkDedup reports whether this call is an identical repeat of
+// a dedupable call that already succeeded this turn. The caller
+// answers with dedupStubResult without executing: not a failure,
+// the turn continues, and the stub points the model at the
+// result it already has instead of another full copy.
+func (s *toolTurnState) checkDedup(toolName, arguments string) bool {
+	return dedupableTool(toolName) && s.successes[failKey(toolName, arguments)]
+}
+
+// dedupStubResult is the short model-facing answer for a deduped
+// repeat. It must steer tool choice, not just save bytes: use
+// the earlier result, change the arguments, or take the next
+// action the result enables.
+func dedupStubResult(toolName string) string {
+	return fmt.Sprintf("[%s already called with identical arguments this turn; its full result is above in this conversation and was not re-fetched. Use that result now: take the next action it enables, change the arguments if you need different data, or answer. Do not repeat this call unchanged.]",
+		tools.BoundEchoedName(permissions.NormalizeToolName(toolName)))
+}
+
 // maxIdenticalFailures is the P2 threshold from the plan: the
 // same call failing twice arms the guard.
 const maxIdenticalFailures = 2
@@ -464,6 +510,19 @@ func (s *toolTurnState) recordOutcome(toolName, arguments string, countAsFailure
 	}
 	delete(s.failures, key)
 	delete(s.lastFail, key)
+	// Round 221 dedup bookkeeping on success: a dedupable
+	// success arms the stub for an identical repeat; any other
+	// success may have changed the world (a write, a launch, a
+	// shell command), so earlier read results are stale and the
+	// dedup set clears — write-then-re-list still works.
+	if dedupableTool(toolName) {
+		if s.successes == nil {
+			s.successes = map[string]bool{}
+		}
+		s.successes[key] = true
+	} else {
+		clear(s.successes)
+	}
 }
 
 // maxSameErrorRepeats is the same-error threshold: the identical
