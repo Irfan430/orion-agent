@@ -1,6 +1,7 @@
 package permissions
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/irfan/orion/internal/filelock"
 )
 
 // RuleStore persists per-tool allow/deny rules as JSON under the
@@ -29,6 +32,20 @@ import (
 // it and restarts — starting empty and saving over it would destroy
 // the only copy of the owner's allow/deny decisions, and a refused
 // allow must not take effect in-process either.
+//
+// Mutations are operation-rebased under flock (locks contract r58
+// S4, slice 7): each Set/Delete takes permissions.json.lock via
+// internal/filelock, re-reads fresh disk state, applies only its
+// own (chat,tool) delta, writes atomically, and refreshes the
+// in-memory snapshot from the merged result — a stale instance
+// cannot resurrect a deleted allow or erase a concurrent rule.
+// A not-landed persist failure rolls back to the fresh disk state
+// and returns the error, so an allow that did not persist never
+// takes effect in-process (the gate discards the error; rollback
+// is what keeps it fail-closed). No pending-op queue: a failed
+// allow must not land silently on a later unrelated op. Reads
+// stay in-memory and may be stale until the next mutating op or
+// restart (contract §2, stated).
 //
 // Rules are per-chat (F-A16-3): a rule is keyed by (chatID, tool),
 // so "Always allow shell_exec" tapped in one chat never approves
@@ -124,28 +141,43 @@ type persistedRules struct {
 }
 
 func (s *RuleStore) load() error {
+	rules, err := s.readDiskRules()
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.rules = rules
+	return nil
+}
+
+// readDiskRules reads and parses the rules file. A missing or
+// empty file (or an in-memory-only store) is an empty base. A
+// corrupt or unsupported-version file is an error — never
+// silently discarded or overwritten (contract §2.2, at open and
+// at reload-under-flock alike).
+func (s *RuleStore) readDiskRules() (map[ruleKey]Action, error) {
+	rules := map[ruleKey]Action{}
 	if s.path == "" {
-		return nil
+		return rules, nil
 	}
 	data, err := os.ReadFile(s.path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil
+			return rules, nil
 		}
-		return fmt.Errorf("permissions: read rules %q: %w", s.path, err)
+		return nil, fmt.Errorf("permissions: read rules %q: %w", s.path, err)
 	}
 	if len(strings.TrimSpace(string(data))) == 0 {
-		return nil
+		return rules, nil
 	}
 	var p persistedRules
 	if err := json.Unmarshal(data, &p); err != nil {
-		return fmt.Errorf("permissions: corrupt rules %q: %w", s.path, err)
+		return nil, fmt.Errorf("permissions: corrupt rules %q: %w", s.path, err)
 	}
 	if p.Version != 0 && p.Version != 1 && p.Version != 2 {
-		return fmt.Errorf("permissions: unsupported rules version %d in %q", p.Version, s.path)
+		return nil, fmt.Errorf("permissions: unsupported rules version %d in %q", p.Version, s.path)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	for key, action := range p.Rules {
 		if !action.Valid() || strings.TrimSpace(key) == "" {
 			continue
@@ -160,9 +192,76 @@ func (s *RuleStore) load() error {
 		if k.tool == "" {
 			continue
 		}
-		s.rules[k] = action
+		rules[k] = action
 	}
-	return nil
+	return rules, nil
+}
+
+// permissionsSyncDir is the directory-fsync seam for the
+// ambiguous-landed pair (contract §5 S4): a dir-fsync error
+// after a successful rename means the write landed and must
+// return nil. Tests swap it; production is syncRulesDir.
+var permissionsSyncDir = syncRulesDir
+
+// syncRulesDir fsyncs a directory so renames into it survive a
+// crash.
+func syncRulesDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
+
+// Per-path in-process mutexes, canonicalised and refcounted.
+// filelock's registry errors a second Acquire of a held path by
+// name (ErrHeldInProcess), assuming planned seams serialize
+// same-file same-process contention on the store mu — but
+// RuleStore's mu is per-instance, so two instances on one path
+// in one process queue here instead of erroring. Order
+// everywhere: s.mu -> path mu -> flock (contract §2). No
+// callbacks run under any of these locks, so no nesting path
+// exists.
+type ruleStorePathMu struct {
+	mu   sync.Mutex
+	refs int
+}
+
+var ruleStorePathMus = struct {
+	sync.Mutex
+	byPath map[string]*ruleStorePathMu
+}{byPath: map[string]*ruleStorePathMu{}}
+
+// lockPath takes the per-path in-process mu for this store's
+// file and returns its release func. Callers must hold s.mu
+// (write).
+func (s *RuleStore) lockPath() func() {
+	dir := filepath.Dir(s.path)
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = resolved
+	} else if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	key := filepath.Join(dir, filepath.Base(s.path))
+	ruleStorePathMus.Lock()
+	entry, ok := ruleStorePathMus.byPath[key]
+	if !ok {
+		entry = &ruleStorePathMu{}
+		ruleStorePathMus.byPath[key] = entry
+	}
+	entry.refs++
+	ruleStorePathMus.Unlock()
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		ruleStorePathMus.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(ruleStorePathMus.byPath, key)
+		}
+		ruleStorePathMus.Unlock()
+	}
 }
 
 // Lookup returns the standing GLOBAL rule for tool, if one exists.
@@ -289,11 +388,7 @@ func (s *RuleStore) SetForChat(chatID int64, tool string, action Action) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.saveRefusedLocked(); err != nil {
-		return err
-	}
-	s.rules[ruleKey{chatID: chatID, tool: tool}] = action
-	return s.saveLocked()
+	return s.mutateLocked(ruleOp{key: ruleKey{chatID: chatID, tool: tool}, action: action})
 }
 
 // Delete removes the GLOBAL rule for tool (a no-op when none exists) and
@@ -302,20 +397,101 @@ func (s *RuleStore) Delete(tool string) error {
 	return s.DeleteForChat(0, tool)
 }
 
-// DeleteForChat removes the rule for tool in chatID (a no-op when
-// none exists) and persists. It removes only that chat's rule: a
-// legacy global rule for the same tool, if one exists, is untouched.
+// DeleteForChat removes the rule for tool in chatID and persists.
+// The delete is issued against fresh disk state even when the
+// rule is absent locally (it may have been added by another
+// process after load); absent on disk too is a no-op success
+// with no write. It removes only that chat's rule: a legacy
+// global rule for the same tool, if one exists, is untouched.
 func (s *RuleStore) DeleteForChat(chatID int64, tool string) error {
 	if s == nil {
 		return fmt.Errorf("permissions: rule store is nil")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.mutateLocked(ruleOp{key: ruleKey{chatID: chatID, tool: NormalizeToolName(tool)}, del: true})
+}
+
+// ruleOp is one RuleStore mutation delta, rebased onto fresh
+// disk state at flush time.
+type ruleOp struct {
+	key    ruleKey
+	action Action // set only
+	del    bool
+}
+
+// mutateLocked rebases op onto fresh disk state under flock
+// (contract §2): per-path mu, then permissions.json.lock (10s
+// bound), re-read, apply only this op's delta, atomic write,
+// refresh in-memory from the merged result. No net change
+// (delete absent everywhere) writes nothing. A corrupt/
+// unsupported reload refuses with the file byte-identical and
+// in-memory state kept. A not-landed persist error rolls
+// in-memory back to the fresh disk state and returns the error
+// (the op is dropped, never queued — see the RuleStore
+// comment); a landed write (post-rename dir-fsync error)
+// returns nil with a warning log. Callers hold s.mu (write).
+func (s *RuleStore) mutateLocked(op ruleOp) error {
 	if err := s.saveRefusedLocked(); err != nil {
 		return err
 	}
-	delete(s.rules, ruleKey{chatID: chatID, tool: NormalizeToolName(tool)})
-	return s.saveLocked()
+	if s.path == "" {
+		applyRuleOp(s.rules, op)
+		return nil
+	}
+	dir := filepath.Dir(s.path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("permissions: create rules dir: %w", err)
+	}
+	unlockPath := s.lockPath()
+	defer unlockPath()
+	lock, err := filelock.Acquire(context.Background(), s.path)
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
+	fresh, err := s.readDiskRules()
+	if err != nil {
+		return err
+	}
+	// Rollback snapshot: fresh disk state, before the delta.
+	orig := make(map[ruleKey]Action, len(fresh))
+	for k, action := range fresh {
+		orig[k] = action
+	}
+	if !applyRuleOp(fresh, op) {
+		s.rules = fresh
+		return nil
+	}
+	landed, err := s.writeStateLocked(fresh)
+	if err != nil && !landed {
+		s.rules = orig
+		return err
+	}
+	if err != nil {
+		// Landed: rename succeeded, only the dir fsync failed.
+		// Returning the error would invite a retry/rollback
+		// against state already on disk (contract §2).
+		log.Printf("permissions: %q write landed but dir fsync failed: %v", s.path, err)
+	}
+	s.rules = fresh
+	return nil
+}
+
+// applyRuleOp applies one delta to fresh state, reporting
+// whether it changed. A set always writes (even to the same
+// action, matching the memory AddFact precedent); a delete of
+// an absent key changes nothing.
+func applyRuleOp(rules map[ruleKey]Action, op ruleOp) bool {
+	if op.del {
+		if _, ok := rules[op.key]; !ok {
+			return false
+		}
+		delete(rules, op.key)
+		return true
+	}
+	rules[op.key] = op.action
+	return true
 }
 
 // List returns all rules sorted by chat, then tool name. ChatID 0
@@ -339,13 +515,10 @@ func (s *RuleStore) List() []Rule {
 	return out
 }
 
-// saveLocked writes the store atomically (temp file 0600 in the same
-// directory + rename + dir fsync). Callers must hold s.mu (write).
-// An in-memory-only store (empty path) is a no-op success.
 // saveRefusedLocked reports the sticky load error when the rules
 // file did not load cleanly at construction. Callers must hold
-// s.mu. Checked before any in-memory mutation as well as in
-// saveLocked, so a refused allow never takes effect in-process.
+// s.mu. Checked in mutateLocked before any in-memory mutation,
+// so a refused allow never takes effect in-process.
 func (s *RuleStore) saveRefusedLocked() error {
 	if s.loadErr != nil {
 		return fmt.Errorf("permissions: save refused, rules file did not load cleanly (fix or delete it and restart): %w", s.loadErr)
@@ -353,58 +526,54 @@ func (s *RuleStore) saveRefusedLocked() error {
 	return nil
 }
 
-func (s *RuleStore) saveLocked() error {
-	if s.path == "" {
-		return nil
-	}
-	if err := s.saveRefusedLocked(); err != nil {
-		return err
-	}
+// writeStateLocked writes rules to disk atomically: encode to a
+// temp file in the same directory (0600), fsync it, then rename
+// over the rules file. It reports whether the write landed
+// (rename succeeded): pre-rename errors are not-landed, a
+// post-rename dir-fsync error is landed (contract §2). Callers
+// must hold s.mu (write) and the flock.
+func (s *RuleStore) writeStateLocked(rules map[ruleKey]Action) (bool, error) {
 	dir := filepath.Dir(s.path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("permissions: create rules dir: %w", err)
-	}
-	data, err := json.MarshalIndent(persistedRules{Version: 2, Rules: s.encodedRulesLocked()}, "", "  ")
+	data, err := json.MarshalIndent(persistedRules{Version: 2, Rules: encodeRules(rules)}, "", "  ")
 	if err != nil {
-		return fmt.Errorf("permissions: encode rules: %w", err)
+		return false, fmt.Errorf("permissions: encode rules: %w", err)
 	}
 	data = append(data, '\n')
 	tmp, err := os.CreateTemp(dir, ".permissions-*.tmp")
 	if err != nil {
-		return fmt.Errorf("permissions: create temp rules file: %w", err)
+		return false, fmt.Errorf("permissions: create temp rules file: %w", err)
 	}
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
 	if err := tmp.Chmod(0o600); err != nil {
 		tmp.Close()
-		return fmt.Errorf("permissions: chmod temp rules file: %w", err)
+		return false, fmt.Errorf("permissions: chmod temp rules file: %w", err)
 	}
 	if _, err := tmp.Write(data); err != nil {
 		tmp.Close()
-		return fmt.Errorf("permissions: write temp rules file: %w", err)
+		return false, fmt.Errorf("permissions: write temp rules file: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
 		tmp.Close()
-		return fmt.Errorf("permissions: sync temp rules file: %w", err)
+		return false, fmt.Errorf("permissions: sync temp rules file: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("permissions: close temp rules file: %w", err)
+		return false, fmt.Errorf("permissions: close temp rules file: %w", err)
 	}
 	if err := os.Rename(tmpName, s.path); err != nil {
-		return fmt.Errorf("permissions: rename temp rules file: %w", err)
+		return false, fmt.Errorf("permissions: rename temp rules file: %w", err)
 	}
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
+	if err := permissionsSyncDir(dir); err != nil {
+		return true, fmt.Errorf("permissions: sync rules dir %q: %w", dir, err)
 	}
-	return nil
+	return true, nil
 }
 
-// encodedRulesLocked renders the in-memory rules as the on-disk
-// map (see encodeRuleKey). Callers must hold s.mu (read or write).
-func (s *RuleStore) encodedRulesLocked() map[string]Action {
-	out := make(map[string]Action, len(s.rules))
-	for k, action := range s.rules {
+// encodeRules renders rules as the on-disk map (see
+// encodeRuleKey).
+func encodeRules(rules map[ruleKey]Action) map[string]Action {
+	out := make(map[string]Action, len(rules))
+	for k, action := range rules {
 		out[encodeRuleKey(k)] = action
 	}
 	return out
