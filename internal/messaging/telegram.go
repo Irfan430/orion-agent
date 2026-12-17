@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/irfan/orion/internal/accessmode"
 	"github.com/irfan/orion/internal/config"
 	"github.com/irfan/orion/internal/core"
 	"github.com/irfan/orion/internal/inbox"
@@ -426,10 +427,14 @@ type TelegramGateway struct {
 	// no-op and MEDIA: tags stay as visible text.
 	mediaCfg config.MediaDeliveryConfig
 	// mediaAllow holds the resolved allowlist directories (see
-	// resolveMediaAllowDirs). Empty means no allowlist: a file may
-	// be sent from anywhere after passing the denylist. A
-	// non-empty list restricts delivery to those dirs.
+	// resolveMediaAllowDirs). Empty means no explicit allowlist:
+	// confinement is then mode-shaped (default: file-tool roots;
+	// full: anywhere). A non-empty list restricts delivery to
+	// exactly those dirs in both modes.
 	mediaAllow []string
+	// mediaMode is the owner's access mode for MEDIA: delivery
+	// (WithMediaDelivery). Zero value is default (fail-closed).
+	mediaMode accessmode.Mode
 	// origins is the consented-location store (see
 	// telegram_location.go): shared locations per chat, memory
 	// only, expiring. WithOriginStore installs the App's shared

@@ -286,7 +286,7 @@ func resolveMediaOutputDir(configured string, defaultParts []string, noun, field
 	denied := append(sensitivePaths(), "/etc", "/proc", "/sys", "/dev")
 	for _, d := range denied {
 		if within(resolved, d) {
-			return "", fmt.Errorf("%s output dir %s is under %s, which MEDIA can never send from (that path is never sendable): set %s outside it", noun, dir, d, field)
+			return "", fmt.Errorf("%s output dir %s is under %s, which MEDIA cannot send from in default access mode (that path is never sendable there): set %s outside it", noun, dir, d, field)
 		}
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {

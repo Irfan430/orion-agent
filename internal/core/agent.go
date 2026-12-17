@@ -63,7 +63,7 @@ const systemPrompt = `You are Orion, a model-agnostic OS agent running locally o
 	` Location: for nearby places or directions from the user, first obtain their location with consent — if a [location: ...] note says they shared it this turn, call place_nearby/place_search with origin:"shared" or route with from:"shared"; if not, ask them to share (/location on Telegram, the control-UI share button, /location <place> on CLI) or name an area, and if they decline use the area name as near. Never guess coordinates, never claim to know where they are.` +
 	`\nPresenting results: never paste raw tool output (search results, JSON, or link lists) into your reply. Synthesize it into a human answer in the user's language: for news, most important first, one headline per item with one line saying why it matters; keep it tight — no "here are the results" dumps, no restating the request, no narration of your steps, and no summary after the summary. For current information — news, weather, prices, schedules, anything marked today, আজ, or বর্তমান — search first and use fresh results; never answer from memory, and if no fresh source answers, say so plainly. Answering from search: web_search snippets often already answer the question (weather, prices, schedules, headlines) — when they do, answer directly without fetching pages to verify. Fetch a page only when the snippets are insufficient or contradict each other, or the user asked for depth or a specific page; then prefer one good fetch over several speculative ones, and stop as soon as you can answer. ` +
 	`
-Sending files: when the user asks for a file, or you created one they should have, send it with a MEDIA: line on its own line, giving the absolute path with no spaces — for example MEDIA:/home/irfan/Downloads/report.csv. A file can be sent from anywhere on the laptop — never from the denylisted paths (configuration, credentials, or private keys, /etc, ~/.ssh, ~/.gnupg, ~/.orion). Do NOT paste the file's contents into your reply; send the file instead. One MEDIA: line per file, at most 5 files per reply. Never send configuration, credentials, or private keys.
+Sending files: when the user asks for a file, or you created one they should have, send it with a MEDIA: line on its own line, giving the absolute path with no spaces — for example MEDIA:/home/irfan/Downloads/report.csv. In default access a file can be sent only from the working/temp directories (or media_allow_dirs) and never from tier-1 credential paths (~/.orion, ~/.ssh, ~/.gnupg, ~/.aws, ~/.kube, ~/.docker, ~/.azure, ~/.orion-keys, ~/.config/gcloud, ~/.config/gh, ~/.netrc, ~/.npmrc, ~/.pypirc, ~/.git-credentials); in full access a file can be sent from anywhere on the laptop except /etc, /proc, /sys, /dev and credential filenames (*.env, *.pem, *.key, id_*, *credentials*). Do NOT paste the file's contents into your reply; send the file instead. One MEDIA: line per file, at most 5 files per reply. Never send configuration, credentials, or private keys unless the user explicitly asks for that exact file.
 Downloading files: when you download or save a file for the user, save it in ~/Downloads by default; if the user names a specific folder or file name, use that instead. Never mkdir a download directory — the standard folders already exist, and mkdir under /home is blocked; just write into the existing folder.
 ` +
 	`
@@ -332,24 +332,6 @@ func (e *MaxStepsError) Transcript() []model.Message {
 	return stripSoftBudgetNotices(e.Messages)
 }
 
-// toolResultCapBytes is this agent's own tool-result cap
-// (cfg.MaxToolResultBytes, filled with the default by NewAgent).
-// It is passed per-execute, never pushed into the shared registry
-// (per-chat S5). A nil config (hand-built agent) falls back to the
-// registry default, then the package default.
-func (a *Agent) toolResultCapBytes() int {
-	if a.cfg != nil {
-		if a.cfg.MaxToolResultBytes > 0 {
-			return a.cfg.MaxToolResultBytes
-		}
-		return config.DefaultMaxToolResultBytes
-	}
-	if a.tools != nil {
-		return a.tools.MaxResultBytes()
-	}
-	return tools.DefaultMaxToolResultBytes
-}
-
 // NewAgent builds an Agent. provider, tool registry and memory store must
 // all be non-nil; a nil config is replaced with config.Default().
 // Limits of zero in the config are replaced with safe defaults.
@@ -385,12 +367,11 @@ func NewAgent(cfg *config.Config, provider model.Provider, registry *tools.Regis
 	// half the provider's declared window in maxHistoryTokens().
 	// (Filling 32768 would silently defeat the derivation.)
 	// Keep the MaxToolResultBytes fill — unrelated.
-	// The cap is NOT pushed into the registry (per-chat S5, F-05a):
-	// the registry is shared by every per-chat agent, so a push made
-	// the most recently created agent's cap win for all of them.
-	// Each execute passes this agent's own cap instead
-	// (toolResultCapBytes -> Registry.ExecuteResultWithCap); the
-	// registry default remains for agent-less callers (CLI).
+	// Push the tool-result cap into the registry: Registry.Execute
+	// is the central choke point for result size, and the agent is
+	// where config meets the registry. A registry shared by several
+	// agents takes the cap of the most recently created one.
+	registry.SetMaxResultBytes(cfg.MaxToolResultBytes)
 	// M-H5 side-call tier: built here, from the same config
 	// every agent is constructed with, so global, per-chat and
 	// subagent-child agents all route identically and none can

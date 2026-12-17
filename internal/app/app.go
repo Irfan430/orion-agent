@@ -938,6 +938,7 @@ func mediaDeps(cfg *config.Config) tools.MediaDeps {
 		Enabled:    mc.Enabled,
 		AllowDirs:  mc.AllowDirs,
 		MaxBytes:   mc.MaxBytes,
+		AccessMode: cfg.AccessMode,
 	}
 }
 

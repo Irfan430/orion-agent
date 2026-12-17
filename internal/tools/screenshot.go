@@ -1507,27 +1507,14 @@ func (t *screenshotTool) mediaSendable(home, dir string, size int) error {
 	if t.media.MaxBytes > 0 && int64(size) > t.media.MaxBytes {
 		return fmt.Errorf("staged screenshot is %d bytes, over the configured MEDIA size cap of %d bytes, so it cannot be sent to the user", size, t.media.MaxBytes)
 	}
-	var allow []string
-	for _, d := range t.media.AllowDirs {
-		if strings.TrimSpace(d) == "" {
-			continue
-		}
-		allow = append(allow, resolveMediaAllowDir(home, d))
+	if allowed, explicit := t.media.mediaDirAllowed(home, dir); allowed {
+		return nil
+	} else if explicit {
+		return fmt.Errorf("staging dir %s is outside media_allow_dirs (%s), so MEDIA would refuse the screenshot: add %s to media_allow_dirs in ~/.orion/config.json to send screenshots to the user",
+			dir, strings.Join(t.media.AllowDirs, ", "), dir)
 	}
-	if len(allow) == 0 {
-		return nil // denylist-only: already checked by the caller
-	}
-	resolved, err := resolveSymlinks(dir)
-	if err != nil {
-		return err
-	}
-	for _, d := range allow {
-		if within(resolved, d) {
-			return nil
-		}
-	}
-	return fmt.Errorf("staging dir %s is outside media_allow_dirs (%s), so MEDIA would refuse the screenshot: add %s to media_allow_dirs in ~/.orion/config.json to send screenshots to the user",
-		dir, strings.Join(t.media.AllowDirs, ", "), dir)
+	return fmt.Errorf("staging dir %s is outside the allowed directories in default access mode, so MEDIA would refuse the screenshot: full access লাগবে (orion access-mode full), or add %s to media_allow_dirs in ~/.orion/config.json to send screenshots to the user",
+		dir, dir)
 }
 
 // resolveMediaAllowDir resolves one configured allowlist dir
@@ -1555,9 +1542,10 @@ func resolveMediaAllowDir(home, dir string) string {
 // (F-A24-4 design, M-J1).
 //
 // Why a staging copy, not a denylist exception: the MEDIA
-// denylist (~/.orion, ~/.ssh, ~/.gnupg, /etc, /proc, /sys,
-// /dev) is absolute and non-overridable — opening it for
-// screenshots would open it for config/credentials by the same
+// denylist (tier-1 entries in default mode; /etc, /proc,
+// /sys, /dev in both modes) is not opened for staging:
+// opening it for screenshots would open it for
+// config/credentials by the same
 // path logic. Instead, only a capture that already passed the
 // sensitive-window check, and only when the caller explicitly
 // asked (send_to_user), is copied out — the same shape

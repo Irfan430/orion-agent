@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/irfan/orion/internal/accessmode"
 	"github.com/irfan/orion/internal/config"
 )
 
@@ -397,7 +398,7 @@ func TestTelegramMediaUpload429RetryAfterThenSucceeds(t *testing.T) {
 		t.Fatalf("write media file: %v", err)
 	}
 	mc := config.MediaDeliveryConfig{Enabled: true, AllowDirs: []string{dir}, MaxFiles: 5, MaxBytes: 50 << 20}
-	g, err := NewTelegramGateway(testToken, WithBaseURL(srv.URL), WithMediaDelivery(mc), WithAllowedChats(77))
+	g, err := NewTelegramGateway(testToken, WithBaseURL(srv.URL), WithMediaDelivery(mc, accessmode.Default), WithAllowedChats(77))
 	if err != nil {
 		t.Fatalf("NewTelegramGateway: %v", err)
 	}
@@ -471,7 +472,7 @@ func TestTelegramMediaUploadEarly429WithoutDrainingRetries(t *testing.T) {
 		t.Fatalf("write media file: %v", err)
 	}
 	mc := config.MediaDeliveryConfig{Enabled: true, AllowDirs: []string{dir}, MaxFiles: 5, MaxBytes: 50 << 20}
-	g, err := NewTelegramGateway(testToken, WithBaseURL(srv.URL), WithMediaDelivery(mc), WithAllowedChats(77))
+	g, err := NewTelegramGateway(testToken, WithBaseURL(srv.URL), WithMediaDelivery(mc, accessmode.Default), WithAllowedChats(77))
 	if err != nil {
 		t.Fatalf("NewTelegramGateway: %v", err)
 	}

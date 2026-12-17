@@ -42,6 +42,7 @@ package tools
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/irfan/orion/internal/accessmode"
@@ -124,16 +125,56 @@ type ToolDeps struct {
 }
 
 // MediaDeps is the tools-side view of the MEDIA delivery
-// policy (config.MediaDeliveryConfig): whether MEDIA: tags are
-// delivered at all, the explicit media_allow_dirs restriction
-// (empty = denylist-only, any non-denied path sendable), and
-// the per-file size cap. Configured distinguishes "app wired
-// the policy" from the zero value.
+// policy (config.MediaDeliveryConfig + access mode): whether
+// MEDIA: tags are delivered at all, the explicit
+// media_allow_dirs restriction (empty = mode-shaped confinement:
+// default file-tool roots, full anywhere; round 212), the
+// per-file size cap, and the owner's access mode.
+// Configured distinguishes "app wired the policy" from the
+// zero value.
 type MediaDeps struct {
 	Configured bool
 	Enabled    bool
 	AllowDirs  []string
 	MaxBytes   int64
+	AccessMode accessmode.Mode
+}
+
+// mediaDirAllowed mirrors the gateway's confinement leg for a
+// staging/output dir: an explicit media_allow_dirs restricts to
+// exactly those dirs in both modes; with no explicit list, full
+// mode allows anywhere and default mode confines to the
+// file-tool roots. explicit reports whether an allowlist was
+// configured (for the caller's refusal wording). Dirs are
+// symlink-resolved before comparison, as in the gateway.
+func (m MediaDeps) mediaDirAllowed(home, dir string) (allowed, explicit bool) {
+	var allow []string
+	for _, d := range m.AllowDirs {
+		if strings.TrimSpace(d) == "" {
+			continue
+		}
+		allow = append(allow, resolveMediaAllowDir(home, d))
+	}
+	if len(allow) == 0 && m.AccessMode.Full() {
+		return true, false
+	}
+	roots := allow
+	explicit = len(allow) > 0
+	if !explicit {
+		for _, r := range defaultFileRoots() {
+			roots = append(roots, resolveMediaAllowDir(home, r))
+		}
+	}
+	resolved, err := resolveSymlinks(dir)
+	if err != nil {
+		return false, explicit
+	}
+	for _, d := range roots {
+		if within(resolved, d) {
+			return true, explicit
+		}
+	}
+	return false, explicit
 }
 
 // Factory builds one tool from deps. It returns an error when the

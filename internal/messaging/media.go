@@ -12,10 +12,13 @@ package messaging
 // The hook is deliverMedia, called from PollStream's handleMessage
 // on the model reply BEFORE the footer is appended (see telegram.go).
 // Media delivery is not a tool: it has no Register/Classify/gate
-// entry and sends nothing the owner did not already have the agent
-// do — the risk is bounded by the denylist + refusal in
-// validateMediaPath (an explicitly configured media_allow_dirs
-// restricts delivery further).
+// entry, so its reach is bounded directly by validateMediaPathMode
+// mirroring the file tools per access mode (round 212, Vega P1-1):
+// default mode denies the full 14-entry tier-1 list and confines to
+// the file-tool roots (cwd+temp) or an explicit media_allow_dirs;
+// full mode is the main user — anywhere, tier-1 enters — with the
+// MEDIA absolute extras (/etc, /proc, /sys, /dev, credential
+// basenames) denied in both modes.
 
 import (
 	"context"
@@ -34,7 +37,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/irfan/orion/internal/accessmode"
 	"github.com/irfan/orion/internal/config"
+	"github.com/irfan/orion/internal/tools"
 )
 
 // mediaRoute maps a lower-cased extension (with the dot) to the Bot
@@ -140,41 +145,34 @@ func expandMediaPath(path string) (string, error) {
 
 // mediaWithin reports whether path is dir itself or inside it. It
 // is the same check as within() in internal/tools/files.go,
-// duplicated because that helper is unexported and messaging must
-// not import tools.
+// duplicated because that helper is unexported.
 func mediaWithin(path, dir string) bool {
 	rel, err := filepath.Rel(dir, path)
 	return err == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))))
 }
 
-// mediaDenylistDirs returns the directories no media file may ever
-// come from, checked on the RESOLVED path: the agent's own state
-// dir, the SSH and GPG key dirs, /etc, and the virtual filesystems
-// /proc, /sys and /dev — whose files can expose live process state
-// (F-M1: /proc/self/environ carries the daemon's environment,
-// including any secret passed via env vars, and proc files report
-// size 0 so the size cap never binds). It mirrors
-// internal/tools sensitivePaths() (files.go) plus /etc, /proc, /sys
-// and /dev. Slices 3+4 widened the file-tools list to the 14
-// tier-1 entries; this MEDIA list gains them in slice 7
-// (contract §5.1), so until
-// then it is the old three only — interim gap, stated plainly.
-// The denylist is absolute: no override, no approval can lift it,
-// not even the owner.
-func mediaDenylistDirs() []string {
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return []string{"/etc", "/proc", "/sys", "/dev"}
+// mediaDenylistDirs returns the default-mode denylist;
+// mediaDenylistDirsMode is the mode-aware form.
+func mediaDenylistDirs() []string { return mediaDenylistDirsMode(accessmode.Default) }
+
+// mediaDenylistDirsMode returns the directories no media file may
+// come from under mode, checked on the RESOLVED path. Default mode:
+// the full 14-entry tier-1 list, shared with the file tools via
+// tools.SensitivePaths() (one canonical table; resolved-symlink
+// variants included), plus /etc and the virtual filesystems /proc,
+// /sys and /dev — whose files can expose live process state (F-M1:
+// /proc/self/environ carries the daemon's environment, including
+// any secret passed via env vars, and proc files report size 0 so
+// the size cap never binds). Full mode is the main user: tier-1
+// enters, exactly as in the file tools, and only the MEDIA
+// absolute extras (/etc, /proc, /sys, /dev, plus the credential
+// basename patterns in mediaBasenameDenied) stay denied.
+func mediaDenylistDirsMode(mode accessmode.Mode) []string {
+	dirs := []string{"/etc", "/proc", "/sys", "/dev"}
+	if mode.Full() {
+		return dirs
 	}
-	return []string{
-		filepath.Join(home, ".orion"),
-		filepath.Join(home, ".ssh"),
-		filepath.Join(home, ".gnupg"),
-		"/etc",
-		"/proc",
-		"/sys",
-		"/dev",
-	}
+	return append(tools.SensitivePaths(), dirs...)
 }
 
 // mediaBasenameDenied reports whether one path component matches a
@@ -200,13 +198,19 @@ func mediaBasenameDenied(component string) bool {
 	return false
 }
 
-// mediaPathDenied reports whether the resolved path is denylisted:
-// under a denylist dir, or with any path component matching a
-// denied basename pattern. Checked only on the resolved path — a
-// symlink inside an allowed dir that points at a denied file is
-// caught here because validation resolves symlinks first.
+// mediaPathDenied is mediaPathDeniedMode in default mode.
 func mediaPathDenied(resolved string) bool {
-	for _, d := range mediaDenylistDirs() {
+	return mediaPathDeniedMode(resolved, accessmode.Default)
+}
+
+// mediaPathDeniedMode reports whether the resolved path is
+// denylisted under mode: under a denylist dir, or with any path
+// component matching a denied basename pattern (both modes).
+// Checked only on the resolved path — a symlink inside an allowed
+// dir that points at a denied file is caught here because
+// validation resolves symlinks first.
+func mediaPathDeniedMode(resolved string, mode accessmode.Mode) bool {
+	for _, d := range mediaDenylistDirsMode(mode) {
 		if mediaWithin(resolved, d) {
 			return true
 		}
@@ -265,14 +269,15 @@ func resolveMediaDir(dir string) string {
 }
 
 // resolveMediaAllowDirs resolves the allowlist dirs for a gateway.
-// An explicitly set list RESTRICTS delivery to those dirs. With no
-// explicit list there is no allowlist at all: delivery is
-// denylist-only — any path that passes the denylist and size checks
-// may be sent, from anywhere on the machine. There is no default
-// dir list any more: the old [~/orion-media, /tmp] default was
-// removed by the user's order 2026-11-15 09:35 — the bot must be
-// able to send a file from anywhere on the laptop, not only from
-// specific folders. A list of only blank entries counts as no list.
+// An explicitly set list RESTRICTS delivery to exactly those dirs
+// in both access modes (the owner's own configured restriction).
+// With no explicit list, confinement is mode-shaped in
+// validateMediaPathRoots: default mode confines to the file-tool
+// roots (cwd+temp — the daemon's cwd is home in production, so
+// Downloads/Documents keep working), full mode sends from anywhere
+// on the laptop (owner order 2026-11-15 09:35, preserved as the
+// full-mode main-user behaviour). A list of only blank entries
+// counts as no list.
 func resolveMediaAllowDirs(dirs []string) []string {
 	if len(dirs) == 0 {
 		return nil
@@ -287,9 +292,23 @@ func resolveMediaAllowDirs(dirs []string) []string {
 	return out
 }
 
-// validateMediaPath checks one tag path against the media policy and
-// returns the resolved absolute path to upload and its size, or ""
-// plus a user-facing refusal reason. Order matters (design §4):
+// validateMediaPath is validateMediaPathMode in default mode
+// (fail-closed: a caller that never wired a mode gets default).
+func validateMediaPath(path string, allowDirs []string, maxBytes int64) (resolved string, size int64, reason string) {
+	return validateMediaPathMode(path, allowDirs, maxBytes, accessmode.Default)
+}
+
+// validateMediaPathMode is validateMediaPathRoots with the
+// file-tool default roots (cwd+temp) as the default-mode
+// confinement.
+func validateMediaPathMode(path string, allowDirs []string, maxBytes int64, mode accessmode.Mode) (resolved string, size int64, reason string) {
+	return validateMediaPathRoots(path, allowDirs, tools.DefaultFileRoots(), maxBytes, mode)
+}
+
+// validateMediaPathRoots checks one tag path against the media
+// policy under mode and returns the resolved absolute path to
+// upload and its size, or "" plus a user-facing refusal reason.
+// Order matters (design §4):
 //
 //  1. expand ~, require an absolute path
 //  2. resolve symlinks on the FULL path (the file must exist;
@@ -300,19 +319,21 @@ func resolveMediaAllowDirs(dirs []string) []string {
 //     is refused outright (F-A23W2-6) — a hard link inside an
 //     allowed dir can point at a denied file, and EvalSymlinks
 //     cannot see it. Same rule as file_read (files.go, F-A5-P2-30).
-//  5. denylist on the resolved path (absolute, non-overridable)
+//  5. denylist on the resolved path, mode-shaped: default denies
+//     the 14 tier-1 entries; both modes deny /etc, /proc, /sys,
+//     /dev and credential basenames.
 //  6. size against maxBytes (clamped to the 50 MiB Bot API limit)
-//  7. allowlist, only when explicitly configured: an explicit
-//     media_allow_dirs restricts delivery to those dirs. With no
-//     explicit list the default is denylist-only — any path that
-//     passed the checks above may be sent, from anywhere on the
-//     machine.
+//  7. confinement: an explicit media_allow_dirs restricts delivery
+//     to exactly those dirs in both modes. With no explicit list,
+//     full mode may send from anywhere; default mode confines to
+//     roots (the file-tool roots) and refuses outside them with a
+//     plain full-access/media_allow_dirs fallback reason.
 //
 // The first failing step wins and its reason is the one shown to
 // the user. Symlink resolution before the denylist is the whole
 // point: a symlink inside an allowed dir that points at
-// ~/.orion/config.json must be caught by the denylist.
-func validateMediaPath(path string, allowDirs []string, maxBytes int64) (resolved string, size int64, reason string) {
+// ~/.kube/config must be caught by the denylist in default mode.
+func validateMediaPathRoots(path string, allowDirs, roots []string, maxBytes int64, mode accessmode.Mode) (resolved string, size int64, reason string) {
 	if strings.TrimSpace(path) == "" {
 		return "", 0, "empty path"
 	}
@@ -353,7 +374,7 @@ func validateMediaPath(path string, allowDirs []string, maxBytes int64) (resolve
 	if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Nlink > 1 {
 		return "", 0, "file has more than one hard link; refusing to send"
 	}
-	if mediaPathDenied(resolvedPath) {
+	if mediaPathDeniedMode(resolvedPath, mode) {
 		return "", 0, "that path is never sendable"
 	}
 	if maxBytes <= 0 || maxBytes > config.DefaultMediaMaxBytes {
@@ -362,17 +383,28 @@ func validateMediaPath(path string, allowDirs []string, maxBytes int64) (resolve
 	if info.Size() > maxBytes {
 		return "", 0, "file is too large (" + formatMediaSize(info.Size()) + "; max " + formatMediaSize(maxBytes) + ")"
 	}
-	if len(allowDirs) == 0 {
-		// No explicit allowlist: denylist-only. Any path that
-		// passed the denylist and size checks above may be sent.
+	if len(allowDirs) > 0 {
+		// Explicit media_allow_dirs: exactly those dirs, both modes.
+		for _, dir := range allowDirs {
+			if mediaWithin(resolvedPath, dir) {
+				return resolvedPath, info.Size(), ""
+			}
+		}
+		return "", 0, mediaAllowlistReason(allowDirs)
+	}
+	if mode.Full() {
+		// Full access is the main user: anywhere on the laptop.
 		return resolvedPath, info.Size(), ""
 	}
-	for _, dir := range allowDirs {
-		if mediaWithin(resolvedPath, dir) {
+	// Default mode, no explicit allowlist: confine to the
+	// file-tool roots, resolved so a symlinked cwd/temp spelling
+	// cannot false-refuse (or smuggle) a path.
+	for _, root := range roots {
+		if mediaWithin(resolvedPath, resolveMediaDir(root)) {
 			return resolvedPath, info.Size(), ""
 		}
 	}
-	return "", 0, mediaAllowlistReason(allowDirs)
+	return "", 0, "outside the allowed directories in default access mode: default security setting-এ এটা পারবে না, full access লাগবে (orion access-mode full), or add the directory to media_allow_dirs in ~/.orion/config.json and ask again"
 }
 
 // formatMediaSize renders a byte count the way the delivery report
@@ -388,18 +420,22 @@ func formatMediaSize(n int64) string {
 	}
 }
 
-// WithMediaDelivery installs the media-delivery config on the
-// gateway. A zero MediaDeliveryConfig (or no option at all)
-// disables extraction entirely: MEDIA: tags stay as visible text.
-// Otherwise the config is resolved (limits clamped, defaults
-// filled) and the allowlist dirs are resolved once, at
-// construction, so a symlinked allowlist dir cannot be used to
-// smuggle a path past the check.
-func WithMediaDelivery(mc config.MediaDeliveryConfig) GatewayOption {
+// WithMediaDelivery installs the media-delivery config and the
+// owner's access mode on the gateway. A zero MediaDeliveryConfig
+// (or no option at all) disables extraction entirely: MEDIA: tags
+// stay as visible text. Otherwise the config is resolved (limits
+// clamped, defaults filled) and the allowlist dirs are resolved
+// once, at construction, so a symlinked allowlist dir cannot be
+// used to smuggle a path past the check. The mode is explicit and
+// required (round 212): a zero/bogus mode normalizes to default,
+// never silently full. Mode changes apply on restart, same as the
+// tool registry.
+func WithMediaDelivery(mc config.MediaDeliveryConfig, mode accessmode.Mode) GatewayOption {
 	return func(g *TelegramGateway) {
 		mc = mc.Resolve()
 		g.mediaCfg = mc
 		g.mediaAllow = resolveMediaAllowDirs(mc.AllowDirs)
+		g.mediaMode = mode.Normalize()
 	}
 }
 
@@ -469,7 +505,7 @@ func (g *TelegramGateway) deliverMedia(ctx context.Context, chatID int64, reply 
 		if expanded, err := expandMediaPath(req.path); err == nil {
 			key = filepath.Clean(expanded)
 		}
-		resolved, size, reason := validateMediaPath(req.path, g.mediaAllow, g.mediaCfg.MaxBytes)
+		resolved, size, reason := validateMediaPathMode(req.path, g.mediaAllow, g.mediaCfg.MaxBytes, g.mediaMode)
 		if resolved != "" {
 			key = resolved
 		}
@@ -616,7 +652,7 @@ func (g *TelegramGateway) callMultipart(ctx context.Context, method, fieldName, 
 // descriptor, so a file swapped between validation and open is
 // refused before a byte is read.
 func (g *TelegramGateway) callMultipartOnce(ctx context.Context, method, fieldName, filePath string, chatID int64) (json.RawMessage, error) {
-	f, err := openVerifiedMediaFile(filePath, g.mediaCfg.MaxBytes)
+	f, err := openVerifiedMediaFileMode(filePath, g.mediaCfg.MaxBytes, g.mediaMode)
 	if err != nil {
 		return nil, fmt.Errorf("messaging: telegram %s: open file: %w", method, err)
 	}

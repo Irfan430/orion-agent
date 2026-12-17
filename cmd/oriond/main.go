@@ -449,7 +449,7 @@ func run(args []string) int {
 		// Media delivery: the agent's MEDIA: tags send files from
 		// anywhere on the machine (denylist-only by default, or
 		// media_allow_dirs when set) to the chat.
-		messaging.WithMediaDelivery(a.Config.Media),
+		messaging.WithMediaDelivery(a.Config.Media, a.Config.AccessMode),
 		// Vision: the gateway needs the chat's current provider
 		// and model to decide whether a photo can be seen
 		// (SupportsVision) or must get the honest Bengali

@@ -343,26 +343,12 @@ func (t *textToSpeechTool) mediaSendable(outDir string, size int64) string {
 		// cannot be verified must not promise a MEDIA: line.
 		return "The audio's sendability could not be verified (home directory unknown), so it cannot be promised to the user here."
 	}
-	var allow []string
-	for _, d := range t.media.AllowDirs {
-		if strings.TrimSpace(d) == "" {
-			continue
-		}
-		allow = append(allow, resolveMediaAllowDir(home, d))
-	}
-	if len(allow) == 0 {
+	if allowed, explicit := t.media.mediaDirAllowed(home, outDir); allowed {
 		return ""
+	} else if explicit {
+		return fmt.Sprintf("The output dir %s is outside media_allow_dirs (%s), so MEDIA would refuse the audio: add %s to media_allow_dirs in ~/.orion/config.json to send speech audio to the user.", outDir, strings.Join(t.media.AllowDirs, ", "), outDir)
 	}
-	resolved, err := resolveSymlinks(outDir)
-	if err != nil {
-		return fmt.Sprintf("The output dir %s could not be resolved, so MEDIA sendability cannot be verified and the audio cannot be promised to the user here.", outDir)
-	}
-	for _, d := range allow {
-		if within(resolved, d) {
-			return ""
-		}
-	}
-	return fmt.Sprintf("The output dir %s is outside media_allow_dirs (%s), so MEDIA would refuse the audio: add %s to media_allow_dirs in ~/.orion/config.json to send speech audio to the user.", outDir, strings.Join(t.media.AllowDirs, ", "), outDir)
+	return fmt.Sprintf("The output dir %s is outside the allowed directories in default access mode, so MEDIA would refuse the audio: full access লাগবে (orion access-mode full), or add %s to media_allow_dirs in ~/.orion/config.json to send speech audio to the user.", outDir, outDir)
 }
 
 // synthesize runs the synthesizer once and returns the final

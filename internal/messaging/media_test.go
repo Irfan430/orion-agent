@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/irfan/orion/internal/accessmode"
 	"github.com/irfan/orion/internal/config"
 	"github.com/irfan/orion/internal/core"
 	"github.com/irfan/orion/internal/model"
@@ -171,7 +172,7 @@ func mediaGateway(t *testing.T, fake *mediaFake, dir string) (*TelegramGateway, 
 	srv := httptest.NewServer(fake)
 	t.Cleanup(srv.Close)
 	mc := config.MediaDeliveryConfig{Enabled: true, AllowDirs: []string{dir}, MaxFiles: 5, MaxBytes: 50 << 20}
-	g, err := NewTelegramGateway(testToken, WithBaseURL(srv.URL), WithMediaDelivery(mc), WithAllowAll(time.Hour))
+	g, err := NewTelegramGateway(testToken, WithBaseURL(srv.URL), WithMediaDelivery(mc, accessmode.Default), WithAllowAll(time.Hour))
 	if err != nil {
 		t.Fatalf("NewTelegramGateway: %v", err)
 	}
@@ -500,21 +501,30 @@ func TestValidateMediaPathAllowlist(t *testing.T) {
 	}
 }
 
-// TestMediaDenylistSupersetOfSensitiveDirs pins that the media
-// denylist contains the old three file-tools entries
-// (~/.orion, ~/.ssh, ~/.gnupg) plus /etc and the virtual
-// filesystems /proc, /sys and /dev (F-M1: /proc/self/environ must
-// never be sendable). Slice 3 widened internal/tools
-// sensitivePaths() to the tier-1 dirs; this MEDIA list gains them
-// in slice 7 (contract §5.1), and this pin widens with it then.
+// TestMediaDenylistSupersetOfSensitiveDirs pins that the
+// default-mode media denylist contains all 14 tier-1 entries
+// (shared with the file tools, round 212) plus /etc and the
+// virtual filesystems /proc, /sys and /dev (F-M1:
+// /proc/self/environ must never be sendable).
 func TestMediaDenylistSupersetOfSensitiveDirs(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	got := mediaDenylistDirs()
 	want := []string{
-		filepath.Join(home, ".orion"), // old-three entry; tier-1 widening is slice 7
-		filepath.Join(home, ".ssh"),   // old-three entry; tier-1 widening is slice 7
-		filepath.Join(home, ".gnupg"), // old-three entry; tier-1 widening is slice 7
+		filepath.Join(home, ".orion"),
+		filepath.Join(home, ".ssh"),
+		filepath.Join(home, ".gnupg"),
+		filepath.Join(home, ".aws"),
+		filepath.Join(home, ".kube"),
+		filepath.Join(home, ".docker"),
+		filepath.Join(home, ".azure"),
+		filepath.Join(home, ".orion-keys"),
+		filepath.Join(home, ".config", "gcloud"),
+		filepath.Join(home, ".config", "gh"),
+		filepath.Join(home, ".netrc"),
+		filepath.Join(home, ".npmrc"),
+		filepath.Join(home, ".pypirc"),
+		filepath.Join(home, ".git-credentials"),
 		"/etc",
 		"/proc", // F-M1: /proc/self/environ exposes daemon env secrets
 		"/sys",  // F-M1: kernel state, same class as /proc
@@ -571,15 +581,15 @@ func TestMediaConfigValidation(t *testing.T) {
 	}
 }
 
-// TestWithMediaDeliveryDefaultIsDenylistOnly REPLACES
-// TestWithMediaDeliveryDefaultAllowlist: the default allowlist
-// ([~/orion-media, /tmp]) was removed by the user's order
-// 2026-11-15 09:35 — delivery is denylist-only by default, so a
-// file may be sent from anywhere on the machine (here ~/Downloads
-// and ~/Documents) except the denylist. An explicitly configured
+// TestWithMediaDeliveryDefaultConfinedTier1Denied: default mode
+// with no explicit media_allow_dirs confines to the file-tool
+// roots (here home is under the temp root, so ~/Downloads and
+// ~/Documents send, as in production where the daemon cwd is
+// home) and denies tier-1 (round 212). Full mode anywhere is
+// pinned in media_mode_test.go. An explicitly configured
 // media_allow_dirs still restricts (see
 // TestDeliverMediaRefusalIsVisible, which uses an explicit list).
-func TestWithMediaDeliveryDefaultIsDenylistOnly(t *testing.T) {
+func TestWithMediaDeliveryDefaultConfinedTier1Denied(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	song := writeMediaFile(t, filepath.Join(home, "Downloads"), "Akash.mp3", "fake-audio")
@@ -588,12 +598,12 @@ func TestWithMediaDeliveryDefaultIsDenylistOnly(t *testing.T) {
 	fake := &mediaFake{}
 	srv := httptest.NewServer(fake)
 	defer srv.Close()
-	g, err := NewTelegramGateway(testToken, WithBaseURL(srv.URL), WithMediaDelivery(config.DefaultMediaDeliveryConfig()))
+	g, err := NewTelegramGateway(testToken, WithBaseURL(srv.URL), WithMediaDelivery(config.DefaultMediaDeliveryConfig(), accessmode.Default))
 	if err != nil {
 		t.Fatalf("NewTelegramGateway: %v", err)
 	}
 	if len(g.mediaAllow) != 0 {
-		t.Fatalf("default mediaAllow = %v, want empty (denylist-only, no default dirs)", g.mediaAllow)
+		t.Fatalf("default mediaAllow = %v, want empty (no explicit dirs; mode confinement applies)", g.mediaAllow)
 	}
 	reply := "Done.\nMEDIA:" + song + "\nMEDIA:" + notes + "\nMEDIA:" + secret + "\n"
 	cleaned, report, _ := g.deliverMedia(context.Background(), 77, reply)
@@ -922,7 +932,7 @@ func TestCallMultipartEnforcesCapWhileStreaming(t *testing.T) {
 	}()
 
 	mc := config.MediaDeliveryConfig{Enabled: true, MaxFiles: 5, MaxBytes: limit}
-	g, err := NewTelegramGateway(testToken, WithBaseURL(srv.URL), WithMediaDelivery(mc), WithAllowAll(time.Hour))
+	g, err := NewTelegramGateway(testToken, WithBaseURL(srv.URL), WithMediaDelivery(mc, accessmode.Default), WithAllowAll(time.Hour))
 	if err != nil {
 		t.Fatalf("NewTelegramGateway: %v", err)
 	}
@@ -1127,7 +1137,7 @@ func TestPollStreamMediaDelivery(t *testing.T) {
 	srv := httptest.NewServer(fake)
 	defer srv.Close()
 	mc := config.MediaDeliveryConfig{Enabled: true, AllowDirs: []string{dir}, MaxFiles: 5, MaxBytes: 50 << 20}
-	g, err := NewTelegramGateway(testToken, WithBaseURL(srv.URL), WithMediaDelivery(mc), WithAllowAll(time.Hour))
+	g, err := NewTelegramGateway(testToken, WithBaseURL(srv.URL), WithMediaDelivery(mc, accessmode.Default), WithAllowAll(time.Hour))
 	if err != nil {
 		t.Fatalf("NewTelegramGateway: %v", err)
 	}

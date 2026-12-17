@@ -237,7 +237,7 @@ func (g *TelegramGateway) sendVoiceReply(ctx context.Context, chatID int64, repl
 			// Same validation as a MEDIA: tag; upload the
 			// resolved path so a symlinked output dir matches
 			// the fd-verified path at upload.
-			resolved, _, reason := validateMediaPath(path, g.mediaAllow, g.mediaCfg.MaxBytes)
+			resolved, _, reason := validateMediaPathMode(path, g.mediaAllow, g.mediaCfg.MaxBytes, g.mediaMode)
 			if reason != "" {
 				mediaBlocked = true
 				err = fmt.Errorf("media policy refused voice audio: %s", reason)

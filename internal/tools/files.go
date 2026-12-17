@@ -549,6 +549,12 @@ func sensitivePathsFor(home string) []string {
 	return out
 }
 
+// SensitivePaths is the exported view of sensitivePaths for
+// callers outside tools that must apply the same tier-1
+// classification (MEDIA: delivery in internal/messaging, round
+// 212): one canonical table, no per-surface mirror.
+func SensitivePaths() []string { return sensitivePaths() }
+
 // sensitivePaths is sensitivePathsFor at the process home.
 func sensitivePaths() []string {
 	home, err := os.UserHomeDir()

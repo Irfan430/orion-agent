@@ -33,6 +33,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/irfan/orion/internal/accessmode"
 	"github.com/irfan/orion/internal/config"
 )
 
@@ -46,14 +47,22 @@ func mediaUploadMaxBytes(maxBytes int64) int64 {
 	return maxBytes
 }
 
-// openVerifiedMediaFile opens path for upload and re-verifies the
-// opened file before returning it: O_NOFOLLOW open, regular-file
-// and hard-link checks, fd-path verification against path, and the
-// denylist + size re-checks on the opened file. The caller must
-// pass the resolved path validation returned (or, for a direct
-// Send* call, the path to send); the returned file is the
-// descriptor to stream from, and must be closed by the caller.
+// openVerifiedMediaFile is openVerifiedMediaFileMode in default
+// mode (fail-closed for direct callers that never wired a mode).
 func openVerifiedMediaFile(path string, maxBytes int64) (*os.File, error) {
+	return openVerifiedMediaFileMode(path, maxBytes, accessmode.Default)
+}
+
+// openVerifiedMediaFileMode opens path for upload and re-verifies
+// the opened file before returning it: O_NOFOLLOW open,
+// regular-file and hard-link checks, fd-path verification against
+// path, and the mode-shaped denylist + size re-checks on the
+// opened file (validate and open must agree on mode, round 212).
+// The caller must pass the resolved path validation returned (or,
+// for a direct Send* call, the path to send); the returned file
+// is the descriptor to stream from, and must be closed by the
+// caller.
+func openVerifiedMediaFileMode(path string, maxBytes int64, mode accessmode.Mode) (*os.File, error) {
 	maxBytes = mediaUploadMaxBytes(maxBytes)
 	expected := filepath.Clean(path)
 	if abs, err := filepath.Abs(expected); err == nil {
@@ -99,7 +108,7 @@ func openVerifiedMediaFile(path string, maxBytes int64) (*os.File, error) {
 	}
 	// Re-check the denylist and the size cap on the opened file
 	// itself, not on the path string as it was at validate time.
-	if mediaPathDenied(fdPath) {
+	if mediaPathDeniedMode(fdPath, mode) {
 		f.Close()
 		return nil, fmt.Errorf("that path is never sendable")
 	}

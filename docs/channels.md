@@ -67,19 +67,27 @@ the visible reply, and appends a per-file delivery report (`📎 Sent
 tags send: a path merely mentioned in prose is never sent, and the
 CLI (`orion run`) leaves tags as visible text.
 
-- **No allowlist by default — denylist only.** Files may be sent
-  from anywhere on the laptop except the denylisted paths below.
-  Set `media_allow_dirs` in `config.json` to restrict sending to
-  specific directories (an explicit list restricts, never
-  appends). A file outside an explicitly configured list is
-  refused with a visible note — never sent, never silent.
-- **Denylist (absolute, non-overridable).** `~/.orion`, `~/.ssh`,
-  `~/.gnupg`, `/etc`, and credential/key filenames (`*.env`,
-  `*.pem`, `*.key`, `id_*`, `*credentials*`) are never sendable —
-  not even by the owner, not even from an allowlisted dir, and not
-  through a symlink that points at them (paths are resolved
-  before the check). The refusal note names the path and says it
-  is never sendable; it never hints at what the file contains.
+- **Access-mode confinement.** In default access, files may be
+  sent only from the file-tool roots (working directory + temp
+  directory; the daemon's working directory is home, so
+  Downloads/Documents work) and never from the tier-1 paths
+  below. In full access Orion is the main user: files may be
+  sent from anywhere on the laptop, tier-1 included. Set
+  `media_allow_dirs` in `config.json` to restrict sending to
+  specific directories (an explicit list restricts in both
+  modes, never appends). A refused file gets a visible note
+  saying plainly what is needed — never sent, never silent.
+- **Denylist.** Default mode denies the 14 tier-1 entries
+  (`~/.orion`, `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`,
+  `~/.docker`, `~/.azure`, `~/.orion-keys`, `~/.config/gcloud`,
+  `~/.config/gh`, `~/.netrc`, `~/.npmrc`, `~/.pypirc`,
+  `~/.git-credentials`), shared with the file tools. Both modes
+  deny `/etc`, `/proc`, `/sys`, `/dev` and credential/key
+  filenames (`*.env`, `*.pem`, `*.key`, `id_*`, `*credentials*`)
+  — not from an allowlisted dir, and not through a symlink that
+  points at them (paths are resolved before the check). The
+  refusal note names the path and says it is never sendable; it
+  never hints at what the file contains.
 - **Limits.** At most 5 files per reply (`media_max_files`,
   clamped 1–20) and 50 MiB per file (`media_max_bytes`, clamped
   to 50 MiB, the Bot API limit). Over-limit files are refused
