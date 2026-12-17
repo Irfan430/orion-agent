@@ -131,7 +131,12 @@ S2 is still owed before this entry closes.
 22/22 public hosts under load (handlers fail-closed before
 classification when teardown raced event delivery). Test fix
 landed in main `42fd17c` (run 44), but runs 38–54 never reached
-the test step. Status: CLOSED-PENDING-CI-PROOF.
+the test step. Status: CLOSED-PENDING-CI-PROOF. S6 P-f
+innocent leg (2026-12-17, base `5694ac01`): targeted
+`TestBrowserCorpusAttackSSRFIntercept -count=3` PASS 3/3 —
+non-reproduction of the refused-22 signature under no
+constructed load, recorded as such; the entry still closes
+only on a green CI test step, not on this leg.
 
 ### 8. Environment-brittle tests (P1-11)
 Screenshot tests set `DISPLAY` without clearing
@@ -171,9 +176,19 @@ step at a head containing S3 is still owed.
 ### 10. `/tmp` ENOSPC harness capacity
 A 512M tmpfs `/tmp` can fill mid-suite (984 `TempDir()` sites in
 `*_test.go` at `cc795b6f`); a package can print PASS and then
-fail writing its test log. Status: OPEN, harness capacity;
-treatment (preflight check vs documented exclusion) is a
-recorded decision still owed.
+fail writing its test log. Status: CLOSED-PENDING-CI-PROOF by
+S6 (2026-12-17, base `5694ac01`, D8 preflight pick): `make ci`
+runs `tmp-preflight` first — free KiB from `df -Pk /tmp`
+against floor `ORION_TMP_MIN_FREE_KB` (default 262144 =
+256MiB, half the censused tmpfs; a floor, not a measured
+suite footprint) — and fails before any gate with the named
+harness error `harness: /tmp ENOSPC preflight FAIL`, pinned
+exact in `TestMakefileCIParity`. It is a local harness gate,
+not a ci.yml gate; in CI an ENOSPC failure is excluded from
+the flake count only when the log shows the capacity error
+verbatim (contract I3), and the exclusion is stated here, not
+silent. Negative leg proven targeted: floor override above
+real free space fails named, exit non-zero; real /tmp passes.
 
 ### 11. Race-run sizing (P2-13)
 A full `-race ./...` run exceeds the 10m default test timeout.
@@ -198,6 +213,29 @@ environment qualifier to the claim shape (D1/D2), and made the
 counts pin fail instead of skip when `go` is absent (I6).
 Local targeted `TestReadmeCounts` PASS; a green CI test step at
 a head containing S0 is still owed before this entry closes.
+
+### 13. prlimit cache poisoning — order dependence (Vega S4 seed 424242)
+Found by the S4 shuffle audit (seed 424242, recorded never
+pinned): `TestShellExecOutputCap`, `TestShellExecSandboxed`,
+`TestShellFloodingCommandBounded` failed and the two
+spawn-limit tests skipped with "prlimit not found in daemon
+PATH" although `/usr/bin/prlimit` exists. Root cause:
+prlimit resolution was cached once per process
+(`sync.Once` + `exec.LookPath`), failure included; if the
+first shell_exec ran under `hermeticLauncherEnv`'s empty
+PATH (shuffle order), "unavailable" froze for the process —
+every later shell_exec appended the spawn-limit warning and
+spawn-limit tests skipped. Production twin: the daemon's
+PATH at first shell_exec decided spawn-limit availability
+for its lifetime. Status: CLOSED-PENDING-CI-PROOF by S6
+(2026-12-17, base `5694ac01`): only success is cached
+(mutex-guarded), a failed lookup retries on next use and is
+logged once; absolute-path and daemon-PATH semantics
+unchanged. Pin: subtest "failed lookup is not cached" in
+`TestSpawnLimitPrlimitPidPgidExitPassthrough` — red before
+the fix (cached failure after PATH restored), green after.
+A green shuffled CI test step at a head containing S6 is
+still owed before this entry closes.
 
 ## Local S1 full-suite run (2026-12-16, VM reference env)
 

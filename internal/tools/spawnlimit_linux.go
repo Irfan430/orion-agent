@@ -16,35 +16,61 @@ import (
 	"sync"
 )
 
-// prlimit resolution is cached once: LookPath on the DAEMON's
-// PATH (before any child-env scrubbing — scrubEnv only shapes
-// the child's environment), absolute path required, logged.
-// Never resolved inside the scrubbed env or a user-influenced
-// PATH, so a command cannot shadow prlimit.
+// prlimit resolution: LookPath on the DAEMON's PATH (before
+// any child-env scrubbing — scrubEnv only shapes the child's
+// environment), absolute path required, logged. Never resolved
+// inside the scrubbed env or a user-influenced PATH, so a
+// command cannot shadow prlimit. Only SUCCESS is cached
+// (census entry 13, S6): a failed lookup is retried on next
+// use, because the first caller may run under a transient
+// PATH (a test's hermetic env, a daemon started before PATH
+// was fixed) and caching that failure froze the spawn limit
+// off for the process lifetime, order-dependently. The
+// failure is logged once, not per retry.
 var (
-	prlimitOnce sync.Once
-	prlimitAbs  string
-	prlimitErr  error
+	prlimitMu         sync.Mutex
+	prlimitAbs        string
+	prlimitFailLogged bool
 )
 
+// resetPrlimitResolutionForTest clears the cached resolution
+// so a test can prove a failed lookup is not frozen for the
+// process lifetime (census entry 13). Test seam only; the
+// daemon never resets.
+func resetPrlimitResolutionForTest() {
+	prlimitMu.Lock()
+	defer prlimitMu.Unlock()
+	prlimitAbs = ""
+	prlimitFailLogged = false
+}
+
 func resolvePrlimitPath() (string, error) {
-	prlimitOnce.Do(func() {
-		p, err := exec.LookPath("prlimit")
-		if err != nil {
-			prlimitErr = fmt.Errorf("prlimit not found in daemon PATH: %w", err)
-			log.Printf("orion: spawn task limit: %v; shell_exec/code_exec will warn and run without a spawn task bound", prlimitErr)
-			return
+	prlimitMu.Lock()
+	defer prlimitMu.Unlock()
+	if prlimitAbs != "" {
+		return prlimitAbs, nil
+	}
+	p, err := exec.LookPath("prlimit")
+	if err != nil {
+		err = fmt.Errorf("prlimit not found in daemon PATH: %w", err)
+		if !prlimitFailLogged {
+			prlimitFailLogged = true
+			log.Printf("orion: spawn task limit: %v; shell_exec/code_exec will warn and run without a spawn task bound", err)
 		}
-		if !filepath.IsAbs(p) {
-			prlimitErr = fmt.Errorf("prlimit resolved to non-absolute path %q via daemon PATH", p)
-			log.Printf("orion: spawn task limit: %v; shell_exec/code_exec will warn and run without a spawn task bound", prlimitErr)
-			return
+		return "", err
+	}
+	if !filepath.IsAbs(p) {
+		err = fmt.Errorf("prlimit resolved to non-absolute path %q via daemon PATH", p)
+		if !prlimitFailLogged {
+			prlimitFailLogged = true
+			log.Printf("orion: spawn task limit: %v; shell_exec/code_exec will warn and run without a spawn task bound", err)
 		}
-		prlimitAbs = p
-		log.Printf("orion: spawn task limit: prlimit at %s (RLIMIT_NPROC budget %d over baseline, ceiling %d)",
-			p, defaultSpawnTaskBudget, defaultSpawnTaskCeiling)
-	})
-	return prlimitAbs, prlimitErr
+		return "", err
+	}
+	prlimitAbs = p
+	log.Printf("orion: spawn task limit: prlimit at %s (RLIMIT_NPROC budget %d over baseline, ceiling %d)",
+		p, defaultSpawnTaskBudget, defaultSpawnTaskCeiling)
+	return prlimitAbs, nil
 }
 
 // readHardNprocLimit returns the daemon's hard RLIMIT_NPROC

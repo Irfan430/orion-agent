@@ -8,8 +8,9 @@
 #                  display vars unset, -timeout 20m -shuffle=on
 #                  -count=1)
 #   make ci        local mirror of .github/workflows/ci.yml:
-#                  gofmt check, vet, build, test — same gates,
-#                  same order, same flags, reference env
+#                  /tmp ENOSPC preflight, then gofmt check, vet,
+#                  build, test — same gates, same order, same
+#                  flags, reference env
 #   make golden    run the M-G1 golden set (offline, recorded turns)
 #   make vet       go vet ./...
 #   make fmt       gofmt -l (fails if any file needs formatting)
@@ -55,7 +56,7 @@ GO ?= go
 # targets (`make clean`, `make version`) on a Go-less host, so it
 # only fires when a goal actually needs Go. An empty goal list is
 # the default target (release-check), which needs Go.
-GO_FREE_GOALS := clean version
+GO_FREE_GOALS := clean version tmp-preflight
 ifeq ($(strip $(MAKECMDGOALS)),)
 _NEEDS_GO := yes
 else
@@ -92,7 +93,7 @@ LDFLAGS := -X $(VERSION_PKG).Commit=$(COMMIT) -X $(VERSION_PKG).BuildDate=$(DATE
 
 BIN_DIR ?= bin
 
-.PHONY: build install test ci vet fmt version clean release-check check-version check-version-fallback check-changelog check-readme-counts golden
+.PHONY: build install test ci tmp-preflight vet fmt version clean release-check check-version check-version-fallback check-changelog check-readme-counts golden
 
 # Release gate (Audit 7, F-A7-P2-7; Audit 8, F-A8-P2-4). The
 # version-vs-tag check used to be a doc-only checklist item in
@@ -247,7 +248,24 @@ install:
 test:
 	env -u DISPLAY -u WAYLAND_DISPLAY TMPDIR=/tmp $(GO) test -timeout 20m -shuffle=on -count=1 ./...
 
-ci:
+# test/CI S6 (census entry 10, D8): /tmp capacity preflight.
+# The suite writes through ~984 TempDir sites onto what is a
+# 512M tmpfs on the VM; a full /tmp used to surface mid-suite
+# as a testlog-write failure after PASS lines, attributable
+# to nothing. make ci now fails FIRST with a named harness
+# error when free space is under the floor (256MiB = half the
+# censused tmpfs; a floor, not a measured suite footprint).
+# Override with ORION_TMP_MIN_FREE_KB. This is a local harness
+# gate, not a ci.yml gate: in CI an ENOSPC failure is excluded
+# from the flake count only on the verbatim log line (I3).
+ORION_TMP_MIN_FREE_KB ?= 262144
+tmp-preflight:
+	@free_kb=$$(df -Pk /tmp | awk 'NR==2 {print $$4}'); \
+	test -n "$$free_kb" || { echo "harness: /tmp ENOSPC preflight FAIL — could not read free space on /tmp (df -Pk /tmp)"; exit 1; }; \
+	if [ "$$free_kb" -lt "$(ORION_TMP_MIN_FREE_KB)" ]; then echo "harness: /tmp ENOSPC preflight FAIL — /tmp has $$free_kb KiB free, need at least $(ORION_TMP_MIN_FREE_KB) KiB (census entry 10: 512M tmpfs fills mid-suite); free space or set ORION_TMP_MIN_FREE_KB"; exit 1; fi; \
+	echo "harness: /tmp preflight ok — $$free_kb KiB free (floor $(ORION_TMP_MIN_FREE_KB) KiB)"
+
+ci: tmp-preflight
 	@test -z "$$(gofmt -l .)" || { echo "gofmt: these files need formatting:"; gofmt -l .; exit 1; }
 	$(GO) vet ./...
 	$(GO) build ./...

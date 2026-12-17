@@ -71,6 +71,38 @@ func TestSpawnLimitPrlimitPidPgidExitPassthrough(t *testing.T) {
 	if !ok || ee.ExitCode() != -1 { // signal-killed
 		t.Fatalf("wait after pgid kill = %v, want signal-killed ExitError", err)
 	}
+
+	// Census entry 13 (S6): a failed prlimit lookup under a
+	// hermetic PATH must not poison the process cache — once
+	// PATH is restored, resolution must succeed. Shuffle order
+	// decided this before the fix (Vega S4 seed 424242).
+	t.Run("failed lookup is not cached", func(t *testing.T) {
+		if _, err := os.Stat("/usr/bin/prlimit"); err != nil {
+			t.Skip("/usr/bin/prlimit absent on this host")
+		}
+		origPath := os.Getenv("PATH")
+		defer func() {
+			_ = os.Setenv("PATH", origPath)
+			resetPrlimitResolutionForTest()
+		}()
+		resetPrlimitResolutionForTest()
+		if err := os.Setenv("PATH", t.TempDir()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := resolvePrlimitPath(); err == nil {
+			t.Fatal("resolve under empty PATH = nil error, want failure")
+		}
+		if err := os.Setenv("PATH", "/usr/bin:/bin"); err != nil {
+			t.Fatal(err)
+		}
+		got, err := resolvePrlimitPath()
+		if err != nil {
+			t.Fatalf("resolve after PATH restored = %v (failed lookup was cached for process lifetime)", err)
+		}
+		if !strings.HasPrefix(got, "/") {
+			t.Fatalf("prlimit path %q is not absolute", got)
+		}
+	})
 }
 
 func TestSpawnLimitCapBindsBoundedForks(t *testing.T) {

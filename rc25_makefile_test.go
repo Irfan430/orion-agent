@@ -107,22 +107,30 @@ func TestMakefileCIParity(t *testing.T) {
 		"\tenv -u DISPLAY -u WAYLAND_DISPLAY TMPDIR=/tmp $(GO) test -timeout 20m -shuffle=on -count=1 ./...",
 		"\t$(GO) vet ./...",
 		"\t$(GO) build ./...",
+		// S6 (census entry 10, D8): /tmp ENOSPC preflight —
+		// exact recipe, named harness error, floor variable.
+		"ORION_TMP_MIN_FREE_KB ?= 262144",
+		"tmp-preflight:",
+		"\t@free_kb=$$(df -Pk /tmp | awk 'NR==2 {print $$4}'); \\",
 	} {
 		if !lineSet[want] {
 			t.Errorf("Makefile is missing exact recipe line %q (make test/ci must mirror ci.yml in the reference env)", want)
 		}
 	}
-	// The ci target exists and its gates run in ci.yml order:
-	// gofmt check, vet, build, test.
+	if !strings.Contains(string(raw), "harness: /tmp ENOSPC preflight FAIL") {
+		t.Error("Makefile tmp-preflight lacks the named harness error (S6, census entry 10)")
+	}
+	// The ci target exists, runs the S6 preflight first, and its
+	// gates run in ci.yml order: gofmt check, vet, build, test.
 	ciAt := -1
 	for i, l := range lines {
-		if l == "ci:" {
+		if l == "ci: tmp-preflight" {
 			ciAt = i
 			break
 		}
 	}
 	if ciAt < 0 {
-		t.Fatal("Makefile has no ci: target (S3: make ci mirrors ci.yml)")
+		t.Fatal("Makefile has no ci: tmp-preflight target (S3 mirror + S6 preflight first)")
 	}
 	order := []string{"gofmt -l .", "$(GO) vet ./...", "$(GO) build ./...", "$(GO) test -timeout 20m -shuffle=on -count=1 ./..."}
 	pos := ciAt
