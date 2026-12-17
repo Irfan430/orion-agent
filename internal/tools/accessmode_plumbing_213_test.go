@@ -242,7 +242,7 @@ func TestAccessMode213PasswordClickRefusalKeptInFull(t *testing.T) {
 	if !strings.Contains(script, "const allowPrivatePage = true;") {
 		t.Error("full click script must allow private pages")
 	}
-	if !strings.Contains(script, "refusing to click on a page containing a password/OTP/payment field") {
+	if !strings.Contains(script, "refusing to act on a page containing a password/OTP/payment field") {
 		t.Error("click script lost the password-field refusal")
 	}
 }

@@ -1,10 +1,10 @@
 package tools
 
 // Browser existing-session control, smallest unfreeze round:
-// DOM-first navigate / snapshot / click against the operator's
-// logged-in Firefox, via WebDriver BiDi
+// DOM-first navigate / snapshot / click / type / scroll against
+// the operator's logged-in Firefox, via WebDriver BiDi
 // on loopback (default 9222: `firefox --remote-debugging-port
-// 9222`). Deleted by construction in this round: type, session
+// 9222`). Deleted by construction in this round: session
 // screenshot, Chromium CDP session path, engine selection and
 // tab selection (first tab only) — whole fail-open classes from
 // the frozen slice are impossible, not patched. Search is done
@@ -41,8 +41,15 @@ package tools
 //     custom-element suspect) is
 //     refused — closed shadow on a non-custom host is the named
 //     residual below, not provable absence;
+//   - type fills one editable element by snapshot selector,
+//     origin-bound like click, under the same credential guard
+//     (target and whole page): password/OTP/payment entry stays
+//     the operator's; it never submits (no Enter — click is the
+//     separately approved submit path) and the result never
+//     echoes the typed value. Scroll is origin-bound page or
+//     element scroll; it submits nothing, so no credential guard.
 //   - no arbitrary JavaScript: the only scripts are the fixed
-//     snapshot/click functions below, with model-supplied
+//     snapshot/click/type/scroll functions below, with model-supplied
 //     selector/text passed as JSON string literals, evaluated in
 //     a BiDi sandbox realm the page cannot monkey-patch;
 //   - session navigate is public https (or about:blank) only;
@@ -227,7 +234,7 @@ func (t *browserTool) executeSession(ctx context.Context, a browserargs.Args) (T
 	// Request interception guards the actions that can cause
 	// requests (navigate/click); snapshot is read-only and
 	// relies on the readable-page checks below.
-	intercept := a.Action == "navigate" || a.Action == "click"
+	intercept := a.Action == "navigate" || a.Action == "click" || a.Action == "type"
 	conn, fallback, err := t.connectSession(runCtx, a, bidiPort, intercept)
 	if err != nil {
 		return ToolResult{}, err
@@ -269,7 +276,7 @@ func (t *browserTool) executeSession(ctx context.Context, a browserargs.Args) (T
 	// in-page originGuard re-checks again immediately before
 	// the click itself, for the race between this probe and
 	// the click script.
-	if a.Action == "click" {
+	if a.Action == "click" || a.Action == "type" || a.Action == "scroll" {
 		loc, err := conn.currentURL(runCtx)
 		if err != nil {
 			return ToolResult{}, t.sessionError("execution", "read current page URL via %s failed; snapshot again", conn.engine())
@@ -277,11 +284,11 @@ func (t *browserTool) executeSession(ctx context.Context, a browserargs.Args) (T
 		origin, err := browserargs.OriginOf(loc)
 		if err != nil || origin != a.ExpectOrigin {
 			return ToolResult{}, t.sessionError("denied",
-				"click refused: the Firefox tab is no longer on the approved origin %s (it moved since snapshot); snapshot again and approve the new origin", a.ExpectOrigin)
+				"%s refused: the Firefox tab is no longer on the approved origin %s (it moved since snapshot); snapshot again and approve the new origin", a.Action, a.ExpectOrigin)
 		}
 		if err := t.checkReadablePage(runCtx, loc); err != nil {
 			return ToolResult{}, t.sessionError("denied",
-				"click refused: the page on the approved origin %s is not a readable public page; snapshot again after navigating to a public page", a.ExpectOrigin)
+				"%s refused: the page on the approved origin %s is not a readable public page; snapshot again after navigating to a public page", a.Action, a.ExpectOrigin)
 		}
 	}
 	settle := func() error {
@@ -361,6 +368,58 @@ func (t *browserTool) executeSession(ctx context.Context, a browserargs.Args) (T
 		}
 		return ToolResult{Text: fmt.Sprintf("Browser session (%s): clicked <%s> %s (%s).%s Snapshot again to see the result.",
 			conn.engine(), sanitizeSessionField(res.Tag, 32), label, selector, landed)}, nil
+	case "type":
+		raw, err := conn.evaluate(runCtx, browserTypeScriptForMode(t.deps.AccessMode, a.Selector, a.Value, a.ExpectOrigin))
+		if err != nil {
+			return ToolResult{}, t.sessionError("execution", "type via %s: %v", conn.engine(), err)
+		}
+		var res struct {
+			OK       bool   `json:"ok"`
+			Error    string `json:"error"`
+			Tag      string `json:"tag"`
+			Selector string `json:"selector"`
+		}
+		if err := json.Unmarshal([]byte(raw), &res); err != nil {
+			return ToolResult{}, t.sessionError("execution", "type: undecodable page reply")
+		}
+		if !res.OK {
+			return ToolResult{}, t.sessionError("denied", "type refused: %s", sanitizeSessionField(res.Error, 300))
+		}
+		if err := settle(); err != nil {
+			return ToolResult{}, t.sessionError("execution", "%v", err)
+		}
+		// Never echo the typed value back (snapshot redacts field
+		// values for the same reason).
+		return ToolResult{Text: fmt.Sprintf("Browser session (%s): typed into <%s> %s on %s. Snapshot again to see the result; click to submit.",
+			conn.engine(), sanitizeSessionField(res.Tag, 32),
+			sanitizeSessionField(res.Selector, 512), a.ExpectOrigin)}, nil
+	case "scroll":
+		raw, err := conn.evaluate(runCtx, browserScrollScriptForMode(t.deps.AccessMode, a.Selector, a.Direction, a.ExpectOrigin))
+		if err != nil {
+			return ToolResult{}, t.sessionError("execution", "scroll via %s: %v", conn.engine(), err)
+		}
+		var res struct {
+			OK           bool   `json:"ok"`
+			Error        string `json:"error"`
+			ScrollY      int    `json:"scrollY"`
+			ScrollHeight int    `json:"scrollHeight"`
+			Selector     string `json:"selector"`
+		}
+		if err := json.Unmarshal([]byte(raw), &res); err != nil {
+			return ToolResult{}, t.sessionError("execution", "scroll: undecodable page reply")
+		}
+		if !res.OK {
+			return ToolResult{}, t.sessionError("denied", "scroll refused: %s", sanitizeSessionField(res.Error, 300))
+		}
+		if err := settle(); err != nil {
+			return ToolResult{}, t.sessionError("execution", "%v", err)
+		}
+		target := "page " + a.Direction
+		if res.Selector != "" {
+			target = "element " + sanitizeSessionField(res.Selector, 512) + " into view"
+		}
+		return ToolResult{Text: fmt.Sprintf("Browser session (%s): scrolled %s on %s (scrollY=%d of %d). Snapshot again to read.",
+			conn.engine(), target, a.ExpectOrigin, res.ScrollY, res.ScrollHeight)}, nil
 	}
 	return ToolResult{}, t.sessionError("invalid_args", "unknown action %q", a.Action)
 }
@@ -861,7 +920,7 @@ func (t *browserTool) sessionSnapshot(ctx context.Context, conn browserSessionCo
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Page: %s\n", stripURLSecrets(snap.URL))
-	fmt.Fprintf(&b, "Origin: %s (pass exactly this as expect_origin when clicking an element below)\n", origin)
+	fmt.Fprintf(&b, "Origin: %s (pass exactly this as expect_origin when clicking/typing/scrolling below)\n", origin)
 	if title := sanitizeSessionField(snap.Title, 200); title != "" {
 		fmt.Fprintf(&b, "Title: %s\n", title)
 	}
@@ -880,7 +939,7 @@ func (t *browserTool) sessionSnapshot(ctx context.Context, conn browserSessionCo
 		}
 	}
 	if len(snap.Elements) > 0 {
-		b.WriteString("\nInteractive elements (click by selector or text):\n")
+		b.WriteString("\nInteractive elements (click by selector/text, type/scroll by selector):\n")
 		for i, el := range snap.Elements {
 			if i >= maxSnapshotElements {
 				break
@@ -970,7 +1029,7 @@ const browserPageGuardScript = `
   // The verdict names no actual origin (never approved for
   // disclosure); it only says the tab moved.
   const originGuard = expected => {
-    const moved = "refusing to click: the tab is no longer on the approved origin (it moved since snapshot); snapshot again";
+    const moved = "refusing to act: the tab is no longer on the approved origin (it moved since snapshot); snapshot again";
     if (expected === "about:blank")
       return location.href === "about:blank" ? "" : moved;
     if (location.protocol !== "http:" && location.protocol !== "https:")
@@ -983,7 +1042,8 @@ const browserPageGuardScript = `
 `
 
 // The ForMode script variants (slice 213) flip allowPrivatePage
-// in full access so snapshot/click work on the main user's own
+// in full access so snapshot/click/type/scroll work on the
+// main user's own
 // private pages; every other leg (non-http scheme, unspecified/
 // embedding prefixes, and the password-field guard in the find
 // script) is identical in both modes.
@@ -1169,9 +1229,9 @@ const browserFindScript = browserPageGuardScript + `
       return "refusing to interact with a credential/file field (password/OTP/payment/file picker)";
     const budget = {visited: 0, overflow: false};
     if (deepHasPassword(document, budget, 0))
-      return "refusing to click on a page containing a password/OTP/payment field (credential entry and submit are the operator's, not the agent's); navigate to a page without one";
+      return "refusing to act on a page containing a password/OTP/payment field (credential entry and submit are the operator's, not the agent's); navigate to a page without one";
     if (budget.overflow)
-      return "refusing to click: page too large to prove it contains no credential field";
+      return "refusing to act: page too large to prove it contains no credential field";
     return "";
   };
   // Label activation forwarding: clicking a <label> activates
@@ -1293,5 +1353,104 @@ func browserClickScriptForMode(mode accessmode.Mode, selector, text, expectOrigi
   if (err) return JSON.stringify({ok: false, error: err});
   found.el.click();
   return JSON.stringify(describe(found.el));
+})()`
+}
+
+// browserTypeScript fills one editable element by selector.
+// Same guard stack as click: origin first, find, passwordGuard
+// (target credential/file/autocomplete + whole-page credential
+// presence), re-validate after scrollIntoView in the same JS
+// turn as the fill. Value is set through the native prototype
+// setter so framework value-trackers see the change, then
+// input+change fire. No Enter, no submit, no form.requestSubmit:
+// submitting is click's separately approved job. The reply
+// never carries the value.
+func browserTypeScript(selector, value, expectOrigin string) string {
+	return browserTypeScriptForMode(accessmode.Default, selector, value, expectOrigin)
+}
+
+func browserTypeScriptForMode(mode accessmode.Mode, selector, value, expectOrigin string) string {
+	find := browserFindScript
+	if mode.Full() {
+		find = strings.Replace(find,
+			"const allowPrivatePage = false;", "const allowPrivatePage = true;", 1)
+	}
+	return `(() => {` + find + `
+  const originErr = originGuard(` + jsLiteral(expectOrigin) + `);
+  if (originErr) return JSON.stringify({ok: false, error: originErr});
+  const found = find(` + jsLiteral(selector) + `, "");
+  if (found.error) return JSON.stringify({ok: false, error: found.error});
+  const validate = () => {
+    const oErr = originGuard(` + jsLiteral(expectOrigin) + `);
+    if (oErr) return oErr;
+    const guard = passwordGuard(found.el);
+    if (guard) return guard;
+    if (!found.el.isConnected || !vis(found.el)) return "element is no longer visible";
+    if (!editableOf(found.el)) return "element is not an editable field (input/textarea/select/contenteditable); snapshot first";
+    if (found.el.disabled || found.el.getAttribute("aria-disabled") === "true")
+      return "element is disabled";
+    if (found.el.readOnly) return "element is read-only";
+    const type = (found.el.getAttribute && found.el.getAttribute("type") || "").toLowerCase();
+    if (["checkbox", "radio", "button", "submit", "reset", "image", "hidden", "file", "password"].includes(type))
+      return "refusing to type into a " + type + " input; click it instead";
+    return "";
+  };
+  let err = validate();
+  if (err) return JSON.stringify({ok: false, error: err});
+  found.el.scrollIntoView({block: "center"});
+  err = validate();
+  if (err) return JSON.stringify({ok: false, error: err});
+  const el = found.el, value = ` + jsLiteral(value) + `;
+  el.focus();
+  if (el.isContentEditable) {
+    el.textContent = value;
+  } else {
+    const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype
+      : el.tagName === "SELECT" ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, "value");
+    if (setter && setter.set) setter.set.call(el, value); else el.value = value;
+  }
+  el.dispatchEvent(new Event("input", {bubbles: true}));
+  el.dispatchEvent(new Event("change", {bubbles: true}));
+  return JSON.stringify({ok: true, tag: el.tagName.toLowerCase(),
+    selector: el.id ? "#" + esc(el.id) : el.tagName.toLowerCase()});
+})()`
+}
+
+// browserScrollScript scrolls the page one viewport up/down, or
+// one element into view. Origin-bound like click/type; no
+// credential guard (scroll submits nothing — click's own
+// scrollIntoView already scrolls on credential pages).
+func browserScrollScript(selector, direction, expectOrigin string) string {
+	return browserScrollScriptForMode(accessmode.Default, selector, direction, expectOrigin)
+}
+
+func browserScrollScriptForMode(mode accessmode.Mode, selector, direction, expectOrigin string) string {
+	find := browserFindScript
+	if mode.Full() {
+		find = strings.Replace(find,
+			"const allowPrivatePage = false;", "const allowPrivatePage = true;", 1)
+	}
+	return `(() => {` + find + `
+  const originErr = originGuard(` + jsLiteral(expectOrigin) + `);
+  if (originErr) return JSON.stringify({ok: false, error: originErr});
+  const blocked = pageGuard();
+  if (blocked) return JSON.stringify({ok: false, error: blocked});
+  const selector = ` + jsLiteral(selector) + `;
+  let out = {ok: true};
+  if (selector) {
+    const found = find(selector, "");
+    if (found.error) return JSON.stringify({ok: false, error: found.error});
+    const oErr = originGuard(` + jsLiteral(expectOrigin) + `);
+    if (oErr) return JSON.stringify({ok: false, error: oErr});
+    found.el.scrollIntoView({block: "center"});
+    out.selector = found.el.id ? "#" + esc(found.el.id) : selector;
+  } else {
+    const dir = ` + jsLiteral(direction) + ` === "up" ? -1 : 1;
+    window.scrollBy(0, dir * Math.max(200, Math.floor(window.innerHeight * 0.9)));
+  }
+  out.scrollY = Math.round(window.scrollY || 0);
+  out.scrollHeight = Math.round((document.documentElement && document.documentElement.scrollHeight) || 0);
+  return JSON.stringify(out);
 })()`
 }
