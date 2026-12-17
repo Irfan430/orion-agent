@@ -4,9 +4,10 @@
 // consulting the canonical security denylist (security.IsBlockedCommand).
 // Output is capped; the exit code is reported in the result string.
 //
-// The child process does NOT inherit the agent's secrets: the environment
-// is scrubbed of API keys, tokens, and passwords before exec, so
-// `shell_exec {"command":"env"}` can never leak them into tool output.
+// In default mode the child does NOT inherit the agent's secrets: the
+// environment is scrubbed before exec. In full access (main user) the
+// child gets the owner's own environment and output redaction is the
+// credential guard (see scrubEnvMode).
 package tools
 
 import (
@@ -109,7 +110,26 @@ const (
 // the owner. A launched terminal losing agent access is the
 // accepted cost of that secure default; the owner's own desktop
 // terminal keeps its agent untouched.
-func scrubEnv() []string {
+//
+// Full access (P0-7, r215) is the owner's explicit main-user
+// mode: shell_exec/code_exec get the owner's own environment
+// verbatim (scrubEnvMode) — SSH_AUTH_SOCK, GPG_AGENT_INFO,
+// session vars and secret-named vars alike, exactly as the
+// owner's terminal has them. Credential-value protection then
+// sits on output: the registry RedactSecrets every tool result
+// and error before the model or Telegram sees it. Every other
+// child keeps the scrub even in full, by named exception: the
+// browser renders untrusted content, desktop helpers/TTS are
+// Orion internals, launch's seams carry no mode (residual), and
+// hooks/MCP are external processes (ScrubEnv). Default, zero
+// and bogus modes take the historical scrub byte-identically.
+func scrubEnv() []string { return scrubEnvMode(accessmode.Default) }
+
+// scrubEnvMode is scrubEnv under an access mode (see above).
+func scrubEnvMode(mode accessmode.Mode) []string {
+	if mode.Full() {
+		return os.Environ()
+	}
 	out := make([]string, 0, len(os.Environ()))
 	for _, kv := range os.Environ() {
 		key, value, _ := strings.Cut(kv, "=")
@@ -470,7 +490,7 @@ func (t *shellExecTool) Execute(ctx context.Context, args json.RawMessage) (stri
 	cmd := exec.CommandContext(timeoutCtx, "/bin/sh", "-c", cmdStr)
 	// The child gets a scrubbed environment: no API keys, tokens, or
 	// passwords, so they can never leak into tool output.
-	cmd.Env = scrubEnv()
+	cmd.Env = scrubEnvMode(t.mode)
 	// Run the command in its own process group so a timeout kills the
 	// whole tree (e.g. `sleep` spawned by sh), not just the shell.
 	// Without this, cmd.Run can block until a grandchild holding the
