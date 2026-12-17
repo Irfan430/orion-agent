@@ -58,8 +58,10 @@
 // the model may and may not claim from it.
 //
 // RiskClass: destructive (execs local programs). Plan mode
-// refuses it and the child registry excludes it like the other
-// exec-class tools.
+// refuses it; it stays in the child registry, where the
+// deny-by-default child gate denies it (ClassDestructive with no
+// approval surface in a child turn) — unlike the other exec-class
+// tools it is not registry-excluded.
 package tools
 
 import (

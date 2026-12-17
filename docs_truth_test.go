@@ -10,6 +10,7 @@ package orion_test
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -363,6 +364,18 @@ func TestDocsTruthClassLists(t *testing.T) {
 				t.Errorf("SECURITY.md %s segment omits `%s` (derived from KnownTools+Classify)", class, name)
 			}
 		}
+		// Exact set, not just presence: an extra or wrong-segment
+		// backticked tool name in the paragraph is the same drift
+		// class as an omission (review P3, round 207).
+		derived := map[string]bool{}
+		for _, name := range names {
+			derived[name] = true
+		}
+		for _, tok := range regexp.MustCompile("`([a-z_]+)`").FindAllStringSubmatch(seg, -1) {
+			if !derived[tok[1]] {
+				t.Errorf("SECURITY.md %s segment lists `%s`, which Classify does not put in that class", class, tok[1])
+			}
+		}
 	}
 	if !strings.Contains(segments[permissions.ClassNetwork], "mcp__<server>__<tool>") {
 		t.Errorf("SECURITY.md network segment omits the mcp__ prefix rule")
@@ -381,10 +394,31 @@ func TestDocsTruthClassLists(t *testing.T) {
 		t.Fatal("gate.go Class godoc summaries not found")
 	}
 	godoc := docsTruthNorm(gate[godocStart:godocEnd])
-	for class, names := range byClass {
-		docsTruthWant(t, "gate.go Class godoc", godoc,
-			fmt.Sprintf("%d tools", len(names)))
-		_ = class
+	// Counts bound per class segment: "N tools" anywhere in the
+	// block must not satisfy a different class (review P3).
+	godocMarkers := []struct {
+		class  permissions.Class
+		marker string
+	}{
+		{permissions.ClassSafe, "// ClassSafe"},
+		{permissions.ClassDestructive, "// ClassDestructive"},
+		{permissions.ClassNetwork, "// ClassNetwork"},
+	}
+	for i, m := range godocMarkers {
+		at := strings.Index(godoc, m.marker)
+		if at < 0 {
+			t.Fatalf("gate.go Class godoc lacks %s segment", m.marker)
+		}
+		segEnd := len(godoc)
+		if i+1 < len(godocMarkers) {
+			next := strings.Index(godoc[at:], godocMarkers[i+1].marker)
+			if next < 0 {
+				t.Fatalf("gate.go Class godoc lacks %s after %s", godocMarkers[i+1].marker, m.marker)
+			}
+			segEnd = at + next
+		}
+		docsTruthWant(t, "gate.go "+m.marker+" godoc", godoc[at:segEnd],
+			fmt.Sprintf("%d tools", len(byClass[m.class])))
 	}
 	docsTruthForbid(t, "gate.go Class godoc", godoc,
 		"shell_exec, file_write, file_edit, subagent_spawn.")
@@ -392,11 +426,13 @@ func TestDocsTruthClassLists(t *testing.T) {
 		"content the model then acts on: web_fetch, web_search.")
 }
 
-// Item 3 (D2 comment-only): every destructive tool whose gate.go
-// map comment claims child-registry exclusion must actually be in
-// app.ChildExcludedToolNames(); launch is not excluded, so its
-// comment must not claim exclusion (the child gate denies it).
-// The gating-note banner numeral must equal the derived count.
+// Item 3 (D2 comment-only): every tool whose comment claims
+// child-registry exclusion — gate.go map entries, the gate.go
+// networkTools header (image_generate), and the tools-package claim
+// files — must actually be in app.ChildExcludedToolNames(); launch
+// is not excluded, so no surface may claim exclusion for it (the
+// child gate denies it). The gating-note banner numeral must equal
+// the derived count.
 func TestDocsTruthChildExclusions(t *testing.T) {
 	excluded := app.ChildExcludedToolNames()
 	if len(excluded) == 0 {
@@ -424,12 +460,17 @@ func TestDocsTruthChildExclusions(t *testing.T) {
 	for _, line := range strings.Split(gate, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "//") {
-			comment = append(comment, trimmed)
+			// Strip the comment marker before joining: a claim
+			// split across lines ("...and the child" /
+			// "// registry excludes it entirely", code_exec)
+			// must match as one phrase, not "child // registry
+			// excludes" (review P2-2, round 207).
+			comment = append(comment, strings.TrimSpace(strings.TrimPrefix(trimmed, "//")))
 			continue
 		}
 		if m := entry.FindStringSubmatch(line); m != nil {
-			joined := strings.Join(comment, " ")
-			if strings.Contains(joined, "child registry excludes") {
+			joined := docsTruthNorm(strings.Join(comment, " "))
+			if strings.Contains(joined, "registry excludes") {
 				claimed[m[1]] = true
 			}
 		}
@@ -438,12 +479,65 @@ func TestDocsTruthChildExclusions(t *testing.T) {
 	if len(claimed) == 0 {
 		t.Fatal("no gate.go exclusion claims parsed; parser or comment wording changed — update the pin, do not drop it")
 	}
-	for name := range claimed {
-		if permissions.Classify(name) != permissions.ClassDestructive {
-			continue
+	// Completeness: the known entry-attributed claimants must all
+	// parse, so a parser regression fails loud instead of silently
+	// checking a subset (the code_exec miss, P2-2).
+	for _, want := range []string{"browser", "code_exec", "text_to_speech"} {
+		if !claimed[want] {
+			t.Errorf("gate.go exclusion claim for %q no longer parses; parser or wording changed — update the pin, do not drop it", want)
 		}
+	}
+	// Every claimant, any class: claimed must be a subset of the
+	// derived exclusion set (contract §6.2; non-destructive
+	// claimants were previously skipped).
+	for name := range claimed {
 		if !excludedSet[name] {
 			t.Errorf("gate.go comment claims child registry excludes %q, but ChildExcludedToolNames does not list it", name)
+		}
+	}
+	// The one unattributed gate.go claim is the networkTools header
+	// claim for image_generate; any further "registry excludes"
+	// occurrence is a new claim surface this pin does not attribute
+	// and must fail loud.
+	if got := strings.Count(docsTruthNorm(gate), "registry excludes"); got != len(claimed)+1 {
+		t.Errorf("gate.go has %d \"registry excludes\" claims, pin attributes %d entries + 1 image_generate header; attribute the new claim in this pin", got, len(claimed))
+	}
+	if !excludedSet["image_generate"] {
+		t.Errorf("gate.go networkTools header claims child registry excludes image_generate, but ChildExcludedToolNames does not list it")
+	}
+
+	// Claim surfaces in the tools package: each known file's claim
+	// is attributed to its tool and must be true; the phrase in any
+	// other tools file is an unattributed claim and fails loud
+	// (launch.go carried the false claim the gate.go-only pin
+	// missed, review P2-1).
+	toolClaimFiles := map[string]string{
+		"browser.go":        "browser",
+		"code_exec.go":      "code_exec",
+		"text_to_speech.go": "text_to_speech",
+		"launch.go":         "launch",
+	}
+	toolsDir := filepath.Join(installTestRepoRoot(t), "internal", "tools")
+	entries, err := os.ReadDir(toolsDir)
+	if err != nil {
+		t.Fatalf("read internal/tools: %v", err)
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		body := docsTruthDoc(t, filepath.Join("internal", "tools", name))
+		if !strings.Contains(docsTruthNorm(body), "registry excludes") {
+			continue
+		}
+		tool, ok := toolClaimFiles[name]
+		if !ok {
+			t.Errorf("internal/tools/%s claims child-registry exclusion but is not attributed in this pin; attribute it and verify the claim", name)
+			continue
+		}
+		if !excludedSet[tool] {
+			t.Errorf("internal/tools/%s claims child registry excludes %q, but ChildExcludedToolNames does not list it (the child gate denies it instead)", name, tool)
 		}
 	}
 	if excludedSet["launch"] {
