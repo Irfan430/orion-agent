@@ -39,9 +39,22 @@
 // another (or a dead) owner: it reloads as failed-"lost on
 // restart" in VIEW only, marked non-owned, excluded from every
 // op, and never written back over the live owner's record.
-// Reclaiming a dead owner's running records and pruning owner
-// lock files is slice 8b; until then dead-owner records and lock
-// files accumulate, named in the plan.
+//
+// Reclaim lifecycle (locks 8b): at construction, after load, the
+// Manager scans owner lock files and, for each whose flock is
+// acquirable non-blocking (proof the owner is dead; would-block
+// means alive and is skipped at once), persists that owner's
+// running records as failed-lost and prunes its applied_seq /
+// last_drain entries under the store flock, unlinking the lock
+// file only after that write lands — the file is the retry
+// token, so a failed reclaim leaves file and records exactly as
+// found for the next construction. A running record whose lock
+// file is missing is never reclaimed and no file is created at
+// its path (restored backups skip *.lock; missing is not proof
+// of death). Clean Shutdown prunes its own entries and unlinks
+// its own lock file under the same landed-only rule; a shutdown
+// with ops pending or own running records remaining keeps the
+// file for the next construction to reclaim with proof.
 //
 // A corrupt or version≠1 state file starts the registry empty in
 // memory (the daemon must start) and refuses every write while
@@ -221,8 +234,14 @@ func (m *Manager) StoreDir() string {
 	return m.storeDir
 }
 
+// lostOnRestartErr is the failed-lost error text, shared by the
+// load view transform and the persisted reclaim transform so the
+// two can never drift.
+const lostOnRestartErr = "subagent: task was running when the daemon stopped; result lost on restart"
+
 // initStore wires persistence: owner lock first (creation before
-// stamp), then load. Runs at construction, before any spawn.
+// stamp), then load, then the reclaim scan. Runs at
+// construction, before any spawn.
 func (m *Manager) initStore(dir string) {
 	m.storeDir = dir
 	if dir == "" {
@@ -230,19 +249,20 @@ func (m *Manager) initStore(dir string) {
 	}
 	m.createOwnerLock()
 	m.loadPersistedState()
+	m.scanOwnerLocks()
 }
 
 // createOwnerLock mints owner_id and creates its lock file
 // O_CREATE|O_EXCL|O_NOFOLLOW 0600, flocks it NB, and verifies
 // the path still names the flocked inode (os.SameFile) — between
-// create and flock another construction's orphan scan (8b) could
+// create and flock another construction's orphan scan could
 // unlink the just-created file, and stamping under an owner
 // whose lock path is missing would strand its running records
 // forever (missing file = no reclaim). On any mismatch/failure:
 // close, stamp nothing, remint, bounded at 3 attempts; after
 // that, disable persistence for this Manager. The fd is held for
-// the Manager's lifetime and closed at Shutdown; unlinking and
-// pruning are 8b.
+// the Manager's lifetime; Shutdown unlinks the file only after
+// its self-prune lands (locks 8b).
 func (m *Manager) createOwnerLock() {
 	if err := os.MkdirAll(m.storeDir, 0o700); err != nil {
 		m.persistDisabled = true
@@ -254,7 +274,7 @@ func (m *Manager) createOwnerLock() {
 		if err != nil {
 			continue
 		}
-		path := filepath.Join(m.storeDir, "subagent-owner-"+id+".lock")
+		path := filepath.Join(m.storeDir, ownerLockPrefix+id+ownerLockSuffix)
 		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
 		if err != nil {
 			continue
@@ -297,6 +317,296 @@ func mintOwnerID() (string, error) {
 // persistenceEnabled reports whether ops should queue at all.
 func (m *Manager) persistenceEnabled() bool {
 	return m.storeDir != "" && !m.persistDisabled
+}
+
+// ownerLockPrefix / ownerLockSuffix name the per-owner lock
+// files in the store dir: subagent-owner-<owner_id>.lock.
+const (
+	ownerLockPrefix = "subagent-owner-"
+	ownerLockSuffix = ".lock"
+)
+
+// samePathInode reports whether path still names the inode f is
+// open on. The create->flock window cuts both ways: a reclaimer
+// must not trust a death proof, or unlink a path, that no longer
+// names the inode it flocked.
+func samePathInode(path string, f *os.File) bool {
+	fdInfo, fdErr := f.Stat()
+	pathInfo, pathErr := os.Stat(path)
+	return fdErr == nil && pathErr == nil && os.SameFile(fdInfo, pathInfo)
+}
+
+// scanOwnerLocks is the construction reclaim trigger (locks 8b):
+// after load, every foreign owner lock file in the store dir is
+// a candidate. Running records whose lock file is missing are
+// never candidates and no file is created at their path —
+// missing is not proof of death (backup/restore skips *.lock).
+// A persistence-disabled Manager writes nothing, reclaim
+// included. Construction never fails on a candidate: failures
+// keep the lock file for the next construction.
+func (m *Manager) scanOwnerLocks() {
+	if !m.persistenceEnabled() {
+		return
+	}
+	entries, err := os.ReadDir(m.storeDir)
+	if err != nil {
+		log.Printf("subagent: scanning owner locks in %s: %v (reclaim skipped)", m.storeDir, err)
+		return
+	}
+	type candidate struct{ owner, path string }
+	var candidates []candidate
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, ownerLockPrefix) || !strings.HasSuffix(name, ownerLockSuffix) {
+			continue
+		}
+		owner := strings.TrimSuffix(strings.TrimPrefix(name, ownerLockPrefix), ownerLockSuffix)
+		if owner == "" || owner == m.ownerID {
+			continue
+		}
+		candidates = append(candidates, candidate{owner, filepath.Join(m.storeDir, name)})
+	}
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].owner < candidates[j].owner })
+	for _, c := range candidates {
+		m.reclaimOwner(c.owner, c.path)
+	}
+}
+
+// reclaimOwner runs one candidate through death proof and, if
+// dead, the reclaim/prune write. Lock order: candidate owner
+// lock first, then per-path mu, then store flock — never the
+// reverse.
+func (m *Manager) reclaimOwner(owner, path string) {
+	// O_NOFOLLOW, never O_CREATE: a symlink candidate is not
+	// followed, and a missing file is not recreated.
+	f, err := os.OpenFile(path, os.O_RDWR|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			log.Printf("subagent: opening owner lock %s: %v (left for next construction)", path, err)
+		}
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		log.Printf("subagent: owner lock %s is not a regular file (left untouched)", path)
+		return
+	}
+	// Death proof, NB only: acquired = owner dead, would-block =
+	// owner alive. Reclaim never blocks or waits.
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		if !errors.Is(err, syscall.EWOULDBLOCK) {
+			log.Printf("subagent: flocking owner lock %s: %v (left for next construction)", path, err)
+		}
+		return
+	}
+	if !samePathInode(path, f) {
+		// The path no longer names the inode we flocked (the
+		// create->flock window, or another reclaimer won):
+		// the proof does not cover whatever the path names
+		// now. Stamp nothing, unlink nothing.
+		return
+	}
+	shared, landed := m.reclaimOrPrune(owner)
+	if !landed {
+		// The lock file is the retry token: keep it and the
+		// records exactly as found; closing f releases the
+		// flock and the next construction retries.
+		return
+	}
+	// Store flock already released inside reclaimOrPrune; unlink
+	// while still holding the candidate flock, and only the
+	// inode we flocked.
+	if samePathInode(path, f) {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			log.Printf("subagent: unlinking reclaimed owner lock %s: %v (next construction prunes it)", path, err)
+		}
+	}
+	m.adoptReclaimed(shared)
+}
+
+// reclaimOrPrune persists one dead owner's reclaim under the
+// store flock: running/pending records become failed-lost
+// (mirroring the load view exactly; charged/fetched and
+// identity/owner preserved) and its applied_seq / last_drain
+// entries are removed in the same write — after the transform
+// no running records remain, so the entries are prunable, and
+// leaving them would orphan them once the lock file is
+// unlinked. Nothing to change is success with no write (§2.5).
+// Landed includes ambiguous-landed (rename landed, dir fsync
+// failed). Returns the owner's now-finished disk records.
+func (m *Manager) reclaimOrPrune(owner string) (shared []persistedTask, landed bool) {
+	unlockPath := lockSubagentPath(m.statePath())
+	defer unlockPath()
+	lock, err := filelock.Acquire(context.Background(), m.statePath())
+	if err != nil {
+		log.Printf("subagent: reclaiming owner %s: %v (lock file kept)", owner, err)
+		return nil, false
+	}
+	defer lock.Release()
+	fresh, err := readDiskState(m.statePath())
+	if err != nil {
+		log.Printf("subagent: reclaiming owner %s: %v (lock file kept, file untouched)", owner, err)
+		return nil, false
+	}
+	changed := false
+	for i, pt := range fresh.Tasks {
+		if pt.OwnerID != owner {
+			continue
+		}
+		if pt.Status == StatusRunning || pt.Status == StatusPending {
+			pt.Status = StatusFailed
+			pt.Output = ""
+			pt.Err = lostOnRestartErr
+			pt.Tokens = 0
+			pt.UsageSettled = false
+			pt.FinishedAt = pt.StartedAt
+			pt.Duration = 0
+			fresh.Tasks[i] = pt
+			changed = true
+		}
+		shared = append(shared, fresh.Tasks[i])
+	}
+	if _, ok := fresh.AppliedSeq[owner]; ok {
+		delete(fresh.AppliedSeq, owner)
+		changed = true
+	}
+	if _, ok := fresh.LastDrain[owner]; ok {
+		delete(fresh.LastDrain, owner)
+		changed = true
+	}
+	if !changed {
+		return shared, true
+	}
+	capPersistedTasks(&fresh)
+	fresh.Version = persistedStateVersion
+	fresh.SavedAt = time.Now()
+	landedWrite, err := writePersistedState(m.storeDir, fresh)
+	if err != nil && !landedWrite {
+		log.Printf("subagent: reclaiming owner %s: %v (lock file kept for next construction)", owner, err)
+		return nil, false
+	}
+	if err != nil {
+		log.Printf("subagent: reclaim write for owner %s landed but dir fsync failed: %v", owner, err)
+	}
+	return shared, true
+}
+
+// adoptReclaimed turns local view-only entries for a reclaimed
+// owner's records into shared finished entries refreshed from
+// the landed disk records: the record is finished state now, so
+// forget/evict/mark follow the shared-record rules.
+func (m *Manager) adoptReclaimed(shared []persistedTask) {
+	if len(shared) == 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, pt := range shared {
+		e, ok := m.entries[pt.ID]
+		if !ok || !e.nonOwned || e.ownerID != pt.OwnerID {
+			continue
+		}
+		e.nonOwned = false
+		e.status = pt.Status
+		e.charged = e.charged || pt.Charged
+		e.fetched = e.fetched || pt.Fetched
+		var resErr error
+		if pt.Err != "" {
+			resErr = errors.New(pt.Err)
+		}
+		e.result = Result{
+			TaskID:       pt.ID,
+			Output:       pt.Output,
+			Err:          resErr,
+			Usage:        Usage{Tokens: pt.Tokens},
+			UsageSettled: pt.UsageSettled,
+			Duration:     pt.Duration,
+			FinishedAt:   pt.FinishedAt,
+		}
+	}
+}
+
+// shutdownOwnerLockLocked is clean-shutdown removal (locks 8b),
+// called with m.mu held after the final pending-queue attempt:
+// if the queue is empty and no running records of this owner
+// remain on disk, persist the self-prune (own applied_seq /
+// last_drain removed; nothing to remove = no write) and unlink
+// the owner lock file while holding its flock only if that
+// lands. Otherwise keep the file and just close the fd — the
+// next construction reclaims/prunes with proof, as for a crash.
+func (m *Manager) shutdownOwnerLockLocked() {
+	if m.ownerLock == nil {
+		return
+	}
+	f, path := m.ownerLock, m.ownerLockPath
+	m.ownerLock = nil
+	defer f.Close()
+	if !m.persistenceEnabled() || len(m.pendingOps) > 0 {
+		if len(m.pendingOps) > 0 {
+			log.Printf("subagent: shutdown with %d persist op(s) pending; owner lock file kept for reclaim", len(m.pendingOps))
+		}
+		return
+	}
+	if !m.pruneSelfLocked() {
+		return
+	}
+	if samePathInode(path, f) {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			log.Printf("subagent: unlinking owner lock %s at shutdown: %v (next construction prunes it)", path, err)
+		}
+	}
+}
+
+// pruneSelfLocked persists the clean-shutdown self-prune under
+// the store flock and reports whether the owner lock file may
+// be unlinked: false when own running records remain on disk,
+// the state is corrupt/unreadable, or the prune write did not
+// land. Callers must hold m.mu.
+func (m *Manager) pruneSelfLocked() bool {
+	unlockPath := lockSubagentPath(m.statePath())
+	defer unlockPath()
+	lock, err := filelock.Acquire(context.Background(), m.statePath())
+	if err != nil {
+		log.Printf("subagent: shutdown self-prune: %v (owner lock file kept)", err)
+		return false
+	}
+	defer lock.Release()
+	fresh, err := readDiskState(m.statePath())
+	if err != nil {
+		log.Printf("subagent: shutdown self-prune: %v (owner lock file kept, file untouched)", err)
+		return false
+	}
+	for _, pt := range fresh.Tasks {
+		if pt.OwnerID == m.ownerID && (pt.Status == StatusRunning || pt.Status == StatusPending) {
+			log.Printf("subagent: shutdown with own running task %s still on disk; owner lock file kept for reclaim", pt.ID)
+			return false
+		}
+	}
+	changed := false
+	if _, ok := fresh.AppliedSeq[m.ownerID]; ok {
+		delete(fresh.AppliedSeq, m.ownerID)
+		changed = true
+	}
+	if _, ok := fresh.LastDrain[m.ownerID]; ok {
+		delete(fresh.LastDrain, m.ownerID)
+		changed = true
+	}
+	if !changed {
+		return true
+	}
+	capPersistedTasks(&fresh)
+	fresh.Version = persistedStateVersion
+	fresh.SavedAt = time.Now()
+	landed, err := writePersistedState(m.storeDir, fresh)
+	if err != nil && !landed {
+		log.Printf("subagent: shutdown self-prune: %v (owner lock file kept for next construction)", err)
+		return false
+	}
+	if err != nil {
+		log.Printf("subagent: shutdown self-prune landed but dir fsync failed: %v", err)
+	}
+	return true
 }
 
 // statePath is the state file's path.
@@ -357,7 +667,7 @@ func (m *Manager) loadPersistedState() {
 			entry.status = StatusFailed
 			entry.result = Result{
 				TaskID:       pt.ID,
-				Err:          errors.New("subagent: task was running when the daemon stopped; result lost on restart"),
+				Err:          errors.New(lostOnRestartErr),
 				UsageSettled: false,
 				Duration:     0,
 				FinishedAt:   pt.StartedAt,

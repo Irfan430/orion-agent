@@ -209,9 +209,11 @@ type Manager struct {
 	// persist attempt drains them under m.mu → per-path mu →
 	// store flock (bounded 10s), rebasing onto fresh disk state.
 	// ownerID/ownerLock are this Manager's verified owner stamp
-	// and its held lock fd (closed at Shutdown; unlink/prune is
-	// slice 8b). persistDisabled is set at construction when no
-	// verified owner lock could be created: in-memory only,
+	// and its held lock fd (locks 8b: Shutdown self-prunes and
+	// unlinks it only if landed, else the next construction
+	// reclaims with flock death proof). persistDisabled is set
+	// at construction when no verified owner lock could be
+	// created: in-memory only,
 	// spawns unstamped. unresolvedDrainSeq is the seq of an
 	// ambiguous-landed drain awaiting caller-retry resolution
 	// (0 = none).
@@ -1027,13 +1029,12 @@ func (m *Manager) Shutdown() {
 		// is shut down either way, so no new work can start.
 	}
 	// Final pending-op retry (locks 8a save-failure rule), then
-	// close the owner lock fd. The lock FILE stays (unlink/prune
-	// is slice 8b); Shutdown never executes a drain.
+	// clean-shutdown owner-lock removal (locks 8b): self-prune
+	// + unlink only if landed and no own running records remain,
+	// else the file stays for the next construction's reclaim.
+	// Shutdown never executes a drain.
 	m.mu.Lock()
 	_ = m.attemptPersistLocked()
-	if m.ownerLock != nil {
-		_ = m.ownerLock.Close()
-		m.ownerLock = nil
-	}
+	m.shutdownOwnerLockLocked()
 	m.mu.Unlock()
 }
