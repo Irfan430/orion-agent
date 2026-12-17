@@ -39,7 +39,7 @@ internal/core    Agent loop: system prompt + recent memory -> provider
                final turn, memory recording, graceful shutdown.
                Also: compaction, recall v2, skill activation, hooks
                wiring, cost attribution. Tool deferral: only the
-               12 core tools are sent per call; the rest are hidden
+               11 core tools are sent per call; the rest are hidden
                until tool_search reveals them for the session.
 internal/cost    USD cost estimates: versioned price table
                (v2026-11-19, effective 2026-11-19; original rates

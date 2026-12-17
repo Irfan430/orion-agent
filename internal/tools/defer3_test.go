@@ -38,11 +38,11 @@ func TestDefer3CoreExcludesDeferredIncludes(t *testing.T) {
 			t.Fatalf("IsCoreTool(%q) = true, want false", name)
 		}
 	}
-	if len(core) != 12 {
-		t.Fatalf("core set = %d tools, want 12 (15 - 3 deferred)", len(core))
+	if len(core) != 11 {
+		t.Fatalf("core set = %d tools, want 11 (15 - 3 deferred - grep r212)", len(core))
 	}
-	if len(deferred) != 33 {
-		t.Fatalf("deferred set = %d tools, want 33 (23 + 3 + self_setup + launch + 5 location)", len(deferred))
+	if len(deferred) != 34 {
+		t.Fatalf("deferred set = %d tools, want 34 (23 + 3 + self_setup + launch + 5 location + grep r212)", len(deferred))
 	}
 }
 

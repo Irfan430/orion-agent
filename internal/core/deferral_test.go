@@ -50,19 +50,19 @@ func TestToolDefinitionsDefersByDefault(t *testing.T) {
 	a := deferralTestAgent(t)
 	got := defNameSet(a.toolDefinitions())
 	// Core tools are offered on every call.
-	for _, name := range []string{"web_search", "web_fetch", "file_read", "shell_exec", "skill", "tool_search", "calculator", "grep"} {
+	for _, name := range []string{"web_search", "web_fetch", "file_read", "shell_exec", "skill", "tool_search", "calculator"} {
 		if !got[name] {
 			t.Fatalf("toolDefinitions() missing core tool %q", name)
 		}
 	}
 	// Deferred tools are hidden until revealed.
-	for _, name := range []string{"ask_user_question", "glob", "process_list", "input", "ground", "screenshot", "cron_schedule", "cron_list", "task_create", "todo_write", "enter_plan_mode"} {
+	for _, name := range []string{"ask_user_question", "glob", "grep", "process_list", "input", "ground", "screenshot", "cron_schedule", "cron_list", "task_create", "todo_write", "enter_plan_mode"} {
 		if got[name] {
 			t.Fatalf("toolDefinitions() must not offer deferred tool %q before it is revealed", name)
 		}
 	}
-	if len(got) != 12 {
-		t.Fatalf("toolDefinitions() = %d tools, want 12 (core set)", len(got))
+	if len(got) != 11 {
+		t.Fatalf("toolDefinitions() = %d tools, want 11 (core set)", len(got))
 	}
 }
 
@@ -219,8 +219,8 @@ func TestResetRevealedToolsStartsCleanSession(t *testing.T) {
 	if names := a.RevealedTools(); len(names) != 0 {
 		t.Fatalf("after reset RevealedTools = %v, want empty", names)
 	}
-	if got := defNameSet(a.toolDefinitions()); got["cron_list"] || len(got) != 12 {
-		t.Fatalf("after reset toolDefinitions = %d tools (cron_list=%v), want the 12 core only", len(got), got["cron_list"])
+	if got := defNameSet(a.toolDefinitions()); got["cron_list"] || len(got) != 11 {
+		t.Fatalf("after reset toolDefinitions = %d tools (cron_list=%v), want the 11 core only", len(got), got["cron_list"])
 	}
 }
 

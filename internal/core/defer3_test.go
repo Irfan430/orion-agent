@@ -22,8 +22,8 @@ func TestDefer3RevealMakesCallable(t *testing.T) {
 			t.Fatalf("toolDefinitions() must not offer deferred tool %q before reveal", name)
 		}
 	}
-	if len(got) != 12 {
-		t.Fatalf("toolDefinitions() = %d tools, want 12 (core set after defer-3)", len(got))
+	if len(got) != 11 {
+		t.Fatalf("toolDefinitions() = %d tools, want 11 (core set after defer-3 + grep r212)", len(got))
 	}
 
 	for _, name := range names {

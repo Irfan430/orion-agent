@@ -1,7 +1,7 @@
 # Token measurement: Dhaka weather question (2026-12-11)
 
 > **Historical measurement (2026-12-11) — figures below are as
-> measured then and are NOT current.** Core tools are now 12,
+> measured then and are NOT current.** Core tools are now 11,
 > classified tools 45; see ARCHITECTURE.md and
 > `internal/tools/tool_search.go`. Do not cite the token figures
 > below as current costs.
