@@ -7,6 +7,7 @@ package tools
 import (
 	"context"
 	"errors"
+	"math"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -30,6 +31,9 @@ func TestSpawnCapMath(t *testing.T) {
 		{2048, 512, 2048, 0, true}, // baseline >= ceiling refuses
 		{3000, 512, 2048, 0, true},
 		{10, 8, 2048, 18, false},
+		// P3-1 (r207): overflow must clamp, never wrap negative.
+		{100, math.MaxInt, 2048, 2048, false},
+		{100, math.MaxInt, math.MaxInt, math.MaxInt, false},
 	}
 	for _, c := range cases {
 		cap, refuse := computeSpawnCap(c.baseline, c.budget, c.ceiling)
@@ -274,5 +278,86 @@ func TestCodeExecSpawnCeilingRefuses(t *testing.T) {
 	}))
 	if err == nil || !strings.Contains(err.Error(), "ceiling") {
 		t.Fatalf("Execute err = %v, want ceiling refusal", err)
+	}
+}
+
+// P2 (r207): the degraded warning must ride the error return on
+// timeout/cancel paths, not only the completed-run result — a
+// degraded run that times out is the fork-bomb-shaped case.
+func TestShellExecSpawnDegradedWarningOnTimeoutAndCancel(t *testing.T) {
+	tool := &shellExecTool{spawn: fakeLimiter(10, nil, "", errors.New("prlimit not found"))}
+	_, err := tool.Execute(context.Background(), mustJSON(t, map[string]any{
+		"command": "sleep 3", "timeout_seconds": 1,
+	}))
+	if err == nil || !strings.Contains(err.Error(), "timed out") ||
+		!strings.Contains(err.Error(), "[warning:") || !strings.Contains(err.Error(), "prlimit") {
+		t.Fatalf("timeout err = %v, want timeout carrying degraded prlimit warning", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		cancel()
+	}()
+	_, err = tool.Execute(ctx, mustJSON(t, map[string]any{"command": "sleep 3"}))
+	if err == nil || !strings.Contains(err.Error(), "cancelled") ||
+		!strings.Contains(err.Error(), "[warning:") || !strings.Contains(err.Error(), "prlimit") {
+		t.Fatalf("cancel err = %v, want cancel carrying degraded prlimit warning", err)
+	}
+}
+
+func TestCodeExecSpawnDegradedWarningOnTimeout(t *testing.T) {
+	if !sandbox.Available() {
+		t.Skipf("sandbox unavailable: %v", sandbox.AvailabilityError())
+	}
+	root := filepath.Join(t.TempDir(), "root")
+	tool := &codeExecTool{
+		sandboxCfg: sandbox.Config{Root: root, AllowWithoutSeccomp: true},
+		spawn:      fakeLimiter(10, nil, "", errors.New("prlimit not found")),
+	}
+	_, err := tool.Execute(context.Background(), mustJSON(t, map[string]any{
+		"language": "python", "code": "import time; time.sleep(3)", "timeout_seconds": 1,
+	}))
+	if err == nil || !strings.Contains(err.Error(), "timed out") ||
+		!strings.Contains(err.Error(), "[warning:") || !strings.Contains(err.Error(), "prlimit") {
+		t.Fatalf("timeout err = %v, want timeout carrying degraded prlimit warning", err)
+	}
+}
+
+// P3-1 (r207): absurd budget/ceiling refuses cleanly in Validate
+// and in apply (config can reach apply without Validate).
+func TestSpawnLimitConfigUpperBoundRefuses(t *testing.T) {
+	if err := (sandbox.Config{SpawnTaskBudget: 1 << 20}).Validate(); err != nil {
+		t.Errorf("budget at max Validate = %v, want ok", err)
+	}
+	if err := (sandbox.Config{SpawnTaskBudget: 1<<20 + 1}).Validate(); err == nil {
+		t.Errorf("budget above max Validate = nil, want refusal")
+	}
+	if err := (sandbox.Config{SpawnTaskCeiling: math.MaxInt}).Validate(); err == nil {
+		t.Errorf("ceiling MaxInt Validate = nil, want refusal")
+	}
+	lim := fakeLimiter(0, nil, "/usr/bin/prlimit", nil)
+	lim.cfg.budget = math.MaxInt
+	cmd := exec.Command("/bin/sh", "-c", "echo hi")
+	if _, err := lim.apply(cmd, "shell_exec"); err == nil || cmd.Path != "/bin/sh" {
+		t.Errorf("huge budget apply err=%v path=%q, want refusal unwrapped", err, cmd.Path)
+	}
+}
+
+// P3-2 (r207): hard-limit clamp at/below baseline must warn —
+// every fork EAGAINs and the result must say why.
+func TestSpawnLimitHardClampBelowBaselineWarns(t *testing.T) {
+	lim := fakeLimiter(1000, nil, "/usr/bin/prlimit", nil)
+	lim.hardLimit = func() (int, error) { return 100, nil }
+	cmd := exec.Command("/bin/sh", "-c", "echo hi")
+	warn, err := lim.apply(cmd, "shell_exec")
+	if err != nil {
+		t.Fatalf("apply err = %v, want wrap+warn", err)
+	}
+	if cmd.Args[1] != "--nproc=100:100" {
+		t.Errorf("wrapped args = %q, want --nproc=100:100", cmd.Args)
+	}
+	if !strings.Contains(warn, "hard") || !strings.Contains(warn, "100") ||
+		!strings.Contains(warn, "1000") {
+		t.Errorf("warn = %q, want hard-clamp warning naming hard limit and baseline", warn)
 	}
 }

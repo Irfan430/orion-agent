@@ -389,11 +389,14 @@ var systemRoots = []string{
 // Validate rejects a sandbox root that is unsafe or unusable. An
 // empty Root is allowed (it means "use the default" via Resolve).
 func (c Config) Validate() error {
-	if c.SpawnTaskBudget < 0 {
-		return fmt.Errorf("sandbox: spawn_task_budget %d must not be negative (0 means the default)", c.SpawnTaskBudget)
+	// Upper bound mirrors maxSpawnTaskConfig in
+	// internal/tools/spawnlimit.go (P3-1 r207): absurd values
+	// refuse cleanly here instead of overflowing cap math.
+	if c.SpawnTaskBudget < 0 || c.SpawnTaskBudget > 1<<20 {
+		return fmt.Errorf("sandbox: spawn_task_budget %d must be between 0 and %d (0 means the default)", c.SpawnTaskBudget, 1<<20)
 	}
-	if c.SpawnTaskCeiling < 0 {
-		return fmt.Errorf("sandbox: spawn_task_ceiling %d must not be negative (0 means the default)", c.SpawnTaskCeiling)
+	if c.SpawnTaskCeiling < 0 || c.SpawnTaskCeiling > 1<<20 {
+		return fmt.Errorf("sandbox: spawn_task_ceiling %d must be between 0 and %d (0 means the default)", c.SpawnTaskCeiling, 1<<20)
 	}
 	root := strings.TrimSpace(c.Root)
 	if root == "" {

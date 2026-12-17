@@ -578,11 +578,13 @@ func (t *shellExecTool) Execute(ctx context.Context, args json.RawMessage) (stri
 	}
 
 	// Timeout takes precedence over a plain non-zero exit.
+	// Error returns carry the run warnings (P2 r207): a degraded
+	// run that times out must still disclose it in the result.
 	if timeoutCtx.Err() == context.DeadlineExceeded {
-		return "", &ToolError{Tool: t.Name(), Kind: "timeout", Err: fmt.Errorf("command timed out after %d seconds", timeout)}
+		return "", &ToolError{Tool: t.Name(), Kind: "timeout", Err: withRunWarnings(fmt.Errorf("command timed out after %d seconds", timeout), sandboxWarn, spawnWarn)}
 	}
 	if ctx.Err() != nil {
-		return "", &ToolError{Tool: t.Name(), Kind: "timeout", Err: fmt.Errorf("context cancelled during execution: %w", ctx.Err())}
+		return "", &ToolError{Tool: t.Name(), Kind: "timeout", Err: withRunWarnings(fmt.Errorf("context cancelled during execution: %w", ctx.Err()), sandboxWarn, spawnWarn)}
 	}
 
 	exitCode := 0
@@ -590,7 +592,7 @@ func (t *shellExecTool) Execute(ctx context.Context, args json.RawMessage) (stri
 		if exitErr, ok := err.(*exec.ExitError); ok {
 			exitCode = exitErr.ExitCode()
 		} else {
-			return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: fmt.Errorf("failed to run command: %w", err)}
+			return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: withRunWarnings(fmt.Errorf("failed to run command: %w", err), sandboxWarn, spawnWarn)}
 		}
 	}
 

@@ -56,6 +56,12 @@ const (
 	// maxConcurrentSpawnLimited bounds concurrent
 	// resource-limited spawns across shell_exec+code_exec.
 	maxConcurrentSpawnLimited = 4
+	// maxSpawnTaskConfig bounds operator budget/ceiling values
+	// (P3-1 r207): absurd values refuse cleanly instead of
+	// overflowing the cap math. Mirrors the bound in
+	// sandbox.Config.Validate; apply re-checks because config
+	// can reach it without Validate.
+	maxSpawnTaskConfig = 1 << 20
 )
 
 // globalSpawnSem is the shared concurrency semaphore. One
@@ -90,15 +96,30 @@ func resolveSpawnLimitConfig(cfg sandbox.Config) spawnLimitConfig {
 
 // computeSpawnCap is the pinned cap math: min(baseline+budget,
 // ceiling), refusing when baseline already reaches the ceiling.
+// Overflow-safe (P3-1 r207): clamp against the ceiling before
+// adding, so a huge budget can never wrap the cap negative.
 func computeSpawnCap(baseline, budget, ceiling int) (cap int, refuse bool) {
-	if baseline >= ceiling {
+	if budget < 0 || baseline >= ceiling {
 		return 0, true
 	}
-	cap = baseline + budget
-	if cap > ceiling {
-		cap = ceiling
+	if budget >= ceiling-baseline {
+		return ceiling, false
 	}
-	return cap, false
+	return baseline + budget, false
+}
+
+// withRunWarnings carries run warnings (spawn-limit degraded,
+// sandbox fallback) into an error return (P2 r207): the warning
+// must reach the result on timeout/cancel/execution paths too,
+// not only on the completed-run path. Empty warnings are
+// skipped; the error chain is preserved.
+func withRunWarnings(err error, warns ...string) error {
+	for _, warn := range warns {
+		if warn != "" {
+			err = fmt.Errorf("%w\n[warning: %s]", err, warn)
+		}
+	}
+	return err
 }
 
 // procTaskInfo is one process row for baseline counting: the
@@ -244,8 +265,9 @@ func (l *spawnLimiter) apply(cmd *exec.Cmd, tool string) (string, error) {
 	if l.cfg.disabled {
 		return "", nil
 	}
-	if l.cfg.budget < 0 || l.cfg.ceiling < 0 {
-		return "", fmt.Errorf("spawn task limit misconfigured (budget %d, ceiling %d): refusing to run; fix sandbox.spawn_task_budget/spawn_task_ceiling (0 means default)", l.cfg.budget, l.cfg.ceiling)
+	if l.cfg.budget < 0 || l.cfg.ceiling < 0 ||
+		l.cfg.budget > maxSpawnTaskConfig || l.cfg.ceiling > maxSpawnTaskConfig {
+		return "", fmt.Errorf("spawn task limit misconfigured (budget %d, ceiling %d): refusing to run; fix sandbox.spawn_task_budget/spawn_task_ceiling (0 means default, max %d)", l.cfg.budget, l.cfg.ceiling, maxSpawnTaskConfig)
 	}
 	baseline, err := l.baseline()
 	if err != nil {
@@ -261,6 +283,7 @@ func (l *spawnLimiter) apply(cmd *exec.Cmd, tool string) (string, error) {
 	if err != nil {
 		return l.degraded(tool, err), nil
 	}
+	warn := ""
 	if l.hardLimit != nil {
 		hard, err := l.hardLimit()
 		if err != nil {
@@ -268,6 +291,12 @@ func (l *spawnLimiter) apply(cmd *exec.Cmd, tool string) (string, error) {
 		}
 		if hard > 0 && cap > hard {
 			cap = hard
+			if cap <= baseline {
+				// P3-2 (r207): clamp at/below baseline means
+				// every fork EAGAINs; say why in the result.
+				warn = fmt.Sprintf("spawn task limit cap clamped to the daemon hard RLIMIT_NPROC %d, at or below the current baseline %d tasks for this UID; new forks may fail with EAGAIN until the task count drops or the hard limit is raised", hard, baseline)
+				log.Printf("orion: %s: %s", tool, warn)
+			}
 		}
 	}
 	if os.Geteuid() == 0 {
@@ -276,7 +305,7 @@ func (l *spawnLimiter) apply(cmd *exec.Cmd, tool string) (string, error) {
 		})
 	}
 	wrapSpawnLimit(cmd, prlimit, cap)
-	return "", nil
+	return warn, nil
 }
 
 // degraded formats the warn+continue warning: result-visible

@@ -269,18 +269,19 @@ func (t *codeExecTool) Execute(ctx context.Context, args json.RawMessage) (strin
 
 	err = cmd.Run()
 
+	// Error returns carry spawnWarn (P2 r207), same as shell_exec.
 	if timeoutCtx.Err() == context.DeadlineExceeded {
-		return "", &ToolError{Tool: t.Name(), Kind: "timeout", Err: fmt.Errorf("code timed out after %d seconds", timeout)}
+		return "", &ToolError{Tool: t.Name(), Kind: "timeout", Err: withRunWarnings(fmt.Errorf("code timed out after %d seconds", timeout), spawnWarn)}
 	}
 	if ctx.Err() != nil {
-		return "", &ToolError{Tool: t.Name(), Kind: "timeout", Err: fmt.Errorf("context cancelled during execution: %w", ctx.Err())}
+		return "", &ToolError{Tool: t.Name(), Kind: "timeout", Err: withRunWarnings(fmt.Errorf("context cancelled during execution: %w", ctx.Err()), spawnWarn)}
 	}
 	exitCode := 0
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
 			exitCode = exitErr.ExitCode()
 		} else {
-			return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: fmt.Errorf("failed to run code: %w", err)}
+			return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: withRunWarnings(fmt.Errorf("failed to run code: %w", err), spawnWarn)}
 		}
 	}
 
