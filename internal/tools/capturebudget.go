@@ -27,24 +27,56 @@
 // Exactly one registry in a process should own a given budget;
 // DefaultRegistryWithDeps enforces the wiring (a nil budget in
 // ToolDeps becomes a fresh budget owned by that registry).
+//
+// Full access (P0-8, round 216): full = main user, so the shared
+// budget lifts 10x in full mode (150/turn, 1200/hour — see
+// captureLimits). The bound stays finite and fail-closed, the
+// P0-5 catastrophic-only pattern: a multi-step desktop task fits
+// in one turn (~3 shared calls per step, so 150 ≈ 50 steps),
+// while a runaway loop still stops. Default, zero and bogus
+// modes keep 15/120 byte-for-byte. Named exceptions that stay in
+// BOTH modes: the sensitive-window refusal and the ydotool +
+// KWin/Plasma platform dependence (computeruse.go header,
+// SECURITY.md access-mode section), the 1 s per-tool
+// min-interval, and computer-use off in unattended turns.
 package tools
 
 import (
 	"errors"
 	"sync"
 	"time"
+
+	"github.com/irfan/orion/internal/accessmode"
 )
 
 // captureMaxPerTurn / captureMaxPerHour are the shared
-// computer-use budget (plan §4.1's 15/turn, 120/hour — the
-// numbers are unchanged, the counting is now shared instead of
-// once per tool). The per-tool constants (groundMaxPerTurn,
-// screenshotMaxPerTurn, inputMaxPerTurn, ...) alias these so the
-// limits cannot drift apart between tools.
+// computer-use budget in default access mode (plan §4.1's
+// 15/turn, 120/hour — the numbers are unchanged, the counting is
+// shared instead of once per tool). The per-tool constants
+// (groundMaxPerTurn, screenshotMaxPerTurn, inputMaxPerTurn, ...)
+// alias these so the limits cannot drift apart between tools.
+// captureMaxPerTurnFull / captureMaxPerHourFull are the full-mode
+// lift (P0-8): 10x, still a hard bound — 1200/hour is one call
+// per 3 s sustained, so only a genuine runaway loop reaches it.
 const (
-	captureMaxPerTurn = 15
-	captureMaxPerHour = 120
+	captureMaxPerTurn     = 15
+	captureMaxPerHour     = 120
+	captureMaxPerTurnFull = 150
+	captureMaxPerHourFull = 1200
 )
+
+// captureLimits is the single place access mode becomes budget
+// numbers: every charge site (ground, screenshot, input, and
+// input's screenshot-diff capture) passes these to Charge and
+// interpolates the same numbers into its refusal, so the error
+// always states the actual limit for the mode. Only an explicit
+// full mode lifts; zero/default/bogus fail closed to 15/120.
+func captureLimits(mode accessmode.Mode) (maxPerTurn, maxPerHour int) {
+	if mode.Full() {
+		return captureMaxPerTurnFull, captureMaxPerHourFull
+	}
+	return captureMaxPerTurn, captureMaxPerHour
+}
 
 // errCaptureBudgetTurn / errCaptureBudgetHour are the Charge
 // refusals. They are internal signals: each tool wraps them in

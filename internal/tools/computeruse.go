@@ -36,6 +36,19 @@
 //     reports "partial", never a false "ok"; Plasma/unknown
 //     Wayland fails closed when KWin enumeration fails — on
 //     the input action paths too, not only capture (round 5).
+//
+// Full access (P0-8, round 216) lifts the shared desktop budget
+// (15/turn + 120/hour default -> 150/turn + 1200/hour full,
+// capturebudget.go) and the grounding TTL (60 s -> 10 min,
+// ground.go). Two named exceptions stay in BOTH modes:
+// (1) the sensitive-window refusal above — full is main-user for
+// acting, but captured screen content leaves the machine to the
+// model provider, so credential/bank/OTP screens are never
+// captured or acted on, whoever asks; (2) the platform
+// dependence — input needs ydotoold, and Plasma/unknown Wayland
+// needs KWin enumeration or fails closed. The 1 s per-tool
+// min-interval and computer-use off in unattended turns also
+// stay in both modes. See SECURITY.md, access-mode section.
 package tools
 
 import (

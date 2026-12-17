@@ -194,8 +194,10 @@ func init() {
 
 // Input limits (M1 screenshot discipline + M3 move bounds). The
 // per-turn/hour numbers alias the shared capture budget's
-// (F-A23W2-14): one limit across ground + screenshot + input,
-// not one per tool. The min interval stays per tool instance.
+// default-mode numbers (F-A23W2-14; full lifts via
+// captureLimits, P0-8): one limit across ground + screenshot +
+// input, not one per tool. The min interval stays per tool
+// instance in both modes.
 const (
 	inputMinInterval       = time.Second
 	inputMaxPerTurn        = captureMaxPerTurn
@@ -427,9 +429,12 @@ type inputTool struct {
 	budget      *CaptureBudget
 	budgetOwner bool
 	// mode is the shared owner access mode (slice 213),
-	// plumbed to this tool and its embedded ground/shot.
-	// No behaviour change this slice: the sensitive-window
-	// refusal and capture budget stay in both modes.
+	// plumbed to this tool and its embedded ground/shot. P0-8
+	// (round 216): full lifts this tool's shared-budget limits
+	// (captureLimits, incl. the screenshot-diff capture) and
+	// the grounding TTL it validates against; the
+	// sensitive-window refusal stays in both modes (named
+	// exception, computeruse.go).
 	mode accessmode.Mode
 	// screenW/H is the virtual screen size from the KWin oracle,
 	// cached on first sight (0 = unknown yet), with the time it
@@ -530,7 +535,7 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 func (t *inputTool) Name() string { return "input" }
 
 func (t *inputTool) Description() string {
-	return "Act on the desktop: move the cursor, click, scroll, drag, type text or press a single key (ydotool). move takes absolute {x, y} and corrects itself against the compositor's cursor position until it lands within a few pixels or gives up honestly; click takes {button, clicks} plus either {x, y} or {snapshot_id, element_id} from a ground call (the snapshot form is preferred — it clicks a grounded element, never a guessed coordinate; a coordinate click needs a grounding from the last 60 s, or it is refused — ground first); type takes printable {text} (no control characters — Tab/Return only via key); scroll takes {delta_x, delta_y} wheel notches (positive delta_y = down, at most 20 per axis) plus a target like click ({x, y} with a fresh grounding, or {snapshot_id, element_id}); drag takes a from and a to (each {from_x, from_y}/{to_x, to_y} with a fresh grounding, or snapshot element ids), optional {button, steps (1–50), duration_ms (0–5000)}; a failed drag is cancelled (return + Escape) before release; key takes one allowlisted key (Return, Escape, Tab, BackSpace, Delete, Home, End, PageUp, PageDown, arrows, Space, F1–F12) or one chord of up to 3 modifiers (ctrl/alt/shift/super) plus such a key, a letter, or a digit (e.g. ctrl+c, ctrl+shift+t, alt+tab); session/lock/close/terminal/launcher/move-resize chords (ctrl+alt+delete, super+l, alt+f4, alt+f2, super+digit) are denied. Gated (destructive): click/scroll/drag/type/key can activate, close or submit things. Refuses on sensitive windows (password manager / bank / payment / one-time-code), in unattended (cron) turns, when the ydotool daemon is not running, and on Plasma/unknown Wayland when the KWin window list cannot verify the screen."
+	return "Act on the desktop: move the cursor, click, scroll, drag, type text or press a single key (ydotool). move takes absolute {x, y} and corrects itself against the compositor's cursor position until it lands within a few pixels or gives up honestly; click takes {button, clicks} plus either {x, y} or {snapshot_id, element_id} from a ground call (the snapshot form is preferred — it clicks a grounded element, never a guessed coordinate; a coordinate click needs a grounding from the last 60 s (10 min in full access), or it is refused — ground first); type takes printable {text} (no control characters — Tab/Return only via key); scroll takes {delta_x, delta_y} wheel notches (positive delta_y = down, at most 20 per axis) plus a target like click ({x, y} with a fresh grounding, or {snapshot_id, element_id}); drag takes a from and a to (each {from_x, from_y}/{to_x, to_y} with a fresh grounding, or snapshot element ids), optional {button, steps (1–50), duration_ms (0–5000)}; a failed drag is cancelled (return + Escape) before release; key takes one allowlisted key (Return, Escape, Tab, BackSpace, Delete, Home, End, PageUp, PageDown, arrows, Space, F1–F12) or one chord of up to 3 modifiers (ctrl/alt/shift/super) plus such a key, a letter, or a digit (e.g. ctrl+c, ctrl+shift+t, alt+tab); session/lock/close/terminal/launcher/move-resize chords (ctrl+alt+delete, super+l, alt+f4, alt+f2, super+digit) are denied. Gated (destructive): click/scroll/drag/type/key can activate, close or submit things. Refuses on sensitive windows (password manager / bank / payment / one-time-code), in unattended (cron) turns, when the ydotool daemon is not running, and on Plasma/unknown Wayland when the KWin window list cannot verify the screen."
 }
 
 func (t *inputTool) Definition() model.ToolDefinition {
@@ -541,21 +546,21 @@ func (t *inputTool) Definition() model.ToolDefinition {
 			"type": "object",
 			"properties": map[string]any{
 				"op":             map[string]any{"type": "string", "enum": []string{"move", "click", "type", "key", "scroll", "drag"}, "description": "Which input action to perform."},
-				"x":              map[string]any{"type": "integer", "description": "Target x in screen pixels (move, or click by coordinates — a coordinate click needs a grounding from the last 60 s)."},
-				"y":              map[string]any{"type": "integer", "description": "Target y in screen pixels (move, or click by coordinates — a coordinate click needs a grounding from the last 60 s)."},
+				"x":              map[string]any{"type": "integer", "description": "Target x in screen pixels (move, or click by coordinates — a coordinate click needs a grounding from the last 60 s, 10 min in full access)."},
+				"y":              map[string]any{"type": "integer", "description": "Target y in screen pixels (move, or click by coordinates — a coordinate click needs a grounding from the last 60 s, 10 min in full access)."},
 				"button":         map[string]any{"type": "string", "enum": []string{"left", "right", "middle"}, "description": "Click button (default left)."},
 				"clicks":         map[string]any{"type": "integer", "minimum": 1, "maximum": 2, "description": "Number of clicks: 1 (default) or 2 for a double-click."},
-				"snapshot_id":    map[string]any{"type": "string", "description": "Click by element: the snapshot_id from a ground call (with element_id). The snapshot must be the newest grounding and under 60 s old, or the click is refused — ground again."},
+				"snapshot_id":    map[string]any{"type": "string", "description": "Click by element: the snapshot_id from a ground call (with element_id). The snapshot must be the newest grounding and under 60 s old (10 min in full access), or the click is refused — ground again."},
 				"element_id":     map[string]any{"type": "integer", "description": "Click by element: the element id from that grounding's element list."},
 				"text":           map[string]any{"type": "string", "description": "Text to type (type only): printable characters, at most 1000 runes, no control characters — a newline or tab in the text is refused; use key Return / Tab instead. The typed text is never echoed back in the result."},
 				"key":            map[string]any{"type": "string", "description": "Key to press (key only): one allowlisted key (Return, Escape, Tab, BackSpace, Delete, Home, End, PageUp, PageDown, Up, Down, Left, Right, Space, F1–F12) or a chord of up to 3 modifiers (ctrl/alt/shift/super) + such a key, a letter, or a digit, e.g. ctrl+c. Denied: session/lock/close/terminal/launcher/move-resize chords (ctrl+alt+delete, super+l, alt+f4, alt+f2, super+digit). No raw keycodes."},
 				"delta_x":        map[string]any{"type": "integer", "minimum": -20, "maximum": 20, "description": "Scroll only: horizontal wheel notches (positive = right). At least one of delta_x/delta_y must be non-zero."},
 				"delta_y":        map[string]any{"type": "integer", "minimum": -20, "maximum": 20, "description": "Scroll only: vertical wheel notches (positive = down, negative = up)."},
-				"from_x":         map[string]any{"type": "integer", "description": "Drag start x by coordinates (needs a grounding from the last 60 s); or use snapshot_id + element_id for the start."},
+				"from_x":         map[string]any{"type": "integer", "description": "Drag start x by coordinates (needs a grounding from the last 60 s, 10 min in full access); or use snapshot_id + element_id for the start."},
 				"from_y":         map[string]any{"type": "integer", "description": "Drag start y by coordinates."},
-				"to_x":           map[string]any{"type": "integer", "description": "Drag end x by coordinates (needs a grounding from the last 60 s); or use to_snapshot_id + to_element_id for the end."},
+				"to_x":           map[string]any{"type": "integer", "description": "Drag end x by coordinates (needs a grounding from the last 60 s, 10 min in full access); or use to_snapshot_id + to_element_id for the end."},
 				"to_y":           map[string]any{"type": "integer", "description": "Drag end y by coordinates."},
-				"to_snapshot_id": map[string]any{"type": "string", "description": "Drag end by element: snapshot_id from a ground call (with to_element_id), newest grounding under 60 s old."},
+				"to_snapshot_id": map[string]any{"type": "string", "description": "Drag end by element: snapshot_id from a ground call (with to_element_id), newest grounding under 60 s old (10 min in full access)."},
 				"to_element_id":  map[string]any{"type": "integer", "description": "Drag end by element: the element id from that grounding."},
 				"steps":          map[string]any{"type": "integer", "minimum": 1, "maximum": 50, "description": "Drag only: interpolated moves between from and to (default 10)."},
 				"duration_ms":    map[string]any{"type": "integer", "minimum": 0, "maximum": 5000, "description": "Drag only: total move time in milliseconds (default 500)."},
@@ -711,7 +716,7 @@ func (t *inputTool) ExecuteResult(ctx context.Context, args json.RawMessage) (re
 			if a.SnapshotID == "" || a.ElementID == nil {
 				return invalid("click by element needs both snapshot_id and element_id")
 			}
-			centre, err := GroundSnapshotElementCentre(ctx, a.SnapshotID, *a.ElementID)
+			centre, err := GroundSnapshotElementCentreMode(ctx, a.SnapshotID, *a.ElementID, t.mode)
 			if err != nil {
 				return invalid("cannot click element %d in snapshot %s: %v", *a.ElementID, a.SnapshotID, err)
 			}
@@ -729,7 +734,7 @@ func (t *inputTool) ExecuteResult(ctx context.Context, args json.RawMessage) (re
 			// with no TTL, supersession or eviction applying.
 			// Checked again in doClick right before the click —
 			// the sensitive check and the move take seconds.
-			if err := requireFreshGrounding(); err != nil {
+			if err := t.requireFreshGrounding(); err != nil {
 				return invalid("%v", err)
 			}
 			target = &cursorPos{X: *a.X, Y: *a.Y}
@@ -1390,7 +1395,7 @@ func (t *inputTool) doClick(ctx context.Context, button string, clicks int, snap
 		if err != nil {
 			return clickOutcome{}, err
 		}
-	} else if err := requireFreshGrounding(); err != nil {
+	} else if err := t.requireFreshGrounding(); err != nil {
 		// Coordinate click: the grounding may have gone stale
 		// during the sensitive check and the move.
 		return clickOutcome{}, err
@@ -1560,19 +1565,21 @@ func focusProvesMiss(before *focusIdentity, beforeWindows []kwinWindow, afterWin
 
 // requireFreshGrounding is the F-A23W2-8 gate for coordinate
 // clicks: a coordinate click is refused unless the newest
-// grounding is still within its 60 s TTL. The snapshot form is
-// preferred — it clicks a grounded element, never a guessed
-// coordinate — but coordinates stay available for targets the
-// grounding could not list (the W4 live click was one), as long
-// as the screen they came from is still fresh.
-func requireFreshGrounding() error { return requireFreshGroundingFor("click") }
+// grounding is still within its TTL (60 s default, 10 min full —
+// P0-8; the refusal names the actual TTL for the mode). The
+// snapshot form is preferred — it clicks a grounded element,
+// never a guessed coordinate — but coordinates stay available
+// for targets the grounding could not list (the W4 live click
+// was one), as long as the screen they came from is still fresh.
+func (t *inputTool) requireFreshGrounding() error { return t.requireFreshGroundingFor("click") }
 
 // requireFreshGroundingFor is requireFreshGrounding for the
 // other coordinate-target ops (scroll, drag): the same gate,
 // the op named in the refusal.
-func requireFreshGroundingFor(op string) error {
-	if !groundSnapshots.latestFresh(time.Now()) {
-		return fmt.Errorf("coordinate %s needs a grounding from the last %v: ground first, then %s — or %s by snapshot_id + element_id", op, groundSnapshotTTL, op, op)
+func (t *inputTool) requireFreshGroundingFor(op string) error {
+	ttl := groundSnapshotTTLFor(t.mode)
+	if !groundSnapshots.latestFreshTTL(time.Now(), ttl) {
+		return fmt.Errorf("coordinate %s needs a grounding from the last %v: ground first, then %s — or %s by snapshot_id + element_id", op, ttl, op, op)
 	}
 	return nil
 }
@@ -1621,7 +1628,7 @@ func (t *inputTool) resolvePoint(ctx context.Context, op, label, snapshotID stri
 		return nil, err
 	}
 	if snapshotID != "" {
-		centre, err := GroundSnapshotElementCentre(ctx, snapshotID, *elementID)
+		centre, err := GroundSnapshotElementCentreMode(ctx, snapshotID, *elementID, t.mode)
 		if err != nil {
 			return nil, fmt.Errorf("cannot %s %s element %d in snapshot %s: %v", op, label, *elementID, snapshotID, err)
 		}
@@ -1630,7 +1637,7 @@ func (t *inputTool) resolvePoint(ctx context.Context, op, label, snapshotID stri
 	if err := t.validatePoint(*x, *y); err != nil {
 		return nil, err
 	}
-	if err := requireFreshGroundingFor(op); err != nil {
+	if err := t.requireFreshGroundingFor(op); err != nil {
 		return nil, err
 	}
 	return &cursorPos{X: *x, Y: *y}, nil
@@ -1649,7 +1656,7 @@ func (t *inputTool) doScroll(ctx context.Context, snapshotID string, elementID *
 		if _, err := t.revalidateSnapshotElement(ctx, snapshotID, *elementID, final); err != nil {
 			return cursorPos{}, iters, err
 		}
-	} else if err := requireFreshGroundingFor("scroll"); err != nil {
+	} else if err := t.requireFreshGroundingFor("scroll"); err != nil {
 		return cursorPos{}, iters, err
 	}
 	// Fix round 5 TOCTOU: required KWin verification lost
@@ -1700,7 +1707,7 @@ func (t *inputTool) doDrag(ctx context.Context, a inputArgs, button string, step
 		}
 	}
 	if a.FromX != nil || a.ToX != nil {
-		if err := requireFreshGroundingFor("drag"); err != nil {
+		if err := t.requireFreshGroundingFor("drag"); err != nil {
 			return cursorPos{}, iters, err
 		}
 	}
@@ -1797,7 +1804,7 @@ func (t *inputTool) doDrag(ctx context.Context, a inputArgs, button string, step
 			return fail(fmt.Errorf("the drop target failed re-validation while the button was held, so the drag was not dropped there: %v", err))
 		}
 	} else if a.ToX != nil {
-		if err := requireFreshGroundingFor("drag"); err != nil {
+		if err := t.requireFreshGroundingFor("drag"); err != nil {
 			return fail(fmt.Errorf("the grounding went stale during the drag, so the drag was not dropped at the coordinate target: %v", err))
 		}
 	}
@@ -1905,7 +1912,7 @@ func segmentIntersectsRect(a, b cursorPos, x, y, w, h int) bool {
 // held focus just before the press. Capturing it here costs no
 // second walk — this is the same tree the re-check just read.
 func (t *inputTool) revalidateSnapshotElement(ctx context.Context, snapshotID string, elementID int, cursor cursorPos) (*preClickElementState, error) {
-	snap, err := groundSnapshots.lookup(snapshotID, chatIDFromContext(ctx), elementID, time.Now())
+	snap, err := groundSnapshots.lookupTTL(snapshotID, chatIDFromContext(ctx), elementID, time.Now(), groundSnapshotTTLFor(t.mode))
 	if err != nil {
 		return nil, fmt.Errorf("snapshot went stale before the click: %v (ground again)", err)
 	}
@@ -2190,7 +2197,8 @@ func focusMovedToNewWindow(before, after []kwinWindow) bool {
 // spent (the F-A23W2-18 rule: a call refused before acting
 // must not burn quota).
 func (t *inputTool) tryDiffCapture(ctx context.Context) image.Image {
-	if err := t.budget.Charge(t.now(), inputMaxPerTurn, inputMaxPerHour); err != nil {
+	maxPerTurn, maxPerHour := captureLimits(t.mode)
+	if err := t.budget.Charge(t.now(), maxPerTurn, maxPerHour); err != nil {
 		return nil
 	}
 	img, err := t.diffCaptureImage(ctx)
@@ -2921,12 +2929,12 @@ func (t *inputTool) checkSnapshotGeometry(ctx context.Context, snapshotID string
 		}
 		return current
 	}
-	err := CheckGroundSnapshotGeometry(ctx, snapshotID, *elementID, toGeometries(info.windows))
+	err := CheckGroundSnapshotGeometryMode(ctx, snapshotID, *elementID, toGeometries(info.windows), t.mode)
 	if err == nil {
 		return nil
 	}
 	if strings.Contains(err.Error(), "moved or resized") {
-		if err := CheckGroundSnapshotGeometry(ctx, snapshotID, *elementID, toGeometries(info.windowsRaw)); err == nil {
+		if err := CheckGroundSnapshotGeometryMode(ctx, snapshotID, *elementID, toGeometries(info.windowsRaw), t.mode); err == nil {
 			return nil
 		}
 	}
@@ -2935,9 +2943,10 @@ func (t *inputTool) checkSnapshotGeometry(ctx context.Context, snapshotID string
 
 // checkRateLimit enforces the min-interval (per tool instance)
 // and the per-turn + per-hour limits (the SHARED capture budget,
-// F-A23W2-14) and records the call. The budget refusal is
-// wrapped in input's own message, so the model hears the same
-// "at most 15 input calls per turn" as before.
+// F-A23W2-14; lifted in full mode, P0-8) and records the call.
+// The budget refusal is wrapped in input's own message naming
+// the actual limit for the mode ("at most 15 input calls per
+// turn" default, 150 full).
 func (t *inputTool) checkRateLimit() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -2945,11 +2954,12 @@ func (t *inputTool) checkRateLimit() error {
 	if !t.lastCall.IsZero() && now.Sub(t.lastCall) < inputMinInterval {
 		return fmt.Errorf("input rate limit: at most one input call per second (last call %v ago)", now.Sub(t.lastCall).Round(time.Millisecond))
 	}
-	if err := t.budget.Charge(now, inputMaxPerTurn, inputMaxPerHour); err != nil {
+	maxPerTurn, maxPerHour := captureLimits(t.mode)
+	if err := t.budget.Charge(now, maxPerTurn, maxPerHour); err != nil {
 		if errors.Is(err, errCaptureBudgetTurn) {
-			return fmt.Errorf("input rate limit: at most %d input calls per turn", inputMaxPerTurn)
+			return fmt.Errorf("input rate limit: at most %d input calls per turn", maxPerTurn)
 		}
-		return fmt.Errorf("input rate limit: at most %d input calls per hour", inputMaxPerHour)
+		return fmt.Errorf("input rate limit: at most %d input calls per hour", maxPerHour)
 	}
 	t.lastCall = now
 	return nil

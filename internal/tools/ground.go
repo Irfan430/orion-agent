@@ -202,7 +202,15 @@ const (
 	groundDefaultMaxElements = 30
 	groundMaxMaxElements     = 200
 	groundSnapshotTTL        = 60 * time.Second
-	groundMaxSnapshots       = 3 // mirrors M1's last-3 image eviction
+	// groundSnapshotTTLFull is the full-mode grounding TTL
+	// (P0-8, round 216): 10 min, so a multi-step full-mode turn
+	// is not forced to re-ground (burning the lifted budget)
+	// between grounding and click. Snapshot clicks still
+	// re-validate element identity and window geometry against
+	// a fresh tree right before acting; supersession and chat
+	// binding are unchanged in both modes.
+	groundSnapshotTTLFull = 10 * time.Minute
+	groundMaxSnapshots    = 3 // mirrors M1's last-3 image eviction
 	// groundSummaryMaxBytes caps the rendered snapshot JSON
 	// (token P5: snapshots are resent on every later step; a
 	// 60-element default measured ~5.7 KB live, max_elements=200
@@ -231,10 +239,25 @@ var groundTimeBudget = 30 * time.Second
 // test-shrunk budget shrinks it too.
 func groundKWinTimeout() time.Duration { return groundTimeBudget / 2 }
 
+// groundSnapshotTTLFor is the single place access mode becomes a
+// grounding TTL (P0-8): full gets groundSnapshotTTLFull, every
+// other mode (zero/default/bogus, fail closed) the historical
+// 60 s. The registry takes the TTL as a parameter because it is
+// process-wide and has no mode of its own; the input tool, which
+// holds the mode, passes it through the *Mode wrappers below.
+func groundSnapshotTTLFor(mode accessmode.Mode) time.Duration {
+	if mode.Full() {
+		return groundSnapshotTTLFull
+	}
+	return groundSnapshotTTL
+}
+
 // Ground rate limits (M1 screenshot discipline, plan §4.1).
 // The per-turn/hour numbers alias the shared capture budget's
-// (F-A23W2-14): one limit across ground + screenshot + input,
-// not one per tool. The min interval stays per tool instance.
+// default-mode numbers (F-A23W2-14; full lifts via
+// captureLimits, P0-8): one limit across ground + screenshot +
+// input, not one per tool. The min interval stays per tool
+// instance in both modes.
 const (
 	groundMinInterval = time.Second
 	groundMaxPerTurn  = captureMaxPerTurn
@@ -1249,27 +1272,44 @@ func chatIDFromContext(ctx context.Context) int64 {
 // within its TTL. A coordinate click (F-A23W2-8) is only
 // meaningful against a recent grounding: without one the model
 // is clicking a remembered number from an old screen.
+// latestFresh is latestFreshTTL at the default TTL.
 func (r *groundSnapshotRegistry) latestFresh(now time.Time) bool {
+	return r.latestFreshTTL(now, groundSnapshotTTL)
+}
+
+func (r *groundSnapshotRegistry) latestFreshTTL(now time.Time, ttl time.Duration) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if len(r.snapshots) == 0 {
 		return false
 	}
-	return now.Sub(r.snapshots[len(r.snapshots)-1].takenAt) <= groundSnapshotTTL
+	return now.Sub(r.snapshots[len(r.snapshots)-1].takenAt) <= ttl
 }
 
 // ValidateGroundSnapshot is the M3 input tool's gate: it refuses a
 // click when (a) the snapshot is unknown or evicted, (b) it is
-// older than the 60 s TTL, (c) a newer grounding has superseded
-// it, (d) the element id is not in that snapshot, or (e) the
-// snapshot belongs to a different chat (F-A23W2-19). The error
-// always tells the provider to ground again — never a coordinate.
+// older than the grounding TTL (60 s default, 10 min full —
+// P0-8), (c) a newer grounding has superseded it, (d) the element
+// id is not in that snapshot, or (e) the snapshot belongs to a
+// different chat (F-A23W2-19). The error always tells the
+// provider to ground again — never a coordinate. The plain form
+// keeps the default TTL; ValidateGroundSnapshotMode is the
+// mode-aware form the input tool uses.
 func ValidateGroundSnapshot(ctx context.Context, id string, elementID int) error {
-	return groundSnapshots.validate(id, chatIDFromContext(ctx), elementID, time.Now())
+	return ValidateGroundSnapshotMode(ctx, id, elementID, accessmode.Default)
 }
 
+func ValidateGroundSnapshotMode(ctx context.Context, id string, elementID int, mode accessmode.Mode) error {
+	return groundSnapshots.validateTTL(id, chatIDFromContext(ctx), elementID, time.Now(), groundSnapshotTTLFor(mode))
+}
+
+// validate is validateTTL at the default TTL.
 func (r *groundSnapshotRegistry) validate(id string, chatID int64, elementID int, now time.Time) error {
-	_, err := r.lookup(id, chatID, elementID, now)
+	return r.validateTTL(id, chatID, elementID, now, groundSnapshotTTL)
+}
+
+func (r *groundSnapshotRegistry) validateTTL(id string, chatID int64, elementID int, now time.Time, ttl time.Duration) error {
+	_, err := r.lookupTTL(id, chatID, elementID, now, ttl)
 	return err
 }
 
@@ -1280,7 +1320,13 @@ func (r *groundSnapshotRegistry) validate(id string, chatID int64, elementID int
 // — the registry's grounded truth — never a coordinate from the
 // model. The error always tells the provider to ground again.
 func GroundSnapshotElementCentre(ctx context.Context, id string, elementID int) (groundPoint, error) {
-	snap, err := groundSnapshots.lookup(id, chatIDFromContext(ctx), elementID, time.Now())
+	return GroundSnapshotElementCentreMode(ctx, id, elementID, accessmode.Default)
+}
+
+// GroundSnapshotElementCentreMode is GroundSnapshotElementCentre
+// under an access mode (P0-8 TTL lift in full).
+func GroundSnapshotElementCentreMode(ctx context.Context, id string, elementID int, mode accessmode.Mode) (groundPoint, error) {
+	snap, err := groundSnapshots.lookupTTL(id, chatIDFromContext(ctx), elementID, time.Now(), groundSnapshotTTLFor(mode))
 	if err != nil {
 		return groundPoint{}, err
 	}
@@ -1301,7 +1347,14 @@ func GroundSnapshotElementCentre(ctx context.Context, id string, elementID int) 
 // current is the live window list; an empty list with a recorded
 // binding fails closed (nothing to verify against).
 func CheckGroundSnapshotGeometry(ctx context.Context, id string, elementID int, current []WindowGeometry) error {
-	snap, err := groundSnapshots.lookup(id, chatIDFromContext(ctx), elementID, time.Now())
+	return CheckGroundSnapshotGeometryMode(ctx, id, elementID, current, accessmode.Default)
+}
+
+// CheckGroundSnapshotGeometryMode is CheckGroundSnapshotGeometry
+// under an access mode (P0-8 TTL lift in full; the geometry
+// binding itself is identical in both modes).
+func CheckGroundSnapshotGeometryMode(ctx context.Context, id string, elementID int, current []WindowGeometry, mode accessmode.Mode) error {
+	snap, err := groundSnapshots.lookupTTL(id, chatIDFromContext(ctx), elementID, time.Now(), groundSnapshotTTLFor(mode))
 	if err != nil {
 		return err
 	}
@@ -1323,7 +1376,12 @@ func CheckGroundSnapshotGeometry(ctx context.Context, id string, elementID int, 
 // to the caller's chat (F-A23W2-19). The chat-mismatch error
 // never names the other chat: the id alone is enough for the
 // provider to ground again in its own chat.
+// lookup is lookupTTL at the default TTL.
 func (r *groundSnapshotRegistry) lookup(id string, chatID int64, elementID int, now time.Time) (*groundSnapshot, error) {
+	return r.lookupTTL(id, chatID, elementID, now, groundSnapshotTTL)
+}
+
+func (r *groundSnapshotRegistry) lookupTTL(id string, chatID int64, elementID int, now time.Time, ttl time.Duration) (*groundSnapshot, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	var snap *groundSnapshot
@@ -1339,8 +1397,8 @@ func (r *groundSnapshotRegistry) lookup(id string, chatID int64, elementID int, 
 	if snap.chatID != chatID {
 		return nil, fmt.Errorf("snapshot %s belongs to a different chat: ground again in this chat and use the new snapshot", id)
 	}
-	if now.Sub(snap.takenAt) > groundSnapshotTTL {
-		return nil, fmt.Errorf("snapshot %s is %v old (max %v): the screen has moved on — ground again and use the new snapshot", id, now.Sub(snap.takenAt).Round(time.Second), groundSnapshotTTL)
+	if now.Sub(snap.takenAt) > ttl {
+		return nil, fmt.Errorf("snapshot %s is %v old (max %v): the screen has moved on — ground again and use the new snapshot", id, now.Sub(snap.takenAt).Round(time.Second), ttl)
 	}
 	if len(r.snapshots) > 0 && snap.seq != r.snapshots[len(r.snapshots)-1].seq {
 		return nil, fmt.Errorf("snapshot %s was superseded by a newer grounding: ground again and use the new snapshot", id)
@@ -1378,9 +1436,11 @@ type groundTool struct {
 	budget      *CaptureBudget
 	budgetOwner bool
 	// mode is the shared owner access mode (slice 213),
-	// plumbed to this tool and its embedded shot. No
-	// behaviour change this slice: the sensitive-window
-	// refusal and capture budget stay in both modes.
+	// plumbed to this tool and its embedded shot. P0-8
+	// (round 216): full lifts this tool's shared-budget limits
+	// (captureLimits) and the grounding TTL; the
+	// sensitive-window refusal stays in both modes (named
+	// exception, computeruse.go).
 	mode accessmode.Mode
 
 	// shot is the M1 screenshot tool, reused whole: ground takes
@@ -2375,9 +2435,10 @@ func runHelperProcess(ctx context.Context, name string, args []string, timeout t
 
 // checkRateLimit enforces the min-interval (per tool instance)
 // and the per-turn + per-hour limits (the SHARED capture budget,
-// F-A23W2-14) and records the call. The budget refusal is
-// wrapped in ground's own message, so the model hears the same
-// "at most 15 groundings per turn" as before.
+// F-A23W2-14; lifted in full mode, P0-8) and records the call.
+// The budget refusal is wrapped in ground's own message naming
+// the actual limit for the mode ("at most 15 groundings per
+// turn" default, 150 full).
 func (t *groundTool) checkRateLimit() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -2385,11 +2446,12 @@ func (t *groundTool) checkRateLimit() error {
 	if !t.lastCall.IsZero() && now.Sub(t.lastCall) < groundMinInterval {
 		return fmt.Errorf("ground rate limit: at most one grounding per second (last grounding %v ago)", now.Sub(t.lastCall).Round(time.Millisecond))
 	}
-	if err := t.budget.Charge(now, groundMaxPerTurn, groundMaxPerHour); err != nil {
+	maxPerTurn, maxPerHour := captureLimits(t.mode)
+	if err := t.budget.Charge(now, maxPerTurn, maxPerHour); err != nil {
 		if errors.Is(err, errCaptureBudgetTurn) {
-			return fmt.Errorf("ground rate limit: at most %d groundings per turn", groundMaxPerTurn)
+			return fmt.Errorf("ground rate limit: at most %d groundings per turn", maxPerTurn)
 		}
-		return fmt.Errorf("ground rate limit: at most %d groundings per hour", groundMaxPerHour)
+		return fmt.Errorf("ground rate limit: at most %d groundings per hour", maxPerHour)
 	}
 	t.lastCall = now
 	return nil

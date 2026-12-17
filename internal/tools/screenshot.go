@@ -133,9 +133,10 @@ func init() {
 }
 
 // Screenshot limits (plan §4.1). The per-turn/hour numbers alias
-// the shared capture budget's (F-A23W2-14): one limit across
-// ground + screenshot + input, not one per tool. The min
-// interval stays per tool instance.
+// the shared capture budget's default-mode numbers (F-A23W2-14;
+// full lifts via captureLimits, P0-8): one limit across ground
+// + screenshot + input, not one per tool. The min interval
+// stays per tool instance in both modes.
 const (
 	screenshotMinInterval   = time.Second
 	screenshotMaxPerTurn    = captureMaxPerTurn
@@ -265,9 +266,10 @@ type screenshotTool struct {
 	// registry's tools share the budget but never reset it).
 	budget      *CaptureBudget
 	budgetOwner bool
-	// mode is the shared owner access mode (slice 213). No
-	// behaviour change this slice: the sensitive-window
-	// refusal and capture budget stay in both modes.
+	// mode is the shared owner access mode (slice 213). P0-8
+	// (round 216): full lifts this tool's shared-budget limits
+	// (captureLimits); the sensitive-window refusal stays in
+	// both modes (named exception, computeruse.go).
 	mode accessmode.Mode
 
 	// media is the MEDIA delivery policy send_to_user staging
@@ -1367,11 +1369,12 @@ func (t *screenshotTool) checkRateLimit(charge bool) error {
 		return fmt.Errorf("screenshot rate limit: at most one capture per second (last capture %v ago)", now.Sub(t.lastCall).Round(time.Millisecond))
 	}
 	if charge {
-		if err := t.budget.Charge(now, screenshotMaxPerTurn, screenshotMaxPerHour); err != nil {
+		maxPerTurn, maxPerHour := captureLimits(t.mode)
+		if err := t.budget.Charge(now, maxPerTurn, maxPerHour); err != nil {
 			if errors.Is(err, errCaptureBudgetTurn) {
-				return fmt.Errorf("screenshot rate limit: at most %d captures per turn", screenshotMaxPerTurn)
+				return fmt.Errorf("screenshot rate limit: at most %d captures per turn", maxPerTurn)
 			}
-			return fmt.Errorf("screenshot rate limit: at most %d captures per hour", screenshotMaxPerHour)
+			return fmt.Errorf("screenshot rate limit: at most %d captures per hour", maxPerHour)
 		}
 	}
 	t.lastCall = now

@@ -1052,6 +1052,22 @@ subagent children stay in default mode (sandboxed). Default
 mode's sandbox posture is unchanged: on by default when bwrap
 is available, fail-closed when it cannot be established.
 
+Desktop (computer-use) in full mode: the shared ground +
+screenshot + input budget lifts from 15 calls/turn and 120/hour
+(default) to 150/turn and 1200/hour (full) — one pool across the
+three tools and across parent and subagent children, who share
+it and cannot reset or mint their own — and the grounding
+snapshot TTL lifts from 60 s to 10 min. Both bounds stay finite
+in full mode: a runaway loop still stops. Named exceptions that
+stay in both modes: sensitive windows (password manager, bank /
+payment, one-time-code) refuse capture and action even in full
+mode, because captured screen content is sent to the model
+provider; input depends on the ydotool daemon and, on
+Plasma/unknown Wayland, on KWin window enumeration (failing
+closed without it) — a platform limit, not a mode gate; the 1 s
+per-tool minimum interval stays; and computer-use stays off in
+unattended (cron) turns.
+
 ## File-tool confinement
 
 - File tools (`file_read`, `file_write`, `file_edit`, `file_list`)
