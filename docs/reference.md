@@ -7,12 +7,12 @@
 
 | Command | What it does |
 |---|---|
-| `orion run [--yes] "prompt"` | One agent run, print the reply. Destructive/network tools prompt for approval; `--yes` auto-approves (logged), non-TTY stdin denies gated calls |
+| `orion run [--yes] "prompt"` | One agent run, print the reply. Destructive/network tools prompt for approval; `--yes` auto-approves (logged; denylist and the egress absolute-refusal set still apply), non-TTY stdin denies gated calls |
 | `orion chat [--yes]` | Interactive CLI chat (same approval gate as `run`) |
 | `orion config show / set-provider / set-model` | Inspect and change config |
 | `orion sandbox on|off|status` | Show or set the shell_exec sandbox (default on when bwrap is available, warn-and-run off when missing; explicit choice saved to config, restart oriond to apply) |
 | `orion status` | Provider, tools, memory, skills, Telegram status |
-| `orion tools` / `orion tools exec [--yes] <name> '<json>'` | List / run a tool (same approval gate as `run`: destructive/network tools prompt, `--yes` auto-approves, non-TTY stdin denies; every exec audit-logged) |
+| `orion tools` / `orion tools exec [--yes] <name> '<json>'` | List / run a tool (same approval gate as `run`: destructive/network tools prompt, `--yes` auto-approves (denylist and the egress absolute-refusal set still apply), non-TTY stdin denies; execs reaching the gate audit-logged) |
 | `orion memory list/add/get/search` | Long-term facts |
 | `orion skills` / `orion skills search <q>` | Loaded skills with source (`~/.orion/skills/*.md`; curated builtin defaults are seeded there on first run and never overwrite user edits or deletions) |
 | `orion subagent run "brief"` | Run a brief as a managed child agent |

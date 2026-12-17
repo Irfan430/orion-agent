@@ -918,8 +918,9 @@ func toolsUsage() {
                                        never prompt. The shell denylist
                                        always applies, and the egress
                                        absolute-refusal set still applies
-                                       under --yes. Every exec is
-                                       audit-logged (tool + outcome).
+                                       under --yes. Every exec that reaches
+                                       the gate is audit-logged (tool +
+                                       outcome).
 `)
 }
 

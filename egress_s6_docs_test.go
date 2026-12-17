@@ -96,4 +96,26 @@ func TestEgressS6DocsWording(t *testing.T) {
 	if n := strings.Count(docsTruthNorm(mainGo), "egress absolute-refusal set still applies"); n != 5 {
 		t.Errorf("cmd/orion/main.go --yes help: absolute-refusal qualifier appears %d times, want 5 (usage x2, run, chat, tools exec)", n)
 	}
+
+	// Residuals r220 (s6-ff205 re-review P3x2 + secseam F-26 P3-1):
+	// reference.md --yes rows (run, tools exec) carry the same
+	// absolute-refusal qualifier as the CLI help; the SECURITY
+	// CLI-gate paragraph names the absolute set under --yes and no
+	// longer calls tools exec ungated (F-26 gate parity); audit
+	// wording is scoped to execs reaching the gate (unknown-tool /
+	// invalid-JSON return pre-gate, nothing executes); the owner
+	// proof prepares a CLI --yes / tools exec leg.
+	ref := docsTruthDoc(t, filepath.Join("docs", "reference.md"))
+	if n := strings.Count(docsTruthNorm(ref), "denylist and the egress absolute-refusal set still apply"); n != 2 {
+		t.Errorf("docs/reference.md --yes rows: absolute-refusal qualifier appears %d times, want 2 (run, tools exec)", n)
+	}
+	docsTruthForbid(t, "docs/reference.md", ref, "every exec audit-logged")
+	docsTruthWant(t, "docs/reference.md", ref, "execs reaching the gate audit-logged")
+	docsTruthWant(t, "SECURITY.md", sec, "the denylist, unclassified tools, unattended turns and the egress absolute-refusal set still deny")
+	docsTruthForbid(t, "SECURITY.md", sec, "stays ungated")
+	docsTruthWant(t, "SECURITY.md", sec, "`orion tools exec` installs the same CLI gate")
+	docsTruthForbid(t, "cmd/orion/main.go", mainGo, "Every exec is audit-logged")
+	docsTruthWant(t, "cmd/orion/main.go", mainGo, "Every exec that reaches the gate is audit-logged")
+	docsTruthWant(t, "docs/egress-proof.md", proof, "CLI `--yes` and `tools exec`")
+	docsTruthWant(t, "docs/egress-proof.md", proof, "absolute refusal still applies under `--yes`")
 }

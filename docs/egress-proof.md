@@ -55,7 +55,21 @@ Before any leg, record:
    config copy with `trusted_egress_cidrs: ["0.0.0.0/0"]` fails
    startup loudly naming the rule — never edit the owner's live
    config blind for this leg.
-7. **code_exec and child posture.** A `code_exec` network
+7. **CLI `--yes` and `tools exec`.** `orion run --yes` (or
+   `orion tools exec --yes shell_exec ...`) with a shell `curl`
+   to the local loopback listener and to the metadata literal
+   ⇒ absolute refusal still applies under `--yes`, no spawn,
+   nothing contacted; a fresh-set public form under `--yes`
+   ⇒ auto-approved with the logged notice naming the absolute
+   set. Without `--yes`: `orion tools exec` of a gated tool
+   prompts on the terminal (`n` ⇒ denied, nothing runs; `y` ⇒
+   runs once) and is denied on non-TTY stdin naming `--yes`;
+   a safe tool (e.g. `calculator`) never prompts. Execs
+   reaching the gate appear in the audit log (tool + outcome);
+   an unknown tool / invalid JSON errors before the gate with
+   no audit entry. Record each outcome; do not use real
+   credentials or a real metadata endpoint.
+8. **code_exec and child posture.** A `code_exec` network
    snippet fails contained (also with `allow_network=true` in
    config); child shell posture matches the recorded cell
    (contained run, or denied naming `allow_network`).
