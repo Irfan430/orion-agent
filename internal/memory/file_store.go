@@ -7,19 +7,32 @@
 // never leaves a torn memory.json behind and a completed rename is
 // durable. The file is created with mode 0600 and the directory with
 // mode 0700.
+//
+// Mutations are operation-rebased under flock (locks contract r58
+// S1, slice 5): each op takes memory.json.lock via internal/filelock,
+// re-reads fresh disk state, applies only its own delta, writes
+// atomically, and refreshes the in-memory snapshot from the merged
+// result. Daemon + CLI processes therefore cannot lose each other's
+// facts/messages or resurrect deletes by saving a stale snapshot.
+// Reads stay in-memory and may be stale until the next mutating op
+// or restart (contract §2, stated).
 package memory
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/irfan/orion/internal/filelock"
 	"github.com/irfan/orion/internal/model"
 )
 
@@ -52,15 +65,91 @@ type FileStore struct {
 	facts    map[string]Fact
 	messages []model.Message
 	closed   bool
-	// dirty is true when a mutation has not yet persisted
-	// successfully. Every mutation saves immediately, so dirty
-	// is only set between a mutation and its save, or after a
-	// failed save (Save/Close then retry the persist). A clean
-	// store's Save/Close are no-ops (locks P0 slice 1, contract
-	// §2.5): a read-only open or a refused second instance must
-	// never rewrite memory.json from its stale snapshot and
-	// clobber another process's writes.
-	dirty bool
+	// pending holds mutation deltas whose persist failed
+	// not-landed (contract §2/§3 S1, D6(i)): the op returned an
+	// error and in-memory state rolled back to the last disk
+	// state, and Save/Close (or the next mutating op, ahead of
+	// its own delta) retry only these deltas under flock —
+	// never a whole snapshot. With nothing pending, Save/Close
+	// are no-ops (locks P0 slice 1, contract §2.5): a read-only
+	// open or a refused second instance must never rewrite
+	// memory.json from its stale snapshot.
+	pending []pendingMemoryOp
+}
+
+// pendingMemoryOp is one FileStore mutation delta, rebased onto
+// fresh disk state at flush time.
+type pendingMemoryOp struct {
+	kind  memoryOpKind
+	key   string          // AddFact/DeleteFact, trimmed
+	value string          // AddFact
+	at    time.Time       // AddFact timestamp, fixed at op time
+	msg   model.Message   // AddMessage
+	msgs  []model.Message // ReplaceMessages, defensive copy
+}
+
+type memoryOpKind int
+
+const (
+	memoryOpAddFact memoryOpKind = iota
+	memoryOpDeleteFact
+	memoryOpAddMessage
+	memoryOpReplaceMessages
+	memoryOpClearMessages
+)
+
+// memorySyncDir is the directory-fsync seam for the ambiguous-
+// landed pair (contract §5 S1): a dir-fsync error after a
+// successful rename means the write landed and must return nil.
+// Tests swap it; production is syncDir.
+var memorySyncDir = syncDir
+
+// Per-path in-process mutexes, canonicalised and refcounted.
+// filelock's registry errors a second Acquire of a held path by
+// name (ErrHeldInProcess), assuming planned seams serialize
+// same-file same-process contention on the store mu — but
+// FileStore's mu is per-instance, so two instances on one path in
+// one process queue here instead of erroring. Order everywhere:
+// s.mu -> path mu -> flock (contract §2). No callbacks run under
+// any of these locks, so no nesting path exists.
+type fileStorePathMu struct {
+	mu   sync.Mutex
+	refs int
+}
+
+var fileStorePathMus = struct {
+	sync.Mutex
+	byPath map[string]*fileStorePathMu
+}{byPath: map[string]*fileStorePathMu{}}
+
+// lockPath takes the per-path in-process mu for this store's file
+// and returns its release func. Callers must hold s.mu (write).
+func (s *FileStore) lockPath() func() {
+	dir := s.dataDir
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = resolved
+	} else if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	key := filepath.Join(dir, memoryFileName)
+	fileStorePathMus.Lock()
+	entry, ok := fileStorePathMus.byPath[key]
+	if !ok {
+		entry = &fileStorePathMu{}
+		fileStorePathMus.byPath[key] = entry
+	}
+	entry.refs++
+	fileStorePathMus.Unlock()
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		fileStorePathMus.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(fileStorePathMus.byPath, key)
+		}
+		fileStorePathMus.Unlock()
+	}
 }
 
 // Compile-time check that FileStore satisfies Store.
@@ -113,25 +202,41 @@ func NewFileStore(dataDir string) (*FileStore, error) {
 		messages: []model.Message{},
 	}
 
-	data, err := os.ReadFile(fs.filePath)
+	facts, messages, err := fs.readDiskState()
+	if err != nil {
+		return nil, err
+	}
+	fs.facts = facts
+	fs.messages = messages
+	return fs, nil
+}
+
+// readDiskState reads and parses memory.json. A missing or empty
+// file is an empty base (first run). A corrupt or newer-version
+// file is an error — never silently discarded or overwritten
+// (contract §2.2, at open and at reload-under-flock alike).
+func (s *FileStore) readDiskState() (map[string]Fact, []model.Message, error) {
+	facts := make(map[string]Fact)
+	messages := []model.Message{}
+	data, err := os.ReadFile(s.filePath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return fs, nil
+			return facts, messages, nil
 		}
-		return nil, fmt.Errorf("memory: read %q: %w", fs.filePath, err)
+		return nil, nil, fmt.Errorf("memory: read %q: %w", s.filePath, err)
 	}
 	if len(strings.TrimSpace(string(data))) == 0 {
-		return fs, nil
+		return facts, messages, nil
 	}
 	var p persisted
 	if err := json.Unmarshal(data, &p); err != nil {
-		return nil, fmt.Errorf("memory: corrupt file %q: %w", fs.filePath, err)
+		return nil, nil, fmt.Errorf("memory: corrupt file %q: %w", s.filePath, err)
 	}
 	// Only version 1 (and version 0, written before the field existed)
 	// is understood. A newer version means the file was written by a
 	// newer Orion; refuse rather than silently misreading it.
 	if p.Version != 0 && p.Version != 1 {
-		return nil, fmt.Errorf("memory: unsupported memory file version %d in %q (supported: 0, 1)", p.Version, fs.filePath)
+		return nil, nil, fmt.Errorf("memory: unsupported memory file version %d in %q (supported: 0, 1)", p.Version, s.filePath)
 	}
 	for _, f := range p.Facts {
 		// Store the trimmed key: a fact saved as " key " must be
@@ -141,20 +246,20 @@ func NewFileStore(dataDir string) (*FileStore, error) {
 		if f.Key == "" {
 			continue
 		}
-		fs.facts[f.Key] = f
+		facts[f.Key] = f
 	}
 	if p.Messages != nil {
-		fs.messages = p.Messages
+		messages = p.Messages
 		// Enforce the cap on load, keeping the most recent messages.
 		// Copy on truncate: re-slicing would keep the dropped
 		// messages alive via the backing array.
-		if len(fs.messages) > MaxMessages {
+		if len(messages) > MaxMessages {
 			trimmed := make([]model.Message, MaxMessages)
-			copy(trimmed, fs.messages[len(fs.messages)-MaxMessages:])
-			fs.messages = trimmed
+			copy(trimmed, messages[len(messages)-MaxMessages:])
+			messages = trimmed
 		}
 	}
-	return fs, nil
+	return facts, messages, nil
 }
 
 // AddFact inserts a fact or updates an existing one. On update the
@@ -171,17 +276,9 @@ func (s *FileStore) AddFact(key, value string) error {
 	if err := s.checkOpenLocked(); err != nil {
 		return err
 	}
-	now := time.Now().UTC()
-	fact, exists := s.facts[key]
-	if exists {
-		fact.Value = value
-		fact.UpdatedAt = now
-	} else {
-		fact = Fact{Key: key, Value: value, CreatedAt: now, UpdatedAt: now}
-	}
-	s.facts[key] = fact
-	s.dirty = true
-	return s.saveLocked()
+	return s.mutateLocked(pendingMemoryOp{
+		kind: memoryOpAddFact, key: key, value: value, at: time.Now().UTC(),
+	})
 }
 
 // GetFact returns the fact for key, and whether it was found. The
@@ -198,19 +295,21 @@ func (s *FileStore) GetFact(key string) (Fact, bool, error) {
 
 // DeleteFact removes a fact. Deleting a key that does not exist is a
 // no-op and not an error. The key is trimmed before lookup, matching
-// how AddFact stores it. The change is persisted immediately.
+// how AddFact stores it. The delete is issued against fresh disk
+// state even when the key is absent locally (it may have been added
+// by another process after load); absent on disk too is a no-op
+// success with no write. The change is persisted immediately.
 func (s *FileStore) DeleteFact(key string) error {
+	key = strings.TrimSpace(key)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.checkOpenLocked(); err != nil {
 		return err
 	}
-	if _, ok := s.facts[strings.TrimSpace(key)]; !ok {
+	if key == "" {
 		return nil
 	}
-	delete(s.facts, strings.TrimSpace(key))
-	s.dirty = true
-	return s.saveLocked()
+	return s.mutateLocked(pendingMemoryOp{kind: memoryOpDeleteFact, key: key})
 }
 
 // SearchFacts returns facts whose key or value contains query as a
@@ -264,17 +363,7 @@ func (s *FileStore) AddMessage(msg model.Message) error {
 	if err := s.checkOpenLocked(); err != nil {
 		return err
 	}
-	s.messages = append(s.messages, msg)
-	if len(s.messages) > MaxMessages {
-		// Copy on truncate: re-slicing would keep the dropped
-		// messages (and their tool-call data) alive via the
-		// backing array.
-		trimmed := make([]model.Message, MaxMessages)
-		copy(trimmed, s.messages[len(s.messages)-MaxMessages:])
-		s.messages = trimmed
-	}
-	s.dirty = true
-	return s.saveLocked()
+	return s.mutateLocked(pendingMemoryOp{kind: memoryOpAddMessage, msg: msg})
 }
 
 // RecentMessages returns the last n messages in chronological order.
@@ -297,8 +386,10 @@ func (s *FileStore) RecentMessages(n int) ([]model.Message, error) {
 
 // ReplaceMessages replaces the whole retained conversation history
 // with a copy of msgs, enforcing the MaxMessages cap (oldest dropped
-// first, same as AddMessage). A nil msgs clears the history. The
-// change is persisted immediately.
+// first, same as AddMessage). A nil msgs clears the history. Per
+// contract D3(i) the replacement applies to fresh disk state as-is
+// (concurrent appends since load are dropped; facts are preserved
+// from fresh state). The change is persisted immediately.
 func (s *FileStore) ReplaceMessages(msgs []model.Message) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -307,16 +398,7 @@ func (s *FileStore) ReplaceMessages(msgs []model.Message) error {
 	}
 	cp := make([]model.Message, len(msgs))
 	copy(cp, msgs)
-	if len(cp) > MaxMessages {
-		// Copy on truncate: re-slicing would keep the dropped
-		// messages alive via the backing array.
-		trimmed := make([]model.Message, MaxMessages)
-		copy(trimmed, cp[len(cp)-MaxMessages:])
-		cp = trimmed
-	}
-	s.messages = cp
-	s.dirty = true
-	return s.saveLocked()
+	return s.mutateLocked(pendingMemoryOp{kind: memoryOpReplaceMessages, msgs: cp})
 }
 
 // ClearMessages empties conversation history. The change is persisted
@@ -327,9 +409,7 @@ func (s *FileStore) ClearMessages() error {
 	if err := s.checkOpenLocked(); err != nil {
 		return err
 	}
-	s.messages = []model.Message{}
-	s.dirty = true
-	return s.saveLocked()
+	return s.mutateLocked(pendingMemoryOp{kind: memoryOpClearMessages})
 }
 
 // Save persists any mutation whose immediate save failed. With
@@ -344,10 +424,10 @@ func (s *FileStore) Save() error {
 	if err := s.checkOpenLocked(); err != nil {
 		return err
 	}
-	if !s.dirty {
+	if len(s.pending) == 0 {
 		return nil
 	}
-	return s.saveLocked()
+	return s.flushLocked(s.pending)
 }
 
 // Close persists any pending mutation (see Save: clean = no-op,
@@ -370,8 +450,8 @@ func (s *FileStore) Close() error {
 	if s.closed {
 		return nil
 	}
-	if s.dirty {
-		if err := s.saveLocked(); err != nil {
+	if len(s.pending) > 0 {
+		if err := s.flushLocked(s.pending); err != nil {
 			return err
 		}
 	}
@@ -388,30 +468,155 @@ func (s *FileStore) checkOpenLocked() error {
 	return nil
 }
 
-// saveLocked writes state to disk atomically: encode to a temp file in
-// the same directory (0600), fsync it, then rename over memory.json.
-// Callers must hold s.mu (write).
-func (s *FileStore) saveLocked() error {
-	facts := make([]Fact, 0, len(s.facts))
-	for _, f := range s.facts {
+// mutateLocked queues op behind any pending deltas and flushes
+// the whole queue in order, so a later op never lands ahead of an
+// earlier failed one. On a not-landed failure the queue stays
+// pending for Save/Close/next-op retry. Callers hold s.mu (write).
+func (s *FileStore) mutateLocked(op pendingMemoryOp) error {
+	ops := make([]pendingMemoryOp, 0, len(s.pending)+1)
+	ops = append(ops, s.pending...)
+	ops = append(ops, op)
+	if err := s.flushLocked(ops); err != nil {
+		s.pending = ops
+		return err
+	}
+	return nil
+}
+
+// flushLocked rebases ops onto fresh disk state under flock
+// (contract §2): per-path mu, then memory.json.lock (10s bound),
+// re-read, apply only the ops' deltas, atomic write, refresh
+// in-memory from the merged result. No net change (e.g. delete
+// absent everywhere) writes nothing. A corrupt/newer-version
+// reload refuses with the file byte-identical and in-memory state
+// kept. A not-landed persist error rolls in-memory back to the
+// last disk state and returns the error (ops stay pending at the
+// caller); a landed write (post-rename dir-fsync error) returns
+// nil with a warning log and clears pending. Callers hold s.mu.
+func (s *FileStore) flushLocked(ops []pendingMemoryOp) error {
+	unlockPath := s.lockPath()
+	defer unlockPath()
+	lock, err := filelock.Acquire(context.Background(), s.filePath)
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
+	facts, messages, err := s.readDiskState()
+	if err != nil {
+		return err
+	}
+	// Rollback snapshot: last disk state, before deltas apply.
+	origFacts := make(map[string]Fact, len(facts))
+	for k, f := range facts {
+		origFacts[k] = f
+	}
+	origMessages := messages
+	changed := false
+	for _, op := range ops {
+		var opChanged bool
+		facts, messages, opChanged = applyMemoryOp(facts, messages, op)
+		changed = changed || opChanged
+	}
+	if !changed {
+		s.facts = facts
+		s.messages = messages
+		s.pending = nil
+		return nil
+	}
+	landed, err := s.writeStateLocked(facts, messages)
+	if err != nil && !landed {
+		s.facts = origFacts
+		s.messages = origMessages
+		return err
+	}
+	if err != nil {
+		// Landed: rename succeeded, only the dir fsync failed.
+		// Returning the error would invite a retry/rollback
+		// against state already on disk (contract §2).
+		log.Printf("memory: %q write landed but dir fsync failed: %v", s.filePath, err)
+	}
+	s.facts = facts
+	s.messages = messages
+	s.pending = nil
+	return nil
+}
+
+// applyMemoryOp applies one delta to fresh state, returning the
+// new state and whether it changed. Facts and messages halves are
+// independent: a fact op never rewrites messages from a snapshot,
+// and vice versa (contract §3 S1).
+func applyMemoryOp(facts map[string]Fact, messages []model.Message, op pendingMemoryOp) (map[string]Fact, []model.Message, bool) {
+	switch op.kind {
+	case memoryOpAddFact:
+		fact, exists := facts[op.key]
+		if exists {
+			// Preserve the disk CreatedAt; refresh value/UpdatedAt.
+			fact.Value = op.value
+			fact.UpdatedAt = op.at
+		} else {
+			fact = Fact{Key: op.key, Value: op.value, CreatedAt: op.at, UpdatedAt: op.at}
+		}
+		facts[op.key] = fact
+		return facts, messages, true
+	case memoryOpDeleteFact:
+		if _, ok := facts[op.key]; !ok {
+			return facts, messages, false
+		}
+		delete(facts, op.key)
+		return facts, messages, true
+	case memoryOpAddMessage:
+		messages = append(messages, op.msg)
+		if len(messages) > MaxMessages {
+			// Copy on truncate: re-slicing would keep the dropped
+			// messages (and their tool-call data) alive via the
+			// backing array.
+			trimmed := make([]model.Message, MaxMessages)
+			copy(trimmed, messages[len(messages)-MaxMessages:])
+			messages = trimmed
+		}
+		return facts, messages, true
+	case memoryOpReplaceMessages:
+		cp := make([]model.Message, len(op.msgs))
+		copy(cp, op.msgs)
+		if len(cp) > MaxMessages {
+			trimmed := make([]model.Message, MaxMessages)
+			copy(trimmed, cp[len(cp)-MaxMessages:])
+			cp = trimmed
+		}
+		return facts, cp, !reflect.DeepEqual(messages, cp)
+	case memoryOpClearMessages:
+		return facts, []model.Message{}, len(messages) > 0
+	}
+	return facts, messages, false
+}
+
+// writeStateLocked writes state to disk atomically: encode to a temp
+// file in the same directory (0600), fsync it, then rename over
+// memory.json. It reports whether the write landed (rename
+// succeeded): pre-rename errors are not-landed, a post-rename
+// dir-fsync error is landed (contract §2). Callers must hold s.mu
+// (write) and the flock.
+func (s *FileStore) writeStateLocked(factMap map[string]Fact, messages []model.Message) (bool, error) {
+	facts := make([]Fact, 0, len(factMap))
+	for _, f := range factMap {
 		facts = append(facts, f)
 	}
 	sort.Slice(facts, func(i, j int) bool { return facts[i].Key < facts[j].Key })
-	msgs := make([]model.Message, len(s.messages))
-	copy(msgs, s.messages)
+	msgs := make([]model.Message, len(messages))
+	copy(msgs, messages)
 	if msgs == nil {
 		msgs = []model.Message{}
 	}
 	p := persisted{Version: 1, Facts: facts, Messages: msgs}
 	data, err := json.MarshalIndent(p, "", "  ")
 	if err != nil {
-		return fmt.Errorf("memory: encode state: %w", err)
+		return false, fmt.Errorf("memory: encode state: %w", err)
 	}
 	data = append(data, '\n')
 
 	tmp, err := os.CreateTemp(s.dataDir, ".memory-*.tmp")
 	if err != nil {
-		return fmt.Errorf("memory: create temp file: %w", err)
+		return false, fmt.Errorf("memory: create temp file: %w", err)
 	}
 	tmpName := tmp.Name()
 	// Best-effort cleanup on any failure path; after a successful
@@ -419,31 +624,30 @@ func (s *FileStore) saveLocked() error {
 	defer os.Remove(tmpName)
 	if err := tmp.Chmod(0o600); err != nil {
 		tmp.Close()
-		return fmt.Errorf("memory: chmod temp file: %w", err)
+		return false, fmt.Errorf("memory: chmod temp file: %w", err)
 	}
 	if _, err := tmp.Write(data); err != nil {
 		tmp.Close()
-		return fmt.Errorf("memory: write temp file: %w", err)
+		return false, fmt.Errorf("memory: write temp file: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
 		tmp.Close()
-		return fmt.Errorf("memory: sync temp file: %w", err)
+		return false, fmt.Errorf("memory: sync temp file: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("memory: close temp file: %w", err)
+		return false, fmt.Errorf("memory: close temp file: %w", err)
 	}
 	if err := os.Rename(tmpName, s.filePath); err != nil {
-		return fmt.Errorf("memory: rename temp file to %q: %w", s.filePath, err)
+		return false, fmt.Errorf("memory: rename temp file to %q: %w", s.filePath, err)
 	}
 	// Fsync the directory so the rename itself is durable: without
 	// this a crash (or kill -9 followed by a power loss) could roll
 	// memory.json back to its previous contents even though the
 	// rename returned success.
-	if err := syncDir(s.dataDir); err != nil {
-		return fmt.Errorf("memory: sync data dir %q: %w", s.dataDir, err)
+	if err := memorySyncDir(s.dataDir); err != nil {
+		return true, fmt.Errorf("memory: sync data dir %q: %w", s.dataDir, err)
 	}
-	s.dirty = false
-	return nil
+	return true, nil
 }
 
 // syncDir fsyncs a directory so renames into it survive a crash.

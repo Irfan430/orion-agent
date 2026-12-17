@@ -470,13 +470,22 @@ func TestFileAndDirPermissions(t *testing.T) {
 	if di.Mode().Perm() != 0o700 {
 		t.Fatalf("data dir mode: got %o, want 0700", di.Mode().Perm())
 	}
-	// No stray temp files left behind.
+	// No stray temp files left behind. The flock file
+	// (memory.json.lock, locks slice 5) is a permanent runtime
+	// artifact, 0600, never deleted.
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatalf("ReadDir: %v", err)
 	}
-	if len(entries) != 1 || entries[0].Name() != "memory.json" {
-		t.Fatalf("data dir contents: %v, want only memory.json", entries)
+	if len(entries) != 2 || entries[0].Name() != "memory.json" || entries[1].Name() != "memory.json.lock" {
+		t.Fatalf("data dir contents: %v, want memory.json + memory.json.lock", entries)
+	}
+	li, err := os.Stat(filepath.Join(dir, "memory.json.lock"))
+	if err != nil {
+		t.Fatalf("stat memory.json.lock: %v", err)
+	}
+	if li.Mode().Perm() != 0o600 {
+		t.Fatalf("memory.json.lock mode: got %o, want 0600", li.Mode().Perm())
 	}
 }
 
