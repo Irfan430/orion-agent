@@ -86,13 +86,55 @@ func (a *Agent) checkTurnCeiling(usage model.Usage, messages []model.Message) er
 	if ceiling <= 0 {
 		return nil
 	}
-	addUsageSaturating(&usage, a.sideChannelUsageSoFar())
-	if usage.TotalTokens < ceiling {
+	used := a.ceilingUsedSoFar(usage)
+	if used < ceiling {
 		return nil
 	}
 	return &TurnCeilingError{
 		Ceiling:  ceiling,
-		Used:     usage.TotalTokens,
+		Used:     used,
 		Messages: append([]model.Message(nil), messages...),
 	}
+}
+
+// ceilingUsedSoFar folds every leg the turn total will carry —
+// main loop, side-channel, and subagent tokens (round 222: the
+// subagent leg was finishTurn-only) — into one cumulative total
+// for ceiling decisions, saturating like finishTurn.
+func (a *Agent) ceilingUsedSoFar(usage model.Usage) int {
+	addUsageSaturating(&usage, a.sideChannelUsageSoFar())
+	return saturatingAdd(usage.TotalTokens, a.subagentUsageSoFar())
+}
+
+// ceilingProjectionForcesFinal is the pre-step projection (round
+// 222 root cause: the ceiling was checked only AFTER a response,
+// and the step-count soft budget fires at step 9, past the
+// ceiling at any prompt above ~7.3k — so a simple ~14k/step turn
+// died at 75,486 with pending calls discarded and no answer).
+// Before a provider call, project cumulative usage plus the last
+// step's reported prompt size (the next prompt is at least that
+// large; tool results only grow it). When the projection reaches
+// the ceiling, the caller makes this step tool-free so the model
+// answers from evidence in hand — delivered even if it crosses,
+// per the final-answer rule — instead of paying the same prompt
+// for pending calls the ceiling would discard. A disabled
+// ceiling or an unreported last prompt (0) never forces: the
+// post-response check remains the backstop, exactly as before.
+func (a *Agent) ceilingProjectionForcesFinal(usage model.Usage, lastPromptTokens int) (force bool, used, ceiling int) {
+	ceiling = a.perTurnCeiling()
+	if ceiling <= 0 || lastPromptTokens <= 0 {
+		return false, 0, ceiling
+	}
+	used = a.ceilingUsedSoFar(usage)
+	return saturatingAdd(used, lastPromptTokens) >= ceiling, used, ceiling
+}
+
+// ceilingFinalNotice is the one in-flight wrap-up notice riding
+// the forced-final step. It carries the soft-budget marker, so
+// every transcript copy strips it exactly like the M-H7 notice.
+func ceilingFinalNotice(used, ceiling, lastPromptTokens int) string {
+	return fmt.Sprintf("%s — not from the user] This turn has used ~%d of its %d token ceiling, "+
+		"and the next prompt alone is ~%d tokens, so no further tool calls are available this turn. "+
+		"Answer now from the evidence already gathered above; if something is still unknown, say so plainly instead of guessing.",
+		softBudgetNoticeMarker, used, ceiling, lastPromptTokens)
 }

@@ -99,6 +99,17 @@ func (a *Agent) takeSubagentUsage() int {
 	return tokens
 }
 
+// subagentUsageSoFar returns the accumulated subagent tokens
+// without resetting the accumulator, for the mid-turn ceiling
+// check and its pre-step projection (round 222: the subagent leg
+// was finishTurn-only, invisible to the ceiling until the turn
+// had already overspent).
+func (a *Agent) subagentUsageSoFar() int {
+	a.subagentMu.Lock()
+	defer a.subagentMu.Unlock()
+	return a.subagentTokens
+}
+
 // resetSubagentUsage drops any subagent tokens accumulated outside a
 // turn (e.g. a late subagent completion after the previous turn
 // ended) so a new turn starts at zero.
