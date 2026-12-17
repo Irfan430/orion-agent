@@ -104,6 +104,16 @@ const (
 	// the attempt bound multiplies by the key count:
 	// max_attempts models x N keys each on 401/403/429.
 	freePoolMaxRequestsPerCall = 32
+	// freePoolRegistryIdleTTL bounds how long a registry entry
+	// may sit untouched (no build, no Chat/Stream use) before
+	// the next build's lazy prune evicts it (per-chat S6,
+	// F-05b). A day-stale learning state is worthless, so
+	// losing its /usage stats is intended hygiene.
+	freePoolRegistryIdleTTL = 24 * time.Hour
+	// freePoolRegistryMaxEntries hard-caps registry entries;
+	// past it the prune evicts oldest-idle first. Rotation
+	// adds entries rarely, so 64 is far above practice.
+	freePoolRegistryMaxEntries = 64
 )
 
 // freePoolDiscoveryTimeout bounds one catalog fetch. A var (like
@@ -233,6 +243,18 @@ type freePoolState struct {
 	lastErr    error
 	stats      map[string]*freePoolModelStat
 	discovered bool // at least one successful discovery
+	// lastUsed is the Unix-nano stamp of the last build or
+	// Chat/Stream use, driving registry eviction (per-chat S6,
+	// F-05b). Atomic, never under mu: the prune reads it under
+	// freePoolRegistryMu and must not take state.mu there
+	// (FreePoolUsageLines releases the registry lock before
+	// state.mu; inverting that order would deadlock).
+	lastUsed atomic.Int64
+}
+
+// touch records a build or use of the state at now.
+func (s *freePoolState) touch(now time.Time) {
+	s.lastUsed.Store(now.UnixNano())
 }
 
 var (
@@ -241,9 +263,19 @@ var (
 )
 
 // freePoolStateFor returns the shared state for an endpoint +
-// credential pool. The key carries a hash of the keys, never a
-// key itself.
-func freePoolStateFor(cfg ProviderConfig) *freePoolState {
+// credential pool, touched at now. The key carries a hash of
+// the keys, never a key itself.
+//
+// It also runs the registry's lazy prune under
+// freePoolRegistryMu (per-chat S6, F-05b; no goroutine, the
+// model package owns the lifecycle): entries idle more than
+// freePoolRegistryIdleTTL are evicted, then oldest-idle entries
+// beyond freePoolRegistryMaxEntries. The entry being returned
+// is never evicted. Evicting an entry a live provider still
+// holds is safe — the provider keeps recording into its state
+// pointer; only /usage stops listing it and the next build for
+// that pool relearns fresh.
+func freePoolStateFor(cfg ProviderConfig, now time.Time) *freePoolState {
 	h := sha256.Sum256([]byte(strings.Join(cfg.Keys(), "\x00")))
 	key := contextWindowCacheKey(cfg.BaseURL) + "|" + hex.EncodeToString(h[:8])
 	freePoolRegistryMu.Lock()
@@ -253,7 +285,38 @@ func freePoolStateFor(cfg ProviderConfig) *freePoolState {
 		st = &freePoolState{stats: map[string]*freePoolModelStat{}}
 		freePoolRegistry[key] = st
 	}
+	st.touch(now)
+	pruneFreePoolRegistryLocked(key, now)
 	return st
+}
+
+// pruneFreePoolRegistryLocked evicts idle and over-cap entries.
+// Callers hold freePoolRegistryMu; keepKey (the entry being
+// returned) is never evicted. Reads only the atomic lastUsed
+// stamps — never state.mu (lock order, see freePoolState).
+func pruneFreePoolRegistryLocked(keepKey string, now time.Time) {
+	cutoff := now.Add(-freePoolRegistryIdleTTL).UnixNano()
+	for k, st := range freePoolRegistry {
+		if k != keepKey && st.lastUsed.Load() < cutoff {
+			delete(freePoolRegistry, k)
+		}
+	}
+	for len(freePoolRegistry) > freePoolRegistryMaxEntries {
+		oldestKey := ""
+		var oldest int64
+		for k, st := range freePoolRegistry {
+			if k == keepKey {
+				continue
+			}
+			if lu := st.lastUsed.Load(); oldestKey == "" || lu < oldest {
+				oldestKey, oldest = k, lu
+			}
+		}
+		if oldestKey == "" {
+			return // only the kept entry remains
+		}
+		delete(freePoolRegistry, oldestKey)
+	}
 }
 
 // freePoolProvider is the router. One instance per provider build;
@@ -295,7 +358,7 @@ func newFreePoolProvider(cfg ProviderConfig, client *http.Client) (*freePoolProv
 	return &freePoolProvider{
 		cfg: cfg, client: client,
 		pool:         newCredentialPool("openrouter", cfg),
-		state:        freePoolStateFor(cfg),
+		state:        freePoolStateFor(cfg, time.Now()),
 		maxAttempts:  maxAttempts,
 		refresh:      refresh,
 		cooldown:     cooldown,
@@ -925,6 +988,10 @@ func (p *freePoolProvider) Chat(ctx context.Context, req ChatRequest) (*ChatResp
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	// Touch-on-use (per-chat S6): an actively serving provider
+	// must not cross the registry idle line and be evicted by
+	// an unrelated build's prune.
+	p.state.touch(p.now())
 	client := p.budgetedClient()
 	ranked, err := p.candidates(ctx, req, client)
 	if err != nil {
@@ -970,6 +1037,8 @@ func (p *freePoolProvider) Stream(ctx context.Context, req ChatRequest, fn func(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	// Touch-on-use (per-chat S6): see Chat.
+	p.state.touch(p.now())
 	client := p.budgetedClient()
 	ranked, err := p.candidates(ctx, req, client)
 	if err != nil {

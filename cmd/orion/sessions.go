@@ -113,6 +113,9 @@ func cmdSessionsResume(idOrPrefix string) error {
 	if err != nil {
 		return fmt.Errorf("sessions resume: open transcript: %w", err)
 	}
+	// Release this Open reference (per-chat S6 caller audit):
+	// unclosed, it pins the transcript flock/ref to process exit.
+	defer tr.Close()
 	// LoadResumedSession (Audit 5 F-A5-P2-5) loads the messages and
 	// merges the transcript's summaries into the shared fact,
 	// instead of silently dropping the summaries and the cap /
@@ -152,8 +155,15 @@ func cmdSessionsNew() error {
 	if err := session.WriteCurrent(cfg.DataDir, id); err != nil {
 		return fmt.Errorf("sessions new: record current session: %w", err)
 	}
-	if _, err := session.Open(cfg.DataDir, id); err != nil {
+	// Open creates the listable transcript file; close the
+	// handle at once so its flock is not held to process exit
+	// (per-chat S6 caller audit).
+	tr, err := session.Open(cfg.DataDir, id)
+	if err != nil {
 		return fmt.Errorf("sessions new: open transcript: %w", err)
+	}
+	if err := tr.Close(); err != nil {
+		return fmt.Errorf("sessions new: close transcript: %w", err)
 	}
 	fmt.Printf("Started new session %s. Conversation history cleared; facts kept.\n", id)
 	return nil

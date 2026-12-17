@@ -347,9 +347,13 @@ func (a *App) ResumeSessionForChat(chatID int64, idOrPrefix string) (string, int
 	}
 	rep, err := LoadResumedSession(cs.store, tr, full, a.Logger)
 	if err != nil {
+		// Release the opened handle (per-chat S6 caller
+		// audit): leaked, it pins flock+fd+ref in the daemon.
+		_ = tr.Close()
 		return "", 0, err
 	}
 	if err := session.WriteCurrent(cs.dir, full); err != nil {
+		_ = tr.Close()
 		return "", 0, fmt.Errorf("app: resume: record current session: %w", err)
 	}
 	a.chatsMu.Lock()
@@ -481,9 +485,13 @@ func (a *App) ResumeSession(idOrPrefix string) (string, int, error) {
 	}
 	rep, err := LoadResumedSession(a.Memory, tr, full, a.Logger)
 	if err != nil {
+		// Release the opened handle (per-chat S6 caller
+		// audit): leaked, it pins flock+fd+ref in the daemon.
+		_ = tr.Close()
 		return "", 0, err
 	}
 	if err := session.WriteCurrent(a.Config.DataDir, full); err != nil {
+		_ = tr.Close()
 		return "", 0, fmt.Errorf("app: resume: record current session: %w", err)
 	}
 	oldTr := a.globalTranscript

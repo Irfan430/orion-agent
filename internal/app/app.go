@@ -1534,6 +1534,17 @@ func (a *App) Close() error {
 			errs = append(errs, err)
 		}
 	}
+	// Release the global live transcript after the agent stops
+	// appending to it (per-chat S6 caller audit; per-chat
+	// transcripts close in closeChatAgents). Nil it so a
+	// re-wire after an in-process restart reopens cleanly
+	// instead of reusing a closed handle.
+	if a.globalTranscript != nil {
+		if err := a.globalTranscript.Close(); err != nil {
+			errs = append(errs, err)
+		}
+		a.globalTranscript = nil
+	}
 	// MCP servers last: a turn in flight (or a subagent) may still
 	// be calling one while the agents shut down, and killing the
 	// servers first would turn those calls into errors.

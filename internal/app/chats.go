@@ -2141,11 +2141,25 @@ func (a *App) closeChatAgents() error {
 			continue
 		}
 		a.sweepAndRecordSubagents(ids[i])
-		if cs.agent == nil {
-			continue
+		if cs.agent != nil {
+			if err := cs.agent.Shutdown(); err != nil {
+				errs = append(errs, err)
+			}
 		}
-		if err := cs.agent.Shutdown(); err != nil {
-			errs = append(errs, err)
+		// Release the chat's live transcript (per-chat S6
+		// caller audit): rotation/resume close the replaced
+		// handle, but without this the live handle's flock+ref
+		// survive App.Close and an in-process restart re-Opens
+		// the same handle with the stale reference never
+		// released. Nil it so a later re-wire reopens cleanly.
+		a.chatsMu.Lock()
+		tr := cs.transcript
+		cs.transcript = nil
+		a.chatsMu.Unlock()
+		if tr != nil {
+			if err := tr.Close(); err != nil {
+				errs = append(errs, err)
+			}
 		}
 	}
 	return errors.Join(errs...)
