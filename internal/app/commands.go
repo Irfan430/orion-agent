@@ -547,9 +547,20 @@ func (a *App) SwitchProvider(name string) error {
 	return nil
 }
 
+// BudgetLocation returns the location the daily budget day
+// resets in (F-08). A nil App or nil Budget means UTC. It is the
+// one nil-safe helper every budget-day surface outside the budget
+// package reads the zone through.
+func (a *App) BudgetLocation() *time.Location {
+	if a == nil || a.Budget == nil {
+		return time.UTC
+	}
+	return a.Budget.Location()
+}
+
 // BudgetInfoForChat returns the per-chat daily token budget for
 // /budget: the configured limit (<= 0 means unlimited) and the
-// tokens this chat has used today (UTC day). A nil Budget
+// tokens this chat has used today (budget day). A nil Budget
 // (hand-built Apps) reports (0, 0): unbudgeted, which behaves as
 // unlimited — turns are never refused — so the /budget reply
 // honestly says "unlimited" instead of inventing a limit.
@@ -569,7 +580,7 @@ func (a *App) BudgetInfoForChat(chatID int64) (limit int, usedToday int) {
 // effect immediately for every chat (the Budget is shared) and
 // survives restarts, because the next Build reads it from the
 // config. Today's recorded usage is untouched: lowering the limit
-// below today's spend makes the next Check fail until the UTC day
+// below today's spend makes the next Check fail until the budget day
 // rolls over, it does not erase the usage.
 func (a *App) SetDailyBudget(limit int) error {
 	if a == nil || a.Config == nil {
@@ -684,7 +695,7 @@ func (a *App) RefreshPrices(ctx context.Context, client cost.HTTPDoer, url strin
 // /usage: tokens consumed TODAY by this chat (with the
 // prompt/completion/subagent split), the estimated USD cost of
 // today's spend at this chat's provider/model, and the daily token
-// budget (limit, remaining, UTC-midnight reset). It is the
+// budget (limit, remaining, budget-midnight reset). It is the
 // per-chat view; the daemon-wide session totals come from the
 // messaging session store and are rendered by the /usage handler
 // alongside this block.
@@ -806,8 +817,12 @@ func (a *App) UsageLineForChat(chatID int64) string {
 	if limit := a.Budget.Limit(); limit <= 0 {
 		b.WriteString("Daily token budget: unlimited")
 	} else {
+		reset := a.Budget.ResetAt().Format("2006-01-02 15:04 MST")
+		if loc := a.Budget.Location(); loc != time.UTC {
+			reset += " (" + loc.String() + ")"
+		}
 		fmt.Fprintf(&b, "Daily token budget: %s tokens (%s remaining, resets %s)",
-			formatThousands(limit), formatThousands(a.Budget.Remaining(chatID)), a.Budget.ResetAt().Format("2006-01-02 15:04 UTC"))
+			formatThousands(limit), formatThousands(a.Budget.Remaining(chatID)), reset)
 	}
 	// Free-pool per-model stats (M-H4): daemon-wide learning
 	// table, shown only while the pool is enabled and a router

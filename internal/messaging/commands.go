@@ -232,11 +232,17 @@ type CommandEnv struct {
 	ConfirmCurrentUpdate func(ctx context.Context) error
 	// BudgetInfo returns the per-chat daily token budget for
 	// /budget: the configured limit (<= 0 means unlimited) and the
-	// tokens this chat has used today (UTC day). The daemon wires
+	// tokens this chat has used today (budget day). The daemon wires
 	// it to the app's Budget (see App.BudgetInfoForChat); nil in
 	// hand-built envs, where /budget reports that budget info is
 	// unavailable instead of inventing numbers.
 	BudgetInfo func(chatID int64) (limit int, usedToday int)
+	// BudgetLocation returns the location the daily budget day
+	// resets in (F-08), for the /budget reset wording and the
+	// /watch list "tokens today" day. The daemon wires it to
+	// App.BudgetLocation; nil (hand-built envs) or a nil return
+	// means UTC, the legacy day.
+	BudgetLocation func() *time.Location
 	// BudgetAlertThreshold returns the per-chat daily usage
 	// alert threshold in tokens (F-A18-11, rc24): 0 means the
 	// alert is disabled. /budget shows it next to the limit so
@@ -783,15 +789,16 @@ func budgetHandler(ctx context.Context, env *CommandEnv, args string) (string, e
 				thresholdLine = "\nAlert threshold: off"
 			}
 		}
+		reset := budgetResetWording(env.budgetLocation())
 		if limit <= 0 {
-			return fmt.Sprintf("💰 Daily token budget (this chat): unlimited\nTokens used today: %s (resets at UTC midnight)%s", formatThousands(used), thresholdLine), nil
+			return fmt.Sprintf("💰 Daily token budget (this chat): unlimited\nTokens used today: %s (%s)%s", formatThousands(used), reset, thresholdLine), nil
 		}
 		remaining := limit - used
 		if remaining < 0 {
 			remaining = 0
 		}
-		return fmt.Sprintf("💰 Daily token budget (this chat): %s tokens per day\nTokens used today: %s\nRemaining today: %s (resets at UTC midnight)%s",
-			formatThousands(limit), formatThousands(used), formatThousands(remaining), thresholdLine), nil
+		return fmt.Sprintf("💰 Daily token budget (this chat): %s tokens per day\nTokens used today: %s\nRemaining today: %s (%s)%s",
+			formatThousands(limit), formatThousands(used), formatThousands(remaining), reset, thresholdLine), nil
 	}
 	newLimit, ok := parseBudgetArg(arg)
 	if !ok {
@@ -810,11 +817,32 @@ func budgetHandler(ctx context.Context, env *CommandEnv, args string) (string, e
 	// daily cap), not a per-chat override: say so, so the owner
 	// does not think only this chat changed. Today's usage is
 	// untouched — a lower limit below today's spend simply blocks
-	// the next turn until the UTC day rolls over.
+	// the next turn until the budget day rolls over.
 	if newLimit == 0 {
 		return "✅ Daily token budget set to unlimited for every chat. Today's usage is unchanged.", nil
 	}
 	return fmt.Sprintf("✅ Daily token budget set to %s tokens per chat per day, for every chat. Today's usage is unchanged.", formatThousands(newLimit)), nil
+}
+
+// budgetLocation resolves CommandEnv.BudgetLocation nil-safely:
+// an unwired env (or a nil return) means UTC, the legacy day.
+func (env *CommandEnv) budgetLocation() *time.Location {
+	if env == nil || env.BudgetLocation == nil {
+		return time.UTC
+	}
+	if loc := env.BudgetLocation(); loc != nil {
+		return loc
+	}
+	return time.UTC
+}
+
+// budgetResetWording is the /budget reset phrase for loc: the
+// legacy UTC wording for the UTC day, zone-named otherwise.
+func budgetResetWording(loc *time.Location) string {
+	if loc == nil || loc == time.UTC {
+		return "resets at UTC midnight"
+	}
+	return "resets at midnight " + loc.String()
 }
 
 // skillsReloadHandler implements /skills reload (F-A17-15): re-read

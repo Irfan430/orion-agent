@@ -1,5 +1,5 @@
 // Daily budget threshold alert (F-A18-11, rc24): when a chat's
-// recorded usage for the UTC day reaches the configured threshold
+// recorded usage for the budget day reaches the configured threshold
 // (config.DailyBudgetAlertThresholdTokens), the owner is notified
 // once per chat per day via Telegram.
 //
@@ -31,6 +31,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // ErrBudgetAlertNoOwner is returned by a budget-alert notifier when
@@ -52,7 +53,7 @@ var ErrBudgetAlertNoOwner = errors.New("budget alert: no owner configured")
 // A notifier with no owner configured returns ErrBudgetAlertNoOwner
 // (wrapped); that failure is permanent for the process, so the
 // caller logs it once per chat and stays quiet instead of retrying
-// (and logging) on every record until UTC midnight.
+// (and logging) on every record until the budget day rolls.
 type BudgetAlertNotifier func(ctx context.Context, chatID int64, text string) error
 
 // SetBudgetAlertNotifier installs the owner-alert sender for daily
@@ -82,10 +83,11 @@ func (a *App) BudgetAlertThreshold() int {
 // FormatBudgetAlertMessage renders the owner alert for a chat
 // whose usage today crossed the alert threshold. It names the
 // chat, its usage and the threshold, and states the daily budget
-// (unlimited, or the finite limit) and the UTC-midnight reset, so
-// the owner can tell at a glance whether turns are still being
-// refused (finite limit) or only being watched (unlimited).
-func FormatBudgetAlertMessage(chatID int64, used, threshold, limit int) string {
+// (unlimited, or the finite limit) and the budget-midnight reset
+// in loc (nil means UTC, the legacy wording), so the owner can
+// tell at a glance whether turns are still being refused (finite
+// limit) or only being watched (unlimited).
+func FormatBudgetAlertMessage(chatID int64, used, threshold, limit int, loc *time.Location) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "⚠️ Daily token budget alert\nChat %d has used %d tokens today, crossing the alert threshold of %d tokens.", chatID, used, threshold)
 	if limit <= 0 {
@@ -93,7 +95,11 @@ func FormatBudgetAlertMessage(chatID int64, used, threshold, limit int) string {
 	} else {
 		fmt.Fprintf(&b, "\nDaily budget: %d tokens per day.", limit)
 	}
-	b.WriteString("\nUsage resets at UTC midnight.")
+	if loc == nil || loc == time.UTC {
+		b.WriteString("\nUsage resets at UTC midnight.")
+	} else {
+		fmt.Fprintf(&b, "\nUsage resets at midnight %s.", loc)
+	}
 	return b.String()
 }
 
@@ -109,7 +115,7 @@ func FormatBudgetAlertMessage(chatID int64, used, threshold, limit int) string {
 // exception is a permanent "no owner" failure
 // (ErrBudgetAlertNoOwner): it is logged once per chat for this
 // process and never retried — retrying (and logging) it on every
-// record until UTC midnight would spam the log for a failure that
+// record until the budget day rolls would spam the log for a failure that
 // cannot succeed until the daemon restarts with an owner. It is
 // deliberately NOT marked alerted: the owner was never notified,
 // so a restart with an owner configured must still be able to
@@ -131,7 +137,7 @@ func (a *App) maybeAlertBudget(ctx context.Context, chatID int64) {
 	if alreadyLogged {
 		return
 	}
-	text := FormatBudgetAlertMessage(chatID, used, threshold, a.Budget.Limit())
+	text := FormatBudgetAlertMessage(chatID, used, threshold, a.Budget.Limit(), a.Budget.Location())
 	if err := a.budgetAlertNotifier(ctx, chatID, text); err != nil {
 		if errors.Is(err, ErrBudgetAlertNoOwner) {
 			a.budgetAlertNoOwnerMu.Lock()

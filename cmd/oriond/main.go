@@ -764,6 +764,9 @@ func run(args []string) int {
 	// Scheduler diagnostics through the app logger so the
 	// error-log tee captures them (M-F8 review P2-2).
 	cronSched.SetLogger(a.Logger)
+	// F-08: a budget-exceeded job waits for midnight in the
+	// budget zone, not UTC midnight.
+	cronSched.SetBudgetLocation(a.BudgetLocation())
 	// M-G6 fire-time allowlist re-check: a job authorised at
 	// schedule time must not fire after its chat/requester is
 	// removed from the allowlist (or its stored requester was
@@ -1398,7 +1401,7 @@ func runTurn(a *app.App, store *messaging.SessionStore, ctx context.Context, cha
 	// arrives here as an error wrapping budget.ErrBudgetExceeded
 	// and is returned as a plain reply (not a "Sorry, I hit an
 	// error" handler error): the turn was refused on purpose, and
-	// the message names the usage, the limit and the UTC-midnight
+	// the message names the usage, the limit and the budget-midnight
 	// reset.
 	reply, stats, err := runAgentTurn(a, ctx, chatID, senderID, text, images, emit, false)
 	if err != nil && errors.Is(err, budget.ErrBudgetExceeded) {
@@ -1444,7 +1447,7 @@ func runTurn(a *app.App, store *messaging.SessionStore, ctx context.Context, cha
 //     error wrapping tools.ErrBudgetExceeded so the scheduler
 //     records last_result "budget-exceeded", leaves
 //     ConsecutiveFailures alone, and advances NextRun past the
-//     UTC-midnight reset instead of the next cron slot — never
+//     budget-midnight reset instead of the next cron slot — never
 //     "ok", never a failure, never a minutely re-fire until
 //     midnight. The budget branch returns before the all-denied
 //     check below: a budget refusal is not a gate-denial
@@ -1495,13 +1498,13 @@ func runScheduledTurn(a *app.App, store *messaging.SessionStore, gw *messaging.T
 		// generic failure — so the scheduler records
 		// last_result "budget-exceeded", leaves
 		// ConsecutiveFailures alone, and advances NextRun past
-		// the UTC-midnight reset. This returns before the
+		// the budget-midnight reset. This returns before the
 		// all-denied check below, so a budget refusal is never
 		// counted as all-denied (F-C8 stays a separate path).
 		if stats != nil && store != nil {
 			_ = store.AddUsage(job.ChatID, stats.Tokens)
 		}
-		if !budgetNoticeAlreadySentToday(job, time.Now().UTC()) {
+		if !budgetNoticeAlreadySentToday(job, time.Now(), a.BudgetLocation()) {
 			notice := fmt.Sprintf("⏸ Daily token budget reached for this chat: %v", err)
 			if sendErr := gw.SendMessage(ctx, job.ChatID, security.RedactSecrets(notice)); sendErr != nil {
 				fmt.Fprintf(os.Stderr, "oriond: cron: job %s hit the daily budget but the notice could not be sent to chat %d: %v\n", job.ID, job.ChatID, sendErr)
@@ -1572,12 +1575,13 @@ func scheduledTurnAllDenied(stats *core.TurnStats) bool {
 }
 
 // budgetNoticeAlreadySentToday reports whether the chat was
-// already told about this job's budget exhaustion on the UTC day
-// `now` falls on (F-C7). The scheduler records a budget-exceeded
-// run in the job's LastResult, so a stored "budget-exceeded"
-// outcome from a run earlier today means the notice already went
-// out — a second firing today stays silent instead of spamming
-// the chat every minute until the UTC-midnight reset. The signal
+// already told about this job's budget exhaustion on the budget
+// day `now` falls on in loc (F-C7; F-08: nil loc means UTC). The
+// scheduler records a budget-exceeded run in the job's
+// LastResult, so a stored "budget-exceeded" outcome from a run
+// earlier today means the notice already went out — a second
+// firing today stays silent instead of spamming the chat every
+// minute until the budget-midnight reset. The signal
 // is the persisted LastResult/LastRun pair, so it survives a
 // daemon restart: no in-memory flag to lose. A missing or
 // unparsable LastRun, or an outcome from another day, means no
@@ -1585,7 +1589,7 @@ func scheduledTurnAllDenied(stats *core.TurnStats) bool {
 // distinguishable from a delivered one in the stored state, so a
 // send failure may cost the chat that day's notice; the
 // LastResult still shows the budget outcome in /cron list.
-func budgetNoticeAlreadySentToday(job tools.CronJob, now time.Time) bool {
+func budgetNoticeAlreadySentToday(job tools.CronJob, now time.Time, loc *time.Location) bool {
 	if !strings.HasPrefix(job.LastResult, tools.CronBudgetExceededResult) {
 		return false
 	}
@@ -1596,7 +1600,10 @@ func budgetNoticeAlreadySentToday(job tools.CronJob, now time.Time) bool {
 	if err != nil {
 		return false
 	}
-	return last.UTC().Format("2006-01-02") == now.UTC().Format("2006-01-02")
+	if loc == nil {
+		loc = time.UTC
+	}
+	return last.In(loc).Format("2006-01-02") == now.In(loc).Format("2006-01-02")
 }
 
 // modelCostWarningForChat resolves route first (an unresolvable
@@ -1953,6 +1960,7 @@ func buildCommandEnv(a *app.App, store *messaging.SessionStore, botUsername stri
 		// handler never guesses when the gate is unavailable.
 		OwnerID:              ownerID,
 		BudgetInfo:           a.BudgetInfoForChat,
+		BudgetLocation:       a.BudgetLocation,
 		BudgetAlertThreshold: a.BudgetAlertThreshold,
 		SetBudget:            a.SetDailyBudget,
 		ReloadSkills:         a.ReloadSkills,

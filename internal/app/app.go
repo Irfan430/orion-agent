@@ -208,7 +208,7 @@ type App struct {
 	// logged once in this process (F-A19-6). maybeAlertBudget
 	// logs a no-owner failure only the first time for a chat,
 	// then stays quiet — retrying (and logging) it on every
-	// record until UTC midnight would spam the log for a failure
+	// record until the budget day rolls would spam the log for a failure
 	// that cannot succeed until the daemon restarts with an owner
 	// configured. It is deliberately NOT the persisted "alerted"
 	// state: the owner was never notified, so a restart with an
@@ -578,6 +578,18 @@ func Build(path string) (built *App, buildErr error) {
 	// token count per chat per day; 0 disables the alert. It is
 	// independent of the budget limit — it fires with an
 	// unlimited budget exactly as with a finite one.
+	// Budget timezone (F-08): inject the configured zone before
+	// SetFile so the persisted day is compared in the new zone.
+	// A zone that fails to resolve fails Build loudly naming the
+	// zone — never a silent UTC fallback.
+	budgetLoc, err := cfg.BudgetLocation()
+	if err != nil {
+		return nil, fmt.Errorf("app: %w", err)
+	}
+	app.Budget.SetLocation(budgetLoc)
+	if budgetLoc != time.UTC {
+		logger.Printf("budget: daily reset timezone %s (midnight local)", budgetLoc)
+	}
 	app.Budget.SetAlertThreshold(cfg.DailyBudgetAlertThresholdTokens)
 	if cfg.DailyBudgetAlertThresholdTokens > 0 {
 		logger.Printf("budget: daily usage alert threshold %d tokens per chat (owner notified once per chat per day)", cfg.DailyBudgetAlertThresholdTokens)
@@ -891,7 +903,7 @@ func browserDeps(cfg *config.Config) tools.BrowserDeps {
 	binary, noSandbox, enabled := cfg.BrowserSettings()
 	sessionEnabled, bidiPort := cfg.BrowserSessionSettings()
 	if !enabled && !sessionEnabled {
-		return tools.BrowserDeps{AccessMode: cfg.AccessMode}
+		return tools.BrowserDeps{}
 	}
 	return tools.BrowserDeps{
 		Enabled:        enabled,
@@ -899,7 +911,6 @@ func browserDeps(cfg *config.Config) tools.BrowserDeps {
 		NoSandbox:      noSandbox,
 		SessionEnabled: sessionEnabled,
 		BiDiPort:       bidiPort,
-		AccessMode:     cfg.AccessMode,
 	}
 }
 

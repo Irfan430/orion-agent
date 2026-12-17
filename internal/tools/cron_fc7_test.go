@@ -15,11 +15,11 @@ import (
 // sent it, and returned nil, so the scheduler reset
 // ConsecutiveFailures to 0 and advanced NextRun to the next cron
 // slot — and a minutely job spammed the chat with a budget notice
-// every minute until the UTC-midnight reset. The runner now
+// every minute until the budget-midnight reset. The runner now
 // returns an error wrapping ErrBudgetExceeded, and the scheduler
 // records a distinct budget-exceeded outcome: the failure count
 // is left exactly where it was, the job is never disabled on
-// this outcome, and the next run waits for the UTC-midnight
+// this outcome, and the next run waits for the budget-midnight
 // reset instead of the next cron slot.
 //
 // The tests use a fixed tick time (mid-afternoon UTC) so the
@@ -82,7 +82,7 @@ func TestCronSchedulerBudgetExceededOutcome(t *testing.T) {
 	if err != nil {
 		t.Fatalf("next run %q: %v", j.NextRun, err)
 	}
-	// Next run is the UTC-midnight reset, not the next minute.
+	// Next run is the budget-midnight reset, not the next minute.
 	if want := time.Date(2026, 11, 15, 0, 0, 0, 0, time.UTC); !next.Equal(want) {
 		t.Fatalf("next run = %s, want the budget reset %s", j.NextRun, want.Format(time.RFC3339))
 	}
@@ -207,7 +207,7 @@ func TestCronSchedulerBudgetExceededNeverDisables(t *testing.T) {
 			t.Fatalf("day %d: next run %q: %v", day, j.NextRun, err)
 		}
 		if next.Hour() != 0 || next.Minute() != 0 || next.Second() != 0 {
-			t.Fatalf("day %d: next run = %s, want a UTC midnight", day, j.NextRun)
+			t.Fatalf("day %d: next run = %s, want a budget midnight", day, j.NextRun)
 		}
 		tickNow = next.Add(30 * time.Second)
 	}
@@ -249,13 +249,13 @@ func TestNextBudgetRun(t *testing.T) {
 		},
 	}
 	for _, tc := range cases {
-		if got := nextBudgetRun(tc.nextCron, tc.now); !got.Equal(tc.want) {
+		if got := nextBudgetRun(tc.nextCron, tc.now, nil); !got.Equal(tc.want) {
 			t.Errorf("%s: nextBudgetRun(%s, %s) = %s, want %s", tc.name, tc.nextCron, tc.now, got, tc.want)
 		}
 	}
 }
 
-func TestNextUTCMidnight(t *testing.T) {
+func TestNextMidnightInLocUTC(t *testing.T) {
 	cases := []struct {
 		at   time.Time
 		want time.Time
@@ -266,8 +266,8 @@ func TestNextUTCMidnight(t *testing.T) {
 		{time.Date(2026, 12, 31, 23, 59, 0, 0, time.UTC), time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)},
 	}
 	for _, tc := range cases {
-		if got := nextUTCMidnight(tc.at); !got.Equal(tc.want) {
-			t.Errorf("nextUTCMidnight(%s) = %s, want %s", tc.at, got, tc.want)
+		if got := nextMidnightInLoc(tc.at, nil); !got.Equal(tc.want) {
+			t.Errorf("nextMidnightInLoc(%s, nil) = %s, want %s", tc.at, got, tc.want)
 		}
 	}
 }

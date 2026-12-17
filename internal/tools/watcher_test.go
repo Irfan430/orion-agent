@@ -192,7 +192,7 @@ func TestWatcherBudgetExhaustedAndRecordRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
-	if WatcherBudgetExhausted(job.Watcher, now) {
+	if WatcherBudgetExhausted(job.Watcher, now, nil) {
 		t.Fatal("fresh watcher budget exhausted")
 	}
 	if err := store.RecordWatcherRun(context.Background(), 111, job.ID, WatcherRunUpdate{
@@ -205,11 +205,11 @@ func TestWatcherBudgetExhaustedAndRecordRun(t *testing.T) {
 	if w.TokensUsedToday != 1200 || w.LastRunTokens != 1200 || w.LastSentHash == "" || w.LastSentSummary != "news!" {
 		t.Fatalf("state after run = %+v", w)
 	}
-	if !WatcherBudgetExhausted(w, now) {
+	if !WatcherBudgetExhausted(w, now, nil) {
 		t.Error("1200/1000 tokens today: want exhausted")
 	}
-	if WatcherBudgetExhausted(w, now.Add(24*time.Hour)) {
-		t.Error("next UTC day: budget must reset")
+	if WatcherBudgetExhausted(w, now.Add(24*time.Hour), nil) {
+		t.Error("next budget day: budget must reset")
 	}
 	// A suppressed (not sent) run still spends tokens but must not
 	// overwrite the last-sent hash/summary.

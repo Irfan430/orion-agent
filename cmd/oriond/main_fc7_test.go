@@ -14,7 +14,7 @@ import (
 // uses to send the budget notice at most once per job per day:
 // the scheduler records a budget-exceeded run in the job's
 // LastResult, so a stored "budget-exceeded" outcome from a run
-// earlier today (UTC) means the notice already went out. The
+// earlier today (budget day) means the notice already went out. The
 // signal is the persisted LastResult/LastRun pair, so it
 // survives a daemon restart.
 
@@ -81,17 +81,17 @@ func TestBudgetNoticeAlreadySentToday(t *testing.T) {
 		},
 	}
 	for _, tc := range cases {
-		if got := budgetNoticeAlreadySentToday(tc.job, now); got != tc.want {
+		if got := budgetNoticeAlreadySentToday(tc.job, now, nil); got != tc.want {
 			t.Errorf("%s: budgetNoticeAlreadySentToday = %v, want %v (job %+v)", tc.name, got, tc.want, tc.job)
 		}
 	}
 	// A last run earlier today in a non-UTC offset still counts
-	// when it is the same UTC day: LastRun is stored RFC3339
+	// when it is the same budget day: LastRun is stored RFC3339
 	// UTC, but the comparison is on the UTC calendar date, so
 	// an offset form of the same instant must match.
 	offset := job("budget-exceeded: daily token budget reached; next run 2026-11-15T00:00:00Z (UTC)", "2026-11-14T11:00:00+02:00")
-	if !budgetNoticeAlreadySentToday(offset, now) {
-		t.Errorf("offset last run on the same UTC day: budgetNoticeAlreadySentToday = false, want true")
+	if !budgetNoticeAlreadySentToday(offset, now, nil) {
+		t.Errorf("offset last run on the same budget day: budgetNoticeAlreadySentToday = false, want true")
 	}
 }
 

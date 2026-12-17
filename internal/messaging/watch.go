@@ -51,7 +51,7 @@ func watchHandler(ctx context.Context, env *CommandEnv, args string) (string, er
 		if err != nil {
 			return fmt.Sprintf("❌ Could not list watchers: %v", err), nil
 		}
-		return renderWatchList(jobs) + watchGroupWarning(env.ChatID), nil
+		return renderWatchList(jobs, env.budgetLocation()) + watchGroupWarning(env.ChatID), nil
 	}
 	preset := strings.ToLower(fields[0])
 	switch preset {
@@ -237,7 +237,13 @@ func renderWatchEnabled(job tools.CronJob) string {
 	return b.String()
 }
 
-func renderWatchList(jobs []tools.CronJob) string {
+// renderWatchList renders the watcher list; loc is the budget
+// location the "tokens today" day is judged in (F-08, nil means
+// UTC) so it agrees with the watcher allowance day.
+func renderWatchList(jobs []tools.CronJob, loc *time.Location) string {
+	if loc == nil {
+		loc = time.UTC
+	}
 	byPreset := map[string]tools.CronJob{}
 	for _, j := range jobs {
 		if j.Watcher != nil {
@@ -269,7 +275,7 @@ func renderWatchList(jobs []tools.CronJob) string {
 			fmt.Fprintf(&b, ", quiet %s-%s", w.QuietStart, w.QuietEnd)
 		}
 		usedToday := 0
-		if w.TokensDay == time.Now().UTC().Format("2006-01-02") {
+		if w.TokensDay == time.Now().In(loc).Format("2006-01-02") {
 			usedToday = w.TokensUsedToday
 		}
 		fmt.Fprintf(&b, "\n  tokens today %s/%s (measured after each run)", formatThousands(usedToday), formatThousands(w.MaxTokensPerDay))

@@ -1629,7 +1629,7 @@ func newRulesCommandEnvWithGateway(a *app.App, gw *messaging.TelegramGateway) *m
 //
 // A budget refusal is returned as a plain reply, not an error:
 // the turn was refused on purpose, and the message names the usage,
-// the limit and the UTC-midnight reset. Other errors stay errors
+// the limit and the budget-midnight reset. Other errors stay errors
 // (the gateway reports them as "Sorry, I hit an error: ...").
 //
 // The turn is registered with the App (F-A10-5, mirroring oriond's

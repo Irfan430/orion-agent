@@ -1,7 +1,8 @@
 // Package budget enforces a per-chat daily token budget (P2-O9).
 //
 // One Telegram chat must not be able to spend the daemon's whole
-// allowance: each chat gets its own token budget per UTC day, and
+// allowance: each chat gets its own token budget per budget day
+// (the calendar day in the injected location, UTC by default), and
 // turns are refused once the chat is over it. The budget is
 // standalone — it keeps no provider, session or config state and
 // imports nothing from Orion — so it can be constructed from the
@@ -18,14 +19,16 @@
 // turn. A limit <= 0 means unlimited: Check always passes and
 // Record never errors.
 //
-// The day is the UTC calendar date; usage resets at UTC midnight.
+// The day is the calendar date in the budget location (UTC unless
+// SetLocation injects another zone, F-08); usage resets at midnight
+// in that location.
 //
 // Usage is persisted when a file is set with SetFile (F-A5-P2-19):
 // every record auto-saves atomically (temp file + rename + dir
 // fsync, like the session store) and a new Budget on the same file
 // reloads today's totals, so a daemon restart no longer resets
 // every chat's daily spend. Without a file the budget stays
-// in-memory only. A stale file (a previous UTC day) loads as
+// in-memory only. A stale file (a previous budget day) loads as
 // empty: yesterday's spend never counts against today.
 //
 // RecordUsage additionally keeps the prompt/completion/subagent
@@ -74,10 +77,17 @@ type BudgetExceededError struct {
 	Used      int // tokens already consumed today (before this request)
 	Requested int // tokens the request would add (Check) or added (Record)
 	Limit     int
+	// Zone is the budget location name the day resets in ("UTC"
+	// or "" keeps the legacy wording).
+	Zone string
 }
 
 func (e *BudgetExceededError) Error() string {
-	return fmt.Sprintf("budget: chat %d exceeded its daily token budget: %d used + %d requested > %d limit (resets at UTC midnight)", e.ChatID, e.Used, e.Requested, e.Limit)
+	reset := "resets at UTC midnight"
+	if e.Zone != "" && e.Zone != "UTC" {
+		reset = "resets at midnight " + e.Zone
+	}
+	return fmt.Sprintf("budget: chat %d exceeded its daily token budget: %d used + %d requested > %d limit (%s)", e.ChatID, e.Used, e.Requested, e.Limit, reset)
 }
 
 // Unwrap lets errors.Is(err, ErrBudgetExceeded) match.
@@ -117,7 +127,7 @@ func normalizeModelKey(provider, modelName string) modelKey {
 	}
 }
 
-// chatDay is one chat's usage for one UTC day. prompt/completion
+// chatDay is one chat's usage for one budget day. prompt/completion
 // are the provider-reported split for the day's turns; subagent is
 // the subagent tokens consumed by those turns (already included in
 // used — the agent adds them to the turn's TotalTokens — and kept
@@ -129,7 +139,7 @@ func normalizeModelKey(provider, modelName string) modelKey {
 // byModel is the same split per (provider, model); it always sums
 // to the day totals.
 type chatDay struct {
-	day        string // "2006-01-02" in UTC
+	day        string // "2006-01-02" in the budget location
 	used       int
 	prompt     int
 	completion int
@@ -174,8 +184,11 @@ type Budget struct {
 	// it fires with an unlimited budget (limit <= 0) exactly as
 	// with a finite one, and may be above a finite limit.
 	alertThreshold int
-	now            func() time.Time
-	usage          map[int64]*chatDay
+	// loc is the budget-day location (F-08): the calendar day
+	// usage is counted against. Nil means UTC (the legacy day).
+	loc   *time.Location
+	now   func() time.Time
+	usage map[int64]*chatDay
 	// file is the persistence path set with SetFile ("" means
 	// in-memory only); loadedChats counts the chats restored by
 	// the last SetFile load, so the caller can log the reload.
@@ -190,7 +203,7 @@ func New(limit int) *Budget {
 }
 
 // NewWithClock is New with an injectable clock (for tests that need
-// to cross UTC midnight without waiting for it). A nil clock means
+// to cross midnight without waiting for it). A nil clock means
 // time.Now.
 func NewWithClock(limit int, now func() time.Time) *Budget {
 	if now == nil {
@@ -215,6 +228,40 @@ func (b *Budget) SetLimit(limit int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.limit = limit
+}
+
+// SetLocation sets the budget-day location (F-08): the calendar
+// day usage is counted against and resets at midnight in. A nil
+// location means UTC (the legacy day). Wiring sets it after New
+// and before SetFile, so a persisted day is compared in the new
+// zone (switch-day rule: equal carries over, different loads
+// empty). The zone is injected as a *time.Location; this package
+// never reads config.
+func (b *Budget) SetLocation(loc *time.Location) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.loc = loc
+}
+
+// Location returns the budget-day location. A nil receiver or an
+// unset location means UTC. Every owner-visible budget-day
+// surface reads the zone through here, never by re-parsing config
+// or hardcoding a zone.
+func (b *Budget) Location() *time.Location {
+	if b == nil {
+		return time.UTC
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.locationLocked()
+}
+
+// locationLocked returns the effective location; caller holds mu.
+func (b *Budget) locationLocked() *time.Location {
+	if b.loc == nil {
+		return time.UTC
+	}
+	return b.loc
 }
 
 // SetAlertThreshold changes the per-chat daily usage alert
@@ -247,7 +294,7 @@ func (b *Budget) AlertThreshold() int {
 // delivered, so a failed delivery is retried on the next record
 // instead of silently lost for the day. With the alert disabled
 // (threshold <= 0) it never fires, whatever the usage is; a chat
-// already alerted today never fires again until the UTC day rolls
+// already alerted today never fires again until the budget day rolls
 // over; usage below the threshold never fires. The threshold is
 // an absolute count, so the budget limit (finite or unlimited)
 // plays no part in the decision.
@@ -270,7 +317,7 @@ func (b *Budget) CheckAlert(chatID int64) (used, threshold int, crossed bool) {
 
 // MarkAlerted records that the owner has been alerted about
 // chatID's usage today, so CheckAlert stays silent for this chat
-// until the UTC day rolls over. The flag is persisted with the
+// until the budget day rolls over. The flag is persisted with the
 // usage (when a file is set), so a daemon restart does not
 // re-alert for a day that already alerted. A save failure is
 // returned — the in-memory flag is already set, so the alert
@@ -284,9 +331,10 @@ func (b *Budget) MarkAlerted(chatID int64) error {
 	return b.saveLocked()
 }
 
-// today returns the current UTC calendar date as "2006-01-02".
+// today returns the current calendar date in the budget location
+// as "2006-01-02".
 func (b *Budget) today() string {
-	return b.now().UTC().Format("2006-01-02")
+	return b.now().In(b.locationLocked()).Format("2006-01-02")
 }
 
 // entryLocked returns the chat's entry for today, resetting it when
@@ -331,7 +379,7 @@ func (b *Budget) Check(chatID int64, tokens int) error {
 	}
 	e := b.entryLocked(chatID)
 	if e.used+tokens > b.limit {
-		return &BudgetExceededError{ChatID: chatID, Used: e.used, Requested: tokens, Limit: b.limit}
+		return &BudgetExceededError{ChatID: chatID, Used: e.used, Requested: tokens, Limit: b.limit, Zone: b.locationLocked().String()}
 	}
 	return nil
 }
@@ -409,14 +457,14 @@ func (b *Budget) RecordUsageForModel(chatID int64, provider, modelName string, u
 	// held so a concurrent record cannot interleave a torn write.
 	b.saveLocked()
 	if b.limit > 0 && e.used > b.limit {
-		return &BudgetExceededError{ChatID: chatID, Used: e.used - u.TotalTokens, Requested: u.TotalTokens, Limit: b.limit}
+		return &BudgetExceededError{ChatID: chatID, Used: e.used - u.TotalTokens, Requested: u.TotalTokens, Limit: b.limit, Zone: b.locationLocked().String()}
 	}
 	return nil
 }
 
 // DayUsage returns chatID's token usage for today, with the
 // prompt/completion/subagent split. It is zero for a chat with no
-// usage, and it resets at UTC midnight.
+// usage, and it resets at midnight in the budget location.
 func (b *Budget) DayUsage(chatID int64) DayUsage {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -447,7 +495,8 @@ func (b *Budget) DayUsageByModel(chatID int64) map[modelKey]DayUsage {
 type ModelKey = modelKey
 
 // Usage returns the tokens chatID has consumed today. It is 0 for a
-// chat with no usage, and it resets at UTC midnight.
+// chat with no usage, and it resets at midnight in the budget
+// location.
 func (b *Budget) Usage(chatID int64) int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -470,10 +519,14 @@ func (b *Budget) Remaining(chatID int64) int {
 	return rem
 }
 
-// ResetAt returns the UTC midnight at which today's usage resets.
+// ResetAt returns the next midnight in the budget location, at
+// which today's usage resets.
 func (b *Budget) ResetAt() time.Time {
-	now := b.now().UTC()
-	return time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, time.UTC)
+	b.mu.Lock()
+	loc := b.locationLocked()
+	b.mu.Unlock()
+	now := b.now().In(loc)
+	return time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, loc)
 }
 
 // --- Persistence (F-A5-P2-19) -------------------------------------------
@@ -482,8 +535,9 @@ func (b *Budget) ResetAt() time.Time {
 // bypass: any daemon restart (crash, /restart, VM reboot) reset
 // every chat to zero spend. With a file set, every record
 // auto-saves atomically and a fresh Budget reloads today's totals
-// on SetFile, so spend survives restarts. The file holds one UTC
-// day only; a file from a previous day loads as empty.
+// on SetFile, so spend survives restarts. The file holds one
+// budget day only; a file from a previous day (compared in the
+// budget location) loads as empty.
 //
 // Wiring (coordinator: app.Build): after budget.New,
 // if cfg.DataDir != "" {
@@ -495,7 +549,7 @@ func (b *Budget) ResetAt() time.Time {
 // }
 // No shutdown save is needed: records auto-save.
 
-// budgetFile is the on-disk shape: one UTC day, per-chat totals
+// budgetFile is the on-disk shape: one budget day, per-chat totals
 // plus the per-model split. The limit is config, never persisted.
 type budgetFile struct {
 	Version int                       `json:"version"`
@@ -532,7 +586,7 @@ type budgetFileModel struct {
 
 // SetFile enables persistence at path: it loads today's usage from
 // the file when present (a missing file means "nothing recorded
-// yet", not an error; a file from a previous UTC day loads as
+// yet", not an error; a file from a previous budget day loads as
 // empty) and auto-saves on every later record. It returns how many
 // chats were restored, so the caller can log the reload. A corrupt
 // file is an error and persistence stays disabled — the in-memory

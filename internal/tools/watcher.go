@@ -107,7 +107,7 @@ type WatcherState struct {
 	// end is exclusive (07:00 quiet-end lets a 07:00 briefing run).
 	QuietStart string `json:"quiet_start,omitempty"`
 	QuietEnd   string `json:"quiet_end,omitempty"`
-	// MaxTokensPerDay is the pre-checked daily allowance (UTC
+	// MaxTokensPerDay is the pre-checked daily allowance (budget
 	// day, like the per-chat budget). MaxTokensPerRun is the
 	// per-run expectation: a run over it is counted in
 	// OverBudgetRuns and audit-logged, not retroactively blocked.
@@ -594,13 +594,18 @@ func watcherRephrasedRepeat(reply, summary string) bool {
 }
 
 // WatcherBudgetExhausted reports whether today's measured spend
-// already reached the daily allowance (UTC day). Checked before
-// any fetch/turn, so an exhausted watcher spends nothing more.
-func WatcherBudgetExhausted(w *WatcherState, now time.Time) bool {
+// already reached the daily allowance. The day is the budget day
+// in loc (F-08; nil means UTC), matching the per-chat budget.
+// Checked before any fetch/turn, so an exhausted watcher spends
+// nothing more.
+func WatcherBudgetExhausted(w *WatcherState, now time.Time, loc *time.Location) bool {
 	if w == nil {
 		return false
 	}
-	return w.TokensDay == now.UTC().Format("2006-01-02") &&
+	if loc == nil {
+		loc = time.UTC
+	}
+	return w.TokensDay == now.In(loc).Format("2006-01-02") &&
 		w.TokensUsedToday >= w.MaxTokensPerDay
 }
 
@@ -952,6 +957,10 @@ type WatcherRunUpdate struct {
 	Sent      bool   // the reply was actually delivered
 	Reply     string // delivered text (hash/summary baseline when Sent)
 	CheckedAt time.Time
+	// DayLocation is the budget location the TokensDay roll is
+	// judged in (F-08; nil means UTC), matching the per-chat
+	// budget day.
+	DayLocation *time.Location
 	// Generation is the watcher generation the run started under.
 	// A mismatch (subject changed mid-run) records spend only —
 	// never the stale baseline/checked stamp.
@@ -983,7 +992,11 @@ func (s *PlanningStore) RecordWatcherRun(ctx context.Context, chatID int64, jobI
 			continue
 		}
 		w := j.Watcher
-		day := upd.CheckedAt.UTC().Format("2006-01-02")
+		dayLoc := upd.DayLocation
+		if dayLoc == nil {
+			dayLoc = time.UTC
+		}
+		day := upd.CheckedAt.In(dayLoc).Format("2006-01-02")
 		if w.TokensDay != day {
 			w.TokensDay, w.TokensUsedToday = day, 0
 		}

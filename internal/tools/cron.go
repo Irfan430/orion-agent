@@ -63,7 +63,7 @@
 //     instead of firing the same doomed turn forever. A turn
 //     refused for the chat's daily token budget (F-C7) is a third
 //     outcome: it records last_result "budget-exceeded", leaves
-//     the failure count alone, and waits for the UTC-midnight
+//     the failure count alone, and waits for the budget-midnight
 //     reset instead of the next cron slot — never "ok", never a
 //     failure, never a minutely re-fire until midnight. Safe tools
 //     still run freely in a scheduled turn, exactly as they do
@@ -2603,8 +2603,11 @@ type CronRunner func(ctx context.Context, job CronJob) (string, error)
 type CronScheduler struct {
 	store *PlanningStore
 
-	mu     sync.Mutex // guards runner, allowlistCheck, watcherAuditHook, tick, log, turnTimeout, maxWorkers, sem
+	mu     sync.Mutex // guards runner, allowlistCheck, watcherAuditHook, budgetLoc, tick, log, turnTimeout, maxWorkers, sem
 	runner CronRunner
+	// budgetLoc is the budget-day location (F-08) a
+	// budget-exceeded job waits for the reset in; nil means UTC.
+	budgetLoc *time.Location
 	// watcherAuditHook receives M-J3 watcher audit events the
 	// scheduler itself decides (quiet-hours skips); run outcomes
 	// are audited by the daemon runner. Nil = no audit hook.
@@ -2691,6 +2694,27 @@ func (s *CronScheduler) SetRunner(r CronRunner) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.runner = r
+}
+
+// SetBudgetLocation installs the budget-day location (F-08) the
+// budget-exceeded advance waits for midnight in. Nil means UTC
+// (the legacy advance, byte-identical). The daemon wires it from
+// the app budget location beside SetLogger.
+func (s *CronScheduler) SetBudgetLocation(loc *time.Location) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.budgetLoc = loc
+}
+
+// budgetLocation returns the effective budget-day location (UTC
+// when unset).
+func (s *CronScheduler) budgetLocation() *time.Location {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.budgetLoc == nil {
+		return time.UTC
+	}
+	return s.budgetLoc
 }
 
 // CronAllowlistCheck reports whether chatID and the job's stored
@@ -3736,7 +3760,7 @@ func (s *CronScheduler) runJob(ctx context.Context, j *CronJob, at time.Time, ne
 			// F-C7: the chat's daily token budget is exhausted.
 			// This is neither a turn failure nor a success: the
 			// job did nothing wrong, and the budget resets at
-			// UTC midnight — so the outcome is distinct, the
+			// budget midnight — so the outcome is distinct, the
 			// failure count is left exactly where it was
 			// (neither reset to 0, which would erase a real
 			// failure streak, nor incremented, which would
@@ -3748,12 +3772,13 @@ func (s *CronScheduler) runJob(ctx context.Context, j *CronJob, at time.Time, ne
 			// is anchored at doneAt, not at the turn's start:
 			// a turn that runs past midnight must wait for
 			// the NEXT reset, not the one it already crossed.
-			nextRun := nextBudgetRun(nextAfter, doneAt)
+			budgetLoc := s.budgetLocation()
+			nextRun := nextBudgetRun(nextAfter, doneAt, budgetLoc)
 			return &cronOutcome{
 				jobID:    j.ID,
 				nextRun:  nextRun,
 				lastRun:  at,
-				lastRes:  fmt.Sprintf("%s: daily token budget reached; next run %s (UTC)", CronBudgetExceededResult, nextRun.Format(time.RFC3339)),
+				lastRes:  budgetExceededResult(nextRun, budgetLoc),
 				failures: j.ConsecutiveFailures,
 				disabled: false,
 			}
@@ -3785,23 +3810,43 @@ func (s *CronScheduler) runJob(ctx context.Context, j *CronJob, at time.Time, ne
 
 // nextBudgetRun advances the next run past the daily budget
 // reset (F-C7): the next cron slot, unless that slot falls
-// before the next UTC midnight — then the reset itself. A
-// minutely job therefore waits until midnight instead of firing
-// every minute; a daily job keeps its next-day slot, which is
-// already past the reset.
-func nextBudgetRun(nextCron, now time.Time) time.Time {
-	if reset := nextUTCMidnight(now); reset.After(nextCron) {
+// before the next budget midnight in loc (F-08; nil means UTC) —
+// then the reset itself. A minutely job therefore waits until
+// midnight instead of firing every minute; a daily job keeps its
+// next-day slot, which is already past the reset. The advance
+// anchors at now (the turn's doneAt), not at a budget clock, so
+// a turn that crossed midnight waits for the next reset.
+func nextBudgetRun(nextCron, now time.Time, loc *time.Location) time.Time {
+	if reset := nextMidnightInLoc(now, loc); reset.After(nextCron) {
 		return reset
 	}
 	return nextCron
 }
 
-// nextUTCMidnight returns the UTC midnight after at — the moment
-// the per-chat daily token budget resets (internal/budget
-// ResetAt computes the same instant from its own clock).
-func nextUTCMidnight(at time.Time) time.Time {
-	t := at.UTC()
-	return time.Date(t.Year(), t.Month(), t.Day()+1, 0, 0, 0, 0, time.UTC)
+// nextMidnightInLoc returns the next midnight in loc after at
+// (nil loc means UTC) — the moment the per-chat daily token
+// budget resets (internal/budget ResetAt computes the same
+// instant from its own clock).
+func nextMidnightInLoc(at time.Time, loc *time.Location) time.Time {
+	if loc == nil {
+		loc = time.UTC
+	}
+	t := at.In(loc)
+	return time.Date(t.Year(), t.Month(), t.Day()+1, 0, 0, 0, 0, loc)
+}
+
+// budgetExceededResult renders the persisted last_result for a
+// budget-exceeded outcome: nextRun formatted in the budget zone
+// with the zone name. The UTC zone reproduces the legacy
+// "...Z (UTC)" label byte-identically; the
+// CronBudgetExceededResult prefix is unchanged (the notice dedup
+// HasPrefix depends on it).
+func budgetExceededResult(nextRun time.Time, loc *time.Location) string {
+	if loc == nil {
+		loc = time.UTC
+	}
+	return fmt.Sprintf("%s: daily token budget reached; next run %s (%s)",
+		CronBudgetExceededResult, nextRun.In(loc).Format(time.RFC3339), loc)
 }
 
 // nextRunAfterOutcome returns the next run for a turn that

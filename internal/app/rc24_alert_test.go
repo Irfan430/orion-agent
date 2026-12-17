@@ -226,15 +226,15 @@ func TestBudgetAlertNoNotifier(t *testing.T) {
 
 // TestFormatBudgetAlertMessage: the alert names the chat, its
 // usage and the threshold, and states the budget (unlimited, or
-// the finite limit) and the UTC-midnight reset.
+// the finite limit) and the budget-midnight reset.
 func TestFormatBudgetAlertMessage(t *testing.T) {
-	unlimited := FormatBudgetAlertMessage(7429947930, 120, 100, 0)
+	unlimited := FormatBudgetAlertMessage(7429947930, 120, 100, 0, nil)
 	for _, want := range []string{"7429947930", "120", "100", "unlimited", "UTC midnight"} {
 		if !strings.Contains(unlimited, want) {
 			t.Errorf("unlimited alert missing %q:\n%s", want, unlimited)
 		}
 	}
-	finite := FormatBudgetAlertMessage(111, 1000, 1000, 100000)
+	finite := FormatBudgetAlertMessage(111, 1000, 1000, 100000, nil)
 	for _, want := range []string{"111", "1000", "100000", "UTC midnight"} {
 		if !strings.Contains(finite, want) {
 			t.Errorf("finite alert missing %q:\n%s", want, finite)

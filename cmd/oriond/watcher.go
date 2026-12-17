@@ -87,6 +87,7 @@ func runWatcherTurn(a *app.App, store *messaging.SessionStore, gw *messaging.Tel
 		if ps := a.PlanningStore(); ps != nil {
 			if err := ps.RecordWatcherRun(context.WithoutCancel(ctx), job.ChatID, job.ID, tools.WatcherRunUpdate{
 				Tokens: tokens, Sent: sent, Reply: reply, CheckedAt: now, Generation: w.Generation,
+				DayLocation: a.BudgetLocation(),
 			}); err != nil {
 				fmt.Fprintf(os.Stderr, "oriond: watcher: record run for job %s failed: %v\n", job.ID, err)
 			}
@@ -114,12 +115,12 @@ func runWatcherTurn(a *app.App, store *messaging.SessionStore, gw *messaging.Tel
 	}
 	// Per-watcher daily allowance, pre-checked: an exhausted
 	// watcher fetches nothing and runs no turn. The outcome is
-	// the existing budget-exceeded path (next run past UTC
+	// the existing budget-exceeded path (next run past budget
 	// midnight, no failure strike, notice at most once/day).
-	if tools.WatcherBudgetExhausted(w, now) {
+	if tools.WatcherBudgetExhausted(w, now, a.BudgetLocation()) {
 		auditWatcher(a, "watcher_budget_skip", job,
 			fmt.Sprintf("tokens_today=%d allowance=%d", w.TokensUsedToday, w.MaxTokensPerDay))
-		if !budgetNoticeAlreadySentToday(job, now) && watcherStillCurrent(ctx, a, job) {
+		if !budgetNoticeAlreadySentToday(job, now, a.BudgetLocation()) && watcherStillCurrent(ctx, a, job) {
 			notice := fmt.Sprintf("👀 %s watcher paused for today: its daily token allowance (%d) is used up. It resumes tomorrow; raise it with /watch %s on ... budget=<tokens> or turn it off with /watch %s off.",
 				w.Preset, w.MaxTokensPerDay, w.Preset, w.Preset)
 			if err := gw.SendMessage(ctx, job.ChatID, notice); err != nil {
@@ -168,7 +169,7 @@ func runWatcherTurn(a *app.App, store *messaging.SessionStore, gw *messaging.Tel
 	if err != nil && errors.Is(err, budget.ErrBudgetExceeded) {
 		record(tokens, false, "")
 		auditWatcher(a, "watcher_budget_skip", job, fmt.Sprintf("chat daily budget tokens=%d", tokens))
-		if !budgetNoticeAlreadySentToday(job, now) && watcherStillCurrent(ctx, a, job) {
+		if !budgetNoticeAlreadySentToday(job, now, a.BudgetLocation()) && watcherStillCurrent(ctx, a, job) {
 			notice := fmt.Sprintf("⏸ Daily token budget reached for this chat: %v", err)
 			if sendErr := gw.SendMessage(ctx, job.ChatID, security.RedactSecrets(notice)); sendErr != nil {
 				fmt.Fprintf(os.Stderr, "oriond: watcher: budget notice for job %s could not be sent: %v\n", job.ID, sendErr)

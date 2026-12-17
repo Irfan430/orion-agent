@@ -49,7 +49,8 @@ const (
 	DefaultMaxHistoryTokens   = 32768
 	// DefaultPerChatDailyTokenBudget is the per-chat daily token
 	// budget (P2-O9): one Telegram chat may consume this many tokens
-	// per UTC day before the budget check refuses further turns.
+	// per budget day (BudgetTimezone, UTC by default) before the
+	// budget check refuses further turns.
 	// The default is 0 (unlimited) — owner order 2026-12-11: no
 	// daily limit by default, like Orion Core. A finite cap is opt-in
 	// via per_chat_daily_token_budget in config or /budget <number>
@@ -345,14 +346,27 @@ type Config struct {
 	// tool-call/tool-result pair).
 	MaxHistoryTokens int `json:"max_history_tokens"`
 	// PerChatDailyTokenBudget caps the tokens one Telegram chat may
-	// consume per UTC day (P2-O9; enforced by internal/budget). The
-	// default is DefaultPerChatDailyTokenBudget (0, unlimited —
+	// consume per budget day (P2-O9; enforced by internal/budget).
+	// The default is DefaultPerChatDailyTokenBudget (0, unlimited —
 	// owner order 2026-12-11); a finite cap is opt-in. 0 disables
 	// the budget for every chat (unlimited); the valid range for a
 	// set budget is 1000-10000000. The budget is per chat, so one
 	// chat cannot spend the daemon's whole allowance, and it resets
-	// at UTC midnight.
+	// at midnight in BudgetTimezone.
 	PerChatDailyTokenBudget int `json:"per_chat_daily_token_budget"`
+	// BudgetTimezone is the IANA zone whose calendar day the daily
+	// token budget (and the watcher daily allowance and budget
+	// notice dedup, which follow the same day) resets on (F-08):
+	// "" or "UTC" is the legacy UTC day, byte-identical for
+	// existing installs; "Asia/Singapore" resets at local midnight
+	// instead of 08:00 local. "Local" is rejected (host zone, not
+	// IANA). An invalid zone fails Load/Save loudly — the daemon
+	// refuses to start rather than silently staying on UTC.
+	// Switch-day rule: the persisted budget.json day is compared
+	// against today in the new zone; equal carries usage over,
+	// different loads empty (worst case one extra day's allowance
+	// on switch day). Do not hand-edit budget.json.
+	BudgetTimezone string `json:"budget_timezone,omitempty"`
 	// PerTurnTokenCeiling caps the cumulative tokens one turn may
 	// spend across all its provider calls (main loop + side
 	// channel). 0 means DefaultPerTurnTokenCeiling (65,536); a
@@ -364,10 +378,10 @@ type Config struct {
 	// DailyBudgetAlertThresholdTokens is the per-chat daily usage
 	// threshold (F-A18-11, rc24) at which the owner is notified
 	// once per chat per day via Telegram: when a chat's recorded
-	// usage for the UTC day reaches this many tokens, the daemon
+	// usage for the budget day reaches this many tokens, the daemon
 	// sends the owner one alert naming the chat, its usage and
 	// the threshold, and does not alert again for that chat until
-	// the next UTC day. It is an ABSOLUTE token count, not a
+	// the next budget day. It is an ABSOLUTE token count, not a
 	// percentage of the budget — so it works exactly the same
 	// whether the budget is finite or unlimited (0): an
 	// unlimited budget still alerts, it just never refuses a
@@ -376,7 +390,7 @@ type Config struct {
 	// "alerted today" state is persisted with the usage in
 	// <dataDir>/budget.json, so a daemon restart does not
 	// re-alert for a day that already alerted, and the flag
-	// resets with the UTC day like the usage does.
+	// resets with the budget day like the usage does.
 	DailyBudgetAlertThresholdTokens int `json:"daily_budget_alert_threshold_tokens"`
 	// Temperature, when set, is passed to the provider on every call.
 	// Nil means the provider default. 0 requests deterministic output
@@ -1712,6 +1726,13 @@ func (c *Config) Validate() error {
 	if c.PerChatDailyTokenBudget != 0 && (c.PerChatDailyTokenBudget < 1000 || c.PerChatDailyTokenBudget > 10000000) {
 		return errors.New("config: per_chat_daily_token_budget must be 0 (unlimited) or between 1000 and 10000000")
 	}
+	// F-08: the budget timezone must resolve to a real IANA zone;
+	// an invalid zone fails Load/Save here rather than silently
+	// staying on UTC (silent fallback = the budget keeps resetting
+	// at 08:00 local, invisibly).
+	if _, err := parseBudgetTimezone(c.BudgetTimezone); err != nil {
+		return err
+	}
 	// Per-turn ceiling: 0 = default, negative = off (the
 	// SoftStepBudget convention); a positive value outside
 	// 1000-10M is a typo, rejected rather than clamped.
@@ -2978,4 +2999,50 @@ func (c *Config) ResolveProviderModel(provider, modelName string) (string, strin
 		return "", "", fmt.Errorf("config: provider %q requires an API key (set providers.%s.api_key or api_keys, or ORION_API_KEY)", provider, provider)
 	}
 	return provider, modelName, nil
+}
+
+// maxBudgetTimezoneRunes bounds budget_timezone like cron's
+// per-job timezone (parseCronTimezone in internal/tools; duplicated
+// small here because config must not import tools).
+const maxBudgetTimezoneRunes = 64
+
+// parseBudgetTimezone resolves a budget_timezone value: "" or
+// "UTC" is the legacy UTC day; anything else must be an IANA name
+// time.LoadLocation accepts. "Local" is rejected: it is the host's
+// zone, not an IANA name, so the budget day would silently change
+// meaning if the daemon moved hosts. The daemon binary embeds
+// tzdata via internal/tools, so resolution does not depend on host
+// tzdata in production.
+func parseBudgetTimezone(name string) (*time.Location, error) {
+	name = strings.TrimSpace(name)
+	if name == "" || name == "UTC" {
+		return time.UTC, nil
+	}
+	if len([]rune(name)) > maxBudgetTimezoneRunes {
+		return nil, fmt.Errorf("config: budget_timezone %q is too long (max %d characters)", name, maxBudgetTimezoneRunes)
+	}
+	if name == "Local" {
+		return nil, fmt.Errorf("config: budget_timezone %q is not an IANA timezone name: use a zone like \"Asia/Singapore\" or \"America/New_York\" (or omit budget_timezone for UTC)", name)
+	}
+	for _, r := range name {
+		if r <= ' ' || r == 0x7f {
+			return nil, fmt.Errorf("config: budget_timezone %q must not contain whitespace or control characters (want an IANA name like \"Asia/Singapore\")", name)
+		}
+	}
+	loc, err := time.LoadLocation(name)
+	if err != nil {
+		return nil, fmt.Errorf("config: budget_timezone %q is not a known IANA timezone (want e.g. \"Asia/Singapore\" or \"America/New_York\")", name)
+	}
+	return loc, nil
+}
+
+// BudgetLocation resolves BudgetTimezone to the location the daily
+// budget day resets in (F-08). "" or "UTC" returns time.UTC. An
+// invalid zone is an error naming the zone — callers (app.Build)
+// fail loudly instead of silently falling back to UTC.
+func (c *Config) BudgetLocation() (*time.Location, error) {
+	if c == nil {
+		return time.UTC, nil
+	}
+	return parseBudgetTimezone(c.BudgetTimezone)
 }
