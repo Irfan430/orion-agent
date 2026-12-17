@@ -139,6 +139,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/irfan/orion/internal/accessmode"
 	"github.com/irfan/orion/internal/model"
 	"github.com/irfan/orion/internal/permissions"
 )
@@ -151,7 +152,7 @@ var kwinHelperSource string
 
 func init() {
 	RegisterFactory("ground", func(deps ToolDeps) (Tool, error) {
-		t := newGroundToolWithBudget(deps.CaptureBudget, deps.CaptureBudgetOwner)
+		t := newGroundToolWithBudgetMode(deps.CaptureBudget, deps.CaptureBudgetOwner, deps.AccessMode)
 		t.aux = deps.AuxVision
 		return t, nil
 	})
@@ -1376,6 +1377,11 @@ type groundTool struct {
 	// registry's tools share the budget but never reset it).
 	budget      *CaptureBudget
 	budgetOwner bool
+	// mode is the shared owner access mode (slice 213),
+	// plumbed to this tool and its embedded shot. No
+	// behaviour change this slice: the sensitive-window
+	// refusal and capture budget stay in both modes.
+	mode accessmode.Mode
 
 	// shot is the M1 screenshot tool, reused whole: ground takes
 	// its own screenshot so image and tree are the same instant,
@@ -1418,13 +1424,18 @@ func newGroundTool() *groundTool {
 // BeginTurn is never called (it is not a registry tool), and
 // ground's BeginTurn is the reset point for both.
 func newGroundToolWithBudget(budget *CaptureBudget, owner bool) *groundTool {
+	return newGroundToolWithBudgetMode(budget, owner, accessmode.Default)
+}
+
+func newGroundToolWithBudgetMode(budget *CaptureBudget, owner bool, mode accessmode.Mode) *groundTool {
 	if budget == nil {
 		budget = NewCaptureBudget()
 	}
 	t := &groundTool{
 		budget:      budget,
 		budgetOwner: owner,
-		shot:        newScreenshotToolWithBudget(budget, false),
+		mode:        mode,
+		shot:        newScreenshotToolWithBudgetMode(budget, false, mode),
 		lookPath:    exec.LookPath,
 		homeDir:     os.UserHomeDir,
 		now:         time.Now,

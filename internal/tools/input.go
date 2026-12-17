@@ -178,6 +178,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/irfan/orion/internal/accessmode"
 	"github.com/irfan/orion/internal/model"
 	"github.com/irfan/orion/internal/permissions"
 )
@@ -187,7 +188,7 @@ var inputKWinHelperSource string
 
 func init() {
 	RegisterFactory("input", func(deps ToolDeps) (Tool, error) {
-		return newInputToolWithBudget(deps.CaptureBudget, deps.CaptureBudgetOwner), nil
+		return newInputToolWithBudgetMode(deps.CaptureBudget, deps.CaptureBudgetOwner, deps.AccessMode), nil
 	})
 }
 
@@ -425,6 +426,11 @@ type inputTool struct {
 	// registry's tools share the budget but never reset it).
 	budget      *CaptureBudget
 	budgetOwner bool
+	// mode is the shared owner access mode (slice 213),
+	// plumbed to this tool and its embedded ground/shot.
+	// No behaviour change this slice: the sensitive-window
+	// refusal and capture budget stay in both modes.
+	mode accessmode.Mode
 	// screenW/H is the virtual screen size from the KWin oracle,
 	// cached on first sight (0 = unknown yet), with the time it
 	// was read. Coordinate validation uses it when known AND
@@ -477,14 +483,19 @@ func newInputTool() *inputTool {
 // screen-locked check — never for a charged capture — so they
 // never touch the shared budget.
 func newInputToolWithBudget(budget *CaptureBudget, owner bool) *inputTool {
+	return newInputToolWithBudgetMode(budget, owner, accessmode.Default)
+}
+
+func newInputToolWithBudgetMode(budget *CaptureBudget, owner bool, mode accessmode.Mode) *inputTool {
 	if budget == nil {
 		budget = NewCaptureBudget()
 	}
 	t := &inputTool{
 		budget:      budget,
 		budgetOwner: owner,
-		ground:      newGroundTool(),
-		shot:        newScreenshotTool(),
+		mode:        mode,
+		ground:      newGroundToolWithBudgetMode(NewCaptureBudget(), true, mode),
+		shot:        newScreenshotToolWithBudgetMode(NewCaptureBudget(), true, mode),
 		lookPath:    exec.LookPath,
 		homeDir:     os.UserHomeDir,
 		now:         time.Now,

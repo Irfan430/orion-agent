@@ -35,6 +35,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/irfan/orion/internal/accessmode"
 	"github.com/irfan/orion/internal/egress"
 	"github.com/irfan/orion/internal/model"
 	"github.com/irfan/orion/internal/permissions"
@@ -44,10 +45,20 @@ import (
 // each tool self-registers here, so adding a tool is one file.
 func init() {
 	RegisterFactory("web_fetch", func(deps ToolDeps) (Tool, error) {
-		return newWebFetchToolWithEgress(deps.TrustedEgressCIDRs, deps.TrustedProxies)
+		t, err := newWebFetchToolWithEgress(deps.TrustedEgressCIDRs, deps.TrustedProxies)
+		if err != nil {
+			return nil, err
+		}
+		t.mode = deps.AccessMode
+		return t, nil
 	})
 	RegisterFactory("web_search", func(deps ToolDeps) (Tool, error) {
-		return newWebSearchToolWithEgress(deps.TrustedEgressCIDRs, deps.TrustedProxies)
+		t, err := newWebSearchToolWithEgress(deps.TrustedEgressCIDRs, deps.TrustedProxies)
+		if err != nil {
+			return nil, err
+		}
+		t.mode = deps.AccessMode
+		return t, nil
 	})
 }
 
@@ -168,6 +179,25 @@ func isPublicIP(ip net.IP, trusted []*net.IPNet) bool {
 	return true
 }
 
+// ipAllowed reports whether ip may be fetched under the mode
+// policy (slice 213): public addresses always; in full access
+// (allowPrivate) the main user's own loopback/private/link-local
+// addresses too. Unspecified, multicast and the reserved/
+// documentation/NAT64 ranges stay refused in both modes — they
+// are never a real page or service the owner means to open.
+func ipAllowed(ip net.IP, trusted []*net.IPNet, allowPrivate bool) bool {
+	if isPublicIP(ip, trusted) {
+		return true
+	}
+	if !allowPrivate || ip == nil {
+		return false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()
+}
+
 // nonPublicIPNets are the address ranges net.IP's IsPrivate /
 // IsLoopback / IsLinkLocal* / IsMulticast / IsUnspecified do not
 // cover, but which are never public destinations.
@@ -206,6 +236,11 @@ var nonPublicIPNets = func() []*net.IPNet {
 // therefore harmless: the second answer is never even asked for.
 type fetchSession struct {
 	trusted []*net.IPNet
+	// allowPrivate is the full-access leg (slice 213): the main
+	// user may fetch its own loopback/private services. Zero =
+	// public-only. Only web_fetch sets it; web_search's backend
+	// session never does.
+	allowPrivate bool
 	// trustedProxies is the operator's trusted-proxy
 	// declaration (config trusted_proxies, F-23): the only
 	// proxies this session may use. Empty = no proxy trusted.
@@ -317,7 +352,7 @@ func (s *fetchSession) resolveHost(ctx context.Context, host string) error {
 		return nil
 	}
 	if ip := net.ParseIP(h); ip != nil {
-		if !allowPrivateFetchHosts && !isPublicIP(ip, s.trusted) {
+		if !allowPrivateFetchHosts && !ipAllowed(ip, s.trusted, s.allowPrivate) {
 			return fmt.Errorf("%w %q (trusted egress CIDRs: %s)", errNonPublicAddress, h, s.trustedCIDRString())
 		}
 		s.setPin(h, []net.IP{ip})
@@ -332,7 +367,7 @@ func (s *fetchSession) resolveHost(ctx context.Context, host string) error {
 	}
 	if !allowPrivateFetchHosts {
 		for _, ip := range ips {
-			if !isPublicIP(ip, s.trusted) {
+			if !ipAllowed(ip, s.trusted, s.allowPrivate) {
 				return fmt.Errorf("%w: host %q resolves to %s (trusted egress CIDRs: %s)", errNonPublicAddress, h, ip, s.trustedCIDRString())
 			}
 		}
@@ -822,6 +857,10 @@ func truncateRunesCompact(s string, max int) string {
 }
 
 type webFetchTool struct {
+	// mode is the shared owner access mode (slice 213): full
+	// may fetch loopback/private targets (the main user's own
+	// services); zero/default is public-only.
+	mode accessmode.Mode
 	// trusted holds the deployment's trusted egress CIDRs, parsed
 	// once at construction (see newWebFetchTool). The zero value is
 	// the strict default: no trusted ranges.
@@ -853,6 +892,18 @@ func newWebFetchToolWithEgress(trustedCIDRs, trustedProxies []string) (*webFetch
 		return nil, fmt.Errorf("tools: web_fetch: %w", err)
 	}
 	return &webFetchTool{trusted: nets, trustedProxies: proxies}, nil
+}
+
+// session builds a fetch session carrying this tool's trusted
+// egress ranges, trusted-proxy declaration and mode policy
+// (nil-safe: the zero tool trusts nothing, public-only).
+func (t *webFetchTool) session() *fetchSession {
+	if t == nil {
+		return newFetchSession(nil)
+	}
+	s := newFetchSessionWithProxies(t.trusted, t.trustedProxies)
+	s.allowPrivate = t.mode.Full()
+	return s
 }
 
 func (t *webFetchTool) Name() string { return "web_fetch" }
@@ -977,7 +1028,7 @@ func (t *webFetchTool) Execute(ctx context.Context, args json.RawMessage) (strin
 	// failure is an execution failure (F-A22-23) — the agent loop
 	// must not log it as a denial, and the model must not read a
 	// refusal where the cause is DNS.
-	session := newFetchSessionWithProxies(t.trusted, t.trustedProxies)
+	session := t.session()
 	if err := session.resolveHost(reqCtx, parsed.Host); err != nil {
 		kind := "execution"
 		if errors.Is(err, errNonPublicAddress) {
@@ -1077,6 +1128,11 @@ func (t *webFetchTool) Execute(ctx context.Context, args json.RawMessage) (strin
 // ---------------------------------------------------------------- web_search
 
 type webSearchTool struct {
+	// mode is the shared owner access mode (slice 213), carried
+	// for parity with web_fetch. It deliberately does NOT relax
+	// the search backend session: search backends are public,
+	// and a redirect onto a private address is never a result.
+	mode accessmode.Mode
 	// trusted holds the deployment's trusted egress CIDRs, parsed
 	// once at construction (see newWebSearchTool). The zero value is
 	// the strict default: no trusted ranges.

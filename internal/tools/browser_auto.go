@@ -33,7 +33,7 @@ func (t *browserTool) executeAuto(ctx context.Context, a browserargs.Args) (Tool
 	if err == nil {
 		return ToolResult{Text: "Browser auto: headless extract worked.\n" + headless}, nil
 	}
-	if autoGuardRefusal(err) {
+	if autoGuardRefusal(err) && !autoPrivateFallthrough(t, err) {
 		return ToolResult{}, autoDenied(err)
 	}
 	attempts = append(attempts, "headless extract: "+autoErrLine(err))
@@ -102,6 +102,17 @@ func autoErrLine(err error) string {
 func autoGuardRefusal(err error) bool {
 	var te *ToolError
 	return errors.As(err, &te) && te.Kind == "denied"
+}
+
+// autoPrivateFallthrough: in full access a private-target
+// extract refusal is NOT terminal (slice 213) — the extract
+// guard stays strict, but the session leg is mode-aware and
+// may open the main user's own router/localhost, so the ladder
+// continues there (the session guard re-checks). Scheme and
+// credential refusals stay terminal in both modes, and every
+// guard refusal stays terminal in default mode.
+func autoPrivateFallthrough(t *browserTool, err error) bool {
+	return t.deps.AccessMode.Full() && errors.Is(err, errNonPublicBrowserTarget)
 }
 
 // autoDenied is the terminal error for a guard refusal: honest,

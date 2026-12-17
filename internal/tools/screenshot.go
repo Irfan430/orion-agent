@@ -118,13 +118,14 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/irfan/orion/internal/accessmode"
 	"github.com/irfan/orion/internal/model"
 	"github.com/irfan/orion/internal/permissions"
 )
 
 func init() {
 	RegisterFactory("screenshot", func(deps ToolDeps) (Tool, error) {
-		t := newScreenshotToolWithBudget(deps.CaptureBudget, deps.CaptureBudgetOwner)
+		t := newScreenshotToolWithBudgetMode(deps.CaptureBudget, deps.CaptureBudgetOwner, deps.AccessMode)
 		t.media = deps.Media
 		t.aux = deps.AuxVision
 		return t, nil
@@ -264,6 +265,10 @@ type screenshotTool struct {
 	// registry's tools share the budget but never reset it).
 	budget      *CaptureBudget
 	budgetOwner bool
+	// mode is the shared owner access mode (slice 213). No
+	// behaviour change this slice: the sensitive-window
+	// refusal and capture budget stay in both modes.
+	mode accessmode.Mode
 
 	// media is the MEDIA delivery policy send_to_user staging
 	// validates against before promising a media_tag.
@@ -309,12 +314,17 @@ func newScreenshotTool() *screenshotTool {
 // parent registry's tool, false for a child registry's (and for
 // ground's embedded instance, whose BeginTurn is never called).
 func newScreenshotToolWithBudget(budget *CaptureBudget, owner bool) *screenshotTool {
+	return newScreenshotToolWithBudgetMode(budget, owner, accessmode.Default)
+}
+
+func newScreenshotToolWithBudgetMode(budget *CaptureBudget, owner bool, mode accessmode.Mode) *screenshotTool {
 	if budget == nil {
 		budget = NewCaptureBudget()
 	}
 	t := &screenshotTool{
 		budget:         budget,
 		budgetOwner:    owner,
+		mode:           mode,
 		probeTimeout:   screenshotProbeTimeout,
 		captureTimeout: screenshotCaptureTimeout,
 		lookPath:       exec.LookPath,
