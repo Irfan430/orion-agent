@@ -63,11 +63,8 @@ const maxToolSearchResults = 5
 // reached. ask_user_question, glob and process_list moved to the
 // deferred set in token-cut slice A (measured net ~-779
 // CountTokens/call: their definitions left every call, three
-// catalogue purpose lines came back); grep followed in the
-// token floor slice r212 (469 CT/call, 2nd-largest core
-// definition, code-search only; net ~-454 CT/call). Reveals
-// persist for the session, so the one tool_search step is paid
-// once per session.
+// catalogue purpose lines came back); reveals persist for the
+// session, so the one tool_search step is paid once per session.
 var coreToolNames = map[string]bool{
 	"calculator":  true,
 	"datetime":    true,
@@ -75,6 +72,7 @@ var coreToolNames = map[string]bool{
 	"file_list":   true,
 	"file_read":   true,
 	"file_write":  true,
+	"grep":        true,
 	"shell_exec":  true,
 	"skill":       true,
 	"tool_search": true,
@@ -254,7 +252,6 @@ func (t *toolSearchTool) RiskClass() permissions.Class { return permissions.Clas
 var deferredCatalogPurpose = map[string]string{
 	"ask_user_question": "ask the user a question and wait for the answer",
 	"glob":              "find files by glob pattern",
-	"grep":              "search file contents by regex or literal pattern",
 	"process_list":      "list running processes",
 	"cron_cancel":       "cancel a scheduled cron job by id",
 	"cron_enable":       "re-enable a disabled cron job by id",
@@ -275,7 +272,7 @@ var deferredCatalogPurpose = map[string]string{
 	"subagent_stop":     "cancel a running subagent task by id",
 	"task_create":       "create a durable planning task for this session",
 	"text_to_speech":    "convert text to spoken Bengali audio WAV (needs text_to_speech enabled)",
-	"browser":           "DOM-first browser extract + Firefox session navigate/snapshot/click (BiDi)",
+	"browser":           "DOM-first browser extract + Firefox session navigate/snapshot/click/type/scroll (BiDi)",
 	"code_exec":         "run a python/javascript snippet in the sandbox, return output",
 	"task_get":          "fetch one planning task by id",
 	"task_list":         "list this session's planning tasks",

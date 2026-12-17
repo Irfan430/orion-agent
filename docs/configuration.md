@@ -107,8 +107,8 @@
   //   "browser": {"session": {"enabled": true}},
   // Start Firefox with --remote-debugging-port 9222 (WebDriver
   // BiDi; optional "firefox_bidi_port" overrides 9222). Actions
-  // are navigate/snapshot/click on the first tab only — no type,
-  // session screenshot, Chromium CDP session, or engine/tab
+  // are navigate/snapshot/click/type/scroll on the first tab
+  // only — no session screenshot, Chromium CDP session, or engine/tab
   // selection. action "auto" takes a public http/https URL and
   // tries in order: one-shot headless extract, the Firefox session
   // (when enabled), then a real browser window through the launch
@@ -123,14 +123,15 @@
   // Orion never closes or kills Firefox. Every session action prompts for approval
   // (an "always allow" rule never covers it; the snapshot card
   // names the current Firefox tab, whose host the gate cannot
-  // know, while the click card names the origin being approved:
-  // snapshot returns an Origin line, click requires it back as
+  // know, while click/type/scroll cards name the origin being
+  // approved (type also shows the exact value): snapshot returns
+  // an Origin line, click/type/scroll require it back as
   // expect_origin, and the tool re-checks the tab is still that
-  // origin immediately before clicking, so a tab that has moved
+  // origin immediately before acting, so a tab that has moved
   // to another site is refused — origin binds scheme/host/port,
   // not which account on that origin is signed in), session
   // navigate is public https only, and
-  // navigate/click requests are intercepted so redirects or form
+  // navigate/click/type requests are intercepted so redirects or form
   // posts to loopback/private targets fail in-browser.
   // Residual risk, stated plainly: DNS rebinding (the browser
   // re-resolves after our check; interception validates each
@@ -140,7 +141,7 @@
   // page text is returned as-is, so a page displaying a secret
   // in DOM text shows it in snapshot (redaction covers field
   // values, not rendered text; detectable credential-field pages
-  // are refused for click); click can trigger logged-in actions on
+  // are refused for click/type; type never submits, click submits); click can trigger logged-in actions on
   // that site and delayed page JS after teardown is outside
   // interception; BiDi port 9222, while Firefox runs with it
   // open, is drivable by any local process; poisoned/hostile
@@ -150,13 +151,13 @@
   // target before blanking aborts it; guard ambiguity fails
   // closed only where detectable, so cross-origin iframes or
   // hyphenated custom elements without an open shadow root can
-  // make click refuse / snapshot withhold on innocent pages,
+  // make click/type refuse / snapshot withhold on innocent pages,
   // while a closed shadow root on a non-custom host (div/span)
   // is undetectable from page script and defeats the secret /
   // credential guards (snapshot text may carry its editable
-  // values; click may run beside a hidden credential field) —
+  // values; click/type may run beside a hidden credential field) —
   // closing that by construction would withhold every snapshot
-  // and refuse every click, so it is a documented residual;
+  // and refuse every click/type, so it is a documented residual;
   // https-only binds the initial navigate target only (http/ws
   // subresource or http link/form downgrade to a public host is
   // not blocked); page script can still open a file picker from
@@ -166,7 +167,7 @@
   // verdicts fail innocent public requests fast, an overflowed
   // non-blocked intercept event poisons teardown and blanks the
   // tab, and extension subresources (moz-extension:) are
-  // blocked during intercepted navigate/click.
+  // blocked during intercepted navigate/click/type.
   // Background review (OFF unless "enabled": true): `orion review
   // run` reviews a finished CLI session and stores structured
   // PENDING proposals (memory/feedback/skill) under

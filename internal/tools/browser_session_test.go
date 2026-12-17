@@ -388,7 +388,7 @@ func TestBrowserSessionInvalidArgs(t *testing.T) {
 		`{"action":"eval"}`,                                 // no arbitrary JS action
 		`{"action":"snapshot","engine":"firefox"}`,          // engine selection deleted
 		`{"action":"snapshot","context_id":"ctx-2"}`,        // tab selection deleted
-		`{"action":"type","selector":"#q","value":"x"}`,     // type deleted
+		`{"action":"type","selector":"#q","value":"x"}`,     // type needs expect_origin
 		`{"action":"screenshot"}`,                           // session screenshot deleted
 		`{"action":"click"}`,                                // no target
 		`{"action":"click","selector":"#a","text":"x"}`,     // ambiguous target

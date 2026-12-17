@@ -23,7 +23,7 @@
 //   - one top-level object, no trailing data, bounded size,
 //     valid UTF-8;
 //   - action normalised (trim+lower) so the card names exactly
-//     what will run; deleted surface (type, session screenshot,
+//     what will run; deleted surface (session screenshot,
 //     engine selection, tab selection) is refused here, so it
 //     cannot be reached by any spelling;
 //   - per-action required fields and caps validated here, so a
@@ -54,6 +54,7 @@ const (
 	MaxURLBytes     = 32 * 1024 // data: URLs carry markup inline
 	MaxSelectorByte = 192
 	MaxTextBytes    = 192
+	MaxValueBytes   = 512 // type value: card shows it whole
 	DefaultMaxChars = 8000
 	MaxMaxChars     = 32000
 	DefaultWaitMs   = 500
@@ -62,13 +63,15 @@ const (
 
 // Args is the canonical, validated browser call. MaxChars and
 // WaitMs are resolved (defaults applied). Session actions are
-// navigate/snapshot/click against the first Firefox tab only:
-// no type, no session screenshot, no engine or tab selection.
+// navigate/snapshot/click/type/scroll against the first Firefox
+// tab only: no session screenshot, no engine or tab selection.
 type Args struct {
-	Action   string // extract|auto|navigate|snapshot|click
-	URL      string // extract/navigate, trimmed
-	Selector string // click target (exactly one of Selector/Text)
-	Text     string
+	Action    string // extract|auto|navigate|snapshot|click|type|scroll
+	URL       string // extract/navigate, trimmed
+	Selector  string // click target (exactly one of Selector/Text); type/scroll target
+	Text      string
+	Value     string // type: text to fill (may be empty = clear)
+	Direction string // scroll: up|down (exactly one of Direction/Selector)
 	// ExpectOrigin is required for click: the canonical origin
 	// (scheme://host[:port], or about:blank) snapshot returned
 	// for the page the target was seen on. The approval card
@@ -93,11 +96,14 @@ var allowed = map[string]map[string]bool{
 	"navigate": {"action": true, "url": true, "max_chars": true, "wait_ms": true},
 	"snapshot": {"action": true, "max_chars": true, "wait_ms": true},
 	"click":    {"action": true, "selector": true, "text": true, "expect_origin": true, "wait_ms": true},
+	"type":     {"action": true, "selector": true, "value": true, "expect_origin": true, "wait_ms": true},
+	"scroll":   {"action": true, "selector": true, "direction": true, "expect_origin": true, "wait_ms": true},
 }
 
 var knownKeys = map[string]bool{
 	"action": true, "url": true, "selector": true,
-	"text": true, "expect_origin": true, "max_chars": true, "wait_ms": true,
+	"text": true, "value": true, "direction": true,
+	"expect_origin": true, "max_chars": true, "wait_ms": true,
 }
 
 // Parse strictly decodes and validates one browser call. Errors
@@ -124,7 +130,7 @@ func Parse(raw []byte) (Args, error) {
 		}
 		key, ok := ktok.(string)
 		if !ok || !knownKeys[key] {
-			return Args{}, fmt.Errorf("unknown browser arg field (use exact lowercase field names: action, url, selector, text, expect_origin, max_chars, wait_ms)")
+			return Args{}, fmt.Errorf("unknown browser arg field (use exact lowercase field names: action, url, selector, text, value, direction, expect_origin, max_chars, wait_ms)")
 		}
 		if seen[key] {
 			return Args{}, fmt.Errorf("duplicate browser arg field %q", key)
@@ -162,18 +168,20 @@ func Parse(raw []byte) (Args, error) {
 	}
 
 	a := Args{
-		Action:   strings.ToLower(strings.TrimSpace(strs["action"])),
-		URL:      strings.TrimSpace(strs["url"]),
-		Selector: strs["selector"],
-		Text:     strs["text"],
-		MaxChars: DefaultMaxChars,
+		Action:    strings.ToLower(strings.TrimSpace(strs["action"])),
+		URL:       strings.TrimSpace(strs["url"]),
+		Selector:  strs["selector"],
+		Text:      strs["text"],
+		Value:     strs["value"],
+		Direction: strings.ToLower(strings.TrimSpace(strs["direction"])),
+		MaxChars:  DefaultMaxChars,
 	}
 	if a.Action == "" {
 		a.Action = "extract"
 	}
 	fields, ok := allowed[a.Action]
 	if !ok {
-		return Args{}, fmt.Errorf("unknown action %q: use extract, auto, navigate, snapshot or click (there is no type, session-screenshot or arbitrary-JavaScript action)", a.Action)
+		return Args{}, fmt.Errorf("unknown action %q: use extract, auto, navigate, snapshot, click, type or scroll (there is no session-screenshot or arbitrary-JavaScript action)", a.Action)
 	}
 	for key := range seen {
 		if !fields[key] {
@@ -187,7 +195,7 @@ func Parse(raw []byte) (Args, error) {
 		a.MaxChars = n
 	}
 	switch a.Action {
-	case "extract", "auto", "navigate", "click":
+	case "extract", "auto", "navigate", "click", "type", "scroll":
 		a.WaitMs = DefaultWaitMs
 	}
 	if n, ok := ints["wait_ms"]; ok {
@@ -220,6 +228,46 @@ func Parse(raw []byte) (Args, error) {
 		if hasControl(a.Selector) || hasControl(a.Text) ||
 			hasAmbiguousFormat(a.Selector) || hasAmbiguousFormat(a.Text) {
 			return Args{}, fmt.Errorf("selector/text contains control/format characters the approval card cannot show unambiguously")
+		}
+		origin, err := parseExpectOrigin(strs["expect_origin"])
+		if err != nil {
+			return Args{}, err
+		}
+		a.ExpectOrigin = origin
+	case "type":
+		if a.Selector == "" {
+			return Args{}, fmt.Errorf("type needs selector (from snapshot)")
+		}
+		if !seen["value"] {
+			return Args{}, fmt.Errorf("type needs value (empty string clears the field)")
+		}
+		if len(a.Selector) > MaxSelectorByte {
+			return Args{}, fmt.Errorf("selector target is over the %d-byte cap", MaxSelectorByte)
+		}
+		if len(a.Value) > MaxValueBytes {
+			return Args{}, fmt.Errorf("value is over the %d-byte cap", MaxValueBytes)
+		}
+		if hasControl(a.Selector) || hasControl(a.Value) ||
+			hasAmbiguousFormat(a.Selector) || hasAmbiguousFormat(a.Value) {
+			return Args{}, fmt.Errorf("selector/value contains control/format characters the approval card cannot show unambiguously")
+		}
+		origin, err := parseExpectOrigin(strs["expect_origin"])
+		if err != nil {
+			return Args{}, err
+		}
+		a.ExpectOrigin = origin
+	case "scroll":
+		if (a.Direction == "") == (a.Selector == "") {
+			return Args{}, fmt.Errorf("scroll needs exactly one of direction (up/down) or selector (from snapshot)")
+		}
+		if a.Direction != "" && a.Direction != "up" && a.Direction != "down" {
+			return Args{}, fmt.Errorf("scroll direction must be up or down")
+		}
+		if len(a.Selector) > MaxSelectorByte {
+			return Args{}, fmt.Errorf("selector target is over the %d-byte cap", MaxSelectorByte)
+		}
+		if hasControl(a.Selector) || hasAmbiguousFormat(a.Selector) {
+			return Args{}, fmt.Errorf("selector contains control/format characters the approval card cannot show unambiguously")
 		}
 		origin, err := parseExpectOrigin(strs["expect_origin"])
 		if err != nil {
@@ -422,7 +470,7 @@ func validateNumericHost(host string) error {
 func parseExpectOrigin(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return "", fmt.Errorf("click needs expect_origin: copy the Origin line snapshot returned for the page the target was seen on")
+		return "", fmt.Errorf("click/type/scroll needs expect_origin: copy the Origin line snapshot returned for the page the target was seen on")
 	}
 	if raw == "about:blank" {
 		return raw, nil

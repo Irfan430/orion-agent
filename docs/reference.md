@@ -98,13 +98,14 @@ with per-request interception so loopback/private targets stay
 unreachable; deferred and approval-gated as a destructive
 (exec + network + JS) tool; **off by default** — enabled only by
 a browser config section; existing-session actions
-navigate/snapshot/click against the operator's running Firefox
-(WebDriver BiDi, loopback 9222, first tab only; no type,
+navigate/snapshot/click/type/scroll against the operator's running Firefox
+(WebDriver BiDi, loopback 9222, first tab only; no
 session screenshot, CDP session, or engine/tab selection) need
 the separate `browser.session.enabled` opt-in, never return
 detectable field values/cookies/storage, strip URL query strings, refuse
-click on password/OTP/payment-field pages, intercept
-navigate/click requests so loopback/private targets fail
+click/type on password/OTP/payment-field pages (type fills one
+editable element by selector, never submits), intercept
+navigate/click/type requests so loopback/private targets fail
 in-browser, navigate public https only, and prompt for
 approval on every session action — an "always allow" rule
 never covers the logged-in session; the session is bound to

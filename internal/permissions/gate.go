@@ -794,14 +794,15 @@ func locationSummary(tool string, raw map[string]json.RawMessage) string {
 }
 
 // maxBrowserSummaryRunes: browserargs caps selector/text at 192
-// bytes and hosts at DNS length, so this budget always shows
-// the whole decision-relevant target. Worst click card: fixed
-// wording ~120 runes + canonical origin <=267 (https:// +
-// 253-byte host + :port) + quoted target <=578 (192 bytes,
-// %q escaping a 2-byte non-printable rune to \uXXXX is the
-// widest expansion) — under 1024, so truncation never cuts
-// the origin, the target tail or its closing delimiter.
-const maxBrowserSummaryRunes = 1024
+// bytes, type value at 512 bytes and hosts at DNS length, so
+// this budget always shows the whole decision-relevant target.
+// Worst type card: fixed wording ~120 runes + canonical origin
+// <=267 (https:// + 253-byte host + :port) + quoted selector
+// <=578 + quoted value <=1538 (512 bytes, %q escaping a 2-byte
+// non-printable rune to \uXXXX is the widest expansion) —
+// total <=2503, under the 2560 budget, so truncation never
+// cuts the origin, selector, value or closing delimiter.
+const maxBrowserSummaryRunes = 2560
 
 // browserSessionAction reports whether a browser call drives the
 // operator's logged-in existing session (vs one-shot headless
@@ -957,7 +958,7 @@ func browserSummary(argsJSON string) string {
 	}
 	clean := cleanSummaryText
 	detail := "browser " + a.Action
-	if a.Action == "navigate" || a.Action == "snapshot" || a.Action == "click" {
+	if a.Action == "navigate" || a.Action == "snapshot" || a.Action == "click" || a.Action == "type" || a.Action == "scroll" {
 		detail += " via firefox"
 	}
 	switch a.Action {
@@ -989,6 +990,19 @@ func browserSummary(argsJSON string) string {
 			detail += fmt.Sprintf(" selector=%q", security.RedactSecrets(clean(a.Selector)))
 		} else {
 			detail += fmt.Sprintf(" text=%q", security.RedactSecrets(clean(a.Text)))
+		}
+	case "type":
+		// Origin first, then selector, then the exact value
+		// being typed, quoted (same anti-spoof order as click).
+		detail += " on " + a.ExpectOrigin + " (current Firefox tab; refused if the tab has moved to another origin);"
+		detail += fmt.Sprintf(" selector=%q value=%q",
+			security.RedactSecrets(clean(a.Selector)), security.RedactSecrets(clean(a.Value)))
+	case "scroll":
+		detail += " on " + a.ExpectOrigin + " (current Firefox tab; refused if the tab has moved to another origin);"
+		if a.Selector != "" {
+			detail += fmt.Sprintf(" selector=%q into view", security.RedactSecrets(clean(a.Selector)))
+		} else {
+			detail += " " + a.Direction
 		}
 	case "snapshot":
 		detail += " of current Firefox tab"
