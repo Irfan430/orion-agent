@@ -43,8 +43,12 @@ import (
 // The factories for this file's tools (framework auto-discovery):
 // each tool self-registers here, so adding a tool is one file.
 func init() {
-	RegisterFactory("web_fetch", func(deps ToolDeps) (Tool, error) { return newWebFetchTool(deps.TrustedEgressCIDRs) })
-	RegisterFactory("web_search", func(deps ToolDeps) (Tool, error) { return newWebSearchTool(deps.TrustedEgressCIDRs) })
+	RegisterFactory("web_fetch", func(deps ToolDeps) (Tool, error) {
+		return newWebFetchToolWithEgress(deps.TrustedEgressCIDRs, deps.TrustedProxies)
+	})
+	RegisterFactory("web_search", func(deps ToolDeps) (Tool, error) {
+		return newWebSearchToolWithEgress(deps.TrustedEgressCIDRs, deps.TrustedProxies)
+	})
 }
 
 const (
@@ -202,12 +206,32 @@ var nonPublicIPNets = func() []*net.IPNet {
 // therefore harmless: the second answer is never even asked for.
 type fetchSession struct {
 	trusted []*net.IPNet
-	mu      sync.Mutex
-	pins    map[string][]net.IP
+	// trustedProxies is the operator's trusted-proxy
+	// declaration (config trusted_proxies, F-23): the only
+	// proxies this session may use. Empty = no proxy trusted.
+	trustedProxies []egress.TrustedProxy
+	mu             sync.Mutex
+	pins           map[string][]net.IP
+	// proxyPins pins a validated proxy authority (host:port,
+	// effective port) to the addresses it resolved to at
+	// selection time, so the dial to the proxy can never land
+	// on a second, rebound resolution. Keyed by authority, not
+	// bare host, so a proxy sharing a hostname with the target
+	// cannot overwrite (or be overwritten by) the target pin.
+	proxyPins map[string][]net.IP
 }
 
 func newFetchSession(trusted []*net.IPNet) *fetchSession {
-	return &fetchSession{trusted: trusted, pins: map[string][]net.IP{}}
+	return newFetchSessionWithProxies(trusted, nil)
+}
+
+func newFetchSessionWithProxies(trusted []*net.IPNet, trustedProxies []egress.TrustedProxy) *fetchSession {
+	return &fetchSession{
+		trusted:        trusted,
+		trustedProxies: trustedProxies,
+		pins:           map[string][]net.IP{},
+		proxyPins:      map[string][]net.IP{},
+	}
 }
 
 // stripFetchHost returns the bare hostname of a URL host: port
@@ -234,6 +258,21 @@ func (s *fetchSession) setPin(host string, ips []net.IP) {
 	cp := make([]net.IP, len(ips))
 	copy(cp, ips)
 	s.pins[host] = cp
+}
+
+func (s *fetchSession) pinnedProxy(authority string) ([]net.IP, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ips, ok := s.proxyPins[authority]
+	return ips, ok
+}
+
+func (s *fetchSession) setProxyPin(authority string, ips []net.IP) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cp := make([]net.IP, len(ips))
+	copy(cp, ips)
+	s.proxyPins[authority] = cp
 }
 
 // resolveHost resolves host ONCE, validates every returned address
@@ -308,16 +347,17 @@ func (s *fetchSession) resolveHost(ctx context.Context, host string) error {
 // tried; the fetch context's deadline bounds the total.
 var pinnedDialer = &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 
-// proxyFallbackDialer mirrors http.DefaultTransport's dialer for the
-// one case dialContext does not pin: the egress proxy's own address.
-var proxyFallbackDialer = &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
-
 // dialContext dials a pinned host by its validated IP(s), in order,
-// until one connects. Hosts this session never resolved — notably
-// the egress proxy's own address, which the Transport dials instead
-// of the target whenever a proxy is configured for the URL — fall
-// through to the standard dialer, so proxy-side resolution stays
-// the proxy's responsibility (see newClient).
+// until one connects. Two pin tables are consulted: proxyPins
+// (exact proxy authority, recorded by proxyForRequest when it
+// validated a declared proxy) first, then the target pins
+// (resolveHost). An address in neither table is refused
+// fail-closed: every production path pins its target before the
+// request (resolveHost + checkRedirect) and its proxy at
+// selection (proxyForRequest), so an unpinned dial can only be
+// a guard bypass or a bug — never a legitimate fetch. Before
+// F-23 this fell through to a standard dialer, which is how the
+// proxy's own address went unvalidated and unpinned.
 //
 // The original hostname is preserved for TLS SNI and the HTTP Host
 // header: the Transport derives both from the request URL, not from
@@ -329,9 +369,12 @@ func (s *fetchSession) dialContext(ctx context.Context, network, address string)
 		return nil, err
 	}
 	host = stripFetchHost(host)
-	ips, ok := s.pinned(host)
+	ips, ok := s.pinnedProxy(net.JoinHostPort(host, port))
 	if !ok || len(ips) == 0 {
-		return proxyFallbackDialer.DialContext(ctx, network, address)
+		ips, ok = s.pinned(host)
+	}
+	if !ok || len(ips) == 0 {
+		return nil, fmt.Errorf("refusing to dial unpinned address %q: host was not validated by the SSRF guard or declared as a trusted proxy", address)
 	}
 	var errs []error
 	for _, ip := range ips {
@@ -349,7 +392,10 @@ func (s *fetchSession) dialContext(ctx context.Context, network, address string)
 // and pinned (resolveHost) before the redirect is followed, so a
 // public URL must not bounce the fetch onto a private address — and a
 // rebinding redirect target cannot swap its address between the
-// check and the dial either.
+// check and the dial either. Proxy selection is per request, so a
+// redirect hop re-runs proxyForRequest too: a hop that selects a
+// different (undeclared) proxy is refused there, even when the
+// first hop used no proxy or a declared one.
 func (s *fetchSession) checkRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= 5 {
 		return fmt.Errorf("too many redirects (max 5)")
@@ -357,19 +403,144 @@ func (s *fetchSession) checkRedirect(req *http.Request, via []*http.Request) err
 	return s.resolveHost(req.Context(), req.URL.Host)
 }
 
+// errUntrustedProxy marks a fail-closed proxy refusal (F-23):
+// a proxy was selected for the URL but is not in the operator's
+// trusted_proxies declaration (or uses an unsupported scheme).
+// Callers map it to Kind "denied", like errNonPublicAddress.
+var errUntrustedProxy = errors.New("refusing untrusted proxy")
+
+// defaultProxyPort is the effective port for a proxy URL with
+// no explicit port, by scheme (mirroring net/http Transport).
+func defaultProxyPort(scheme string) string {
+	switch strings.ToLower(scheme) {
+	case "https":
+		return "443"
+	case "socks5":
+		return "1080"
+	default: // http
+		return "80"
+	}
+}
+
+// proxyForRequest is the Transport proxy function: it wraps
+// fetchProxyFunc (default http.ProxyFromEnvironment) with the
+// F-23 trusted-proxy guard. Transport calls it for EVERY
+// request, including each redirect hop, so per-redirect proxy
+// re-selection is checked exactly like the first selection.
+//
+//   - No proxy selected: direct path, unchanged/innocent.
+//   - Proxy selected: it must be declared in trusted_proxies
+//     (config), a SEPARATE declaration from trusted_egress_cidrs
+//     (fetchable target ranges — opposite semantics, review
+//     amendment P2-1). The proxy host is resolved ONCE here,
+//     must match the declaration by exact hostname/IP or by
+//     every resolved address falling inside a declared IP/CIDR
+//     entry, and is pinned under its authority so dialContext
+//     dials the validated addresses — the proxy host itself
+//     cannot rebind between this check and the dial.
+//   - Undeclared (loopback/private included): refused
+//     fail-closed with a named reason before any dial. An
+//     operator's local egress proxy must be declared
+//     explicitly, e.g. trusted_proxies: ["127.0.0.1:3128"].
+//
+// Accepted residual for a DECLARED proxy, by declaration: the
+// proxy resolves the TARGET hostname itself, and Orion cannot
+// pin what the proxy resolves — that resolution is trusted
+// because the operator declared the proxy. The resolveHost
+// pre-check still judges the target before the request. The
+// refusal names host:port only, never proxy userinfo.
+func (s *fetchSession) proxyForRequest(req *http.Request) (*url.URL, error) {
+	proxy, err := fetchProxyFunc(req)
+	if err != nil || proxy == nil {
+		return proxy, err
+	}
+	scheme := strings.ToLower(proxy.Scheme)
+	if scheme != "http" && scheme != "https" && scheme != "socks5" {
+		return nil, fmt.Errorf("%w: unsupported proxy scheme %q (want http, https, or socks5)", errUntrustedProxy, proxy.Scheme)
+	}
+	host := stripFetchHost(proxy.Host)
+	port := proxy.Port()
+	if port == "" {
+		port = defaultProxyPort(scheme)
+	}
+	authority := net.JoinHostPort(host, port)
+	// Return a copy with the effective port explicit, so the
+	// Transport dials exactly the pinned authority (a socks5
+	// proxy URL without a port would otherwise dial a bare
+	// host). Userinfo is preserved for proxy auth, never logged.
+	normalized := *proxy
+	normalized.Host = authority
+	if ips, ok := s.pinnedProxy(authority); ok && len(ips) > 0 {
+		return &normalized, nil // already validated + pinned this session
+	}
+	// Resolve the proxy host once (literal IPs directly).
+	var ips []net.IP
+	if ip := net.ParseIP(host); ip != nil {
+		ips = []net.IP{ip}
+	} else {
+		resolved, err := fetchResolver.LookupIP(req.Context(), "ip", host)
+		if err != nil {
+			return nil, fmt.Errorf("cannot resolve proxy host %q: %w", host, err)
+		}
+		if len(resolved) == 0 {
+			return nil, fmt.Errorf("proxy host %q has no addresses", host)
+		}
+		ips = resolved
+	}
+	declared := false
+	for _, entry := range s.trustedProxies {
+		if entry.MatchesHost(host, port) {
+			declared = true
+			break
+		}
+	}
+	if !declared && len(s.trustedProxies) > 0 {
+		// IP/CIDR declaration: EVERY resolved address must be
+		// inside the declaration, so a name resolving partly
+		// outside it cannot claim trust for the outside part.
+		declared = true
+		for _, ip := range ips {
+			inside := false
+			for _, entry := range s.trustedProxies {
+				if entry.ContainsIP(ip, port) {
+					inside = true
+					break
+				}
+			}
+			if !inside {
+				declared = false
+				break
+			}
+		}
+	}
+	if !declared {
+		return nil, fmt.Errorf("%w %q: proxy selected for this URL is not declared in trusted_proxies; declare it explicitly (e.g. trusted_proxies: [%q]) or unset the proxy environment — an undeclared proxy would resolve the target outside the SSRF pin", errUntrustedProxy, authority, authority)
+	}
+	s.setProxyPin(authority, ips)
+	return &normalized, nil
+}
+
+// parseTrustedProxies parses the trusted-proxy declaration
+// through the shared bounds (internal/egress) — the same rule
+// function config load uses, re-checked here as defence in
+// depth. An empty, malformed, or /0 entry is an error, never
+// silently skipped.
+func parseTrustedProxies(entries []string) ([]egress.TrustedProxy, error) {
+	return egress.ParseTrustedProxies(entries)
+}
+
 // newClient builds the per-fetch http.Client: a clone of
 // http.DefaultTransport (so timeouts, keep-alives and HTTP/2 stay at
-// the standard defaults) with the proxy function kept
-// (fetchProxyFunc, default http.ProxyFromEnvironment) — a custom
-// Transport that drops Proxy breaks this deployment's egress proxy —
-// and DialContext replaced by the session's pinned dialer. When a
-// proxy is configured for the URL the Transport dials the proxy, not
-// the target, so the pinned dialer is not consulted for the target
-// and the resolveHost pre-check is the guard; proxy-side resolution
-// is the proxy's responsibility.
+// the standard defaults) with the proxy function guarded by
+// proxyForRequest (F-23: a selected proxy must be declared in
+// trusted_proxies, is validated, and is pinned) and DialContext
+// replaced by the session's pinned dialer. When a declared proxy
+// is used the Transport dials the proxy (pinned), not the target;
+// the target's resolveHost pre-check still runs, and the proxy's
+// own target resolution is the accepted, declared residual.
 func (s *fetchSession) newClient() *http.Client {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.Proxy = fetchProxyFunc
+	tr.Proxy = s.proxyForRequest
 	tr.DialContext = s.dialContext
 	return &http.Client{CheckRedirect: s.checkRedirect, Transport: tr}
 }
@@ -655,18 +826,33 @@ type webFetchTool struct {
 	// once at construction (see newWebFetchTool). The zero value is
 	// the strict default: no trusted ranges.
 	trusted []*net.IPNet
+	// trustedProxies holds the operator's trusted-proxy
+	// declaration (config trusted_proxies, F-23). The zero
+	// value trusts no proxy: a selected proxy is refused.
+	trustedProxies []egress.TrustedProxy
 }
 
 // newWebFetchTool builds a web_fetch tool trusting the given egress
-// CIDRs (config trusted_egress_cidrs). A malformed CIDR is a
-// programmer/configuration error and fails loudly here, at
-// construction, rather than being silently ignored per fetch.
+// CIDRs (config trusted_egress_cidrs) and no proxies. A malformed
+// CIDR is a programmer/configuration error and fails loudly here,
+// at construction, rather than being silently ignored per fetch.
 func newWebFetchTool(trustedCIDRs []string) (*webFetchTool, error) {
+	return newWebFetchToolWithEgress(trustedCIDRs, nil)
+}
+
+// newWebFetchToolWithEgress additionally takes the trusted-proxy
+// declaration (config trusted_proxies). Malformed entries fail
+// loudly at construction, mirroring the CIDR rule.
+func newWebFetchToolWithEgress(trustedCIDRs, trustedProxies []string) (*webFetchTool, error) {
 	nets, err := parseTrustedEgressCIDRs(trustedCIDRs)
 	if err != nil {
 		return nil, fmt.Errorf("tools: web_fetch: %w", err)
 	}
-	return &webFetchTool{trusted: nets}, nil
+	proxies, err := parseTrustedProxies(trustedProxies)
+	if err != nil {
+		return nil, fmt.Errorf("tools: web_fetch: %w", err)
+	}
+	return &webFetchTool{trusted: nets, trustedProxies: proxies}, nil
 }
 
 func (t *webFetchTool) Name() string { return "web_fetch" }
@@ -791,7 +977,7 @@ func (t *webFetchTool) Execute(ctx context.Context, args json.RawMessage) (strin
 	// failure is an execution failure (F-A22-23) — the agent loop
 	// must not log it as a denial, and the model must not read a
 	// refusal where the cause is DNS.
-	session := newFetchSession(t.trusted)
+	session := newFetchSessionWithProxies(t.trusted, t.trustedProxies)
 	if err := session.resolveHost(reqCtx, parsed.Host); err != nil {
 		kind := "execution"
 		if errors.Is(err, errNonPublicAddress) {
@@ -811,6 +997,9 @@ func (t *webFetchTool) Execute(ctx context.Context, args json.RawMessage) (strin
 	if err != nil {
 		if reqCtx.Err() != nil {
 			return "", &ToolError{Tool: t.Name(), Kind: "timeout", Err: fmt.Errorf("fetch timed out: %w", err)}
+		}
+		if errors.Is(err, errUntrustedProxy) {
+			return "", &ToolError{Tool: t.Name(), Kind: "denied", Err: err}
 		}
 		return "", &ToolError{Tool: t.Name(), Kind: "execution", Err: fmt.Errorf("fetch failed: %w", err)}
 	}
@@ -892,18 +1081,40 @@ type webSearchTool struct {
 	// once at construction (see newWebSearchTool). The zero value is
 	// the strict default: no trusted ranges.
 	trusted []*net.IPNet
+	// trustedProxies: see webFetchTool.trustedProxies (F-23).
+	trustedProxies []egress.TrustedProxy
 }
 
 // newWebSearchTool builds a web_search tool trusting the given egress
-// CIDRs (config trusted_egress_cidrs). A malformed CIDR fails loudly
-// here, at construction, rather than being silently ignored per
-// search — mirroring newWebFetchTool.
+// CIDRs (config trusted_egress_cidrs) and no proxies. A malformed
+// CIDR fails loudly here, at construction, rather than being
+// silently ignored per search — mirroring newWebFetchTool.
 func newWebSearchTool(trustedCIDRs []string) (*webSearchTool, error) {
+	return newWebSearchToolWithEgress(trustedCIDRs, nil)
+}
+
+// newWebSearchToolWithEgress additionally takes the trusted-proxy
+// declaration (config trusted_proxies, F-23).
+func newWebSearchToolWithEgress(trustedCIDRs, trustedProxies []string) (*webSearchTool, error) {
 	nets, err := parseTrustedEgressCIDRs(trustedCIDRs)
 	if err != nil {
 		return nil, fmt.Errorf("tools: web_search: %w", err)
 	}
-	return &webSearchTool{trusted: nets}, nil
+	proxies, err := parseTrustedProxies(trustedProxies)
+	if err != nil {
+		return nil, fmt.Errorf("tools: web_search: %w", err)
+	}
+	return &webSearchTool{trusted: nets, trustedProxies: proxies}, nil
+}
+
+// session builds a fetch session carrying this tool's trusted
+// egress ranges and trusted-proxy declaration (nil-safe: the
+// zero tool trusts nothing).
+func (t *webSearchTool) session() *fetchSession {
+	if t == nil {
+		return newFetchSession(nil)
+	}
+	return newFetchSessionWithProxies(t.trusted, t.trustedProxies)
 }
 
 func (t *webSearchTool) Name() string { return "web_search" }
@@ -1341,10 +1552,6 @@ func (t *webSearchTool) searchViaAPI(ctx context.Context, query string, count in
 
 func (t *webSearchTool) searchViaAPIStatus(ctx context.Context, query string, count int) searchBackendStatus {
 	st := searchBackendStatus{name: "api"}
-	var trusted []*net.IPNet
-	if t != nil {
-		trusted = t.trusted
-	}
 	reqCtx, cancel := context.WithTimeout(ctx, searchTimeout)
 	defer cancel()
 	u := searchAPIBase + "/?q=" + url.QueryEscape(query) + "&format=json&no_html=1"
@@ -1353,7 +1560,7 @@ func (t *webSearchTool) searchViaAPIStatus(ctx context.Context, query string, co
 		st.err = err
 		return st
 	}
-	session := newFetchSession(trusted)
+	session := t.session()
 	if err := session.resolveHost(reqCtx, parsed.Host); err != nil {
 		st.err = err
 		return st
@@ -1505,10 +1712,6 @@ func (t *webSearchTool) searchViaLite(ctx context.Context, query string, count i
 
 func (t *webSearchTool) searchViaLiteStatus(ctx context.Context, query string, count int) searchBackendStatus {
 	st := searchBackendStatus{name: "lite"}
-	var trusted []*net.IPNet
-	if t != nil {
-		trusted = t.trusted
-	}
 	reqCtx, cancel := context.WithTimeout(ctx, searchTimeout)
 	defer cancel()
 	u := strings.TrimRight(searchLiteBase, "/") + "/lite/?q=" + url.QueryEscape(query)
@@ -1517,7 +1720,7 @@ func (t *webSearchTool) searchViaLiteStatus(ctx context.Context, query string, c
 		st.err = err
 		return st
 	}
-	session := newFetchSession(trusted)
+	session := t.session()
 	if err := session.resolveHost(reqCtx, parsed.Host); err != nil {
 		st.err = err
 		return st
@@ -1599,10 +1802,6 @@ func (t *webSearchTool) searchViaHTML(ctx context.Context, query string, count i
 
 func (t *webSearchTool) searchViaHTMLStatus(ctx context.Context, query string, count int) searchBackendStatus {
 	st := searchBackendStatus{name: "html"}
-	var trusted []*net.IPNet
-	if t != nil {
-		trusted = t.trusted
-	}
 	reqCtx, cancel := context.WithTimeout(ctx, searchTimeout)
 	defer cancel()
 	u := strings.TrimRight(searchHTMLBase, "/") + "/html/?q=" + url.QueryEscape(query)
@@ -1611,7 +1810,7 @@ func (t *webSearchTool) searchViaHTMLStatus(ctx context.Context, query string, c
 		st.err = err
 		return st
 	}
-	session := newFetchSession(trusted)
+	session := t.session()
 	if err := session.resolveHost(reqCtx, parsed.Host); err != nil {
 		st.err = err
 		return st

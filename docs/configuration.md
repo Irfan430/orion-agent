@@ -285,6 +285,19 @@ can never be trusted, so the knob cannot disable the guard.
 Trusted ranges do not widen shell egress. See
 [SECURITY.md](../SECURITY.md), "Egress and script execution".
 
+`trusted_proxies` (top-level, empty by default) is the separate
+operator declaration of proxies `web_fetch`/`web_search`/location
+may use: hostname, `host:port`, IP, or CIDR entries (e.g.
+`"127.0.0.1:3128"`). When a proxy is selected for a URL (e.g.
+from `HTTPS_PROXY`) and is not declared here, the proxy path is
+**refused** fail-closed with a named reason — a loopback/private
+egress proxy must be declared explicitly or fetches through it
+stop working. With no proxy selected, direct fetching is
+unchanged. `/0`, wildcard and URL entries are rejected at load.
+A declared proxy's own target resolution is trusted by
+declaration. This is not `trusted_egress_cidrs`: those ranges
+are fetchable targets, this list is trusted intermediaries.
+
 `sandbox.spawn_task_budget` / `sandbox.spawn_task_ceiling` /
 `sandbox.disable_spawn_task_limit` configure the Linux spawn
 task limit (`RLIMIT_NPROC` via `prlimit`) for `shell_exec` and

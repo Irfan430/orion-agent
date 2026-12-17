@@ -15,7 +15,7 @@ import (
 func TestWatcherFetchFailureFifthNoticeWording(t *testing.T) {
 	a, gw, fake, _ := watcherTestApp(t, "unused")
 	old := watcherSearch
-	watcherSearch = func(ctx context.Context, trusted []string, query string, count int) (string, error) {
+	watcherSearch = func(ctx context.Context, trusted, trustedProxies []string, query string, count int) (string, error) {
 		return "", errors.New("search backend down")
 	}
 	defer func() { watcherSearch = old }()
@@ -41,7 +41,7 @@ func TestWatcherFetchFailureFifthNoticeWording(t *testing.T) {
 func TestWatcherStaleGenerationNotSent(t *testing.T) {
 	a, gw, fake, audit := watcherTestApp(t, "stale cricket alert")
 	oldSearch := watcherSearch
-	watcherSearch = func(ctx context.Context, trusted []string, query string, count int) (string, error) {
+	watcherSearch = func(ctx context.Context, trusted, trustedProxies []string, query string, count int) (string, error) {
 		return "search result", nil
 	}
 	defer func() { watcherSearch = oldSearch }()

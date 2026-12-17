@@ -346,6 +346,7 @@ func Build(path string) (built *App, buildErr error) {
 		AccessMode:         cfg.AccessMode,
 		SandboxCfg:         cfg.Sandbox,
 		TrustedEgressCIDRs: cfg.TrustedEgressCIDRs,
+		TrustedProxies:     cfg.TrustedProxies,
 		PlanningStore:      planningStore,
 		// M-E5: cron_schedule validates a per-job provider/model
 		// override against this live config at schedule time.
@@ -968,6 +969,7 @@ func BuildLocal(path string) (built *Local, buildErr error) {
 		AccessMode:            cfg.AccessMode,
 		SandboxCfg:            cfg.Sandbox,
 		TrustedEgressCIDRs:    cfg.TrustedEgressCIDRs,
+		TrustedProxies:        cfg.TrustedProxies,
 		PlanningStore:         planningStore,
 		CronOverrideValidator: cronOverrideValidator(cfg),
 		ImageGen:              imageGenDeps(cfg),

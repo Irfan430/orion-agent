@@ -463,6 +463,23 @@ type Config struct {
 	// is normalised to its IPv4 range.
 	TrustedEgressCIDRs []string `json:"trusted_egress_cidrs"`
 
+	// TrustedProxies is the SEPARATE operator declaration of
+	// proxies web_fetch/web_search/location may use (F-23):
+	// hostname, host:port, IP, or CIDR entries. It is not
+	// trusted_egress_cidrs (fetchable TARGET ranges) — proxy
+	// trust is the opposite direction. Empty (the default) is
+	// fail-closed: when a proxy is selected for a URL (e.g.
+	// from HTTPS_PROXY) and is not declared here, the proxy
+	// path is refused with a named reason; with no proxy
+	// selected, the direct pinned path is unchanged. A
+	// loopback/private egress proxy must be declared
+	// explicitly (e.g. "127.0.0.1:3128") or fetches through it
+	// stop working. /0 and wildcard/URL entries are rejected
+	// at load (internal/egress). A declared proxy's own target
+	// resolution is trusted by declaration — Orion cannot pin
+	// what the proxy resolves.
+	TrustedProxies []string `json:"trusted_proxies"`
+
 	// ImageGeneration configures the image_generate tool (P2-8a).
 	// Nil (absent — the default) means the tool is OFF: it stays
 	// registered and catalogued, but every call returns a clear
@@ -2191,6 +2208,12 @@ func (c *Config) Validate() error {
 	// trusted list is checked before. Fail loud at load.
 	if _, err := egress.ParseTrustedCIDRs(c.TrustedEgressCIDRs); err != nil {
 		return fmt.Errorf("config: trusted_egress_cidrs: %w", err)
+	}
+	// Same fail-loud rule for the trusted-proxy declaration
+	// (F-23): a typo or a /0 here must never silently trust
+	// every proxy the environment names.
+	if _, err := egress.ParseTrustedProxies(c.TrustedProxies); err != nil {
+		return fmt.Errorf("config: trusted_proxies: %w", err)
 	}
 	return nil
 }

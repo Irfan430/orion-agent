@@ -711,7 +711,13 @@ func BuildWatcherPrompt(job CronJob, results []string) string {
 // or empty failure is an error here, so the watcher fails
 // honestly (backoff) instead of briefing from nothing.
 func SearchWeb(ctx context.Context, trustedCIDRs []string, query string, count int) (string, error) {
-	tool, err := newWebSearchTool(trustedCIDRs)
+	return SearchWebWithEgress(ctx, trustedCIDRs, nil, query, count)
+}
+
+// SearchWebWithEgress is SearchWeb with the trusted-proxy
+// declaration (config trusted_proxies, F-23) plumbed through.
+func SearchWebWithEgress(ctx context.Context, trustedCIDRs, trustedProxies []string, query string, count int) (string, error) {
+	tool, err := newWebSearchToolWithEgress(trustedCIDRs, trustedProxies)
 	if err != nil {
 		return "", err
 	}

@@ -63,6 +63,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/irfan/orion/internal/egress"
 	"github.com/irfan/orion/internal/model"
 	"github.com/irfan/orion/internal/origin"
 	"github.com/irfan/orion/internal/permissions"
@@ -75,35 +76,35 @@ import (
 // the registry's trusted egress CIDRs are honoured.
 func init() {
 	RegisterFactory("geocode", func(deps ToolDeps) (Tool, error) {
-		svc, err := sharedLocationService(deps.TrustedEgressCIDRs)
+		svc, err := sharedLocationService(deps.TrustedEgressCIDRs, deps.TrustedProxies)
 		if err != nil {
 			return nil, err
 		}
 		return &geocodeTool{svc: svc}, nil
 	})
 	RegisterFactory("place_search", func(deps ToolDeps) (Tool, error) {
-		svc, err := sharedLocationService(deps.TrustedEgressCIDRs)
+		svc, err := sharedLocationService(deps.TrustedEgressCIDRs, deps.TrustedProxies)
 		if err != nil {
 			return nil, err
 		}
 		return &placeSearchTool{svc: svc}, nil
 	})
 	RegisterFactory("reverse_geocode", func(deps ToolDeps) (Tool, error) {
-		svc, err := sharedLocationService(deps.TrustedEgressCIDRs)
+		svc, err := sharedLocationService(deps.TrustedEgressCIDRs, deps.TrustedProxies)
 		if err != nil {
 			return nil, err
 		}
 		return &reverseGeocodeTool{svc: svc}, nil
 	})
 	RegisterFactory("place_nearby", func(deps ToolDeps) (Tool, error) {
-		svc, err := sharedLocationService(deps.TrustedEgressCIDRs)
+		svc, err := sharedLocationService(deps.TrustedEgressCIDRs, deps.TrustedProxies)
 		if err != nil {
 			return nil, err
 		}
 		return &placeNearbyTool{svc: svc}, nil
 	})
 	RegisterFactory("route", func(deps ToolDeps) (Tool, error) {
-		svc, err := sharedLocationService(deps.TrustedEgressCIDRs)
+		svc, err := sharedLocationService(deps.TrustedEgressCIDRs, deps.TrustedProxies)
 		if err != nil {
 			return nil, err
 		}
@@ -573,18 +574,23 @@ var (
 
 // sharedLocationService builds a service on the production OSM
 // provider with the process-wide cache and limiters.
-func sharedLocationService(trustedCIDRs []string) (*locationService, error) {
+func sharedLocationService(trustedCIDRs, trustedProxies []string) (*locationService, error) {
 	nets, err := parseTrustedEgressCIDRs(trustedCIDRs)
+	if err != nil {
+		return nil, err
+	}
+	proxies, err := parseTrustedProxies(trustedProxies)
 	if err != nil {
 		return nil, err
 	}
 	return &locationService{
 		provider: &osmProvider{
-			nominatimBase: nominatimBaseURL,
-			overpassBases: []string{overpassBaseURL},
-			osrmBase:      osrmBaseURL,
-			trusted:       nets,
-			limiters:      sharedLocationLimiters,
+			nominatimBase:  nominatimBaseURL,
+			overpassBases:  []string{overpassBaseURL},
+			osrmBase:       osrmBaseURL,
+			trusted:        nets,
+			trustedProxies: proxies,
+			limiters:       sharedLocationLimiters,
 		},
 		cache: sharedLocationCache,
 	}, nil
@@ -601,7 +607,10 @@ type osmProvider struct {
 	overpassBases []string
 	osrmBase      string
 	trusted       []*net.IPNet
-	limiters      map[string]*minIntervalLimiter
+	// trustedProxies: see webFetchTool.trustedProxies (F-23);
+	// location shares the fetchSession proxy guard.
+	trustedProxies []egress.TrustedProxy
+	limiters       map[string]*minIntervalLimiter
 }
 
 func (p *osmProvider) Name() string { return "OpenStreetMap" }
@@ -676,7 +685,7 @@ func (p *osmProvider) doJSON(ctx context.Context, limiterKey, label, method, raw
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	session := newFetchSession(p.trusted)
+	session := newFetchSessionWithProxies(p.trusted, p.trustedProxies)
 	if err := session.resolveHost(reqCtx, parsed.Host); err != nil {
 		if errors.Is(err, errNonPublicAddress) {
 			return nil, fmt.Errorf("%w: %s host refused by the SSRF guard: %v", errLocationProvider, label, stripProviderError(err))

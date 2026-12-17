@@ -681,14 +681,26 @@ What landed:
   link-local, or (g) multicast. IPv4-mapped spellings are
   normalised before the IPv4 rules. Trusted ranges affect the
   fetch/browser guard only; they do not widen shell egress.
-- **Proxy trust (disclosed, unchanged).** When a proxy is
-  configured for a fetch URL, the SSRF pre-check still resolves
-  and judges the target, but the dial goes to the proxy and
-  proxy-side resolution is trusted — the pinned-IP dial that
-  defeats DNS rebinding without a proxy cannot pin what the
-  proxy resolves. Scrubbing proxy env would break this
-  deployment's egress; designing it out belongs to the future
-  proxy contract.
+- **Proxy trust (declared, fail-closed; F-23).** When a proxy
+  is selected for a fetch URL (e.g. from `HTTPS_PROXY`),
+  `web_fetch`/`web_search`/location use it only if the operator
+  declared it in `trusted_proxies` (hostname, `host:port`, IP,
+  or CIDR entries) — a separate declaration from
+  `trusted_egress_cidrs`, whose ranges are fetchable targets.
+  Empty by default: an undeclared proxy, loopback/private
+  included, is refused with a named reason before any dial, so
+  a local egress proxy must be declared explicitly (e.g.
+  `"127.0.0.1:3128"`) or fetches through it stop working.
+  `/0`/wildcard/URL entries are rejected at load. The declared
+  proxy host is resolved once, validated against the
+  declaration, and pinned for the dial; proxy selection is
+  re-checked on every redirect hop. Accepted residual for a
+  declared proxy: the SSRF pre-check still resolves and judges
+  the target, but the dial goes to the proxy and proxy-side
+  resolution is trusted by declaration — the pinned-IP dial
+  that defeats DNS rebinding without a proxy cannot pin what
+  the proxy resolves. With no proxy selected, the direct
+  pinned path is unchanged.
 - **Child and MCP postures.** A subagent child shell requires
   the contained posture (sandbox on, `allow_network=false`);
   with `allow_network=true` child shell is denied naming the

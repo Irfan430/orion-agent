@@ -196,7 +196,10 @@ bounded so they cannot disable the SSRF guard. This layer is
 **heuristic** friction + disclosure, **not containment**: only
 the sandbox (empty network namespace) contains egress, public
 curl/git via shell fails contained in that posture, and
-proxy-side resolution is trusted when a proxy is configured.
+a proxy is used for `web_fetch` only when declared in
+`trusted_proxies` (undeclared proxies, loopback included, are
+refused fail-closed), and a declared proxy's proxy-side
+resolution is trusted by declaration.
 Full posture matrix, absolute set, trusted bounds and
 residuals: [SECURITY.md](../SECURITY.md), "Egress and script
 execution (heuristic, not containment)".

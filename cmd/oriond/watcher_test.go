@@ -131,7 +131,7 @@ func auditActions(t *testing.T, audit *security.AuditLog) []string {
 func TestWatcherTurnSendsChangeAndAudits(t *testing.T) {
 	a, gw, fake, audit := watcherTestApp(t, "বাংলাদেশ জিতেছে!")
 	old := watcherSearch
-	watcherSearch = func(ctx context.Context, trusted []string, query string, count int) (string, error) {
+	watcherSearch = func(ctx context.Context, trusted, trustedProxies []string, query string, count int) (string, error) {
 		return "search result: Bangladesh won", nil
 	}
 	defer func() { watcherSearch = old }()
@@ -151,7 +151,7 @@ func TestWatcherTurnSendsChangeAndAudits(t *testing.T) {
 func TestWatcherTurnNoChangeSuppresses(t *testing.T) {
 	a, gw, fake, audit := watcherTestApp(t, "NO_CHANGE")
 	old := watcherSearch
-	watcherSearch = func(ctx context.Context, trusted []string, query string, count int) (string, error) {
+	watcherSearch = func(ctx context.Context, trusted, trustedProxies []string, query string, count int) (string, error) {
 		return "same old result", nil
 	}
 	defer func() { watcherSearch = old }()
@@ -170,7 +170,7 @@ func TestWatcherTurnBudgetExhaustedSpendsNothing(t *testing.T) {
 	a, gw, fake, audit := watcherTestApp(t, "should not run")
 	searchCalls := 0
 	old := watcherSearch
-	watcherSearch = func(ctx context.Context, trusted []string, query string, count int) (string, error) {
+	watcherSearch = func(ctx context.Context, trusted, trustedProxies []string, query string, count int) (string, error) {
 		searchCalls++
 		return "x", nil
 	}
@@ -196,7 +196,7 @@ func TestWatcherTurnBudgetExhaustedSpendsNothing(t *testing.T) {
 func TestWatcherTurnFetchFailureHonestAndDeduped(t *testing.T) {
 	a, gw, fake, audit := watcherTestApp(t, "should not run")
 	old := watcherSearch
-	watcherSearch = func(ctx context.Context, trusted []string, query string, count int) (string, error) {
+	watcherSearch = func(ctx context.Context, trusted, trustedProxies []string, query string, count int) (string, error) {
 		return "", errors.New("search backend is blocking automated requests")
 	}
 	defer func() { watcherSearch = old }()

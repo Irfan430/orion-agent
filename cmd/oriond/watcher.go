@@ -53,7 +53,7 @@ func auditWatcher(a *app.App, action string, job tools.CronJob, detail string) {
 
 // watcherSearch is the fetch seam (tests substitute a fake; no
 // test may hit the real search backends).
-var watcherSearch = tools.SearchWeb
+var watcherSearch = tools.SearchWebWithEgress
 
 // watcherStillCurrent re-checks the watcher generation against
 // the store immediately before a send (fix2 P2): a watcher the
@@ -130,14 +130,15 @@ func runWatcherTurn(a *app.App, store *messaging.SessionStore, gw *messaging.Tel
 		return "", fmt.Errorf("%w: watcher %s daily token allowance reached", tools.ErrBudgetExceeded, w.Preset)
 	}
 	// Daemon-side fetch of the preset's fixed queries.
-	var trusted []string
+	var trusted, trustedProxies []string
 	if a.Config != nil {
 		trusted = a.Config.TrustedEgressCIDRs
+		trustedProxies = a.Config.TrustedProxies
 	}
 	queries := tools.WatcherQueries(job)
 	results := make([]string, 0, len(queries))
 	for _, q := range queries {
-		res, err := watcherSearch(ctx, trusted, q, 5)
+		res, err := watcherSearch(ctx, trusted, trustedProxies, q, 5)
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
 				return "", tools.ErrCronTurnStopped

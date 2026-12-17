@@ -585,7 +585,7 @@ func TestLocationToolsRegisteredDeferredAndCapped(t *testing.T) {
 	}
 	// Fixed provider hosts: the production service only ever
 	// talks to the compile-time OSM bases.
-	svc, err := sharedLocationService(nil)
+	svc, err := sharedLocationService(nil, nil)
 	if err != nil {
 		t.Fatalf("sharedLocationService: %v", err)
 	}

@@ -64,7 +64,11 @@ type ToolDeps struct {
 	SandboxCfg         sandbox.Config
 	FileRoots          []string
 	TrustedEgressCIDRs []string
-	PlanningStore      *PlanningStore
+	// TrustedProxies is the operator's trusted-proxy
+	// declaration (config trusted_proxies, F-23), separate
+	// from TrustedEgressCIDRs. Empty trusts no proxy.
+	TrustedProxies []string
+	PlanningStore  *PlanningStore
 	// CronOverrideValidator validates a cron job's optional
 	// per-job provider/model override against live config at
 	// schedule time (M-E5), injected by the app (this package

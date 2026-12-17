@@ -329,11 +329,12 @@ func TestFetchPinnedDialPreservesSNIAndHost(t *testing.T) {
 	}
 }
 
-// TestFetchViaProxyKeepsPreCheckAndDoesNotPin: with an egress proxy
-// configured, the fetch goes through the proxy (the pinned dialer is
-// not consulted for the target — the proxy does the dialing), the
-// resolveHost pre-check still runs exactly once, and the target is
-// never dialed directly.
+// TestFetchViaProxyKeepsPreCheckAndDoesNotPin: with a DECLARED
+// egress proxy configured (trusted_proxies, F-23), the fetch goes
+// through the proxy (the pinned dialer is not consulted for the
+// target — the proxy does the dialing; the proxy itself is
+// validated and pinned), the resolveHost pre-check still runs
+// exactly once, and the target is never dialed directly.
 func TestFetchViaProxyKeepsPreCheckAndDoesNotPin(t *testing.T) {
 	var targetHits int
 	var targetMu sync.Mutex
@@ -371,8 +372,14 @@ func TestFetchViaProxyKeepsPreCheckAndDoesNotPin(t *testing.T) {
 	}, calls: map[string]int{}}
 	useScriptedResolver(t, resolver)
 
-	// Trust 127.0.0.1/32 so the pre-check validation is real.
-	tool := &webFetchTool{trusted: []*net.IPNet{directTrustedNet(t, "127.0.0.1/32")}}
+	// Trust 127.0.0.1/32 so the pre-check validation is real,
+	// and declare the loopback proxy explicitly (F-23: an
+	// undeclared loopback proxy is now refused fail-closed;
+	// see web_proxy_trust_test.go).
+	tool := &webFetchTool{
+		trusted:        []*net.IPNet{directTrustedNet(t, "127.0.0.1/32")},
+		trustedProxies: mustTrustedProxies(t, strings.TrimPrefix(proxy.URL, "http://")),
+	}
 	out, err := tool.Execute(context.Background(), mustJSON(t, map[string]any{
 		"url": "http://proxy-target.example:" + targetPort + "/",
 	}))

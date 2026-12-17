@@ -216,6 +216,7 @@ func newChildRegistryRooted(cfg *config.Config, captureBudget *tools.CaptureBudg
 	deps := tools.ToolDeps{
 		SandboxCfg:         cfg.Sandbox,
 		TrustedEgressCIDRs: cfg.TrustedEgressCIDRs,
+		TrustedProxies:     cfg.TrustedProxies,
 		CaptureBudget:      captureBudget,
 		// Never the owner: only the parent registry's BeginTurn
 		// resets the shared budget (F-A23W2-14). A nil budget
