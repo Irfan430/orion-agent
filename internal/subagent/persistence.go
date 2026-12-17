@@ -1,4 +1,5 @@
-// Subagent state persistence (F-A17-12, rc23).
+// Subagent state persistence (F-A17-12, rc23; locks slice 8a,
+// contract r58 S7).
 //
 // Before this file the Manager's task registry and dead-letter
 // ledger lived entirely in memory: a daemon reboot lost running
@@ -6,37 +7,56 @@
 // ledger, and a re-delivered brief re-spawned the task — the same
 // work paid for twice. A Manager built with a store directory
 // (NewManagerWithStore / NewManagerWithExecutorAndStore) persists
-// a snapshot to <dir>/subagent-state.json (0600, atomic temp +
-// rename + dir fsync, the same pattern the rules store uses) on
-// every state change — spawn, finish, eviction, forget, charge,
-// drain, late usage — and reloads it at construction.
+// to <dir>/subagent-state.json (0600, atomic temp + rename + dir
+// fsync) on every state change — spawn, finish, eviction, forget,
+// charge, fetch, drain, late usage — and reloads it at
+// construction.
 //
-// What survives a restart: finished tasks (id, brief, status,
-// output, usage, settled/charged flags, owning chat, timings)
-// and the dead-letter ledger. What does not: a task that was
-// still running when the daemon stopped — its executor died with
-// the process, so its result is unknowable. Such a task reloads
-// as failed with an explicit "lost on restart" error (never as
-// done, never silently dropped), and the startup log line says
-// how many tasks were lost, so the loss is visible, not silent.
-// A corrupt or unreadable state file logs and starts empty — a
-// bad state file must never stop the daemon starting, and must
-// never invent a result. It is also never overwritten (locks P0
-// slice 1, contract §2.2): persistence is refused for the
-// Manager's lifetime (persistRefused) and the file stays
-// byte-identical until the operator fixes or deletes it and
-// restarts — saving the empty registry over it would destroy the
-// only copy of finished results and the dead-letter ledger.
+// Persist is operation-rebase, never snapshot overwrite (locks
+// 8a): each mutation enqueues one op (upsert / mark / delete /
+// ledgerAdd; drain is never queued, see drainDeadLetter), and a
+// persist attempt drains the queue under the store flock —
+// re-read fresh disk state, apply only the queued ops in seq
+// order, write atomically, refresh the in-memory ledger and
+// charged/fetched flags from the result. Two processes on one
+// store dir (daemon + CLI) therefore cannot resurrect a forgotten
+// task, un-mark a charge, or overwrite each other's ledger folds:
+// a stale process writes only its own ops onto fresh state. A
+// failed attempt (flock timeout, corrupt reload, pre-rename write
+// error) leaves the ops queued for the next trigger and once at
+// Shutdown; in-memory state stands (a finished task cannot roll
+// back). A landed write whose dir fsync failed is success with a
+// warning log (contract §2), drain excepted.
+//
+// Ownership: a Manager with a store dir mints an owner_id and
+// creates subagent-owner-<id>.lock (O_EXCL, flock held for the
+// Manager's lifetime, path inode verified against the fd) before
+// it accepts spawns; only records spawned under that verified
+// flock are stamped. If creation cannot be verified after bounded
+// remints, persistence is disabled for this Manager (in-memory
+// only, spawns unstamped) — never stamp an owner whose lock is
+// not provably held. A task still running at load belongs to
+// another (or a dead) owner: it reloads as failed-"lost on
+// restart" in VIEW only, marked non-owned, excluded from every
+// op, and never written back over the live owner's record.
+// Reclaiming a dead owner's running records and pruning owner
+// lock files is slice 8b; until then dead-owner records and lock
+// files accumulate, named in the plan.
+//
+// A corrupt or version≠1 state file starts the registry empty in
+// memory (the daemon must start) and refuses every write while
+// corrupt — the file stays byte-identical, ops queue pending, and
+// they land once the operator fixes or deletes the file.
 //
 // A Manager with no store directory (NewManager /
 // NewManagerWithExecutor, "" dir) behaves exactly as before:
-// in-memory only, no file, no log line. The daemon wires the
-// store directory to cfg.DataDir (see the wiring note on
-// NewManagerWithExecutorAndStore); until it does, persistence
-// is dormant, not half-on.
+// in-memory only, no file, no log line.
 package subagent
 
 import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -45,25 +65,29 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
+
+	"github.com/irfan/orion/internal/filelock"
 )
 
-// subagentStateFileName is the persisted snapshot's file name
-// inside the store directory.
+// subagentStateFileName is the persisted state's file name inside
+// the store directory.
 const subagentStateFileName = "subagent-state.json"
 
 // persistedStateVersion is the only on-disk version this code
 // reads or writes. A file with another version is treated as
-// corrupt (log + start empty) rather than guessed at.
+// corrupt (log + start empty + refuse writes) rather than guessed
+// at. Locks 8a adds only optional fields (owner_id, applied_seq,
+// last_drain), so the version stays 1 and old binaries ignore
+// them.
 const persistedStateVersion = 1
 
-// maxPersistedTasks bounds the snapshot: the newest finished
-// tasks are kept, oldest first out. The in-memory registry caps
-// at maxEntries (1000); the file keeps a smaller tail because
-// outputs are strings and the file is rewritten on every state
-// change — 200 tasks is plenty for the sweep/charge path, which
-// consumes results within a turn, and the dead-letter ledger
-// (not the task list) is what preserves evicted tokens.
+// maxPersistedTasks bounds the state file: the newest finished
+// tasks are kept, oldest first out; running tasks are always
+// kept. The cap applies to the post-op disk state and folds
+// nothing into the ledger (cap trim is not an evict op).
 const maxPersistedTasks = 200
 
 // maxPersistedOutputRunes / maxPersistedBriefRunes bound the
@@ -88,42 +112,106 @@ type persistedTask struct {
 	FinishedAt   time.Time     `json:"finished_at,omitempty"`
 	Duration     time.Duration `json:"duration_ns"`
 	Timeout      time.Duration `json:"timeout_ns"`
+	// OwnerID stamps the Manager instance that spawned the task
+	// (locks 8a). Empty on records written by old binaries or by
+	// a Manager whose persistence was disabled.
+	OwnerID string `json:"owner_id,omitempty"`
 }
 
-// persistedState is the on-disk snapshot.
+// drainRecord is one owner's last_drain recovery entry: the seq
+// of the drain attempt and the total its zeroing write removed,
+// recorded on every drain write so an ambiguous-landed drain can
+// be resolved exactly once by the caller's retry.
+type drainRecord struct {
+	Seq    uint64 `json:"seq"`
+	Tokens int    `json:"tokens"`
+	Tasks  int    `json:"tasks"`
+}
+
+// persistedState is the on-disk state.
 type persistedState struct {
 	Version          int             `json:"version"`
 	SavedAt          time.Time       `json:"saved_at"`
 	DeadLetterTokens int             `json:"dead_letter_tokens"`
 	DeadLetterTasks  int             `json:"dead_letter_tasks"`
 	Tasks            []persistedTask `json:"tasks"`
+	// AppliedSeq is the last applied op seq per owner_id: the
+	// dedupe guard that makes a queued-op retry exactly-once.
+	AppliedSeq map[string]uint64 `json:"applied_seq,omitempty"`
+	// LastDrain is the per-owner drain recovery record; a drain
+	// sets only its own owner's entry and every other op
+	// preserves all entries verbatim (they rebase onto fresh
+	// state, which carries them).
+	LastDrain map[string]drainRecord `json:"last_drain,omitempty"`
+}
+
+// persistOpKind enumerates the queued mutation ops (contract S7).
+// Drain is deliberately absent: it is a consuming read with a
+// return-value handoff and is never queued.
+type persistOpKind int
+
+const (
+	opUpsert persistOpKind = iota
+	opMarkCharged
+	opMarkFetched
+	opDeleteForget
+	opDeleteEvict
+	opLedgerAdd
+)
+
+// persistOp is one queued mutation. seq is this Manager's op
+// sequence (shared with drain attempts); record carries the
+// upsert payload; id the mark/delete target; tokens/taskDelta
+// the ledgerAdd delta.
+type persistOp struct {
+	kind      persistOpKind
+	seq       uint64
+	record    persistedTask
+	id        string
+	tokens    int
+	taskDelta int
+}
+
+// Failure-injection seams (permissions precedent). Tests swap
+// them; production values are the real operations.
+var (
+	// subagentSyncDir fsyncs the store dir after rename; an
+	// error here is the ambiguous-landed case.
+	subagentSyncDir = syncSubagentDir
+	// subagentWriteHook, when set, runs before the temp write;
+	// an error is a pre-rename (not-landed) failure.
+	subagentWriteHook func() error
+	// subagentOwnerLockWindowHook, when set, runs between
+	// owner-lock O_EXCL creation and flock (the create→flock
+	// window pair).
+	subagentOwnerLockWindowHook func(path string)
+)
+
+func syncSubagentDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 // NewManagerWithStore is NewManager with a persistence directory:
-// the Manager loads any snapshot found there at construction and
-// persists on every state change. An empty dir is in-memory-only
-// (identical to NewManager).
+// the Manager mints its owner lock, loads any state found there
+// at construction, and persists ops on every state change. An
+// empty dir is in-memory-only (identical to NewManager).
 func NewManagerWithStore(maxConcurrent int, dir string) *Manager {
 	m := NewManager(maxConcurrent)
-	m.storeDir = dir
-	m.loadPersistedState()
+	m.initStore(dir)
 	return m
 }
 
 // NewManagerWithExecutorAndStore is NewManagerWithExecutor with a
-// persistence directory. WIRING (coordinator, internal/app/app.go):
-// replace the subagent construction with
-//
-//	mgr := subagent.NewManagerWithExecutorAndStore(4, newSubagentExecutor(provider, cfg, typedAdapter, logger, hookBus, planningStore), cfg.DataDir)
-//
-// where planningStore is the planning store Build creates and
-// passes to the registry in ToolDeps. cfg.DataDir is "" when
-// unset, and "" means in-memory-only, so the change is safe for
-// hand-built Apps with no data dir.
+// persistence directory (the daemon wires cfg.DataDir; "" means
+// in-memory-only).
 func NewManagerWithExecutorAndStore(maxConcurrent int, exec Executor, dir string) *Manager {
 	m := NewManagerWithExecutor(maxConcurrent, exec)
-	m.storeDir = dir
-	m.loadPersistedState()
+	m.initStore(dir)
 	return m
 }
 
@@ -133,23 +221,103 @@ func (m *Manager) StoreDir() string {
 	return m.storeDir
 }
 
-// loadPersistedState rebuilds finished tasks and the dead-letter
-// ledger from the snapshot in m.storeDir, if any. It runs once,
-// at construction, before any task can spawn. A missing file is
-// a first run (silent). A present file logs what it recovered
-// and what was lost; a corrupt file logs and starts empty.
-func (m *Manager) loadPersistedState() {
-	if m.storeDir == "" {
+// initStore wires persistence: owner lock first (creation before
+// stamp), then load. Runs at construction, before any spawn.
+func (m *Manager) initStore(dir string) {
+	m.storeDir = dir
+	if dir == "" {
 		return
 	}
-	path := filepath.Join(m.storeDir, subagentStateFileName)
+	m.createOwnerLock()
+	m.loadPersistedState()
+}
+
+// createOwnerLock mints owner_id and creates its lock file
+// O_CREATE|O_EXCL|O_NOFOLLOW 0600, flocks it NB, and verifies
+// the path still names the flocked inode (os.SameFile) — between
+// create and flock another construction's orphan scan (8b) could
+// unlink the just-created file, and stamping under an owner
+// whose lock path is missing would strand its running records
+// forever (missing file = no reclaim). On any mismatch/failure:
+// close, stamp nothing, remint, bounded at 3 attempts; after
+// that, disable persistence for this Manager. The fd is held for
+// the Manager's lifetime and closed at Shutdown; unlinking and
+// pruning are 8b.
+func (m *Manager) createOwnerLock() {
+	if err := os.MkdirAll(m.storeDir, 0o700); err != nil {
+		m.persistDisabled = true
+		log.Printf("subagent: create state dir %s: %v; persistence disabled for this Manager (in-memory only)", m.storeDir, err)
+		return
+	}
+	for attempt := 0; attempt < 3; attempt++ {
+		id, err := mintOwnerID()
+		if err != nil {
+			continue
+		}
+		path := filepath.Join(m.storeDir, "subagent-owner-"+id+".lock")
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+		if err != nil {
+			continue
+		}
+		if subagentOwnerLockWindowHook != nil {
+			subagentOwnerLockWindowHook(path)
+		}
+		if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			_ = f.Close()
+			continue
+		}
+		fdInfo, fdErr := f.Stat()
+		pathInfo, pathErr := os.Stat(path)
+		if fdErr != nil || pathErr != nil || !os.SameFile(fdInfo, pathInfo) {
+			// The path no longer names the inode we flocked:
+			// stamp nothing under this ID. The file at the
+			// path (if any) is not ours to unlink.
+			_ = f.Close()
+			continue
+		}
+		m.ownerID = id
+		m.ownerLock = f
+		m.ownerLockPath = path
+		return
+	}
+	m.persistDisabled = true
+	log.Printf("subagent: could not create a verified owner lock in %s; persistence disabled for this Manager (in-memory only, spawns unstamped)", m.storeDir)
+}
+
+// mintOwnerID returns 32 hex characters from 16 crypto-random
+// bytes. Owner IDs are never reused.
+func mintOwnerID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("subagent: generating owner id: %w", err)
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+// persistenceEnabled reports whether ops should queue at all.
+func (m *Manager) persistenceEnabled() bool {
+	return m.storeDir != "" && !m.persistDisabled
+}
+
+// statePath is the state file's path.
+func (m *Manager) statePath() string {
+	return filepath.Join(m.storeDir, subagentStateFileName)
+}
+
+// loadPersistedState rebuilds finished tasks and the dead-letter
+// ledger from the state file, if any. Running/pending records
+// belong to another or a dead owner: view-only failed transform,
+// marked non-owned, never written back. A missing/empty file is
+// a first run (silent). A corrupt file logs, starts empty, and
+// refuses writes while corrupt (ops queue pending).
+func (m *Manager) loadPersistedState() {
+	path := m.statePath()
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return
 		}
-		m.persistRefused = true
-		log.Printf("subagent: persisted state %s unreadable (%v); starting with empty registry, persistence refused (file left untouched; fix or delete it and restart)", path, err)
+		log.Printf("subagent: persisted state %s unreadable (%v); starting with empty registry, writes refused while unreadable (file left untouched)", path, err)
 		return
 	}
 	if len(strings.TrimSpace(string(data))) == 0 {
@@ -157,13 +325,11 @@ func (m *Manager) loadPersistedState() {
 	}
 	var st persistedState
 	if err := json.Unmarshal(data, &st); err != nil {
-		m.persistRefused = true
-		log.Printf("subagent: persisted state %s corrupt (%v); starting with empty registry, persistence refused (file left untouched; fix or delete it and restart)", path, err)
+		log.Printf("subagent: persisted state %s corrupt (%v); starting with empty registry, writes refused while corrupt (file left untouched; ops queue pending)", path, err)
 		return
 	}
 	if st.Version != persistedStateVersion {
-		m.persistRefused = true
-		log.Printf("subagent: persisted state %s has unsupported version %d (want %d); starting with empty registry, persistence refused (file left untouched; fix or delete it and restart)", path, st.Version, persistedStateVersion)
+		log.Printf("subagent: persisted state %s has unsupported version %d (want %d); starting with empty registry, writes refused (file left untouched; ops queue pending)", path, st.Version, persistedStateVersion)
 		return
 	}
 	m.mu.Lock()
@@ -180,17 +346,14 @@ func (m *Manager) loadPersistedState() {
 			finished:  true,
 			charged:   pt.Charged,
 			fetched:   pt.Fetched,
+			ownerID:   pt.OwnerID,
 		}
 		if pt.Status == StatusRunning || pt.Status == StatusPending {
-			// The executor died with the old process: the
-			// result is unknowable. Record the loss
-			// explicitly — failed, never done — so a later
-			// GetResult or sweep sees the task and its
-			// loss instead of the task silently vanishing.
-			// Its usage was never settled, so nothing is
-			// folded into the ledger (there is nothing to
-			// fold: the tokens were never reported).
+			// Foreign or dead owner's task: lost in VIEW only.
+			// The disk record stays running under its owner;
+			// this entry is non-owned and excluded from ops.
 			lost++
+			entry.nonOwned = true
 			entry.status = StatusFailed
 			entry.result = Result{
 				TaskID:       pt.ID,
@@ -223,139 +386,437 @@ func (m *Manager) loadPersistedState() {
 	}
 }
 
-// persistSnapshot writes the current registry + ledger to the
-// state file. It is a no-op (and never logs) for an in-memory-only
-// Manager. Callers must NOT hold m.mu: the snapshot is taken
-// under m.mu, the file write happens outside it, and writes are
-// serialised by m.persistMu. A write failure is logged and
-// dropped — persistence must never fail a spawn, a finish, or a
-// charge.
-func (m *Manager) persistSnapshot() {
-	if m.storeDir == "" {
-		return
+// entryRecordLocked renders one entry as its persisted record
+// (the upsert payload). Callers must hold m.mu.
+func (m *Manager) entryRecordLocked(e *taskEntry) persistedTask {
+	pt := persistedTask{
+		ID:        e.task.ID,
+		Brief:     truncateRunes(e.task.Brief, maxPersistedBriefRunes),
+		Status:    e.status,
+		Charged:   e.charged,
+		Fetched:   e.fetched,
+		ChatID:    e.task.ChatID,
+		StartedAt: e.startedAt,
+		Timeout:   e.task.Timeout,
+		OwnerID:   e.ownerID,
 	}
-	if m.persistRefused {
-		m.persistMu.Lock()
-		if !m.persistRefuseLogged {
-			m.persistRefuseLogged = true
-			log.Printf("subagent: persistence refused, state file in %s did not load cleanly at startup; in-memory registry only, file left untouched", m.storeDir)
-		}
-		m.persistMu.Unlock()
-		return
-	}
-	m.mu.Lock()
-	st := m.snapshotLocked()
-	m.mu.Unlock()
-	m.persistMu.Lock()
-	defer m.persistMu.Unlock()
-	if err := writePersistedState(m.storeDir, st); err != nil {
-		log.Printf("subagent: persisting state: %v", err)
-	}
-}
-
-// snapshotLocked renders the registry + ledger as a persisted
-// snapshot. Callers must hold m.mu. Finished tasks are newest
-// first and capped at maxPersistedTasks; running tasks are
-// always included (bounded by maxConcurrent), so a restart can
-// report exactly which tasks were lost.
-func (m *Manager) snapshotLocked() persistedState {
-	st := persistedState{
-		Version:          persistedStateVersion,
-		SavedAt:          time.Now(),
-		DeadLetterTokens: m.deadLetterTokens,
-		DeadLetterTasks:  m.deadLetterTasks,
-	}
-	var finished []*taskEntry
-	for _, e := range m.entries {
-		if e.finished {
-			finished = append(finished, e)
-		} else {
-			st.Tasks = append(st.Tasks, persistedTask{
-				ID:        e.task.ID,
-				Brief:     truncateRunes(e.task.Brief, maxPersistedBriefRunes),
-				Status:    e.status,
-				ChatID:    e.task.ChatID,
-				StartedAt: e.startedAt,
-				Timeout:   e.task.Timeout,
-			})
-		}
-	}
-	sort.Slice(finished, func(i, j int) bool {
-		return finished[i].result.FinishedAt.After(finished[j].result.FinishedAt)
-	})
-	if len(finished) > maxPersistedTasks {
-		finished = finished[:maxPersistedTasks]
-	}
-	for _, e := range finished {
-		pt := persistedTask{
-			ID:           e.task.ID,
-			Brief:        truncateRunes(e.task.Brief, maxPersistedBriefRunes),
-			Status:       e.status,
-			Output:       truncateRunes(e.result.Output, maxPersistedOutputRunes),
-			Tokens:       e.result.Usage.Tokens,
-			UsageSettled: e.result.UsageSettled,
-			Charged:      e.charged,
-			Fetched:      e.fetched,
-			ChatID:       e.task.ChatID,
-			StartedAt:    e.startedAt,
-			FinishedAt:   e.result.FinishedAt,
-			Duration:     e.result.Duration,
-			Timeout:      e.task.Timeout,
-		}
+	if e.finished {
+		pt.Output = truncateRunes(e.result.Output, maxPersistedOutputRunes)
+		pt.Tokens = e.result.Usage.Tokens
+		pt.UsageSettled = e.result.UsageSettled
+		pt.FinishedAt = e.result.FinishedAt
+		pt.Duration = e.result.Duration
 		if e.result.Err != nil {
 			pt.Err = e.result.Err.Error()
 		}
-		st.Tasks = append(st.Tasks, pt)
 	}
-	return st
+	return pt
+}
+
+// allocSeqLocked returns the next op/drain seq. Callers hold mu.
+func (m *Manager) allocSeqLocked() uint64 {
+	seq := m.nextSeq
+	m.nextSeq++
+	return seq
+}
+
+// queueOpLocked enqueues one mutation op (no-op when persistence
+// is off). Callers must hold m.mu and call attemptPersistLocked
+// before releasing it, so the synchronous persist attempt the
+// claim qualifier promises actually happens.
+func (m *Manager) queueOpLocked(op persistOp) {
+	if !m.persistenceEnabled() {
+		return
+	}
+	op.seq = m.allocSeqLocked()
+	m.pendingOps = append(m.pendingOps, op)
+}
+
+// persistSnapshot flushes queued ops (the §2.5 Save shape: no
+// pending ops = no write, never a snapshot). Kept as the named
+// flush seam for tests and Shutdown.
+func (m *Manager) persistSnapshot() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_ = m.attemptPersistLocked()
+}
+
+// Per-path in-process mutexes, canonicalised and refcounted
+// (permissions s7 pattern): filelock's registry errors a second
+// Acquire of a held path by name, assuming same-file same-process
+// contention serialises on the store mu — but Manager mu is
+// per-instance, so two Managers on one dir queue here instead of
+// erroring. Order everywhere: m.mu → path mu → flock.
+type subagentPathMu struct {
+	mu   sync.Mutex
+	refs int
+}
+
+var subagentPathMus = struct {
+	sync.Mutex
+	byPath map[string]*subagentPathMu
+}{byPath: map[string]*subagentPathMu{}}
+
+func lockSubagentPath(path string) func() {
+	dir := filepath.Dir(path)
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = resolved
+	} else if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	key := filepath.Join(dir, filepath.Base(path))
+	subagentPathMus.Lock()
+	entry, ok := subagentPathMus.byPath[key]
+	if !ok {
+		entry = &subagentPathMu{}
+		subagentPathMus.byPath[key] = entry
+	}
+	entry.refs++
+	subagentPathMus.Unlock()
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		subagentPathMus.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(subagentPathMus.byPath, key)
+		}
+		subagentPathMus.Unlock()
+	}
+}
+
+// attemptPersistLocked drains the pending-op queue onto fresh
+// disk state under flock. Callers must hold m.mu. Landed
+// (including ambiguous dir-fsync failure: nil + warning log)
+// clears the queue and refreshes in-memory ledger/flags from the
+// written state. Not-landed (flock, corrupt reload, pre-rename
+// write) keeps the queue and in-memory state, logs, and returns
+// the error; the next trigger retries. Empty queue = no write.
+func (m *Manager) attemptPersistLocked() error {
+	if !m.persistenceEnabled() || len(m.pendingOps) == 0 {
+		return nil
+	}
+	unlockPath := lockSubagentPath(m.statePath())
+	defer unlockPath()
+	lock, err := filelock.Acquire(context.Background(), m.statePath())
+	if err != nil {
+		log.Printf("subagent: persisting state: %v (ops stay queued)", err)
+		return err
+	}
+	defer lock.Release()
+	fresh, err := readDiskState(m.statePath())
+	if err != nil {
+		log.Printf("subagent: persisting state: %v (ops stay queued, file untouched)", err)
+		return err
+	}
+	for _, op := range m.pendingOps {
+		if op.seq <= fresh.AppliedSeq[m.ownerID] {
+			continue // already applied: exactly-once dedupe
+		}
+		applyPersistOp(&fresh, op)
+		if fresh.AppliedSeq == nil {
+			fresh.AppliedSeq = map[string]uint64{}
+		}
+		fresh.AppliedSeq[m.ownerID] = op.seq
+	}
+	capPersistedTasks(&fresh)
+	fresh.Version = persistedStateVersion
+	fresh.SavedAt = time.Now()
+	landed, err := writePersistedState(m.storeDir, fresh)
+	if err != nil && !landed {
+		log.Printf("subagent: persisting state: %v (ops stay queued)", err)
+		return err
+	}
+	if err != nil {
+		log.Printf("subagent: state write landed but dir fsync failed: %v", err)
+	}
+	m.pendingOps = nil
+	m.refreshFromDiskLocked(fresh)
+	return nil
+}
+
+// applyPersistOp applies one op's delta to fresh disk state.
+func applyPersistOp(st *persistedState, op persistOp) {
+	switch op.kind {
+	case opUpsert:
+		for i, pt := range st.Tasks {
+			if pt.ID == op.record.ID {
+				st.Tasks[i] = mergeUpsert(pt, op.record)
+				return
+			}
+		}
+		st.Tasks = append(st.Tasks, op.record)
+	case opMarkCharged, opMarkFetched:
+		for i, pt := range st.Tasks {
+			if pt.ID == op.id {
+				if op.kind == opMarkCharged {
+					st.Tasks[i].Charged = true
+				} else {
+					st.Tasks[i].Fetched = true
+				}
+				return
+			}
+		}
+		// Absent on disk (forgotten/evicted/trimmed elsewhere):
+		// no-op, never resurrects the record.
+	case opDeleteForget:
+		st.Tasks = removeTask(st.Tasks, op.id)
+	case opDeleteEvict:
+		for _, pt := range st.Tasks {
+			if pt.ID == op.id {
+				// Fold decided on the DISK record: a charge
+				// recorded by another process is not folded
+				// again.
+				st.DeadLetterTasks++
+				if !pt.Charged && pt.UsageSettled {
+					st.DeadLetterTokens += pt.Tokens
+				}
+				break
+			}
+		}
+		st.Tasks = removeTask(st.Tasks, op.id)
+	case opLedgerAdd:
+		st.DeadLetterTokens += op.tokens
+		st.DeadLetterTasks += op.taskDelta
+	}
+}
+
+func removeTask(tasks []persistedTask, id string) []persistedTask {
+	for i, pt := range tasks {
+		if pt.ID == id {
+			return append(tasks[:i], tasks[i+1:]...)
+		}
+	}
+	return tasks
+}
+
+// mergeUpsert merges an upsert payload onto the disk record
+// (contract field merge): identity and owner disk-wins,
+// charged/fetched OR, result unit whole from one side — disk
+// settled is never regressed, both-settled disk (first settled)
+// wins, neither-settled the later op wins with tokens 0.
+func mergeUpsert(disk, mine persistedTask) persistedTask {
+	out := disk
+	out.Charged = disk.Charged || mine.Charged
+	out.Fetched = disk.Fetched || mine.Fetched
+	if !disk.UsageSettled {
+		out.Status = mine.Status
+		out.Output = mine.Output
+		out.Err = mine.Err
+		out.Tokens = mine.Tokens
+		out.UsageSettled = mine.UsageSettled
+		out.FinishedAt = mine.FinishedAt
+		out.Duration = mine.Duration
+	}
+	if !out.UsageSettled {
+		out.Tokens = 0
+	}
+	return out
+}
+
+// capPersistedTasks trims the post-op disk state to the newest
+// maxPersistedTasks finished records; running always kept, trim
+// folds nothing.
+func capPersistedTasks(st *persistedState) {
+	finished := 0
+	for _, pt := range st.Tasks {
+		if pt.Status != StatusRunning && pt.Status != StatusPending {
+			finished++
+		}
+	}
+	if finished <= maxPersistedTasks {
+		return
+	}
+	sorted := make([]persistedTask, 0, finished)
+	for _, pt := range st.Tasks {
+		if pt.Status != StatusRunning && pt.Status != StatusPending {
+			sorted = append(sorted, pt)
+		}
+	}
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].FinishedAt.Equal(sorted[j].FinishedAt) {
+			return sorted[i].ID < sorted[j].ID
+		}
+		return sorted[i].FinishedAt.After(sorted[j].FinishedAt)
+	})
+	keep := map[string]bool{}
+	for _, pt := range sorted[:maxPersistedTasks] {
+		keep[pt.ID] = true
+	}
+	out := st.Tasks[:0]
+	for _, pt := range st.Tasks {
+		if pt.Status == StatusRunning || pt.Status == StatusPending || keep[pt.ID] {
+			out = append(out, pt)
+		}
+	}
+	st.Tasks = out
+}
+
+// refreshFromDiskLocked adopts the landed disk ledger and ORs
+// charged/fetched flags from disk records into local entries.
+// Local entries absent on disk (forgotten elsewhere) stay as
+// stale reads; only flags/ledger refresh (contract step 4).
+func (m *Manager) refreshFromDiskLocked(st persistedState) {
+	m.deadLetterTokens = st.DeadLetterTokens
+	m.deadLetterTasks = st.DeadLetterTasks
+	for _, pt := range st.Tasks {
+		if e, ok := m.entries[pt.ID]; ok {
+			e.charged = e.charged || pt.Charged
+			e.fetched = e.fetched || pt.Fetched
+		}
+	}
+}
+
+// drainDeadLetter is DrainDeadLetter's store-backed path: flush
+// pending ops first (queued folds must land before the total is
+// read; a failed flush returns 0 with no drain write), then a
+// synchronous flock read-and-zero on fresh state. Drain never
+// enters the pending queue. Outcomes per contract: clean landed
+// returns the disk total once; pre-rename failure returns 0, no
+// op left, ledger intact; ambiguous landed returns 0 with an
+// unresolved marker the caller's next drain resolves from
+// last_drain exactly once. Every drain write records
+// last_drain[owner]={seq,tokens,tasks}, zero-total included.
+func (m *Manager) drainDeadLetter() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.persistenceEnabled() {
+		total := m.deadLetterTokens
+		m.deadLetterTokens = 0
+		m.deadLetterTasks = 0
+		return total
+	}
+	if err := m.attemptPersistLocked(); err != nil || len(m.pendingOps) > 0 {
+		return 0
+	}
+	seq := m.allocSeqLocked()
+	unlockPath := lockSubagentPath(m.statePath())
+	defer unlockPath()
+	lock, err := filelock.Acquire(context.Background(), m.statePath())
+	if err != nil {
+		log.Printf("subagent: draining dead-letter ledger: %v", err)
+		return 0
+	}
+	defer lock.Release()
+	fresh, err := readDiskState(m.statePath())
+	if err != nil {
+		log.Printf("subagent: draining dead-letter ledger: %v (ledger intact)", err)
+		return 0
+	}
+	if m.unresolvedDrainSeq != 0 {
+		if rec, ok := fresh.LastDrain[m.ownerID]; ok && rec.Seq == m.unresolvedDrainSeq {
+			m.unresolvedDrainSeq = 0
+			m.refreshFromDiskLocked(fresh)
+			return rec.Tokens
+		}
+		// The ambiguous write truly did not land: fresh drain.
+		m.unresolvedDrainSeq = 0
+	}
+	total, tasks := fresh.DeadLetterTokens, fresh.DeadLetterTasks
+	fresh.DeadLetterTokens = 0
+	fresh.DeadLetterTasks = 0
+	if fresh.LastDrain == nil {
+		fresh.LastDrain = map[string]drainRecord{}
+	}
+	fresh.LastDrain[m.ownerID] = drainRecord{Seq: seq, Tokens: total, Tasks: tasks}
+	if fresh.AppliedSeq == nil {
+		fresh.AppliedSeq = map[string]uint64{}
+	}
+	fresh.AppliedSeq[m.ownerID] = seq
+	capPersistedTasks(&fresh)
+	fresh.Version = persistedStateVersion
+	fresh.SavedAt = time.Now()
+	landed, err := writePersistedState(m.storeDir, fresh)
+	if err != nil && !landed {
+		log.Printf("subagent: draining dead-letter ledger: %v (ledger intact, no op queued)", err)
+		return 0
+	}
+	m.refreshFromDiskLocked(fresh)
+	if err != nil {
+		// Ambiguous landed: sole exception to landed = success.
+		// Return 0; the caller's next drain resolves the
+		// recorded total exactly once.
+		m.unresolvedDrainSeq = seq
+		log.Printf("subagent: drain write landed but dir fsync failed: %v (total recoverable on next drain)", err)
+		return 0
+	}
+	return total
+}
+
+// readDiskState re-reads the state file under flock. Missing or
+// empty is an empty base; corrupt or version≠1 refuses.
+func readDiskState(path string) (persistedState, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return persistedState{Version: persistedStateVersion}, nil
+		}
+		return persistedState{}, fmt.Errorf("subagent: read state file: %w", err)
+	}
+	if len(strings.TrimSpace(string(data))) == 0 {
+		return persistedState{Version: persistedStateVersion}, nil
+	}
+	var st persistedState
+	if err := json.Unmarshal(data, &st); err != nil {
+		return persistedState{}, fmt.Errorf("subagent: state file corrupt, refusing overwrite: %w", err)
+	}
+	if st.Version != persistedStateVersion {
+		return persistedState{}, fmt.Errorf("subagent: state file version %d unsupported (want %d), refusing overwrite", st.Version, persistedStateVersion)
+	}
+	return st, nil
 }
 
 // writePersistedState writes st atomically (temp file 0600 in the
-// same directory + rename + dir fsync).
-func writePersistedState(dir string, st persistedState) error {
+// same directory + rename + dir fsync) and reports whether the
+// write landed (rename succeeded): pre-rename errors are
+// not-landed, a post-rename dir-fsync error is landed.
+func writePersistedState(dir string, st persistedState) (bool, error) {
+	if subagentWriteHook != nil {
+		if err := subagentWriteHook(); err != nil {
+			return false, err
+		}
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("subagent: create state dir: %w", err)
+		return false, fmt.Errorf("subagent: create state dir: %w", err)
 	}
 	data, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
-		return fmt.Errorf("subagent: encode state: %w", err)
+		return false, fmt.Errorf("subagent: encode state: %w", err)
 	}
 	data = append(data, '\n')
 	path := filepath.Join(dir, subagentStateFileName)
 	tmp, err := os.CreateTemp(dir, ".subagent-state-*.tmp")
 	if err != nil {
-		return fmt.Errorf("subagent: create temp state file: %w", err)
+		return false, fmt.Errorf("subagent: create temp state file: %w", err)
 	}
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
 	if err := tmp.Chmod(0o600); err != nil {
 		tmp.Close()
-		return fmt.Errorf("subagent: chmod temp state file: %w", err)
+		return false, fmt.Errorf("subagent: chmod temp state file: %w", err)
 	}
 	if _, err := tmp.Write(data); err != nil {
 		tmp.Close()
-		return fmt.Errorf("subagent: write temp state file: %w", err)
+		return false, fmt.Errorf("subagent: write temp state file: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
 		tmp.Close()
-		return fmt.Errorf("subagent: sync temp state file: %w", err)
+		return false, fmt.Errorf("subagent: sync temp state file: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("subagent: close temp state file: %w", err)
+		return false, fmt.Errorf("subagent: close temp state file: %w", err)
 	}
 	if err := os.Rename(tmpName, path); err != nil {
-		return fmt.Errorf("subagent: rename temp state file: %w", err)
+		return false, fmt.Errorf("subagent: rename temp state file: %w", err)
 	}
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
+	if err := subagentSyncDir(dir); err != nil {
+		return true, fmt.Errorf("subagent: sync state dir: %w", err)
 	}
-	return nil
+	return true, nil
 }
 
 // truncateRunes caps s at max runes, appending a marker when it
-// truncates. An empty max means no cap (defensive; callers pass
-// a positive cap).
+// truncates.
 func truncateRunes(s string, max int) string {
 	if max <= 0 {
 		return s

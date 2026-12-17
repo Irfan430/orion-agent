@@ -37,12 +37,16 @@ func TestRC23W3PersistenceRoundTrip(t *testing.T) {
 		t.Fatal("MarkCharged(id1): expected true")
 	}
 	// Seed the ledger (eviction is the production path; the
-	// ledger itself is what persistence must preserve).
+	// ledger itself is what persistence must preserve). Locks
+	// 8a: seed through the ledgerAdd op — persist is
+	// operation-rebase, there is no snapshot to write fields
+	// through.
 	m1.mu.Lock()
 	m1.deadLetterTokens = 77
 	m1.deadLetterTasks = 3
+	m1.queueOpLocked(persistOp{kind: opLedgerAdd, tokens: 77, taskDelta: 3})
+	_ = m1.attemptPersistLocked()
 	m1.mu.Unlock()
-	m1.persistSnapshot()
 
 	m2 := NewManagerWithExecutorAndStore(4, exec, dir)
 	if m2.StoreDir() != dir {
@@ -124,11 +128,11 @@ func TestRC23W3PersistenceRunningTaskLost(t *testing.T) {
 		t.Fatalf("Spawn: %v", err)
 	}
 	<-started
-	// Snapshot while the task is still running (the daemon stops
-	// here: no finish, no Shutdown). m2 must load BEFORE m1's
-	// executor is released: releasing it would let m1 record the
-	// finish and re-persist, and the test would stop proving the
-	// running-at-stop path.
+	// The spawn op already persisted the running record (the
+	// daemon stops here: no finish, no Shutdown). m2 must load
+	// BEFORE m1's executor is released: releasing it would let
+	// m1 record the finish and re-persist, and the test would
+	// stop proving the running-at-stop path.
 	m1.persistSnapshot()
 
 	m2 := NewManagerWithExecutorAndStore(1, exec, dir)

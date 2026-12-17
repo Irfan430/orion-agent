@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -168,6 +169,16 @@ type taskEntry struct {
 	// Eviction folds only uncharged tokens into the dead-letter
 	// ledger (F-A9-P2-8); a charged task contributes 0 tokens.
 	charged bool
+	// nonOwned marks a view-only entry loaded from a foreign
+	// owner's running record (locks 8a): excluded from every
+	// persist op, never written back. ownerID is the spawning
+	// Manager's stamp ("" when unstamped/old-binary).
+	nonOwned bool
+	ownerID  string
+	// detachedForget records that detachment was by Forget
+	// (counted nothing) rather than eviction (already counted),
+	// so the late-usage ledgerAdd task delta is exact.
+	detachedForget bool
 	// fetched is set by MarkFetched when the parent consumed the
 	// result through subagent_result (S3b). A finished task the
 	// parent never fetched becomes a Handoff for its next turn;
@@ -194,22 +205,24 @@ type Manager struct {
 	onFinish   func(taskID string, chatID int64)
 	// storeDir is the persistence directory (F-A17-12): "" means
 	// in-memory-only (NewManager / NewManagerWithExecutor).
-	// persistMu serialises state-file writes; the snapshot is
-	// taken under mu and the file is written outside it, so a
-	// slow disk never blocks task bookkeeping.
-	storeDir  string
-	persistMu sync.Mutex
-	// persistRefused is set once at construction when the state
-	// file exists but cannot be trusted (corrupt, unreadable, or
-	// version != persistedStateVersion): the registry starts
-	// empty in memory, but persistSnapshot refuses for the
-	// Manager's lifetime so the empty snapshot never overwrites
-	// the only copy of the prior state (locks P0 slice 1,
-	// contract §2.2). Immutable after construction, so reads in
-	// persistSnapshot need no lock. persistRefuseLogged (guarded
-	// by persistMu) keeps the refusal log to one line.
-	persistRefused      bool
-	persistRefuseLogged bool
+	// Locks 8a: mutations queue persistOps (guarded by mu) and a
+	// persist attempt drains them under m.mu → per-path mu →
+	// store flock (bounded 10s), rebasing onto fresh disk state.
+	// ownerID/ownerLock are this Manager's verified owner stamp
+	// and its held lock fd (closed at Shutdown; unlink/prune is
+	// slice 8b). persistDisabled is set at construction when no
+	// verified owner lock could be created: in-memory only,
+	// spawns unstamped. unresolvedDrainSeq is the seq of an
+	// ambiguous-landed drain awaiting caller-retry resolution
+	// (0 = none).
+	storeDir           string
+	ownerID            string
+	ownerLock          *os.File
+	ownerLockPath      string
+	persistDisabled    bool
+	pendingOps         []persistOp
+	nextSeq            uint64
+	unresolvedDrainSeq uint64
 	// deadLetterTokens / deadLetterTasks are the dead-letter ledger
 	// (F-A8-P2-1, semantics fixed F-A9-P2-8): tokens of finished
 	// tasks that left the registry through eviction WITHOUT ever
@@ -250,6 +263,7 @@ func NewManager(maxConcurrent int) *Manager {
 		maxConcurrent: maxConcurrent,
 		entries:       make(map[string]*taskEntry),
 		sem:           make(chan struct{}, maxConcurrent),
+		nextSeq:       1,
 	}
 }
 
@@ -378,6 +392,10 @@ func (m *Manager) SpawnRoleForChatProgress(chatID int64, brief string, timeout t
 		cancel:    cancel,
 		done:      make(chan struct{}),
 	}
+	if m.persistenceEnabled() {
+		// Stamp only under the verified held owner flock.
+		entry.ownerID = m.ownerID
+	}
 	m.entries[id] = entry
 	m.wg.Add(1)
 	// Bound memory: evict the oldest finished tasks once the
@@ -389,10 +407,13 @@ func (m *Manager) SpawnRoleForChatProgress(chatID int64, brief string, timeout t
 	// dead-letter ledger only if the task was never charged
 	// (see DeadLetterTokens).
 	m.evictFinishedLocked()
+	// Persist the spawn (F-A17-12) as an upsert op rebased onto
+	// fresh disk state (locks 8a): a task that is running when
+	// the daemon stops must reload as lost, not vanish, and a
+	// stale Manager must not overwrite other processes' records.
+	m.queueOpLocked(persistOp{kind: opUpsert, record: m.entryRecordLocked(entry)})
+	_ = m.attemptPersistLocked()
 	m.mu.Unlock()
-	// Persist the spawn (F-A17-12): a task that is running when
-	// the daemon stops must reload as lost, not vanish.
-	m.persistSnapshot()
 
 	go m.runTask(entry, ctx, cancel)
 	return id, nil
@@ -454,15 +475,18 @@ func (m *Manager) DeadLetterTasks() int {
 func (m *Manager) MarkCharged(id string) bool {
 	m.mu.Lock()
 	entry, ok := m.entries[id]
-	if !ok || !entry.finished || !entry.result.UsageSettled || entry.charged {
+	if !ok || entry.nonOwned || !entry.finished || !entry.result.UsageSettled || entry.charged {
 		m.mu.Unlock()
 		return false
 	}
 	entry.charged = true
+	// Persist the charge (F-A17-12) as a mark op: a reboot must
+	// not re-fold an already-charged task's tokens. True means
+	// newly marked in THIS process (claim qualifier, locks 8a);
+	// a failed attempt leaves the op queued, never un-marks.
+	m.queueOpLocked(persistOp{kind: opMarkCharged, id: id})
+	_ = m.attemptPersistLocked()
 	m.mu.Unlock()
-	// Persist the charge (F-A17-12): a reboot must not re-fold
-	// an already-charged task's tokens into the ledger.
-	m.persistSnapshot()
 	return true
 }
 
@@ -503,13 +527,16 @@ func (m *Manager) MarkFetched(id string) bool {
 	}
 	m.mu.Lock()
 	entry, ok := m.entries[id]
-	if !ok || entry.fetched {
+	if !ok || entry.nonOwned || entry.fetched {
 		m.mu.Unlock()
 		return false
 	}
 	entry.fetched = true
+	// No finished/settled gate (locks 8a claim qualifier):
+	// fetching an own still-running task marks it fetched.
+	m.queueOpLocked(persistOp{kind: opMarkFetched, id: id})
+	_ = m.attemptPersistLocked()
 	m.mu.Unlock()
-	m.persistSnapshot()
 	return true
 }
 
@@ -544,15 +571,10 @@ func (m *Manager) Fetched(id string) bool {
 // /usage calls and DrainDeadLetter remains available for a
 // future charge path.
 func (m *Manager) DrainDeadLetter() int {
-	m.mu.Lock()
-	total := m.deadLetterTokens
-	m.deadLetterTokens = 0
-	m.deadLetterTasks = 0
-	m.mu.Unlock()
-	// Persist the drain (F-A17-12): a reboot must not resurrect
-	// drained tokens.
-	m.persistSnapshot()
-	return total
+	// Store-backed: synchronous flock read-and-zero on fresh
+	// disk state, never queued (locks 8a drain rule) — a stale
+	// Manager cannot hand out tokens another process drained.
+	return m.drainDeadLetter()
 }
 
 // evictFinishedLocked deletes the oldest finished entries until the
@@ -627,6 +649,14 @@ func (m *Manager) evictFinishedLocked() {
 // or output.
 func (m *Manager) evictLocked(e *taskEntry) {
 	e.detached = true
+	if e.nonOwned {
+		// Non-owned evict is local-only (locks 8a): no op, no
+		// fold — the disk record is still running under its
+		// owner.
+		log.Printf("subagent: evicted non-owned task %s from local registry (disk record untouched)", e.task.ID)
+		delete(m.entries, e.task.ID)
+		return
+	}
 	folded := 0
 	if !e.charged {
 		folded = e.result.Usage.Tokens
@@ -635,6 +665,11 @@ func (m *Manager) evictLocked(e *taskEntry) {
 	m.deadLetterTasks++
 	log.Printf("subagent: evicted task %s: %d tokens folded into dead-letter ledger (already charged: %v)", e.task.ID, folded, e.charged)
 	delete(m.entries, e.task.ID)
+	// The disk fold is decided on the fresh disk record at
+	// apply time (a charge recorded elsewhere is not re-folded);
+	// the in-memory fold above is refreshed from the landed
+	// disk total.
+	m.queueOpLocked(persistOp{kind: opDeleteEvict, id: e.task.ID})
 }
 
 // Forget removes a finished task from the registry, freeing its result.
@@ -649,16 +684,19 @@ func (m *Manager) evictLocked(e *taskEntry) {
 func (m *Manager) Forget(id string) bool {
 	m.mu.Lock()
 	entry, ok := m.entries[id]
-	if !ok || !entry.finished {
+	if !ok || entry.nonOwned || !entry.finished {
 		m.mu.Unlock()
 		return false
 	}
 	entry.detached = true
+	entry.detachedForget = true
 	delete(m.entries, id)
+	// Persist the removal (F-A17-12) as a delete op on fresh
+	// state: a forgotten task must not come back on restart or
+	// via a stale process's persist.
+	m.queueOpLocked(persistOp{kind: opDeleteForget, id: id})
+	_ = m.attemptPersistLocked()
 	m.mu.Unlock()
-	// Persist the removal (F-A17-12): a forgotten task must not
-	// come back on restart.
-	m.persistSnapshot()
 	return true
 }
 
@@ -751,19 +789,12 @@ func (m *Manager) runTask(entry *taskEntry, ctx context.Context, cancel context.
 		FinishedAt:   finishedAt,
 	}
 	entry.finished = true
-	m.mu.Unlock()
-	// Persist the finish (F-A17-12): the result and its usage
-	// must survive a reboot so the sweep can still charge them.
-	// Persist BEFORE closing done: Wait() returning is the
-	// durability signal — a waiter that returns must be able to
-	// trust the snapshot on disk. Persisting after close(done)
-	// let a concurrent file replacement (or a kill in the gap
-	// between done and the write) lose the finish: a test that
-	// overwrote the file after Wait returned could see its write
-	// clobbered by this still-pending persist, and a daemon
-	// killed in the gap lost the result from disk.
-	m.persistSnapshot()
-	m.mu.Lock()
+	// Persist the finish (F-A17-12) as an upsert op BEFORE
+	// closing done: Wait() returning is the durability signal —
+	// a waiter that returns must be able to trust the record on
+	// disk (or queued, if the attempt failed not-landed).
+	m.queueOpLocked(persistOp{kind: opUpsert, record: m.entryRecordLocked(entry)})
+	_ = m.attemptPersistLocked()
 	close(entry.done)
 	m.mu.Unlock()
 	// S3c: a finished task is the idle-handoff trigger.
@@ -814,19 +845,28 @@ func (m *Manager) awaitLateOutcome(entry *taskEntry, ch <-chan outcome) {
 	defer m.wg.Done()
 	o := <-ch
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	if entry.detached {
+		// ledgerAdd delta (locks 8a): evict-unsettled already
+		// counted the task at evict (delta 0); forget-unsettled
+		// counted nothing (delta 1).
+		taskDelta := 0
+		if entry.detachedForget {
+			taskDelta = 1
+			m.deadLetterTasks++
+		}
 		m.deadLetterTokens += o.usage.Tokens
-		m.mu.Unlock()
-		// Persist the late fold (F-A17-12).
-		m.persistSnapshot()
+		m.queueOpLocked(persistOp{kind: opLedgerAdd, tokens: o.usage.Tokens, taskDelta: taskDelta})
+		_ = m.attemptPersistLocked()
 		return
 	}
 	entry.result.Usage = o.usage
 	entry.result.UsageSettled = true
-	m.mu.Unlock()
-	// Persist the settled usage (F-A17-12): a reboot must not
-	// lose tokens that arrived late.
-	m.persistSnapshot()
+	// Persist the settled usage (F-A17-12) as an upsert op: a
+	// reboot must not lose tokens that arrived late, and the
+	// settled unit must never regress on disk.
+	m.queueOpLocked(persistOp{kind: opUpsert, record: m.entryRecordLocked(entry)})
+	_ = m.attemptPersistLocked()
 }
 
 // Wait blocks until the named task finishes, or ctx is done. It
@@ -986,4 +1026,14 @@ func (m *Manager) Shutdown() {
 		// only until its goroutine finally records, and the Manager
 		// is shut down either way, so no new work can start.
 	}
+	// Final pending-op retry (locks 8a save-failure rule), then
+	// close the owner lock fd. The lock FILE stays (unlink/prune
+	// is slice 8b); Shutdown never executes a drain.
+	m.mu.Lock()
+	_ = m.attemptPersistLocked()
+	if m.ownerLock != nil {
+		_ = m.ownerLock.Close()
+		m.ownerLock = nil
+	}
+	m.mu.Unlock()
 }
