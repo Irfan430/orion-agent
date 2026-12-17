@@ -12,6 +12,32 @@
 // the per-turn part (which providers this turn already tried, the
 // hop record, the usage split).
 //
+// Shared-cooldown disposition (F-07, recorded-accept for every
+// failure class; cooldowns in FailoverClass.Cooldown): the bench
+// is daemon-wide on purpose, because every chat draws on the same
+// API key pool.
+//
+//   - auth (5 min): shared accept — a dead credential is dead for
+//     every chat.
+//   - billing (60 min): shared accept — an account-level fact,
+//     not a chat-level one.
+//   - rate-limit (60 min): shared accept — quota is drawn from
+//     the shared pool.
+//   - model-not-found (60 min): shared accept with a named
+//     residual — a per-chat model pin to a bad model benches the
+//     provider for other chats too; this is the strongest
+//     class-split candidate if per-chat pins become routine.
+//   - transient (60 s): shared accept — a provider/network blip;
+//     60 s is short, and per-chat cooldowns would parallel-hammer
+//     a recovering provider.
+//   - none (0): nothing is benched; nothing to disposition.
+//
+// Revisit triggers: a second key pool per chat ever exists;
+// per-chat model pins in regular use (the model-not-found
+// residual); the owner reports a bench hurting another chat.
+// A class-split is not authorised by this accept — it needs its
+// own class-by-class argument and verdict.
+//
 // Selection rules (where Orion deliberately differs from Orion Core):
 //
 //   - The chain order is the operator's explicit priority from
