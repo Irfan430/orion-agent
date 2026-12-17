@@ -69,6 +69,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -127,9 +128,12 @@ type BrowserDeps struct {
 	// BiDiPort is the loopback port of the running Firefox
 	// (WebDriver BiDi). 0 = 9222.
 	BiDiPort int
-	// AccessMode is the shared owner security mode. Only
-	// explicit full access may auto-launch Firefox when the
-	// BiDi port refuses; zero/default never launches.
+	// AccessMode is the shared owner security mode. Explicit
+	// full access may auto-launch Firefox when the BiDi port
+	// refuses and may drive the session to the main user's own
+	// http/private/loopback pages (slice 213); zero/default
+	// never launches and stays public-https only. The headless
+	// extract guard is strict in both modes.
 	AccessMode accessmode.Mode
 }
 
@@ -229,7 +233,7 @@ func (t *browserTool) Name() string { return "browser" }
 func (t *browserTool) RiskClass() permissions.Class { return permissions.ClassDestructive }
 
 func (t *browserTool) Description() string {
-	return "Browser control, DOM-first. Default (no action, or action=\"extract\"): open a public page in a one-shot headless Chromium and return title, visible text and links — no login state. Existing-session actions (navigate, snapshot, click, type, scroll) drive the operator's Firefox — WebDriver BiDi loopback 9222, first tab only — and need browser.session.enabled in config; in full access, if Firefox is not running Orion auto-launches it with --remote-debugging-port 9222 on the same profile and retries once (default access never launches; Firefox already running without the port cannot be driven — navigate then falls back to opening the URL in a real browser window); snapshot returns the page Origin line plus visible text and interactive elements with CSS selectors; click/type/scroll REQUIRE expect_origin copied exactly from that Origin line — the approval card names that site (and for type the exact value) and the tool refuses if the tab has moved to another origin; type fills one editable element by selector and never submits (click submits); scroll moves one viewport up/down or one element into view, then snapshot to read (detectable field values, cookies and storage are never returned; clicking/typing on a page with a detectable password/OTP/payment field is refused; navigate/click/type requests are intercepted and loopback/private targets failed in-browser; every session action prompts for approval — an always-allow rule never covers it). Search by navigating to a search URL, then snapshot, then type into the search box and click submit, or click a result, with expect_origin from the snapshot. Approval-gated. Session navigate is public https only."
+	return "Browser control, DOM-first. Default (no action, or action=\"extract\"): open a public page in a one-shot headless Chromium and return title, visible text and links — no login state. Existing-session actions (navigate, snapshot, click) drive the operator's Firefox — WebDriver BiDi loopback 9222, first tab only — and need browser.session.enabled in config; in full access, if Firefox is not running Orion auto-launches it with --remote-debugging-port 9222 on the same profile and retries once (default access never launches; Firefox already running without the port cannot be driven — navigate then falls back to opening the URL in a real browser window); snapshot returns the page Origin line plus visible text and interactive elements with CSS selectors; click REQUIRES expect_origin copied exactly from that Origin line — the approval card names that site and the tool refuses if the tab has moved to another origin (detectable field values, cookies and storage are never returned; clicking on a page with a detectable password/OTP/payment field is refused; navigate/click requests are intercepted and loopback/private targets failed in-browser in default access (full access may open the owner's own router/localhost pages); every session action prompts for approval — an always-allow rule never covers it). Search by navigating to a search URL, then snapshot, then click with expect_origin from the snapshot. Approval-gated. Session navigate is public https only in default access; in full access http/https to the owner's own private/loopback pages is allowed."
 }
 
 func (t *browserTool) Definition() model.ToolDefinition {
@@ -240,13 +244,11 @@ func (t *browserTool) Definition() model.ToolDefinition {
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"action":        str("extract (default, one-shot headless) | auto (headless → Firefox session → real browser window, with fallbacks) | navigate | snapshot | click | type | scroll (existing Firefox session)."),
+				"action":        str("extract (default, one-shot headless) | auto (headless → Firefox session → real browser window, with fallbacks) | navigate | snapshot | click (existing Firefox session)."),
 				"url":           str("Public https URL for navigate; public http/https for extract (inline data:text/html extract only)."),
-				"selector":      str("CSS selector from snapshot: element to click (exactly one of selector/text), editable element to type into, or element to scroll into view (exactly one of selector/direction)."),
+				"selector":      str("CSS selector of the element to click (from snapshot). Exactly one of selector/text."),
 				"text":          str("Visible text (or label/placeholder) of the element to click. Exactly one of selector/text."),
-				"value":         str("Type only, required: exact text to fill (max 512 bytes, no control characters; empty string clears). Shown whole on the approval card. Never a password/OTP/payment value — those fields are refused."),
-				"direction":     str("Scroll only: up or down one viewport (exactly one of direction/selector)."),
-				"expect_origin": str("Click/type/scroll only, required: the Origin line snapshot returned for the page the target was seen on, copied exactly (e.g. https://www.youtube.com). The approval card names this site; the click is refused if the tab has moved to another origin."),
+				"expect_origin": str("Click only, required: the Origin line snapshot returned for the page the target was seen on, copied exactly (e.g. https://www.youtube.com). The approval card names this site; the click is refused if the tab has moved to another origin."),
 				"max_chars": map[string]any{
 					"type":        "integer",
 					"description": "Max characters of page text to return (default 8000, max 32000).",
@@ -926,8 +928,13 @@ func pageTargetWSURL(ctx context.Context, port int) (string, error) {
 // subresources on one host resolves once.
 type browserGuard struct {
 	trusted []*net.IPNet
-	mu      sync.Mutex
-	verdict map[string]error // host -> nil (public) or refusal
+	// allowPrivate is the full-access session leg (slice 213):
+	// loopback/private/link-local targets allowed. Zero (the
+	// extract guard, and every default-mode guard) is
+	// public-only.
+	allowPrivate bool
+	mu           sync.Mutex
+	verdict      map[string]error // host -> nil (public) or refusal
 	// sem bounds concurrent paused-request verdicts: a page
 	// firing thousands of subresource requests must not spawn
 	// thousands of DNS-resolving goroutines in the daemon.
@@ -937,6 +944,25 @@ type browserGuard struct {
 func newBrowserGuard(trusted []*net.IPNet) *browserGuard {
 	return &browserGuard{trusted: trusted, verdict: map[string]error{}, sem: make(chan struct{}, 32)}
 }
+
+// sessionGuard is the guard for the operator's existing Firefox
+// session: mode-aware (slice 213). Full access relaxes the
+// private/loopback refusal (the main user opening its own
+// router/localhost); default is the strict public-only guard.
+// The headless extract path never uses this — it keeps
+// newBrowserGuard in both modes.
+func (t *browserTool) sessionGuard() *browserGuard {
+	g := newBrowserGuard(t.trusted)
+	g.allowPrivate = t.deps.AccessMode.Full()
+	return g
+}
+
+// errNonPublicBrowserTarget marks a guard refusal whose only
+// cause is a non-public target address. The auto ladder uses it
+// to fall through to the session leg in full mode (where the
+// session guard allows private targets) while keeping scheme/
+// credential refusals terminal in both modes.
+var errNonPublicBrowserTarget = errors.New("non-public browser target")
 
 // acquire takes a verdict slot or reports false (caller fails
 // the request closed rather than queueing unboundedly).
@@ -1070,6 +1096,9 @@ func parseBrowserHostIP(host string) (net.IP, bool) {
 // resolvePublic requires EVERY address the host resolves to be
 // public (isPublicIP + trusted egress CIDRs) — the web_fetch
 // rule, so a host answering public+private is refused whole.
+// The allowPrivate (full-access session) leg instead accepts
+// loopback/private/link-local addresses and names only the
+// browser can resolve (mDNS/LAN DNS).
 func (g *browserGuard) resolvePublic(ctx context.Context, host string) error {
 	// Percent-encoded and non-ASCII hosts are canonicalised by
 	// browsers (percent-decode + IDNA/punycode) in ways the
@@ -1081,8 +1110,8 @@ func (g *browserGuard) resolvePublic(ctx context.Context, host string) error {
 		}
 	}
 	if ip, ok := parseBrowserHostIP(host); ok {
-		if !isPublicIP(ip, g.trusted) {
-			return fmt.Errorf("refusing to open a non-public address %q (loopback/private/link-local targets are blocked)", host)
+		if !ipAllowed(ip, g.trusted, g.allowPrivate) {
+			return fmt.Errorf("%w: refusing to open a non-public address %q (loopback/private/link-local targets are blocked)", errNonPublicBrowserTarget, host)
 		}
 		return nil
 	}
@@ -1090,14 +1119,34 @@ func (g *browserGuard) resolvePublic(ctx context.Context, host string) error {
 	defer cancel()
 	ips, err := fetchResolver.LookupIP(resolveCtx, "ip", host)
 	if err != nil {
+		if g.allowPrivate {
+			// Full access: the browser resolves names the
+			// daemon cannot (mDNS .local, LAN DNS). The main
+			// user could open the name by hand; do not refuse
+			// what only the browser can resolve.
+			return nil
+		}
 		return fmt.Errorf("cannot resolve host %q: %w", host, err)
 	}
 	if len(ips) == 0 {
+		if g.allowPrivate {
+			return nil
+		}
 		return fmt.Errorf("host %q has no addresses", host)
+	}
+	if g.allowPrivate {
+		// Any allowed address suffices: the browser picks, and
+		// in full mode private picks are the owner's own LAN.
+		for _, ip := range ips {
+			if ipAllowed(ip, g.trusted, true) {
+				return nil
+			}
+		}
+		return fmt.Errorf("%w: refusing to open host %q: it resolves only to non-routable addresses", errNonPublicBrowserTarget, host)
 	}
 	for _, ip := range ips {
 		if !isPublicIP(ip, g.trusted) {
-			return fmt.Errorf("refusing to open host %q: it resolves to non-public address %s (loopback/private/link-local targets are blocked)", host, ip)
+			return fmt.Errorf("%w: refusing to open host %q: it resolves to non-public address %s (loopback/private/link-local targets are blocked)", errNonPublicBrowserTarget, host, ip)
 		}
 	}
 	return nil
