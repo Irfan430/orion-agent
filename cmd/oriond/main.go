@@ -904,7 +904,14 @@ func run(args []string) int {
 			if err := cfg.Save(path); err != nil {
 				return err
 			}
-			a.Config.AccessMode = mode
+			// P0-9 (r216): do NOT write a.Config.AccessMode
+			// here. The running registry/gate keep enforcing
+			// the loaded mode until the restart below
+			// reloads config; mutating live config made
+			// /access status show the new mode early, raced
+			// concurrent readers, and could half-apply via
+			// a gate rebuild. The card tracks pending
+			// separately; Current stays effective.
 			return nil
 		},
 		Restart: restart,

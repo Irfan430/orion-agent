@@ -90,3 +90,91 @@ func TestAccessCardCallbackSwitchAndNonOwnerRefused(t *testing.T) {
 		t.Fatalf("owner tap: saved=%q restarted=%v edits=%v", saved, restarted, gw.edits)
 	}
 }
+
+// P0-9 (r216): card text must name the exceptions that remain in
+// full mode instead of overclaiming "main user of the whole laptop".
+func TestAccessCardTextNamesFullExceptions(t *testing.T) {
+	text := accessCardText(accessmode.Default, "")
+	for _, want := range []string{
+		"fresh approval", "catastrophic", "sensitive window",
+		"password/OTP/payment", "embedded-credential", "env scrub",
+		"desktop budget", "cron",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("card text missing exception %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "main user of the whole laptop; critical actions still ask.") {
+		t.Errorf("card still overclaims:\n%s", text)
+	}
+}
+
+// P0-9: after a tap, status shows EFFECTIVE mode plus pending saved
+// mode until restart applies it; re-tapping pending does not re-Set.
+func TestAccessCardPendingVsEffective(t *testing.T) {
+	current := accessmode.Default
+	sets, restarts := 0, 0
+	card := NewAccessCard(AccessCardDeps{
+		Current: func() accessmode.Mode { return current },
+		Set:     func(m accessmode.Mode) error { sets++; return nil },
+		Restart: func() { restarts++ },
+	}, 42)
+	gw := &fakeAccessGW{}
+	if err := card.HandleCallback(context.Background(), gw, fakeAccessQ{data: "acc:full", id: "1", sender: 42, chat: 42}); err != nil {
+		t.Fatal(err)
+	}
+	if sets != 1 || restarts != 1 {
+		t.Fatalf("tap: sets=%d restarts=%d", sets, restarts)
+	}
+	// Effective still default (restart has not applied full).
+	gw2 := &fakeAccessGW{}
+	if err := card.Show(context.Background(), gw2, 42, 42); err != nil {
+		t.Fatal(err)
+	}
+	shown := gw2.texts[0]
+	if !strings.Contains(shown, "Access mode: default") || !strings.Contains(shown, "saved: full") || !strings.Contains(shown, "restart pending") {
+		t.Fatalf("status must show effective default + pending full:\n%s", shown)
+	}
+	// Re-tap pending: no second Set/restart.
+	if err := card.HandleCallback(context.Background(), gw, fakeAccessQ{data: "acc:full", id: "2", sender: 42, chat: 42}); err != nil {
+		t.Fatal(err)
+	}
+	if sets != 1 || restarts != 1 {
+		t.Fatalf("re-tap pending re-acted: sets=%d restarts=%d", sets, restarts)
+	}
+	// Change mind back to effective before restart: Sets again.
+	if err := card.HandleCallback(context.Background(), gw, fakeAccessQ{data: "acc:default", id: "3", sender: 42, chat: 42}); err != nil {
+		t.Fatal(err)
+	}
+	if sets != 2 || restarts != 2 {
+		t.Fatalf("change-mind tap: sets=%d restarts=%d", sets, restarts)
+	}
+}
+
+// P0-9 race proof: concurrent Show + taps must be data-race free
+// (run with -race).
+func TestAccessCardConcurrentShowAndTap(t *testing.T) {
+	card := NewAccessCard(AccessCardDeps{
+		Current: func() accessmode.Mode { return accessmode.Default },
+		Set:     func(m accessmode.Mode) error { return nil },
+		Restart: func() {},
+	}, 42)
+	done := make(chan struct{})
+	for i := 0; i < 8; i++ {
+		go func(n int) {
+			defer func() { done <- struct{}{} }()
+			for j := 0; j < 50; j++ {
+				gw := &fakeAccessGW{}
+				_ = card.Show(context.Background(), gw, 42, 42)
+				mode := "acc:full"
+				if (n+j)%2 == 0 {
+					mode = "acc:default"
+				}
+				_ = card.HandleCallback(context.Background(), gw, fakeAccessQ{data: mode, id: "x", sender: 42, chat: 42})
+			}
+		}(i)
+	}
+	for i := 0; i < 8; i++ {
+		<-done
+	}
+}

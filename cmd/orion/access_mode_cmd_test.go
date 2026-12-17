@@ -26,6 +26,11 @@ func TestAccessModeCmdPersistsToggle(t *testing.T) {
 	if err != nil || !strings.Contains(out, "access_mode: default") {
 		t.Errorf("status = %q, %v; want default", out, err)
 	}
+	// P0-9 (r216): status is the SAVED config value, not proof a
+	// running daemon has applied it — the label must say so.
+	if !strings.Contains(out, "saved in config") || !strings.Contains(out, "until restart") {
+		t.Errorf("status must label saved-vs-effective: %q", out)
+	}
 	out, _, err = captureOutput(func() error { return cmdAccessMode([]string{"full"}) })
 	if err != nil || !strings.Contains(out, "access-mode: full") {
 		t.Fatalf("full = %q, %v", out, err)

@@ -13,9 +13,14 @@ import (
 // toggle for the one shared owner security mode (config
 // access_mode; owner orders 2026-12-14/15, Atlas eb4c0563).
 // Default is strong security: sensitive paths blocked/gated with
-// a plain fallback message. Full is full access: Orion is the
-// laptop's main user, sensitive paths enter, critical actions
-// still ask at the permission gate. The toggle edits the config
+// a plain fallback message. Full is main-user access with named
+// exceptions (P0-9, r216): critical actions need a fresh approval
+// every time (never always-allow), catastrophic commands stay
+// hard-blocked, sensitive-window capture and browser click/type
+// on password/OTP/payment pages are refused, embedded-credential
+// URLs are refused, env scrub stays for browser/launch/desktop/
+// hooks/MCP, desktop budget caps apply, and cron turns deny gated
+// tools. The toggle edits the config
 // file only; a running daemon keeps its loaded mode until
 // restarted, and the output says so (sandbox-toggle precedent).
 // Telegram/UI toggles are later adapters over the same setting.
@@ -24,10 +29,15 @@ func cmdAccessMode(args []string) error {
 		fmt.Print(`Usage: orion access-mode default|full|status
 
 Show or set the shared access mode. default: strong security,
-sensitive paths blocked/gated. full: full access — Orion is the
-laptop's main user, sensitive paths enter, critical actions
-still ask. Saves access_mode to ~/.orion/config.json; restart
-oriond to apply.
+sensitive paths blocked/gated. full: main-user access with named
+exceptions — critical actions need fresh approval every time
+(never always-allow), catastrophic commands hard-blocked,
+sensitive-window capture and browser password/OTP/payment
+click/type refused, embedded-credential URLs refused, env scrub
+for browser/launch/desktop/hooks/MCP, desktop budget caps, cron
+gated tools denied. status shows the value saved in config; a
+running oriond keeps its loaded mode until restarted. Saves
+access_mode to ~/.orion/config.json; restart oriond to apply.
 `)
 		return nil
 	}
@@ -52,7 +62,7 @@ oriond to apply.
 		return err
 	}
 	if action == "status" {
-		fmt.Printf("access_mode: %s\n", cfg.AccessMode.Normalize())
+		fmt.Printf("access_mode: %s (saved in config; a running oriond keeps its loaded mode until restart)\n", cfg.AccessMode.Normalize())
 		return nil
 	}
 	mode, err := accessmode.Parse(action)
@@ -65,7 +75,7 @@ oriond to apply.
 	}
 	fmt.Printf("access-mode: %s (access_mode=%s saved to %s; restart oriond to apply)\n", action, mode, path)
 	if mode.Full() {
-		fmt.Fprintln(os.Stderr, "orion: WARNING: full access — sensitive paths enter without the default block; critical actions still ask for approval")
+		fmt.Fprintln(os.Stderr, "orion: WARNING: full access — main-user access with named exceptions: fresh approval for critical actions (never always-allow), catastrophic commands hard-blocked, sensitive-window + password/OTP/payment refusals, embedded-credential URLs refused, env scrub for browser/launch/desktop/hooks/MCP, desktop budget caps, cron gated tools denied")
 	}
 	return nil
 }
